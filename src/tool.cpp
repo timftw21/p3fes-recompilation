@@ -1,0 +1,395 @@
+// p3fes-tool: install, recompilation and diagnostics (DESIGN.txt section 8).
+//
+// Every command is non-interactive, prints progress to stderr, prints a JSON result to stdout (also saved
+// in data/local/reports/<command>.json) and exits with:
+//   0 success, 1 a check failed or the input is unsupported, 2 usage error, 3 internal error.
+
+#include <chrono>
+#include <cstring>
+#include <print>
+
+#include "common/cpu.h"
+#include "common/file.h"
+#include "common/json.h"
+#include "common/sha256.h"
+#include "install/assets.h"
+#include "install/disc.h"
+#include "install/install.h"
+#include "recompiler/census.h"
+#include "recompiler/ee_analysis.h"
+#include "recompiler/elf.h"
+#include "recompiler/ps2_tables.h"
+#include "recompiler/r5900.h"
+#include "recompiler/vu.h"
+
+using namespace p3fes;
+
+namespace {
+
+constexpr const char* kUsage = R"(usage: p3fes-tool <command> [options]
+
+commands:
+  selftest   check the hashing and the R5900 and VU decoders against known answers
+  verify     check the disc image (size, layout, SHA-256) without writing anything
+  extract    verify, unpack the executable, SYSTEM.CNF and the IOP modules into data/local/disc, and record
+             the disc's identity, every file's SHA-256 and the IOP modules in knowledge/
+               --file <container>:<path> --to <file>   unpack one file instead (container: disc, BTL.CVM,
+                                                       BGM.CVM or DATA.CVM)
+  census     find the executable's code, name what the evidence names, count instructions, kernel calls,
+             hardware accesses and VU microcode, and survey the CVM archives' assets, into knowledge/
+  inspect    --address <hex> [--count <n>]   disassemble around an address and name its function
+             --function <hex>                disassemble a whole function
+             --vu <hex> [--count <n>]        disassemble VU microcode
+             --file <container>:<path>       a file's place, size and first bytes
+
+options for every command:
+  --iso <file>   the disc image (default: the one .iso in "Shin Megami Tensei - Persona 3 FES/")
+)";
+
+struct Args {
+    std::string command;
+    std::map<std::string, std::string> options;
+    bool has(std::string_view k) const { return options.contains(std::string(k)); }
+    std::string get(std::string_view k, std::string fallback = {}) const {
+        auto it = options.find(std::string(k));
+        return it == options.end() ? fallback : it->second;
+    }
+};
+
+struct UsageError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+u32 parse_hex32(std::string_view text) {
+    if (text.starts_with("0x") || text.starts_with("0X")) text.remove_prefix(2);
+    u32 v = 0;
+    if (text.empty() || text.size() > 8) throw UsageError(std::format("not a hex address: {}", text));
+    for (const char c : text) {
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= c - '0';
+        else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
+        else throw UsageError(std::format("not a hex address: {}", text));
+    }
+    return v;
+}
+
+Paths paths_for(const Args& args) {
+    Paths p = default_paths();
+    if (args.has("iso")) p.iso = utf8_path(args.get("iso"));
+    return p;
+}
+
+// ---- selftest ----
+
+bool check(JsonWriter& out, std::string_view name, bool ok, std::string_view detail = {}) {
+    out.begin_object().field("check", name).field("ok", ok);
+    if (!detail.empty()) out.field("detail", detail);
+    out.end_object();
+    if (!ok) std::println(stderr, "FAILED {} {}", name, detail);
+    return ok;
+}
+
+int selftest(JsonWriter& out) {
+    bool all = true;
+    out.begin_object();
+    out.field("sha_extensions", cpu_has_sha());
+    out.key("checks").begin_array();
+
+    // SHA-256 known answers (FIPS 180-2), both paths.
+    struct Kat {
+        std::string input;
+        std::string_view digest;
+    };
+    const Kat kats[] = {
+        {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+        {std::string(1000000, 'a'), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"},
+    };
+    for (const bool hardware : {false, true}) {
+        if (hardware && !cpu_has_sha()) continue;
+        sha256_set_hardware(hardware);
+        for (const Kat& k : kats) {
+            const auto d = hex(Sha256::of({reinterpret_cast<const u8*>(k.input.data()), k.input.size()}));
+            all &= check(out, std::format("sha256 {} {}-byte input", hardware ? "SHA-NI" : "portable", k.input.size()),
+                         d == k.digest, d);
+        }
+        // Split updates agree with one update.
+        Sha256 split;
+        const std::string text(1000, 'x');
+        for (size_t i = 0; i < text.size(); i += 37)
+            split.update({reinterpret_cast<const u8*>(text.data()) + i, std::min<size_t>(37, text.size() - i)});
+        all &= check(out, std::format("sha256 {} split updates", hardware ? "SHA-NI" : "portable"),
+                     hex(split.finish()) == hex(Sha256::of({reinterpret_cast<const u8*>(text.data()), text.size()})));
+    }
+    sha256_set_hardware(cpu_has_sha());
+
+    // R5900 decoding and disassembly.
+    struct Case {
+        u32 word, pc;
+        std::string_view text;
+    };
+    const Case cases[] = {
+        {0x27bdfff0, 0x100000, "addiu sp, sp, -0x10"},  {0x03e00008, 0x100000, "jr ra"},
+        {0x0c040002, 0x100000, "jal 0x00100008"},       {0x3c011000, 0x100000, "lui at, 0x1000"},
+        {0x7fbf0000, 0x100000, "sq ra, 0x0(sp)"},       {0x78a40010, 0x100000, "lq a0, 0x10(a1)"},
+        {0x2403ffff, 0x100000, "li v1, -0x1"},          {0x0000000c, 0x100000, "syscall"},
+        {0x4a000038, 0x100000, "vcallms 0x0"},          {0x48220800, 0x100000, "qmfc2 v0, $vf1"},
+        {0x48220801, 0x100000, "qmfc2.i v0, $vf1"},     {0x70851008, 0x100000, "paddw v0, a0, a1"},
+        {0x70851389, 0x100000, "pcpyld v0, a0, a1"},    {0x46020800, 0x100000, "add.s $f0, $f1, $f2"},
+        {0x460208dc, 0x100000, "madd.s $f3, $f1, $f2"}, {0x42000038, 0x100000, "ei"},
+        {0x42000039, 0x100000, "di"},                   {0x0000040f, 0x100000, "sync.p"},
+        {0x10000003, 0x100000, "b 0x00100010"},         {0x4c000000, 0x100000, ".word 0x4c000000"},
+        {0x00000000, 0x100000, "nop"},                  {0x0085102d, 0x100000, "daddu v0, a0, a1"},
+    };
+    for (const Case& c : cases) {
+        const std::string text = ee::disassemble(ee::decode(c.word), c.pc);
+        all &= check(out, std::format("r5900 0x{:08x}", c.word), text == c.text, text);
+    }
+    // VU micro pairs.
+    {
+        const vu::Pair nop = vu::decode(0x8000033c, 0x000002ff);
+        all &= check(out, "vu nop pair", nop.valid() && nop.upper == vu::Upper::NOP && nop.lower == vu::Lower::MOVE);
+        const vu::Pair e = vu::decode(0x8000033c, 0x400002ff);
+        all &= check(out, "vu E bit", e.e && !e.i);
+        const vu::Pair kick = vu::decode(0x80000efc, 0x000002ff);
+        all &= check(out, "vu xgkick", kick.lower == vu::Lower::XGKICK, vu::disassemble(kick, 0));
+        const vu::Pair loi = vu::decode(0x3f800000, 0x800002ff);
+        all &= check(out, "vu loi", loi.i && loi.lower == vu::Lower::LoiImmediate, vu::disassemble(loi, 0));
+    }
+    // Tables.
+    all &= check(out, "syscall names", ps2::syscall_name(2) == "SetGsCrt" && ps2::syscall_name(-67) == "iSignalSema");
+    {
+        const auto r = ps2::hardware_register(0x10009000);
+        all &= check(out, "hardware register names", r && r->name == "D1_CHCR" && ps2::hardware_register(0x12001000)->name == "CSR");
+    }
+    // Disc helpers.
+    all &= check(out, "SYSTEM.CNF boot line", boot_executable("BOOT2 = cdrom0:\\SLUS_216.21;1\r\nVER = 1.00\r\n") == "SLUS_216.21");
+
+    out.end_array();
+    out.field("ok", all);
+    out.end_object();
+    return all ? 0 : 1;
+}
+
+// ---- census ----
+
+std::vector<std::string_view> strings_with(std::span<const u8> bytes, std::span<const std::string_view> needles) {
+    std::vector<std::string_view> found;
+    size_t i = 0;
+    while (i < bytes.size()) {
+        size_t j = i;
+        while (j < bytes.size() && bytes[j] >= 0x20 && bytes[j] < 0x7f) ++j;
+        if (j - i >= 4) {
+            const std::string_view s(reinterpret_cast<const char*>(bytes.data() + i), j - i);
+            for (const auto n : needles)
+                if (s.find(n) != std::string_view::npos) {
+                    found.push_back(s);
+                    break;
+                }
+        }
+        i = j + 1;
+    }
+    return found;
+}
+
+int census(const Args& args, JsonWriter& out) {
+    Paths paths = paths_for(args);
+    if (paths.iso.empty()) paths.iso = find_iso(paths.root);
+    if (!fs::exists(paths.executable())) fail("{} is missing: run p3fes-tool extract first", display(paths.executable()));
+    std::vector<u8> elf_bytes = read_file(paths.executable());
+    if (hex(Sha256::of(elf_bytes)) != supported::kElfSha256)
+        fail("{} is not the supported executable: run p3fes-tool extract again", display(paths.executable()));
+    const EeImage elf(std::move(elf_bytes));
+
+    JsonWriter j;
+    j.begin_object();
+    j.field("executable_sha256", supported::kElfSha256).field("iso_sha256", supported::kIsoSha256);
+
+    std::println(stderr, "Analysing the executable");
+    const ee::Analysis analysis(elf);
+    census_executable(analysis, paths.knowledge, j);
+
+    // Where ADX is decoded: the EE executable against the IOP's CRI module.
+    {
+        static constexpr std::string_view decoder[] = {"ADXB", "ADXSJD", "adxb_", "adxsjd"};
+        static constexpr std::string_view output[] = {"PS2RNA", "IOPRNA", "PSM", "DTX"};
+        const auto irx = read_file(paths.disc_dir() / "LIB31" / "CRI_ADXI.IRX");
+        const auto ee_decoder = strings_with(elf.image(), decoder);
+        const auto iop_decoder = strings_with(irx, decoder);
+        const auto ee_output = strings_with(elf.image(), output);
+        const auto iop_output = strings_with(irx, output);
+        j.key("adx_decoding").begin_object();
+        j.field("ee_decoder_strings", ee_decoder.size()).field("iop_decoder_strings", iop_decoder.size());
+        j.field("ee_output_strings", ee_output.size()).field("iop_output_strings", iop_output.size());
+        j.key("ee_decoder_examples").begin_array();
+        for (size_t i = 0; i < std::min<size_t>(ee_decoder.size(), 6); ++i) j.value(ee_decoder[i]);
+        j.end_array();
+        j.key("iop_output_examples").begin_array();
+        for (size_t i = 0; i < std::min<size_t>(iop_output.size(), 6); ++i) j.value(iop_output[i]);
+        j.end_array();
+        j.field("decoder_side", !ee_decoder.empty() && iop_decoder.empty() ? "EE" : iop_decoder.empty() ? "unknown" : "IOP");
+        j.end_object();
+    }
+
+    std::println(stderr, "Surveying the CVM archives");
+    const Disc disc(paths.iso);
+    census_assets(disc, paths.knowledge, j);
+    j.end_object();
+    write_text(paths.knowledge / "census.json", j.text());
+
+    out.begin_object();
+    out.field("ok", true).field("written", "knowledge/census.json and the census tables");
+    out.key("census").json(std::string_view(j.text()).substr(0, j.text().size() - 1));
+    out.end_object();
+    return 0;
+}
+
+// ---- inspect ----
+
+int inspect(const Args& args, JsonWriter& out) {
+    Paths paths = paths_for(args);
+    out.begin_object();
+    if (args.has("file")) {
+        const std::string spec = args.get("file");
+        const size_t colon = spec.find(':');
+        if (colon == std::string::npos) throw UsageError("--file wants <container>:<path>");
+        if (paths.iso.empty()) paths.iso = find_iso(paths.root);
+        const Disc disc(paths.iso);
+        const std::string container = spec.substr(0, colon);
+        const IsoVolume& v = container == "disc" ? disc.root() : *disc.cvm(container).volume;
+        const IsoEntry* e = v.find(spec.substr(colon + 1));
+        if (!e) fail("{} has no file {}", container, spec.substr(colon + 1));
+        const auto head = v.read_head(*e, 64);
+        out.field("container", container).field("path", e->path).field("lba", e->lba).field("size", e->size);
+        out.field("iso_offset", std::format("0x{:x}", v.file_offset(*e))).field("head", hex(head));
+        out.end_object();
+        return 0;
+    }
+    if (!fs::exists(paths.executable())) fail("{} is missing: run p3fes-tool extract first", display(paths.executable()));
+    const EeImage elf(read_file(paths.executable()));
+    if (args.has("vu")) {
+        const u32 start = parse_hex32(args.get("vu")) & ~7u;
+        const u32 count = static_cast<u32>(std::stoul(args.get("count", "64")));
+        out.key("lines").begin_array();
+        for (u32 i = 0; i < count && elf.contains(start + i * 8, 8); ++i) {
+            const u32 at = start + i * 8;
+            out.value(std::format("{:08x}: {}", at, vu::disassemble(vu::decode(elf.word(at), elf.word(at + 4)), i)));
+        }
+        out.end_array();
+        out.end_object();
+        return 0;
+    }
+    std::println(stderr, "Analysing the executable");
+    const ee::Analysis analysis(elf);
+    const auto named = identify_functions(analysis);
+    u32 from = 0, to = 0;
+    if (args.has("function")) {
+        const ee::Function* f = analysis.function_containing(parse_hex32(args.get("function")));
+        if (!f) fail("no function contains {}", args.get("function"));
+        from = f->start;
+        to = f->end;
+    } else if (args.has("address")) {
+        const u32 at = parse_hex32(args.get("address")) & ~3u;
+        const u32 count = static_cast<u32>(std::stoul(args.get("count", "32")));
+        from = at >= count * 2 ? at - (count / 2) * 4 : at;
+        to = from + count * 4;
+    } else {
+        throw UsageError("inspect wants --address, --function, --vu or --file");
+    }
+    if (const ee::Function* f = analysis.function_containing(from)) {
+        out.key("function").begin_object();
+        out.field("start", std::format("0x{:08x}", f->start)).field("end", std::format("0x{:08x}", f->end));
+        out.field("instructions", f->instructions).field("seed", ee::seed_name(f->seed)).field("from_entry", f->from_entry);
+        if (auto it = named.find(f->start); it != named.end())
+            out.field("name", it->second.name).field("library", it->second.library).field("evidence", it->second.evidence);
+        out.end_object();
+    }
+    out.key("lines").begin_array();
+    for (u32 pc = from; pc < to && elf.contains(pc, 4); pc += 4) {
+        const ee::Insn in = ee::decode(elf.word(pc));
+        std::string line = std::format("{:08x}: {:08x}  {}{}", pc, in.word, analysis.is_code(pc) ? "" : "(data) ",
+                                       ee::disassemble(in, pc));
+        if (in.op == ee::Op::JAL)
+            if (auto it = named.find(ee::jump_target(in, pc)); it != named.end()) line += "   ; " + it->second.name;
+        out.value(line);
+    }
+    out.end_array();
+    out.end_object();
+    return 0;
+}
+
+Args parse_args(int argc, char** argv) {
+    Args a;
+    if (argc < 2) throw UsageError("no command");
+    a.command = argv[1];
+    for (int i = 2; i < argc; ++i) {
+        std::string_view k = argv[i];
+        if (!k.starts_with("--")) throw UsageError(std::format("unexpected argument {}", k));
+        k.remove_prefix(2);
+        std::string v = "1";
+        if (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--")) v = argv[++i];
+        a.options[std::string(k)] = v;
+    }
+    return a;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    JsonWriter out;
+    int code = 0;
+    std::string command = argc >= 2 ? argv[1] : "";
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        const Args args = parse_args(argc, argv);
+        if (args.command == "selftest") {
+            code = selftest(out);
+        } else if (args.command == "verify") {
+            verify_command(paths_for(args), out);
+        } else if (args.command == "extract") {
+            if (args.has("file")) {
+                const std::string spec = args.get("file");
+                const size_t colon = spec.find(':');
+                if (colon == std::string::npos || !args.has("to")) throw UsageError("extract --file <container>:<path> --to <file>");
+                extract_one(paths_for(args), spec.substr(0, colon), spec.substr(colon + 1), utf8_path(args.get("to")));
+                out.begin_object().field("ok", true).field("written", args.get("to")).end_object();
+            } else {
+                extract_command(paths_for(args), out);
+            }
+        } else if (args.command == "census") {
+            code = census(args, out);
+        } else if (args.command == "inspect") {
+            code = inspect(args, out);
+        } else if (args.command == "help" || args.command == "--help") {
+            std::print("{}", kUsage);
+            return 0;
+        } else {
+            throw UsageError(std::format("unknown command {}", args.command));
+        }
+    } catch (const UsageError& e) {
+        std::println(stderr, "{}\n\n{}", e.what(), kUsage);
+        return 2;
+    } catch (const Failure& e) {
+        out = JsonWriter();
+        out.begin_object().field("ok", false).field("error", e.what()).end_object();
+        std::println(stderr, "error: {}", e.what());
+        code = 1;
+    } catch (const std::exception& e) {
+        out = JsonWriter();
+        out.begin_object().field("ok", false).field("internal_error", e.what()).end_object();
+        std::println(stderr, "internal error: {}", e.what());
+        code = 3;
+    }
+    std::print("{}", out.text());
+    try {
+        const Paths p = default_paths();
+        if (!command.empty() && command != "help") write_text(p.local / "reports" / (command + ".json"), out.text());
+    } catch (...) {
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    std::println(stderr, "{} finished in {:.1f} s", command, seconds);
+    return code;
+}

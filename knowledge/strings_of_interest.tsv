@@ -1,0 +1,111 @@
+category	address	text	referenced_by
+iop_path	0x005ce4d8	\FTP_IRX\	
+iop_path	0x005ce4e8	\IRX_NEW\	
+save_name	0x005e4840	/BASLUS-21569Save%d/BASLUS-21569Save%d	0x00191260
+save_name	0x005e4870	/BASLUS-21621SaveG%d/BASLUS-21621SaveG%d	0x00191260
+save_name	0x005e48a0	/BASLUS-21621Save%d/BASLUS-21621Save%d	0x00191260
+save_name	0x005e48e0	/BASLUS-21569Save%d	
+save_name	0x005e4900	/BASLUS-21621SaveG%d	
+save_name	0x005e4920	/BASLUS-99999Save%d	
+save_name	0x005e4940	/BASLUS-21621Save%d	
+save_name	0x005e4960	/BASLUS-99998Save%d	
+save_name	0x005e49a0	/BASLUS-99999Save%d/BASLUS-99999Save%d	
+save_name	0x005e49d0	/BASLUS-99998Save%d/BASLUS-99998Save%d	
+save_name	0x005e4a00	/BASLUS-21569Save%d/icon.ico	
+save_name	0x005e4a20	/BASLUS-21621SaveG%d/icon.ico	
+save_name	0x005e4a40	/BASLUS-99999Save%d/icon.ico	
+save_name	0x005e4a60	/BASLUS-21621Save%d/icon.ico	
+save_name	0x005e4a80	/BASLUS-99998Save%d/icon.ico	
+save_name	0x005e4aa0	/BASLUS-21569Save%d/icon.sys	
+save_name	0x005e4ac0	/BASLUS-21621SaveG%d/icon.sys	
+save_name	0x005e4ae0	/BASLUS-99999Save%d/icon.sys	
+save_name	0x005e4b00	/BASLUS-21621Save%d/icon.sys	
+save_name	0x005e4b20	/BASLUS-99998Save%d/icon.sys	
+disc_path	0x005e4e38	cdrom0:\	
+iop_path	0x005e5386	FTP_IRX	
+iop_path	0x005e5416	IRX_NEW	
+iop_module	0x00635e76	ATAD.IRX	
+iop_module	0x00635ea6	DEV9.IRX	
+iop_module	0x00635ed6	HDD.IRX	
+iop_module	0x00635f06	INET.IRX	
+iop_module	0x00635f36	INETCTL.IRX	
+iop_module	0x00635f66	NETCNF.IRX	
+iop_module	0x00635f96	PFS.IRX	
+iop_module	0x00635fc6	PS2FTPD.IRX	
+iop_module	0x00635ff6	SDFIOP.IRX	
+iop_module	0x00636026	SMAP.IRX	
+iop_module	0x00636776	CRI_ADXI.IRX	
+iop_module	0x006367a6	DBCMAN.IRX	
+iop_module	0x006367d6	IOPRP300.IMG	
+iop_module	0x00636806	KWLNSND.IRX	
+iop_module	0x00636836	LIBSD.IRX	
+iop_module	0x00636866	MC2_S1.IRX	
+iop_module	0x00636896	MCMAN.IRX	
+iop_module	0x006368c6	MCSERV.IRX	
+iop_module	0x006368f6	MODHSYN.IRX	
+iop_module	0x00636926	MODMIDI.IRX	
+iop_module	0x00636956	MODMSIN.IRX	
+iop_module	0x00636986	MODSESQ.IRX	
+iop_module	0x006369b6	MSIFRPC.IRX	
+iop_module	0x006369e6	PADMAN.IRX	
+iop_module	0x00636a16	SDRDRV.IRX	
+iop_module	0x00636a46	SIO2D.IRX	
+iop_module	0x00636a76	SIO2MAN.IRX	
+iop_module	0x00636aa6	SKHSYNTH.IRX	
+iop_module	0x00636ad6	SKMSIN.IRX	
+iop_module	0x00636b06	SKSESQ.IRX	
+iop_module	0x00636b36	SKSOUND.IRX	
+iop_path	0x0067850f	?cdrom0:\LIB31\%s;1	
+iop_module	0x00678528	IOPRP310.IMG	0x00197030
+iop_path	0x00678540	cdrom0:\LIB31\SIO2MAN.IRX;1	0x00197030
+iop_path	0x00678560	cdrom0:\LIB31\SIO2D.IRX;1	0x00197030
+iop_path	0x00678580	cdrom0:\LIB31\PADMAN.IRX;1	0x00197030
+iop_path	0x006785a0	cdrom0:\LIB31\DBCMAN.IRX;1	0x00197030
+iop_path	0x006785c0	cdrom0:\LIB31\MC2_S1.IRX;1	0x00197030
+iop_path	0x006785e0	cdrom0:\LIB31\LIBSD.IRX;1	0x00197030
+iop_path	0x00678600	cdrom0:\LIB31\CRI_ADXI.IRX;1	0x00197030
+iop_path	0x00678640	cdrom0:\LIB31\SDRDRV.IRX;1	0x00197030
+iop_path	0x00678660	cdrom0:\LIB31\MODHSYN.IRX;1	0x00197030
+iop_path	0x00678680	cdrom0:\LIB31\MODMSIN.IRX;1	0x00197030
+iop_path	0x006786a0	cdrom0:\LIB31\MODSESQ.IRX;1	0x00197030
+iop_path	0x006786c0	cdrom0:\LIB31\SKSOUND.IRX;1	0x00197030
+iop_path	0x006786e0	cdrom0:\LIB31\SKHSYNTH.IRX;1	0x00197030
+iop_path	0x00678700	cdrom0:\LIB31\SKSESQ.IRX;1	0x00197030
+archive	0x00678798	CDV:data.cvm	0x00198010
+archive	0x006787a8	CDV:bgm.cvm	0x00198010
+archive	0x006787b8	CDV:btl.cvm	0x00198010
+renderware	0x006b5658	PS2stroke1.csl	
+renderware	0x006b5668	PS2stroke2.csl	
+renderware	0x006b57b0	PS2font1.csl	
+renderware	0x006b57c0	PS2font2.csl	
+renderware	0x006b5900	PS2fill1.csl	
+renderware	0x006b5910	PS2fill2.csl	
+renderware	0x0077b200	PS2PTank.csl	
+renderware	0x0077ddf0	PS2Im3DFastTransform.csl	
+renderware	0x0077de68	PS2All.csl	
+renderware	0x0077df00	PS2AllMatProcessInitData; cluster %s has both CL_ATTRIB_REQUIRED and CL_ATTRIB_PLACEHOLDER set in its attributes - illegal!	0x004a30d0 PS2AllMatProcessInitData [no direct path from entry]
+renderware	0x0077df80	PS2AllMatProcessInitData; cluster %s has both (CL_ATTRIB_READ or CL_ATTRIB_WRITE) and CL_ATTRIB_OPAQUE set, these are mutually incompatible	0x004a30d0 PS2AllMatProcessInitData [no direct path from entry]
+renderware	0x0077e010	PS2AllMatProcessInitData; non-user clusters with CL_ATTRIB_DONTFILL attributes must also have either CL_ATTRIB_PLACEHOLDER or CL_ATTRIB_WRITE attributes, or uninitialised junk will be uploaded to VU1	0x004a30d0 PS2AllMatProcessInitData [no direct path from entry]
+renderware	0x0077e0e0	PS2AllMatProcessInitData; user clusters must have attributes set to CL_ATTRIB_PLACEHOLDER or CL_ATTRIB_WRITE or they will have no effect!	0x004a30d0 PS2AllMatProcessInitData [no direct path from entry]
+renderware	0x0077e180	PS2AllMatProcessInitData; %s cluster has unrecognised attributes	0x004a30d0 PS2AllMatProcessInitData [no direct path from entry]
+renderware	0x0077e1c8	PS2AllMat.csl	
+renderware	0x0077e220	PS2xyz.csl	
+renderware	0x0077e230	PS2uv.csl	
+renderware	0x0077e240	PS2uv2.csl	
+renderware	0x0077e250	PS2rgba.csl	
+renderware	0x0077e260	PS2normal.csl	
+renderware	0x0077e270	PS2user1.csl	
+renderware	0x0077e280	PS2user2.csl	
+display	0x007bd080	sceGsDefDispEnv:Not support displaymode for 0x%x!! 	
+display	0x007bd0b8	sceGsPutDrawEnv: DMA Ch.2 does not terminate  	0x004f9850 sceGsPutDrawEnv [no direct path from entry]
+display	0x007bd0e8	sceGsSyncPath: DMA Ch.1 does not terminate  	0x004f99d0 sceGsSyncPath [no direct path from entry]
+display	0x007bd1c8	sceGsSyncPath: DMA Ch.2 does not terminate  	0x004f99d0 sceGsSyncPath [no direct path from entry]
+display	0x007bd1f8	sceGsSyncPath: VIF1 does not terminate  	0x004f99d0 sceGsSyncPath [no direct path from entry]
+display	0x007bd228	sceGsSyncPath: VU1 does not terminate  	0x004f99d0 sceGsSyncPath [no direct path from entry]
+display	0x007bd250	sceGsSyncPath: GIF does not terminate  	0x004f99d0 sceGsSyncPath [no direct path from entry]
+display	0x007bd280	sceGsExecStoreImage: DMA Ch.1 does not terminate  	0x004f9e28 sceGsExecStoreImage [no direct path from entry]
+display	0x007bd2b8	sceGsExecStoreImage: GS does not terminate  	0x004f9e28 sceGsExecStoreImage [no direct path from entry]
+display	0x007bd2e8	sceGsExecStoreImage: DMA Ch.1 (GS->MEM) does not terminate  	0x004f9e28 sceGsExecStoreImage [no direct path from entry]
+display	0x007bd328	sceGsExecStoreImage: Enough data does not reach VIF1 	0x004f9e28 sceGsExecStoreImage [no direct path from entry]
+host_path	0x007c5500	host:	
+host_path	0x007cdd28	host:	0x004c0870

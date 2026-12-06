@@ -1,0 +1,632 @@
+{
+  "game": {
+    "title": "Shin Megami Tensei: Persona 3 FES",
+    "region": "USA (NTSC-U)",
+    "serial": "SLUS-21621",
+    "version": "1.00"
+  },
+  "iso": {
+    "file_name": "Shin Megami Tensei - Persona 3 FES (USA).iso",
+    "size": 4594302976,
+    "sectors": 2243312,
+    "sha256": "f8b76ae4e9b9078410571947f2acbe25e4790b0314e9e58c08c69e3ac46f090f",
+    "volume": {
+      "system_id": "PLAYSTATION",
+      "volume_id": "",
+      "application_id": "PLAYSTATION",
+      "publisher_id": "",
+      "preparer_id": "",
+      "copyright_file_id": "ATLUS",
+      "created": "2008-01-09 09:28:09.00 +09:00",
+      "modified": "",
+      "sectors": 2243312,
+      "directories": 3
+    }
+  },
+  "system_cnf": [
+    "BOOT2=cdrom0:\\SLUS_216.21;1",
+    "VER=1.00",
+    "VMODE=NTSC"
+  ],
+  "root_files": [
+    {
+      "path": "LIB31/CRI_ADXI.IRX",
+      "lba": 300,
+      "size": 75173,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "0ec1993f5aaeda6e0c2cc2a1ba062d6b05b0386a0d5bb815757a17df701e3127"
+    },
+    {
+      "path": "LIB31/CVS/ENTRIES",
+      "lba": 337,
+      "size": 963,
+      "recorded": "2006-07-18 18:18:31",
+      "sha256": "acc4913662c7ffb52bcbc021f5f3f053f9fa52bab4522e4eb00a135d5b6f7b3f"
+    },
+    {
+      "path": "LIB31/CVS/REPOSI~1",
+      "lba": 338,
+      "size": 20,
+      "recorded": "2006-07-18 18:18:31",
+      "sha256": "32d283e0966a69e6559189e368a083b0c743a5c037fb5db688e40e975b63ab30"
+    },
+    {
+      "path": "LIB31/CVS/ROOT",
+      "lba": 339,
+      "size": 51,
+      "recorded": "2006-07-18 18:18:31",
+      "sha256": "4b61dd373797903127d217abce5de4b2754d5a7b21ecbcf71d5e8ec29ce40619"
+    },
+    {
+      "path": "LIB31/CVS/TEMPLATE",
+      "lba": 340,
+      "size": 0,
+      "recorded": "2006-11-01 15:17:17",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "LIB31/DBCMAN.IRX",
+      "lba": 341,
+      "size": 15653,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "a7a0672f1ca28b3218f9b86fe49da9698039b61bde671503def77030dfa46272"
+    },
+    {
+      "path": "LIB31/IOPRP310.IMG",
+      "lba": 349,
+      "size": 278353,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "1cf5475f533f04d161bbb4b08179df156afeb7b400f207c88dcf1e39466679b6"
+    },
+    {
+      "path": "LIB31/LIBSD.IRX",
+      "lba": 485,
+      "size": 30085,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "7f22ebd0a7f36458ba1f82b1d26f36266e63372173f8cd72bfc32e5b8a465dd8"
+    },
+    {
+      "path": "LIB31/MC2_S1.IRX",
+      "lba": 500,
+      "size": 27981,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "5949c8190510e4b4c43bd18327fc9cd9e3f1bbd19dbd52d595c8a2e00b937828"
+    },
+    {
+      "path": "LIB31/MODHSYN.IRX",
+      "lba": 514,
+      "size": 63005,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "c5c9d72df5b2bdd924140a54053d6294c08ee025989d2989af2e3d9f360b778e"
+    },
+    {
+      "path": "LIB31/MODMIDI.IRX",
+      "lba": 545,
+      "size": 21941,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "f4a36ae0c1803b511cc3c289a048fab1aacbc18943c6d8fdaff03616cfd2998f"
+    },
+    {
+      "path": "LIB31/MODMSIN.IRX",
+      "lba": 556,
+      "size": 1929,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "9f31872d3daaa7721bef98d293baf5bcba50d79a6799c695315241d86bfe8804"
+    },
+    {
+      "path": "LIB31/MODSESQ.IRX",
+      "lba": 557,
+      "size": 13717,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "bf07c9115582c6eb21058bc5ac387e270777011f2dc526c30bce28718ee7359f"
+    },
+    {
+      "path": "LIB31/MSIFRPC.IRX",
+      "lba": 564,
+      "size": 8105,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "a819296432e465c41ef19270db0a491726bea4e51c0f891a9f78dc1708f7acb7"
+    },
+    {
+      "path": "LIB31/PADMAN.IRX",
+      "lba": 568,
+      "size": 45925,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "1e3f3673818a5ddbf58de404cf4dda3de41a634687717bc9117331df71d2bcee"
+    },
+    {
+      "path": "LIB31/SDRDRV.IRX",
+      "lba": 591,
+      "size": 9161,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "9ad50b10f781e9637a5f308abafb14df67be0e016ab15b645b239044b608f2a8"
+    },
+    {
+      "path": "LIB31/SIO2D.IRX",
+      "lba": 596,
+      "size": 11289,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "6db37ec9b3789edd97fec5498c58677e9885e872b3d14b6c6e278664d1d89ca7"
+    },
+    {
+      "path": "LIB31/SIO2MAN.IRX",
+      "lba": 602,
+      "size": 5217,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "7c5116436fd09cbdb3c64ca4b044b86f1cb4c8864fd3e25ce75fa7e8bf89d842"
+    },
+    {
+      "path": "LIB31/SKHSYNTH.IRX",
+      "lba": 605,
+      "size": 9601,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "28bd893f4db8ff6c688bf7a69bc829de3148d411cecc69e902e39662dc8066dc"
+    },
+    {
+      "path": "LIB31/SKMIDI.IRX",
+      "lba": 610,
+      "size": 12973,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "e7ee0b4c05790929595ee072d7ed3c622f7fa91b8a14d68a8627b88577f7b2d2"
+    },
+    {
+      "path": "LIB31/SKMSIN.IRX",
+      "lba": 617,
+      "size": 8317,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "b8586562e2b7804a740e3292840ee2c7f5b4235eba28d5ea27c0bfb9a5f51cb2"
+    },
+    {
+      "path": "LIB31/SKSESQ.IRX",
+      "lba": 622,
+      "size": 10337,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "de68f4e93ce0c58157813131bd1561cc6e3a5711d14165634501dad145127efb"
+    },
+    {
+      "path": "LIB31/SKSOUND.IRX",
+      "lba": 628,
+      "size": 9717,
+      "recorded": "2006-05-30 16:42:42",
+      "sha256": "92d52fa83b4536967556cf42a5b3b90d903d3cacdc30778cc6f6e700763bd03f"
+    },
+    {
+      "path": "BTL.CVM",
+      "lba": 633,
+      "size": 936579072,
+      "recorded": "2008-01-04 14:59:58",
+      "sha256": "953f0610b1a7cee5521e46a36709d283c82d19e7aceb051e242202615c9ef985"
+    },
+    {
+      "path": "BGM.CVM",
+      "lba": 457947,
+      "size": 258899968,
+      "recorded": "2006-12-12 16:31:39",
+      "sha256": "149297689386f85dd62cfa18c442c89e90e684f3bb5bc7ae03d3f01d2bc8f999"
+    },
+    {
+      "path": "DATA.CVM",
+      "lba": 584363,
+      "size": 3367428096,
+      "recorded": "2008-01-04 14:55:42",
+      "sha256": "c46c95cbb40c74b7ac8647458a6d29b13f41216e51f6048d1163a532a3d8690f"
+    },
+    {
+      "path": "SLUS_216.21",
+      "lba": 2228615,
+      "size": 9096860,
+      "recorded": "2008-01-04 15:15:58",
+      "sha256": "d1b163eb20cb72d8764d2b94a8751abfc9e82fce7ae9e692dfaf97d64e3957bc"
+    },
+    {
+      "path": "SYSTEM.CNF",
+      "lba": 2233057,
+      "size": 51,
+      "recorded": "2007-11-16 10:22:42",
+      "sha256": "4c118e55bb17875fe87d872c5cdd816eb325745d29595a33e1ae93152b75a630"
+    }
+  ],
+  "cvm_archives": [
+    {
+      "name": "BTL.CVM",
+      "lba": 633,
+      "size": 936579072,
+      "built": "2006-11-01 13:37:04",
+      "builder": "ROFSBLD Ver.1.52 2003-06-09",
+      "volume_offset": 6144,
+      "volume_size": 936572928,
+      "encrypted": false,
+      "files": 4355,
+      "file_bytes": 931949374,
+      "volume": {
+        "system_id": "CRI ROFS",
+        "volume_id": "SAMPLE_GAME_TITLE",
+        "application_id": "",
+        "publisher_id": "PUBLISHER_NAME",
+        "preparer_id": "PUBLISHER_NAME",
+        "copyright_file_id": "",
+        "created": "2006-11-01 13:37:04.00 +09:00",
+        "modified": "2006-11-01 13:37:04.00 +09:00",
+        "sectors": 457311,
+        "directories": 25
+      }
+    },
+    {
+      "name": "BGM.CVM",
+      "lba": 457947,
+      "size": 258899968,
+      "built": "2006-11-01 13:37:04",
+      "builder": "ROFSBLD Ver.1.52 2003-06-09",
+      "volume_offset": 6144,
+      "volume_size": 258893824,
+      "encrypted": false,
+      "files": 223,
+      "file_bytes": 258730054,
+      "volume": {
+        "system_id": "CRI ROFS",
+        "volume_id": "SAMPLE_GAME_TITLE",
+        "application_id": "",
+        "publisher_id": "PUBLISHER_NAME",
+        "preparer_id": "PUBLISHER_NAME",
+        "copyright_file_id": "",
+        "created": "2006-11-01 13:37:04.00 +09:00",
+        "modified": "2006-11-01 13:37:04.00 +09:00",
+        "sectors": 126413,
+        "directories": 1
+      }
+    },
+    {
+      "name": "DATA.CVM",
+      "lba": 584363,
+      "size": 3367428096,
+      "built": "2006-11-01 13:37:04",
+      "builder": "ROFSBLD Ver.1.52 2003-06-09",
+      "volume_offset": 6144,
+      "volume_size": 3367421952,
+      "encrypted": false,
+      "files": 7441,
+      "file_bytes": 3358900515,
+      "volume": {
+        "system_id": "CRI ROFS",
+        "volume_id": "SAMPLE_GAME_TITLE",
+        "application_id": "",
+        "publisher_id": "PUBLISHER_NAME",
+        "preparer_id": "PUBLISHER_NAME",
+        "copyright_file_id": "",
+        "created": "2006-11-01 13:37:04.00 +09:00",
+        "modified": "2006-11-01 13:37:04.00 +09:00",
+        "sectors": 1644249,
+        "directories": 123
+      }
+    }
+  ],
+  "executable": {
+    "file": "SLUS_216.21",
+    "size": 9096860,
+    "sha256": "d1b163eb20cb72d8764d2b94a8751abfc9e82fce7ae9e692dfaf97d64e3957bc",
+    "entry": "0x00100008",
+    "gp": "0x007d2cf0",
+    "flags": "0x20924000",
+    "flags_decoded": [
+      "EF_MIPS_ARCH_3",
+      "EF_MIPS_MACH_5900",
+      "EF_MIPS_ABI_EABI64"
+    ],
+    "comment": "MW MIPS C Compiler (2.4.1.01)|PlayStation2",
+    "image_start": "0x00100000",
+    "image_end": "0x009acc80",
+    "segments": [
+      {
+        "type": 1,
+        "offset": "0x00000080",
+        "vaddr": "0x00100000",
+        "filesz": 9096320,
+        "memsz": 9096320,
+        "flags": "rwx",
+        "align": 128
+      },
+      {
+        "type": 1,
+        "offset": "0x008acd00",
+        "vaddr": "0x009acc80",
+        "filesz": 0,
+        "memsz": 0,
+        "flags": "rw-",
+        "align": 16
+      }
+    ],
+    "sections": [
+      {
+        "name": "main",
+        "type": "0x00000001",
+        "flags": "0x00000007",
+        "addr": "0x00100000",
+        "size": 7134848
+      },
+      {
+        "name": ".relmain",
+        "type": "0x00000009",
+        "flags": "0x00000000",
+        "addr": "0x00000000",
+        "size": 0
+      },
+      {
+        "name": "heap",
+        "type": "0x00000001",
+        "flags": "0x00000003",
+        "addr": "0x009acc80",
+        "size": 0
+      },
+      {
+        "name": ".comment",
+        "type": "0x00000001",
+        "flags": "0x00000000",
+        "addr": "0x00000000",
+        "size": 43
+      },
+      {
+        "name": ".reginfo",
+        "type": "0x70000006",
+        "flags": "0x00000000",
+        "addr": "0x00000000",
+        "size": 24
+      },
+      {
+        "name": ".shstrtab",
+        "type": "0x00000003",
+        "flags": "0x00000000",
+        "addr": "0x00000000",
+        "size": 64
+      }
+    ]
+  },
+  "iop": {
+    "load_path": "cdrom0:\\LIB31\\",
+    "modules": [
+      {
+        "path": "LIB31/CRI_ADXI.IRX",
+        "size": 75173,
+        "sha256": "0ec1993f5aaeda6e0c2cc2a1ba062d6b05b0386a0d5bb815757a17df701e3127",
+        "module": "CRI_ADX_Driver",
+        "version": "9.44"
+      },
+      {
+        "path": "LIB31/DBCMAN.IRX",
+        "size": 15653,
+        "sha256": "a7a0672f1ca28b3218f9b86fe49da9698039b61bde671503def77030dfa46272",
+        "module": "Dbc_Manager",
+        "version": "3.32"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG",
+        "size": 278353,
+        "sha256": "1cf5475f533f04d161bbb4b08179df156afeb7b400f207c88dcf1e39466679b6",
+        "note": "IOP image, 19 ROMDIR entries"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:SYSMEM",
+        "size": 6041,
+        "sha256": "4d1edfc36a79f73fbd4d30ad5b0093f902d6c564c9a806937d7a697e98fbeeb0",
+        "module": "System_Memory_Manager",
+        "version": "2.3"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:LOADCORE",
+        "size": 10433,
+        "sha256": "93d205474b13ab152c74a578948351daee2d4ad108745797721816e77ae15f3c",
+        "module": "Module_Manager",
+        "version": "2.6"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:SIFCMD",
+        "size": 10529,
+        "sha256": "00086ba5a09bad6a898581d1a9616406bc268aa949e26abcefdcd71008932b97",
+        "module": "IOP_SIF_rpc_interface",
+        "version": "2.8"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:SIFMAN",
+        "size": 6193,
+        "sha256": "ef87a1e6b08b420f7a03264b31a22a71328096b289ddecf3469e3a1ffce23e38",
+        "module": "IOP_SIF_manager",
+        "version": "2.5"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:THREADMAN",
+        "size": 39405,
+        "sha256": "5583245fcefa7b38ddb0bc6e441becf5d8b223ad2d11cd0a242109bc7b8a5f8e",
+        "module": "Multi_Thread_Manager",
+        "version": "2.3"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:IOMAN",
+        "size": 12545,
+        "sha256": "8c5112992077a714c100c1666936e896d8b15c630421a501cfa0e73e0333a177",
+        "module": "IO/File_Manager",
+        "version": "2.3"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:MODLOAD",
+        "size": 18565,
+        "sha256": "2812e8c2eb2e2cd6a690567066e8da609585cd218e1b18f2ea05651edda68d44",
+        "module": "Moldule_File_loader",
+        "version": "2.9"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:FILEIO",
+        "size": 19661,
+        "sha256": "7b5c4c2a9dfac91452eb7643e71deef7dfb6ece7f5ac7eee70319db6179d8730",
+        "module": "FILEIO_service",
+        "version": "2.18"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:CDVDMAN",
+        "size": 85053,
+        "sha256": "6f188069c6a8f390f0cc8703770f84c9daea1bd67d0cc3823292679e4ab0eec0",
+        "module": "cdvd_driver",
+        "version": "2.38"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:CDVDFSV",
+        "size": 33429,
+        "sha256": "3e4c4e4c113e87435f87c9360e286fd464f1f0e856ebef7a17fe96535b6cdf82",
+        "module": "cdvd_ee_driver",
+        "version": "2.38"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:LOADFILE",
+        "size": 10505,
+        "sha256": "2f2b2aa0c8cf63c19f0a8ac0d8e861befd87694d166d2418d071589e65a7b8a4",
+        "module": "LoadModuleByEE",
+        "version": "2.2"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:TIMEMANI",
+        "size": 6085,
+        "sha256": "b0210b9cfbd324d34ca47fc0cf462b6d08803f39deda0abf8498fb952f7d15f2",
+        "module": "Timer_Manager",
+        "version": "2.2"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:ROMDRV",
+        "size": 3881,
+        "sha256": "e4268d5d66b1b475ac923fe5961d2967926fe7551cb0afb733f4fef5d488cd8e",
+        "module": "ROM_file_driver",
+        "version": "2.1"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:EESYNC",
+        "size": 1545,
+        "sha256": "84d304a5983e38be0884cc45ef8b1a1c2ea118eeb1d056fe35ac02866de842f5",
+        "module": "SyncEE",
+        "version": "2.2"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:SYSCLIB",
+        "size": 10045,
+        "sha256": "d6b55f504fc05bb038bfaf3f6742e603f804907767b50e98111314a3080bb108",
+        "module": "System_C_lib",
+        "version": "2.3"
+      },
+      {
+        "path": "LIB31/IOPRP310.IMG:STDIO",
+        "size": 3377,
+        "sha256": "edafdf565aa7f0ee79371ababea3f0beb9ab2375fca38aadd64dabd7b9b4d51b",
+        "module": "Stdio",
+        "version": "2.3"
+      },
+      {
+        "path": "LIB31/LIBSD.IRX",
+        "size": 30085,
+        "sha256": "7f22ebd0a7f36458ba1f82b1d26f36266e63372173f8cd72bfc32e5b8a465dd8",
+        "module": "Sound_Device_Library",
+        "version": "3.3"
+      },
+      {
+        "path": "LIB31/MC2_S1.IRX",
+        "size": 27981,
+        "sha256": "5949c8190510e4b4c43bd18327fc9cd9e3f1bbd19dbd52d595c8a2e00b937828",
+        "module": "mc2_s1",
+        "version": "3.64"
+      },
+      {
+        "path": "LIB31/MODHSYN.IRX",
+        "size": 63005,
+        "sha256": "c5c9d72df5b2bdd924140a54053d6294c08ee025989d2989af2e3d9f360b778e",
+        "module": "SPU2_Synthesizer_Module",
+        "version": "1.5"
+      },
+      {
+        "path": "LIB31/MODMIDI.IRX",
+        "size": 21941,
+        "sha256": "f4a36ae0c1803b511cc3c289a048fab1aacbc18943c6d8fdaff03616cfd2998f",
+        "module": "Midi_Sequencer_Module",
+        "version": "2.2"
+      },
+      {
+        "path": "LIB31/MODMSIN.IRX",
+        "size": 1929,
+        "sha256": "9f31872d3daaa7721bef98d293baf5bcba50d79a6799c695315241d86bfe8804",
+        "module": "Midi_Message_Input_Module",
+        "version": "1.1"
+      },
+      {
+        "path": "LIB31/MODSESQ.IRX",
+        "size": 13717,
+        "sha256": "bf07c9115582c6eb21058bc5ac387e270777011f2dc526c30bce28718ee7359f",
+        "module": "SE_Sequencer_Module",
+        "version": "1.1"
+      },
+      {
+        "path": "LIB31/MSIFRPC.IRX",
+        "size": 8105,
+        "sha256": "a819296432e465c41ef19270db0a491726bea4e51c0f891a9f78dc1708f7acb7",
+        "module": "IOP_MSIF_rpc_interface",
+        "version": "2.7"
+      },
+      {
+        "path": "LIB31/PADMAN.IRX",
+        "size": 45925,
+        "sha256": "1e3f3673818a5ddbf58de404cf4dda3de41a634687717bc9117331df71d2bcee",
+        "module": "padman",
+        "version": "4.34"
+      },
+      {
+        "path": "LIB31/SDRDRV.IRX",
+        "size": 9161,
+        "sha256": "9ad50b10f781e9637a5f308abafb14df67be0e016ab15b645b239044b608f2a8",
+        "module": "sdr_driver",
+        "version": "4.1"
+      },
+      {
+        "path": "LIB31/SIO2D.IRX",
+        "size": 11289,
+        "sha256": "6db37ec9b3789edd97fec5498c58677e9885e872b3d14b6c6e278664d1d89ca7",
+        "module": "sio2d",
+        "version": "3.3"
+      },
+      {
+        "path": "LIB31/SIO2MAN.IRX",
+        "size": 5217,
+        "sha256": "7c5116436fd09cbdb3c64ca4b044b86f1cb4c8864fd3e25ce75fa7e8bf89d842",
+        "module": "sio2man",
+        "version": "3.17"
+      },
+      {
+        "path": "LIB31/SKHSYNTH.IRX",
+        "size": 9601,
+        "sha256": "28bd893f4db8ff6c688bf7a69bc829de3148d411cecc69e902e39662dc8066dc",
+        "module": "StandardKit/Sound/HardwareSynthesizer",
+        "version": "1.3"
+      },
+      {
+        "path": "LIB31/SKMIDI.IRX",
+        "size": 12973,
+        "sha256": "e7ee0b4c05790929595ee072d7ed3c622f7fa91b8a14d68a8627b88577f7b2d2",
+        "module": "StandardKit/Sound/MIDIPlayer",
+        "version": "1.1"
+      },
+      {
+        "path": "LIB31/SKMSIN.IRX",
+        "size": 8317,
+        "sha256": "b8586562e2b7804a740e3292840ee2c7f5b4235eba28d5ea27c0bfb9a5f51cb2",
+        "module": "StandardKit/Sound/MIDI_Sequence_Input",
+        "version": "1.1"
+      },
+      {
+        "path": "LIB31/SKSESQ.IRX",
+        "size": 10337,
+        "sha256": "de68f4e93ce0c58157813131bd1561cc6e3a5711d14165634501dad145127efb",
+        "module": "StandardKit/Sound/SE_Seq_Player",
+        "version": "1.1"
+      },
+      {
+        "path": "LIB31/SKSOUND.IRX",
+        "size": 9717,
+        "sha256": "92d52fa83b4536967556cf42a5b3b90d903d3cacdc30778cc6f6e700763bd03f",
+        "module": "StandardKit/Sound/Foundation",
+        "version": "2.3"
+      }
+    ]
+  }
+}

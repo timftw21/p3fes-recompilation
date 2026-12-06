@@ -1,0 +1,733 @@
+Shin Megami Tensei: Persona 3 FES (PlayStation 2) recompilation design
+
+Build a native, ahead-of-time recompilation of the North American PlayStation 2
+release for Windows x64 (Linux through Proton is a maybe, section 10).
+Performance comes first, without giving up gameplay, timing, audio or visual
+parity with the game as shipped on the disc. Optional enhancements sit on top
+and are off by default (section 12). Use only the player's own disc image.
+Use knowledge/ for findings tied to the verified build: addresses, bytes,
+identified functions and CVM paths.
+
+Nothing in this project emulates PlayStation 2 hardware. The EE's code is
+translated ahead of time; every system it reaches (kernel, IOP, SIF, DMA,
+VIF, VU1, GIF, GS, IPU, SPU2, timers, disc drive, memory cards, pads) is
+replaced by native code bound at the software interface the game calls. No
+DMA chain, VIF code, GIF tag, GS register write, VU1 microprogram, IOP module
+or SIF packet is interpreted, translated or replayed at runtime, in play or
+in diagnostics. Where a binding would need one of those, the binding moves up
+to the function that still has the meaning (section 3).
+
+1. Supported game files
+
+The supported build is the NTSC-U disc, serial SLUS-21621, version 1.00, as a
+single ISO in "Shin Megami Tensei - Persona 3 FES/".
+
+  Disc    "Shin Megami Tensei - Persona 3 FES (USA).iso"
+          4,594,302,976 bytes (2,243,312 sectors of 2,048 bytes), DVD-5
+          SHA-256 f8b76ae4e9b9078410571947f2acbe25e4790b0314e9e58c08c69e3ac46f090f
+          SHA-1   0c596450c0fd021bde3120748ba448a25ffe5fa7
+          Volume  system and application "PLAYSTATION", copyright ATLUS,
+                  created 2008-01-09 09:28:09 +09:00
+  Boot    SYSTEM.CNF: BOOT2=cdrom0:\SLUS_216.21;1, VER=1.00, VMODE=NTSC
+
+The image matches Redump's verified dump of SLUS-21621 (disc 4125: CRC-32
+9e15fb39, MD5 4b16317a11f3089090748b7eca2acbaf, the SHA-1 above). The PAL
+release, the Japanese release and the original Persona 3 (SLUS-21569) are
+not targets.
+
+The disc root holds the executable, SYSTEM.CNF, the IOP modules in LIB31/
+and three CRI CVM archives:
+
+- SLUS_216.21 (9,096,860 bytes, SHA-256 d1b163eb20cb72d8764d2b94a8751abf
+  c9e82fce7ae9e692dfaf97d64e3957bc) is the game. It is a MIPS R5900 ELF
+  (EABI64, little-endian) built with Metrowerks CodeWarrior's MIPS C compiler
+  2.4.1.01. One LOAD segment maps 0x00100000-0x009ACC80 (rwx) and the heap
+  begins at its end; the entry point is 0x00100008 and gp is 0x007D2CF0. It
+  has one section, "main", and no symbols: code, read-only data and data
+  share it. Reached code spans 0x00100008-0x005A1CEC: 561,407 instructions
+  in 7,725 functions, with 176 jump tables and no undecodable word. It
+  statically links Sony's EE libraries from SDK 3.1.0 (libkernl, libcdvd,
+  libdbc, libdma, libgraph, libipu, libmc2, libpad, libsdr, spu2mem; all
+  stamped 3100), RenderWare Graphics 3.7.0.2 with its PS2 driver and the
+  PS2All, PS2AllMat and Im3D pipelines, CRI middleware: ADX (ADXT 9.44, ADXF
+  7.30, AHX, AIXP, PS2RNA, the Pro Logic II encoder), Sofdec (MWSFD 3.50,
+  SFD/MPV/M2V 1.958) and the CVM file system (ROFS 1.77, CVFS 2.39), and
+  Atlus's engine ("kwln"). VU0 runs only in macro mode: there is no vcallms.
+  The image also carries 118 VU1 microprogram uploads (DMA packets whose VIF
+  streams hold MPG commands) between 0x005A1D80 and 0x0077DA00: 123,879
+  instructions, all distinct, most of them the game's own microcode.
+- LIB31/ holds 18 IRX modules and IOPRP310.IMG, the SDK 3.1 IOP replacement
+  image. The game reboots the IOP with that image and loads 14 modules from
+  cdrom0:\LIB31\: input (SIO2MAN, SIO2D, PADMAN, DBCMAN), memory cards
+  (MC2_S1) and sound (LIBSD, CRI_ADXI, SDRDRV, the modular synth's MODHSYN,
+  MODMSIN and MODSESQ, the sound kit's SKSOUND, SKHSYNTH and SKSESQ).
+  MODMIDI, SKMIDI, SKMSIN and MSIFRPC are on the disc but never named. None
+  of them is ever loaded or run (section 3); they are evidence of what each
+  service does. LIB31/CVS/ is a development leftover.
+- The CVM files are CRI ROFS images (a CVMH header, ROFSBLD 1.52) wrapping an
+  unencrypted ISO 9660 volume at offset 0x1800.
+
+  DATA.CVM  7,441 files, 3.36 GB: EVENT 3,192, FIELD 1,778, BUSTUP 587,
+            SOUND and SOUND2 758, CAMP 321, CUTIN 299, CARD 248 and others
+  BTL.CVM   4,355 files, 932 MB: MODEL 2,935, SKILL 976, BATTLE 415
+  BGM.CVM   223 ADX streams, 259 MB
+
+Models are Atlus RMD files (an Atlus header around RenderWare 3.7.0.2 chunks:
+clumps, PS2 native geometry and texture dictionaries; 3,234 files).
+Textures are TMX (PS2 pixel and palette formats), sprites SPR, fonts FNT,
+effects EPL and BED, scripts BF and the PM1/PM2/PM3 event files, messages
+BMD, and PAC, PAK, BIN and CPK are Atlus containers. Sound is ADX (BGM and
+voices; voices in 366 CRI AFS archives), Sony sound-kit banks (HD headers,
+BD PS-ADPCM bodies, SQ sequences) and SE files. The 42 movies are Sofdec SFD
+(2.07 GB): 39 MPEG-1 and 3 MPEG-2, 640x368 or 640x448 at 29.97 fps, with one
+to nine 48 kHz stereo ADX streams (one, SOUND/P3CT003.SFD, is 512x448 at 30
+fps without audio). DATA.CVM's IRX_NEW/ (an SDK 3.0 module set with Atlus's
+KWLNSND) and FTP_IRX/ (a network and hard-disk FTP server) are development
+leftovers: no code builds their names' addresses, which appear only in a data
+table; step 3 confirms at run time that they are never reached.
+knowledge/README.md lists every record and finding.
+
+Verify the ISO's SHA-256 before anything else. Then record the disc's
+identity, the ELF layout and the IOP modules in
+knowledge/supported_target.json, every file's path, LBA, size and SHA-256 in
+knowledge/disc_index.tsv, and the identified library functions in
+knowledge/functions.tsv. Check those records before generation and name the
+mismatch when files are unsupported (for example: "this is Persona 3,
+SLUS-21569, not FES").
+
+The game writes BASLUS-21621Save%d and BASLUS-21621SaveG%d folders on the
+memory card and reads Persona 3's BASLUS-21569Save%d for carry-over data
+(function 0x00191260 builds all three). BASLUS-99998 and -99999 are debug
+names no code references.
+
+PS2 discs carry no encryption, so there are no keys. Keep the ISO read-only.
+Never commit the ISO, extracted data, memory-card files, reference
+screenshots or generated code.
+
+2. Language, toolchain and recompilation
+
+Use C++23 for the game, recompiler, installation and diagnostic tools; CMake
+with Ninja; and HLSL compiled to shader model 5.0 bytecode at build time with
+the Windows SDK's FXC for the runtime's shaders. Compile with the latest
+stable Clang/LLVM release and LLD (23.1.6 on the reference workstation):
+clang-cl with the MSVC runtime and the Windows SDK. CMake rejects older Clang
+majors. Generation, building, playing and debugging require no Python.
+
+The game is MIPS R5900 code (the PS2's Emotion Engine core, 294.912 MHz):
+MIPS III with parts of MIPS IV, 128-bit general registers, the multimedia
+(MMI) instructions, a second multiply pipeline (MULT1, DIV1, HI1/LO1), the
+single-precision FPU (COP1) and VU0 in macro mode (COP2). Translate the whole
+executable. Read the ELF program header and the .reginfo gp value. There are
+no symbols, relocations or unwind tables, and code and data share one
+section, so code is found by reachability, never by a linear sweep.
+
+Build function maps by bounded analysis seeded from the entry point, JAL
+targets, code addresses stored in data (function-pointer tables, RenderWare
+plugin and pipeline callbacks, any C++ vtables), lui/addiu address
+pairs and direct branch targets. Recover jump tables from their address
+arithmetic. Emit one native function per guest function, sharded into
+address-ordered translation units. Branch delay slots and the branch-likely
+forms (delay slot run only when taken) are resolved during generation.
+Direct branches and calls become C++ control flow and direct calls; tail
+calls use [[clang::musttail]]. Indirect calls (JALR) and indirect jumps use a
+generated table of verified targets. Report unresolved instructions, jump
+tables and call targets with addresses and bytes, and resolve their real
+behaviour before accepting the affected path. No build decodes, interprets or
+dispatches guest instructions at runtime. Code the game loads at runtime
+(overlays) does not exist as far as the census shows; if any is found, it is
+translated ahead of time from the disc like the executable.
+
+Step 1 found no VCALLMS or VCALLMSR in reached code, so VU0 runs only in
+macro mode. Should a VU0 microprogram turn up, it is translated ahead of
+time like EE code: one native function per entry, run to completion at the
+call, with the EE's interlocks (VWAITQ, the .I forms of QMFC2, QMTC2, CFC2
+and CTC2) becoming ordering points. Upper and lower instructions issue as a
+pair, branches have delay slots, and the E bit ends the program after the
+next pair. Analysis reports any microprogram that reads a result inside its
+pipeline latency (FMAC, FDIV/Q, EFU/P), and the translation reproduces the
+value the hardware would read. VU1 code never runs (section 4).
+
+Preserve guest addresses, memory layouts and CPU behaviour:
+
+- Memory: reserve one 4 GiB guest window at a fixed host base
+  (src/cpu/layout.h), so a guest address is the base plus the 32-bit
+  address, folded into x64 addressing. The 32 MB of main RAM is one shared
+  memory object mapped at every address the EE sees it (0x00000000, the
+  uncached 0x20000000 and uncached-accelerated 0x30000000 mirrors, and kseg0
+  and kseg1 at 0x80000000 and 0xA0000000), so aliases are native with no
+  checks. The 16 KB scratchpad is plain memory at 0x70000000; VU0 micro and
+  data memory sit at 0x11000000 and 0x11004000. Every other page, including
+  every hardware register page (0x10000000-0x1000FFFF, VU1 memory,
+  0x12000000), stays inaccessible: a stray access faults and becomes a
+  structured guest crash report naming the address and, for a register, its
+  name. Windows builds link without high-entropy ASLR so the window's base
+  stays free. Both sides are little-endian. Loads and stores are plain host
+  accesses; LQ and SQ ignore the low four address bits as the hardware does;
+  LWL/LWR/LDL/LDR and their stores are exact; a misaligned access that would
+  raise an address error stops the run. Generated code builds with -fwrapv,
+  -fno-strict-aliasing and -ffp-contract=off.
+- Registers: the 32 128-bit GPRs, HI/LO with HI1/LO1, SA, the FPU registers
+  with ACC and FCR31, and VU0's VF0-VF31, VI0-VI15, ACC, Q, P, I, R and its
+  MAC, status and clip flags live in a per-thread context. Each function
+  promotes them to locals (the upper 64 bits of a GPR only where live) and
+  computes flags only where they are consumed.
+- Integer: 32-bit operations sign-extend into 64 bits. Match the R5900's
+  three-operand MULT/MULTU and MADD/MADDU, the MMI instructions with their
+  saturation and SA-based funnel shifts (QFSRV), shift masking, and the
+  hardware's results for division by zero and INT_MIN / -1 (no host trap).
+  ADD, ADDI, DADD and SUB with real overflow, traps (TEQ and friends) and
+  BREAK stop the run as guest exceptions.
+- Floating point: the EE FPU and VU0 are not IEEE 754. They have no
+  denormals (inputs and results flush to zero), no infinities or NaNs
+  (exponent 255 is an ordinary number), overflow saturates to +/-max with the
+  flags set, and rounding is toward zero, with the adder's and multiplier's
+  own guard-bit behaviour. Every operation produces the hardware's bits.
+  src/cpu/ holds a bit-exact model of FPU and VU arithmetic; generated code
+  uses host SSE in round-toward-zero with flush-to-zero and
+  denormals-are-zero plus the clamping the hardware needs, and calls the
+  exact model for any operation whose host result can differ from it. The
+  model follows the documentation (section 6); where that is silent or
+  ambiguous, knowledge/fp_semantics.md records the question, the behaviour
+  chosen and its evidence. MADD.S, MSUB.S and the VU's multiply-add
+  forms round the product before the add: never fuse. CVT.W.S saturates;
+  DIV, SQRT and RSQRT by zero follow the hardware. VU0 macro instructions use
+  Clang vector extensions with destination masks and broadcast fields.
+  Hosts need x86-64-v3 (AVX2, BMI2).
+- Interrupts and atomicity: the R5900 has no LL/SC; the game and libraries
+  protect shared state with DI/EI and by running in interrupt handlers.
+  DI/EI become the guest's interrupt-enable state. SYNC, SYNC.P and the
+  CACHE instructions become compiler barriers (the native bindings read
+  guest memory coherently, so no writeback is ever needed). Loop back-edges
+  carry compiler barriers so polling loops keep their loads.
+- System registers: COP0 Count runs at 294.912 MHz from the guest clock;
+  timer counters read 147.456 MHz bus clocks (or HBLANKs) as configured.
+  Other COP0 reads return the console's values; COP0 writes outside the
+  kernel binding stop the run.
+- Calls: JAL leaves ra holding the return address, so code that stores or
+  compares ra still sees the guest value. setjmp/longjmp are bound natively.
+
+3. PS2 system bindings
+
+Bind the EE kernel's system calls natively, and bind Sony's and CRI's
+libraries at the function where they would reach the IOP or the hardware.
+Implement them with native file, thread, input, audio and D3D11 services.
+The libraries' pure computation (CodeWarrior's C library, libkernl's user
+side, CRI's file system and decoders, RenderWare's core) is translated like
+game code. Measured hot routines such as memcpy, memset and the C library's
+string functions get native replacements.
+
+There are no symbols, so every bound function is identified by evidence:
+string references (error messages name most library functions), call
+patterns and data structures, recorded with its address and the evidence in
+knowledge/platform-bindings.tsv. Document any binding that is intentionally
+empty, with the evidence, in the same file.
+
+Never emulate the IOP or its modules, SIF, the DMA controller, VIF, VU1,
+GIF, the GS, the IPU, the SPU2, the timers or the disc drive. No IOP module
+is loaded, translated or run. Never return success for missing
+functionality: an unbound kernel call or library function stops the run and
+reports its name, caller address and thread; a SIF RPC that reaches
+sceSifCallRpc unbound stops the run (IopReached) naming its server ID and
+function number; a hardware register access outside a bound function stops
+the run (HardwareReached) naming the register and the function. Report
+binding coverage separately from translated code.
+
+- kernel: libkernl stays translated; its syscall stubs (169 stubs, 146
+  numbers, 39 of them the interrupt-context forms with negative numbers)
+  call native implementations. Threads: the EE has one core and its kernel
+  schedules strictly by priority, and the game relies on that for mutual
+  exclusion. Guest threads are user-mode contexts (an in-tree context switch)
+  on one host thread, the EE thread, scheduled exactly as the EE kernel does:
+  the highest-priority ready thread runs until it blocks, sleeps, rotates the
+  ready queue or a higher-priority thread wakes. Semaphores, event flags,
+  sleep/wakeup, alarms, SetupThread/SetupHeap and thread status calls are
+  native on that scheduler. Interrupts: the game's INTC and DMAC handlers
+  (AddIntcHandler, AddDmacHandler) run on the EE thread at safe points
+  (function entries, loop back-edges and kernel calls) while interrupts are
+  enabled; a handler that wakes a higher-priority thread reschedules on
+  return. Diagnostics get a mode that delivers at every basic block to
+  expose code that depends on the exact point. LoadExecPS2 and Exit end the
+  run with a named reason.
+- SIF: sceSifLoadModule accepts the LIB31 modules whose services are fully
+  bound and records each load; any other module stops the run. RPC clients
+  are bound at the library functions above sceSifBindRpc and
+  sceSifCallRpc, never by decoding RPC packets.
+- cdvd: libcdvd's reads, streaming (sceCdSt*), sync, status, file search and
+  clock calls read 2,048-byte sectors straight from the verified ISO on an
+  I/O thread, positionally and read-only, so CRI's ROFS and CVFS code above
+  them stays translated and sees the disc exactly as shipped. Completion is
+  asynchronous where the API promises it and is reported through the
+  library's own sync and callback paths. Play adds no artificial delay; run
+  --disc-timing models the drive's seek and transfer times to expose
+  timing-dependent bugs. The clock reads the host's local time, as a
+  console configured for the player's time zone would report it.
+- mc: libmc2's calls serve two memory-card slots from data/user/memcard/,
+  one folder per card with the PS2 directory layout (icon.sys, icon.ico and
+  the save files), presented as an 8 MB card with its real cluster
+  accounting so free-space checks match. Calls stay asynchronous as the
+  library promises. Writes are atomic. Saves import and export as .psu files
+  and as raw 8 MB card images, and Persona 3 saves import for the carry-over
+  feature. Headless runs use a scratch card.
+- pad: libpad and libdbc report DualShock 2 state for two ports from SDL3
+  gamepads and the keyboard: digital and analog modes as the game sets them,
+  analog sticks, pressure-sensitive buttons and both actuators (rumble).
+- graphics: libgraph, libdma and RenderWare's PS2 driver are bound as
+  section 4 describes. The GS's privileged registers (display mode, frame
+  buffer, CSR's vsync and field bits) are answered by the virtual display.
+- scratchpad transfers: the game's most frequent direct hardware use (DMA
+  channels 8 and 9, knowledge/hardware_sites.tsv) moves data between main
+  RAM and the scratchpad. The functions that start those transfers are bound
+  as native copies, completed as the code that waits for them expects.
+- sound: libsdr and the sound kit's EE calls (section 5).
+- CRI: ADX's output layer (PS2RNA and its transfer to the IOP, section 5) and
+  Sofdec's player API (mwPly and MWSFD) are bound. Movies decode natively
+  with FFmpeg (MPEG program stream with ADX audio, MPEG-1/2 video) on a
+  worker thread, and each decoded frame reaches the renderer as a texture
+  the game's own movie draw shows. Sofdec's MPV/M2V decoders and the IPU
+  are never reached.
+- system configuration: language (English), aspect ratio (4:3), date format
+  and time zone come from the settings, as the console's system
+  configuration would provide them.
+- Development leftovers (host0: paths, FTP_IRX, debug save names) stop the
+  run if reached.
+
+Frame pacing follows the game's own vsync waits against a virtual NTSC
+display: 59.94 Hz vblanks (VBLANK start and end interrupts, field parity in
+CSR), driven by the host clock, independent of the monitor's refresh rate.
+Native services (disc I/O, audio, movie decoding, rendering) run on their own
+host threads and reach the EE thread only through the bindings' queues, as
+interrupts or completions delivered at safe points.
+
+4. Graphics: RenderWare and the game's drawing on D3D11
+
+The game draws through RenderWare Graphics 3.7.0.2, linked statically with
+its PS2 driver and its PS2All, PS2AllMat and Im3D pipelines, and through
+Atlus code that builds GS packets itself (2D, text, bust-ups, effects and
+post-processing). On the console all of it ends as DMA chains, VIF codes,
+VU1 microprograms and GS register writes. Here none of that exists: there is
+no GS local memory, no register file and no packet processing. Render
+targets and textures are D3D11 resources, created from the calls that make
+them. The renderer is bound where the drawing still has its meaning, and
+implemented natively on Direct3D 11 (feature level 11_0, with D3D11.3's
+rasterizer-ordered views where the device has them).
+
+- RenderWare: replace the PS2 driver with a native D3D11 driver at
+  RenderWare's own device interface: the standard-function table (camera
+  begin and end update, raster create, lock, render and show, texture and
+  image conversion, clear), render states, Im2D, Im3D, and the instance and
+  render callbacks of the PS2All, PS2AllMat, skin and material-effects
+  pipelines. RenderWare's core (frames, clumps, atomics, hierarchy and
+  animation, plugins, culling) stays translated, so the game lays out its
+  memory exactly as on the console. knowledge/renderware.tsv records the
+  device, pipelines and plugins with their evidence. The assets hold 2,090
+  clumps, 50 worlds, 7,435 geometries and 10,231 native textures, all
+  RenderWare 3.7.0.2 (knowledge/renderware_chunks.tsv).
+- Geometry: RMD files carry PS2 native geometry, vertex streams packed in
+  VIF unpack formats. That is a data format, decoded on load by the driver's
+  instance callback into immutable vertex and index buffers and cached by
+  content hash; p3fes-tool converts every RMD at install time so play hits
+  the cache. Skinning runs in the vertex shader from RpSkin's matrices.
+- Transform and lighting: knowledge/vu_code.tsv inventories the VU1
+  microprogram uploads: 118 of them, 123,879 instructions and 505 XGKICKs,
+  most of them the game's own rather than RenderWare's. Step 4 maps each
+  upload to the functions and draw paths that use it and records what it
+  does (transform, clipping and culling, ambient, directional and point
+  lights, fog, skinning, environment maps, effects). Each program a draw path
+  uses has a hand-written HLSL equivalent. p3fes-tool also translates each
+  microprogram ahead of time into a C++ model (tool only; the game never runs
+  VU1 code) and checks the HLSL against it on captured draws: positions
+  within tolerance, lit colours equal after 8-bit quantisation, the same
+  culling.
+- The game's own drawing: each Atlus function that builds GS packets
+  (sprites, fonts, bust-ups, menus, effects, shadows, screen effects, movie
+  frames) is bound at the function that has the meaning, with its
+  parameters (texture, rectangle, colour, blend mode), never at the point
+  where the packet is sent. The boot plan and the draw census rank these
+  functions by use.
+- Reinterpretation: where the game reads one buffer as another (a frame
+  buffer sampled as a texture, depth read as colour, palette or channel
+  tricks), that effect is identified and implemented as a D3D11 pass. An
+  unidentified reinterpretation is reported with the function and draw.
+- Textures: TMX, RenderWare native rasters, SPR, FNT and movie frames are
+  converted on load to D3D11 formats (palettes in CSM1 order expanded on the
+  GPU), keeping the GS's alpha scale (0x80 is 1.0), and cached by content
+  hash. Explicit uploads are tracked; page write-watch catches direct CPU
+  writes to texture data.
+- GS semantics: match the frame and texture formats (PSMCT32/24/16/16S,
+  PSMT8/4 and their H forms, PSMZ32/24/16/16S), the blend equation
+  ((A-B)*C>>7)+D with FIX, colour clamp or wrap, alpha test and its fail
+  modes, destination-alpha test, fog, the texture functions (MODULATE,
+  DECAL, HIGHLIGHT, HIGHLIGHT2) and TCC, mipmapping with its L/K LOD,
+  CLAMP/REPEAT/REGION addressing, scissor, depth test and mask, dithering,
+  texel centres and sprite primitives. Each draw's state maps to D3D11
+  fixed-function state where that gives the GS's result (render targets are
+  16-bit float, so alpha factors up to 2.0 work); otherwise the pixel shader
+  blends through a rasterizer-ordered view, or through a copy of the target
+  where the device lacks them. p3fes-tool gs --check-state proves each
+  mapping on the GPU against the exact model.
+- Shaders: every HLSL permutation the draw census needs is compiled by the
+  build and embedded in the executable; all are created at startup and
+  warmed before the first frame. Nothing is compiled at runtime. A draw that
+  needs a missing permutation is an error in diagnostics; during play it is
+  reported, drawn with the nearest exact path, and the next build adds it.
+- Commands: bound calls record compact native draw lists on the EE thread,
+  with redundant state removed; a render thread submits them to the D3D11
+  immediate context. Preserve draw order and every point where the game
+  waits for drawing or reads back pixels.
+- Presentation: present the game's display buffer (as libgraph's display
+  environment selects it) to a DXGI flip-model swap chain on SDL3's window,
+  at 4:3 with the NTSC pixel aspect, pillarboxed. The reference is 1x native
+  resolution. RenderWare's PS2 driver sets the display mode (function
+  0x004E1060, through sceGsResetGraph) from the video mode the game selects;
+  step 3 records which mode and buffer sizes that is. Higher scales are
+  optional. Output is progressive; no field combing is reproduced.
+- Capture: each present writes a frame summary; run --capture full adds the
+  bound calls and the memory they reference, for offline replay.
+
+5. Audio
+
+The game has three sound paths, all bound at the EE and played by one native
+mixer at 48 kHz, the SPU2's rate.
+
+- ADX (12,797 streams, 11.4 hours: BGM.CVM's 223 stereo streams at 24 and
+  48 kHz, 12,196 voice entries in AFS archives, ADX audio in movies): CRI's
+  ADX library is translated, including its decoder, and is bound at its
+  output layer (PS2RNA and its transfer to CRI_ADXI on the IOP). Step 1
+  confirmed that decoding happens on the EE: CRI_ADXI holds only the PSM
+  mixer, DTX transfer and block transfer to the SPU2. The native mixer takes
+  the PCM the translated decoder produces, with the volumes, pans and rates
+  PS2RNA sets.
+- Sound effects and sequences: Sony's sound kit (SKSOUND, SKHSYNTH and the SE
+  sequence player SKSESQ) and modular synth (MODHSYN, MODSESQ, MODMSIN) play
+  the HD, BD and SQ banks and SE files on the IOP, driven from the EE through
+  libsdr and the sound kit's RPC calls. The MIDI player modules are on the
+  disc but not loaded. Bind those EE calls and implement the
+  sound kit's behaviour natively: programs and tones from HD (key ranges,
+  sample, ADSR, volume, pan, pitch), PS-ADPCM samples and loops from BD,
+  sequences from SQ and SE, 48 voices with the kit's allocation and
+  stealing, ADSR curves, pitch steps and Gaussian interpolation as the PS2
+  produces them, and the reverb presets the game selects, implemented
+  natively from their documented parameters. This is a synthesizer driven
+  at the sound kit's interface, not an SPU2: there is no sound RAM, voice
+  register, DMA or IRQ.
+- Movies: Sofdec's ADX audio decodes with the movie (section 3) and joins the
+  mixer in sync with the video frames.
+
+The game's Dolby Pro Logic II option (CRI's encoder) stays translated, so the
+stereo output is the console's. Output goes to an SDL3 audio stream, stereo,
+resampled only if the device demands it; underruns are detected. Automated
+runs render normally and mute the output. Compare against the audio of the
+real-hardware reference videos (section 6) where available.
+
+6. Accuracy
+
+Match the original game's geometry, textures, lighting, fog, effects, draw
+order, UI, text, cutscenes, movies, audio and timing. Compare at 4:3 with
+matching framing. Allow harmless rasterisation and precision differences;
+investigate any difference that changes appearance or gameplay. Visual parity
+is the acceptance standard.
+
+Visual references are frames taken from YouTube videos of the game running
+on a real PlayStation 2. They are stored in screenshots/ and catalogued in
+knowledge/references.json. Each entry records the video URL, timestamp,
+uploaded resolution, capture path (component, composite or HDMI adapter)
+where known, scene, and the memory-card save and inputs that reach the same
+view. Never use emulator footage: it shows an emulator's rendering, not the
+console's. Allow for YouTube compression, scaling, deinterlacing, frame
+blending and colour-range differences. Prefer the highest uploaded
+resolution and direct capture over a filmed screen. Prefer scenes with fixed
+framing (cutscenes, menus, battle intros, the Velvet Room, set camera angles)
+over free camera views. Calibrate tolerances by comparing the same scene in
+two independent videos. Mask regions that animate independently of game
+state, such as particles, idle animations and the clock. Rules that video
+cannot establish come from executable and asset evidence.
+
+Collect references in the order the recompilation reaches scenes. The first
+set covers what boot shows: the Atlus logo and warnings, the opening movie,
+the title screen and campaign select (The Journey and The Answer), naming,
+the arrival at the dormitory, the first Dark Hour, Orpheus's awakening, the
+first visit to Tartarus and the first battle. Later sets follow the calendar
+through The Journey, then The Answer.
+
+There is no PS2 to test on, so instruction semantics come from documentation
+and the game's observed behaviour. The documentation (the R5900 and VU
+references in ps2tek and PS2SDK, and the MIPS III and IV architecture
+manuals) is written down as the bit-exact model in src/cpu/, each rule citing
+its source. Unicorn (loaded at run time by p3fes-tool only, never by p3fes)
+independently checks the integer instructions the R5900 shares with MIPS
+III. Neither runs game code. Use generated edge cases. Headless runs can also
+capture function cases (registers plus touched memory) and replay them
+through the model and the translated code.
+
+Where the documentation is silent or ambiguous (FPU and VU rounding corner
+cases, MMI saturation details, VU pipeline timing), record the question in
+knowledge/, choose the behaviour the documentation most supports, and test it
+against the game's behaviour: the reference videos, and outcomes the game
+makes visible (damage numbers, stat growth, hit and evade results, animation
+and camera paths, timing). A rule that no source or observation confirms is
+marked unverified, and any visual or gameplay difference is checked against
+the unverified rules first.
+
+Cover The Journey from April to the ending and The Answer through the Abyss
+of Time. Include every Tartarus block and full-moon operation; battles with
+All-Out Attacks, Shuffle Time, fusion spells and party tactics; the Velvet
+Room's fusion, compendium and Elizabeth's requests; Social Links and the
+FES additions; the calendar, school, exams and evening activities; Persona 3
+carry-over and New Game+; save and reload at every save point; and every
+option in the game's settings. Input sampling and frame pacing keep the
+hardware cadence (confirm the game's update rate from its vsync waits).
+Play both campaigns through before release.
+
+7. Performance
+
+Reference hardware: Ryzen 5 5600X, GeForce RTX 5060 Ti, 32 GB RAM, Windows 11.
+
+During play, hold the game's own cadence with no dropped frames at any monitor
+refresh rate. Benchmark mode runs with a virtual clock, VSync off and no frame
+cap. In it, sustain 360 complete game frames per second at 1x native
+resolution: 2.778 ms for update and render. Measure representative scenes:
+Iwatodai station and the dormitory, a Tartarus floor, a battle with an
+effects-heavy skill, a movie and the menus. Record CPU and GPU time, D3D11
+draw and state-change counts, median and 99th-percentile frame times, loading
+times, peak RAM and VRAM, and first versus repeated runs. Average FPS alone is
+insufficient. If translated game code alone exceeds the budget, record the
+evidence before revising the target. Enhancements must hold the same
+frame-time budgets.
+
+The speed comes from the design itself:
+- code compiled ahead of time, with the guest window folded into addressing;
+- direct calls, and indirect calls through a sorted table;
+- register promotion and lazy FPU and VU flags;
+- guest threads switched in user mode on one host thread;
+- native hot library routines;
+- draw lists with redundant state removed and constants batched;
+- geometry and textures converted once, cached, and uploaded only when
+  changed.
+Use ThinLTO and PGO trained on the benchmark scenarios. Keep allocation,
+blocking I/O and logging off the EE, render and audio threads; no shader is
+ever compiled at runtime. Logging has compile-time levels and none in
+generated code. Tracing and diagnostic counters are opt-in per run and off
+during play. A background thread writes messages. Add threads only for
+measured bottlenecks.
+
+8. Autonomous, headless debugging
+
+p3fes-tool provides each diagnostic as a non-interactive command with
+structured JSON results and failure exit codes:
+
+  selftest         hashing, ISO 9660 and CVM parsing, PS-ADPCM and ADX
+                   decoding against known answers
+  verify, extract  check the ISO; index the CVMs and unpack files on request
+  census           instruction, VU microprogram, library, asset and draw
+                   counts into knowledge/
+  inspect          address to function, bytes, disassembly and the
+                   evidence that identified it; CVM files, models, textures
+                   and sound banks
+  recompile        analysis, generation, CPU test generation and coverage
+                   reports
+  cpu              --smoke: translated C-library routines against the host;
+                   --model: FPU, VU0 and MMI cases against the exact model,
+                   listing the unverified rules each case touches;
+                   --unicorn, --unicorn-functions: integer instruction and
+                   function cases against Unicorn
+  boot             --plan: the static boot path, its kernel calls, the IOP
+                   frontier (RPC calls by server and function) and the
+                   hardware frontier (register accesses by function)
+  vu               --census: decode every VU microprogram; --model: C++
+                   models of the VU1 programs; --check: the HLSL pipelines
+                   against the models on captured draws
+  gs               --check-state: every GS state combination's D3D11 mapping
+                   against the exact blend, test and fog model on the GPU
+  replay           re-render captured frames or single draws offscreen
+  compare          image comparison with masks and tolerances
+  audio            render sound banks, sequences and streams offline and
+                   analyse them
+  run              headless game runs: offscreen D3D11 (WARP where no GPU
+                   is present), muted audio, virtual clock, input scripts,
+                   memory-card import, frame counts (--frames), frame
+                   captures (--capture), screenshot checkpoints
+                   (--screenshots, PNGs of the presented display buffer),
+                   the D3D11 debug layer (--d3d-debug) and disc timing
+                   (--disc-timing). Every GPU wait has a time limit, and a
+                   removed device names its reason and the last commands
+                   that ran (--frame-capture and --perf-capture take the
+                   debug captures below at a chosen present)
+  frame            read a frame capture: one frame taken apart call by call
+                   (the bound calls and the D3D11 commands they became, the
+                   images each wrote, which command last changed each texel,
+                   every command's state, statistics and GPU time, the
+                   problems found); --pixel x,y traces a pixel back through
+                   the commands and images that made it
+  perf             read a performance capture: frame times, per-thread CPU
+                   time by runtime zone, a stack-sampling profile mapped to
+                   guest functions, GPU time per command, hitches and a
+                   verdict on what limits the frame; --baseline compares two
+  bench            benchmark scenarios
+  batch            run a manifest of the above in parallel
+
+Every command runs from the verified ISO alone, without a window or user
+input. Before the first boot, cases come from executable and asset evidence.
+After it, headless runs also record frame captures (bound calls plus the
+memory they reference) for offline, draw-by-draw replay.
+
+A run stops with a named reason when its host memory (private bytes) passes
+2 GiB or its VRAM passes 4 GiB.
+
+Failures map to guest addresses, identified functions, draws, VU programs and
+CVM paths. Crashes produce guest backtraces: a shadow call stack in
+diagnostic builds and the generated address map otherwise. On a hang, a
+watchdog dumps every guest thread: its priority, state, wait object and
+address.
+
+Work in batches. Each stage writes ranked queues of unresolved targets,
+unbound calls, IOP and hardware frontiers, unsupported instructions, missing
+shader permutations and image differences, so one pass fixes a whole family.
+Regenerate and rebuild once per batch, reuse indexed analysis instead of
+rescanning, and rebuild only changed shards. Limit compiling and linking to
+three workers, and run memory-heavy stages one at a time. Each batch is
+compared with the last accepted baseline to flag visual and performance
+regressions.
+
+9. Simplicity
+
+Two executables share one core: p3fes (the game with its settings) and
+p3fes-tool (install, recompilation and diagnostics). Gameplay stays in one
+process. Players need three files. Install.cmd verifies, recompiles, builds
+and converts assets. Play.cmd starts the game. README.md explains both.
+
+  Shin Megami Tensei - Persona 3 FES/   the player's ISO, never modified
+  src/play.cpp, src/tool.cpp            the two executables
+  src/common/       files, hashing, JSON, ISO 9660 and CVM readers
+  src/install/      ISO verification, CVM indexing and asset census
+  src/recompiler/   ELF loading, R5900 and VU analysis and C++ generation
+  src/cpu/          guest context, memory window, call tables, FPU and VU
+                    arithmetic
+  src/system/       EE kernel, Sony and CRI library bindings, process start
+  src/graphics/     RenderWare driver and the game's drawing on D3D11, HLSL
+  src/audio/        mixer, sound-kit synthesizer, ADX output
+  src/media/        Sofdec movies on FFmpeg
+  src/ui/           SDL3 window, input and ImGui settings
+  src/diagnostics/  batches, captures, comparison and benchmarks
+  knowledge/        verified facts about the supported build
+  resources/        the project icon, README screenshots and Windows resources
+  tests/            scenarios: memory card, input script, checkpoints,
+                    tolerances
+  screenshots/      reference screenshots (local only)
+  data/local/       indexes, converted assets, generated code, caches (local
+                    only)
+  data/user/        settings, memory cards and logs (local only)
+  third_party/      pinned dependencies
+  build/            CMake output (local only)
+
+SHA-256 (SHA-NI with a portable fallback), the ISO 9660 and CVM readers, the
+PS-ADPCM and ADX decoders, and the R5900 and VU disassemblers (LLVM's MIPS
+disassembler lacks the R5900 and VU extensions) are small in-tree
+implementations, checked by p3fes-tool selftest.
+
+Dependencies:
+- SDL3 and Dear ImGui;
+- Direct3D 11, DXGI and FXC from the Windows SDK;
+- stb_image and stb_image_write;
+- Unicorn, in p3fes-tool only;
+- FFmpeg 8.1.3 (LGPL 2.1, static, built from source by
+  third_party/ffmpeg/build.cmd: only the MPEG program-stream demuxer, the
+  MPEG-1/2 video and ADX decoders, plus swresample), for movies.
+Pin exact versions and list them in THIRD_PARTY_NOTICES.txt. Add others only
+for proven needs. Keep caches bounded. The project's own code is licensed
+under the GNU GPL, version 3 or later (LICENSE); third-party code keeps its
+own licences.
+
+10. SDL3 and D3D11
+
+SDL3 owns windows, events, gamepads, keyboard and audio devices. The D3D11
+device and the DXGI swap chain are created on SDL3's window. One renderer
+serves Windows 10 and 11 x64. Headless runs create no window and render
+offscreen on the same device and code path; machines without a GPU use WARP.
+
+Linux and the Steam Deck through Proton (DXVK) are a maybe, considered only
+after Windows is complete. They would need separate validation of
+rasterizer-ordered views (through VK_EXT_fragment_shader_interlock),
+presentation, frame pacing and performance, with no Linux-specific code.
+macOS is not planned.
+
+11. User-friendly settings
+
+Use Dear ImGui with its SDL3 and Direct3D 11 backends. The installer
+(p3fes-tool install, opened by Install.cmd) has a file picker for the ISO.
+It shows verification and progress, and explains every failure in plain
+words (wrong region, wrong game, a bad dump).
+
+In game, a settings overlay (F1 or a controller shortcut) provides:
+- display: window, borderless or fullscreen, monitor, resolution scale (1x is
+  the reference), VSync;
+- system configuration: time zone and date format;
+- enhancements (section 12), with one Original switch that turns them all off;
+- audio volume and output device;
+- controller and keyboard remapping, with a choice between PlayStation labels
+  and positional layout, and rumble strength;
+- memory cards: each slot's saves, import and export (.psu, card images) and
+  Persona 3 carry-over import;
+- game-file status.
+Support keyboard, mouse and controller navigation, persistent settings,
+restore-defaults and clear errors. Opening the overlay pauses the EE thread
+at the next vblank and pauses audio; the game cannot tell that time stopped.
+Keep diagnostics in a separate advanced view. Two keys take debug captures
+for later analysis, in data/local/debug: F9 the next frame (graphics: every
+bound call and command, image and texel owner, following the pixel under the
+mouse) and F10 five seconds of performance (frame times, zones, sampled
+stacks, GPU time, hitches). Until pressed they cost a load per zone.
+
+12. Enhancements
+
+Enhancements are optional and off by default. Accuracy scenarios always run
+with every enhancement off, and each enhancement gets scenarios of its own.
+Each one is a native source change, compiled ahead of time and tied to
+verified addresses in knowledge/. Game code is never patched at runtime.
+
+- Higher frame rates: game logic keeps its original update rate unless
+  executable evidence shows its timing scales, so battle, Shuffle Time and
+  event timing stay exact. The extra frames interpolate camera, RenderWare
+  frame, sprite, UI and effect transforms between game updates, up to any
+  frame cap or unlimited. Establish the game's timing model first: fixed
+  step or delta time, and where its timers live.
+- Widescreen and ultrawide: widen RenderWare's camera view window and the
+  game's own culling. Keep each HUD and menu element anchored as designed, to
+  the 4:3 area or to the screen edge. Movies and full-screen 2D art stay
+  4:3; fill or pillarbox regions the game never draws. Verify camera
+  coverage, culling, clipping and HUD placement separately from 4:3 parity.
+- Further enhancements join this section under the same rules.
+
+Implementation order
+
+1. Verify the ISO and index the CVMs. Record the executable's layout, the
+   identified libraries and functions, an instruction and VU census, and
+   asset censuses in knowledge/.
+2. Generate and build the executable with its VU0 microprograms. Prove CPU
+   cases against the exact model and Unicorn, and list the unverified rules.
+3. Boot headless with kernel and library bindings until the first frame is
+   presented, with no unbound call, IOP RPC or hardware access left on that
+   path. The game loads its IOP modules, starts sound and checks the memory
+   card before its first frame, so this step includes muted audio and an
+   empty card.
+4. Bring up the D3D11 renderer (the RenderWare driver and the game's own
+   drawing) until the first reference set matches offscreen.
+5. Add input, audio, movies, memory cards and settings, and play on Windows.
+6. Cover both campaigns in scenarios. Meet visual parity and the performance
+   targets, and apply PGO.
+7. Add enhancements, each with its own scenarios. Then decide on Proton.
+
+References
+
+[1] ps2tek, PS2 hardware documentation: https://psi-rockin.github.io/ps2tek/
+[2] PS2SDK (open-source SDK: kernel calls, SIF and library interfaces):
+    https://github.com/ps2dev/ps2sdk
+[3] ECMA-119 (ISO 9660): https://ecma-international.org/publications-and-standards/standards/ecma-119/
+[4] librw (RenderWare formats, including PS2 native data): https://github.com/aap/librw
+[5] Direct3D 11 graphics: https://learn.microsoft.com/en-us/windows/win32/direct3d11/atoc-dx-graphics-direct3d-11
+[6] Rasterizer order views: https://learn.microsoft.com/en-us/windows/win32/direct3d11/rasterizer-order-views
+[7] Dear ImGui SDL3 backend: https://github.com/ocornut/imgui/blob/master/backends/imgui_impl_sdl3.h
+[8] Dear ImGui Direct3D 11 backend: https://github.com/ocornut/imgui/blob/master/backends/imgui_impl_dx11.h
+[9] Unicorn engine: https://www.unicorn-engine.org/
+[10] LLVM releases: https://releases.llvm.org/
+[11] FFmpeg: https://ffmpeg.org/
+[12] DXVK: https://github.com/doitsujin/dxvk

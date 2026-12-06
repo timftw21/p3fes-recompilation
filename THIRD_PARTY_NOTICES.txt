@@ -1,0 +1,14 @@
+Third-party software
+
+The project uses no third-party code yet. DESIGN.txt section 9 lists the
+dependencies later steps add (SDL3, Dear ImGui, stb_image, Unicorn and
+FFmpeg); each is pinned to an exact version and listed here with its licence
+when it arrives.
+
+Facts used by the code, with their sources:
+
+- EE kernel system call numbers: PS2SDK, ee/kernel/include/syscallnr.h
+  (https://github.com/ps2dev/ps2sdk, Academic Free License 2.0). Only the
+  numbers and names are used, in src/recompiler/ps2_tables.cpp.
+- EE hardware register addresses: ps2tek
+  (https://psi-rockin.github.io/ps2tek/).

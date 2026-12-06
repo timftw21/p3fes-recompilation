@@ -1,0 +1,23 @@
+type	name	library_version	count
+0x6	texture	3.7.0.2 build 0x2d	64
+0x6	texture	3.7.0.2 build 0x37	15673
+0x7	material	3.7.0.2 build 0x2d	65
+0x7	material	3.7.0.2 build 0x37	16293
+0x8	material_list	3.7.0.2 build 0x2d	58
+0x8	material_list	3.7.0.2 build 0x37	7425
+0xb	world	3.7.0.2 build 0x37	50
+0xe	frame_list	3.7.0.2 build 0x2d	42
+0xe	frame_list	3.7.0.2 build 0x37	2048
+0xf	geometry	3.7.0.2 build 0x2d	58
+0xf	geometry	3.7.0.2 build 0x37	7377
+0x10	clump	3.7.0.2 build 0x2d	42
+0x10	clump	3.7.0.2 build 0x37	2048
+0x12	light	3.7.0.2 build 0x37	3
+0x14	atomic	3.7.0.2 build 0x2d	30
+0x14	atomic	3.7.0.2 build 0x37	9667
+0x15	texture_native	3.7.0.2 build 0x2d	49
+0x15	texture_native	3.7.0.2 build 0x37	10182
+0x16	texture_dictionary	3.7.0.2 build 0x2d	40
+0x16	texture_dictionary	3.7.0.2 build 0x37	1200
+0x1a	geometry_list	3.7.0.2 build 0x2d	42
+0x1a	geometry_list	3.7.0.2 build 0x37	2256

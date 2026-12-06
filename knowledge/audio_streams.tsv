@@ -1,0 +1,9 @@
+container	kind	adx_version	encoding	channels	sample_rate	flags	count	seconds
+BGM.CVM	adx file	4	3	2	24000	0x00	109	7086
+BGM.CVM	adx file	4	3	2	48000	0x00	114	1243
+DATA.CVM	adx file	3	3	1	24000	0x00	30	66
+DATA.CVM	adx file	4	3	1	24000	0x00	32	144
+DATA.CVM	adx file	4	3	2	24000	0x00	313	1829
+DATA.CVM	adx file	4	3	2	48000	0x00	3	308
+DATA.CVM	afs entry	4	3	1	24000	0x00	12171	30210
+DATA.CVM	afs entry	4	3	1	48000	0x00	25	122

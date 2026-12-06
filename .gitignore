@@ -1,0 +1,14 @@
+# Local agent instructions
+AGENTS.md
+
+# The player's disc image
+/Shin Megami Tensei - Persona 3 FES/
+*.iso
+
+# Extracted files, generated code, caches, settings, memory cards and reference screenshots
+/data/local/
+/data/user/
+/screenshots/
+
+# Build output
+/build/

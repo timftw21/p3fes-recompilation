@@ -1,0 +1,32 @@
+source	pixel_format	palette_format	count	min_size	max_size	with_mipmaps
+embedded in (none)	PSMT4	PSMCT32	14	32x32	256x128	0
+embedded in (none)	PSMT8	PSMCT32	14	64x64	256x256	0
+embedded in .bed	PSMT4	PSMCT32	445	32x32	256x256	0
+embedded in .bed	PSMT8	PSMCT16	6	128x128	128x128	0
+embedded in .bed	PSMT8	PSMCT32	799	32x32	256x256	0
+embedded in .bin	PSMCT24	-	4	64x64	64x64	0
+embedded in .bin	PSMT4	PSMCT32	829	16x16	1024x512	0
+embedded in .bin	PSMT8	PSMCT32	2253	32x32	1024x512	0
+embedded in .cpk	PSMCT32	-	2	256x64	256x64	0
+embedded in .cpk	PSMT4	PSMCT32	179	64x64	512x512	0
+embedded in .cpk	PSMT8	PSMCT32	788	128x128	512x512	0
+embedded in .epl	PSMT4	PSMCT32	34	32x32	256x256	0
+embedded in .epl	PSMT8	PSMCT32	2	128x128	128x128	0
+embedded in .fpc	PSMT4	PSMCT32	66	32x32	64x64	0
+embedded in .fpc	PSMT8	PSMCT32	551	32x16	128x128	0
+embedded in .pac	PSMT4	PSMCT32	47	32x32	256x256	0
+embedded in .pac	PSMT8	PSMCT32	3	64x64	64x64	0
+embedded in .pak	PSMCT24	-	2	64x64	64x64	0
+embedded in .pak	PSMCT32	-	2	256x64	256x64	0
+embedded in .pak	PSMT4	PSMCT32	586	32x16	512x512	0
+embedded in .pak	PSMT8	PSMCT32	173	64x64	512x512	0
+embedded in .pm1	PSMCT24	-	1	256x256	256x256	0
+embedded in .pm1	PSMCT32	-	23	8x8	8x8	0
+embedded in .pm1	PSMT4	PSMCT32	280	32x32	512x512	0
+embedded in .pm1	PSMT8	PSMCT32	608	64x32	512x512	0
+embedded in .rmd	PSMT4	PSMCT32	12	32x32	128x128	0
+embedded in .rmd	PSMT8	PSMCT32	34	64x16	128x128	0
+embedded in .spr	PSMT4	PSMCT32	55	32x16	512x256	0
+embedded in .spr	PSMT8	PSMCT32	20	64x32	512x512	0
+tmx file	PSMT4	PSMCT32	65	32x32	1024x512	0
+tmx file	PSMT8	PSMCT32	580	32x32	512x512	0

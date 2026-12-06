@@ -1,0 +1,179 @@
+{
+  "executable_sha256": "d1b163eb20cb72d8764d2b94a8751abfc9e82fce7ae9e692dfaf97d64e3957bc",
+  "iso_sha256": "f8b76ae4e9b9078410571947f2acbe25e4790b0314e9e58c08c69e3ac46f090f",
+  "executable": {
+    "image_start": "0x00100000",
+    "image_end": "0x009acc80",
+    "code_start": "0x00100008",
+    "code_end": "0x005a1cec",
+    "code_words": 561407,
+    "functions": 7725,
+    "functions_reached_from_entry": 3975,
+    "functions_by_seed": {
+      "entry": 1,
+      "call": 5961,
+      "tail_jump": 299,
+      "code_pointer": 699,
+      "data_pointer": 765
+    },
+    "named_functions": 198,
+    "named_by_library": {
+      "CRI ADX": 47,
+      "CRI CVFS": 7,
+      "CRI Sofdec": 34,
+      "RenderWare": 1,
+      "Sony libdbc": 3,
+      "Sony libgraph": 3,
+      "Sony libkernl": 64,
+      "game or unattributed": 39
+    },
+    "instruction_classes": {
+      "integer": 278202,
+      "muldiv": 2299,
+      "branch": 51273,
+      "jump": 40667,
+      "load": 89145,
+      "store": 66856,
+      "mmi": 1387,
+      "fpu": 28016,
+      "vu0_macro": 2341,
+      "cop0": 261,
+      "system": 960
+    },
+    "distinct_mnemonics": 223,
+    "jump_tables": 176,
+    "jump_table_entries": 2221,
+    "pointer_jumps": 15,
+    "unresolved_indirect_jumps": 0,
+    "indirect_call_sites": 3610,
+    "undecodable_reached_words": 0,
+    "branch_targets_outside_image": 0,
+    "data_words_holding_function_starts": 1393,
+    "syscall_sites": 68,
+    "syscall_numbers": 59,
+    "hardware_sites": 1252,
+    "hardware_functions": 134,
+    "hardware_sites_by_unit": {
+      "DMAC": 831,
+      "GIF": 14,
+      "GS": 51,
+      "INTC": 11,
+      "IPU": 221,
+      "MISC": 4,
+      "TIMER": 80,
+      "VIF0": 4,
+      "VIF1": 36
+    },
+    "vcallms_sites": []
+  },
+  "vu_microcode": {
+    "uploads": 118,
+    "distinct_uploads": 118,
+    "instructions": 123879,
+    "distinct_instructions": 123879,
+    "e_bits": 200,
+    "xgkicks": 505,
+    "undecodable_pairs": 0,
+    "first_header": "0x005a1d80",
+    "last_header": "0x0077d910"
+  },
+  "library_stamps": [
+    "0x0077f270 PsIIlibgraph3100",
+    "0x0077f2c0 PsIIlibdma  3100",
+    "0x0077f400 PsIIlibipu  3100",
+    "0x0077f480 PsIIlibkernl3100",
+    "0x00780b80 PsIIlibcdvd 3100",
+    "0x00782738 PsIIlibpad  3100",
+    "0x00782790 PsIIlibsdr  3100",
+    "0x007827c8 PsIIlibmc2  3100",
+    "0x00782af0 PsIIlibdbc  3100",
+    "0x00782b08 PsIIspu2mem 3100",
+    "0x00793ad8 \nADXRT  Ver.3020 Build:Feb 28 2005 19:25:21\n",
+    "0x007a8408 \nPL2ENC Ver.1.01 Build:Feb 28 2005 19:25:06\n",
+    "0x007acc38 \nSJ/PS2EE Ver.6.31 Build:Feb 28 2005 19:25:09\n",
+    "0x007c1188 \nSKG/PS2EE Ver.0.64 Build:Feb 28 2005 19:25:15\n",
+    "0x007c1a88 \nADXF/PS2EE Ver.7.30 Build:Feb 28 2005 19:25:12\n",
+    "0x007c2268 \nADXT/PS2EE Ver.9.44 Build:Feb 28 2005 19:25:20\n",
+    "0x007c24c0 \nADXPS2 Ver.2.60 Build:Feb 28 2005 19:25:21\n",
+    "0x007c2650 \nADXENC/PS2EE Ver.1.10 Build:Feb 28 2005 19:25:16\n",
+    "0x007c3100 \nADXCS/PS2EE Ver.1.11 Build:Feb 28 2005 19:25:09\n",
+    "0x007c3170 \nAHX/PS2EE Ver.1.44 Build:Feb 28 2005 19:25:26\n",
+    "0x007c31a0 \nAIXP/PS2EE Ver.2.21 Build:Feb 28 2005 19:25:27\n",
+    "0x007c3908 \nCRI CFG/PS2EE Ver.1.002 Build:Feb 28 2005 19:25:35\n",
+    "0x007c3958 \nCVFS/PS2EE Ver.2.39 Build:Feb 28 2005 19:25:29\n",
+    "0x007c4610 \nSRD/PS2EE Ver.2.22 Build:Feb 28 2005 19:25:34\n",
+    "0x007c49a0 \nDTR Ver.1.08 Build:Feb 28 2005 19:25:30\n",
+    "0x007c4ad8 \nDTX Ver.1.10 Build:Feb 28 2005 19:25:30\n",
+    "0x007c4be0 \nDVCI/PS2EE Ver.2.71 Build:Feb 28 2005 19:25:31\n",
+    "0x007c4ff0 \nHTCI/PS2EE Ver.2.69 Build:Feb 28 2005 19:25:31\n",
+    "0x007c5920 \nLSC/PS2EE Ver.2.22 Build:Feb 28 2005 19:25:33\n",
+    "0x007c59a8 \nMFCI/PS2EE Ver.1.10 Build:Feb 28 2005 19:25:33\n",
+    "0x007c6268 \nPS2RNA Ver.1.32 Build:Feb 28 2005 19:25:33\n",
+    "0x007c6c68 \nSJRMT Ver.1.03 Build:Feb 28 2005 19:25:10\n",
+    "0x007c6c98 \nSJX Ver.1.09 Build:Feb 28 2005 19:25:11\n",
+    "0x007c6d48 \nSVM/PS2EE Ver.1.58 Build:Feb 28 2005 19:25:09\n",
+    "0x007c7200 \nROFS Ver.1.77 Build:Mar  2 2005 11:30:59\n",
+    "0x007c7768 \nROCI Ver.1.15 Build:Mar  2 2005 11:31:01\n",
+    "0x007c77a8 \nRSU Ver.1.10 Build:Mar  2 2005 11:31:01\n",
+    "0x007c77d8 \nCRI CFT/PS2EE Ver.1.72 Build:Mar  1 2005 10:54:09\n",
+    "0x007c7918 \nCRI M2V/PS2EE Ver.1.958 Build:Mar  1 2005 10:54:05\n",
+    "0x007c79b8 \nCRI MPS/PS2EE Ver.1.924 Build:Mar  1 2005 10:53:57\n",
+    "0x007c7a20 \nCRI MPV/PS2EE Ver.1.958 Build:Mar  1 2005 10:54:00\n",
+    "0x007c8490 \nMWSFD/PS2EE Ver.3.50 Build:Mar  1 2005 10:54:15\n",
+    "0x007c9f60 \nCRI SFD/PS2EE Ver.1.958 Build:Mar  1 2005 10:53:48\n",
+    "0x007ca590 \nCRI SFH/PS2EE Ver.1.19 Build:Mar  1 2005 10:54:03\n",
+    "0x007ca968 \nCRI SFX/PS2EE Ver.2.29 Build:Mar  1 2005 10:54:12\n",
+    "0x007cab70 \nCRI SUD/PS2EE Ver.0.05 Build:Mar  1 2005 10:54:11\n"
+  ],
+  "adx_decoding": {
+    "ee_decoder_strings": 3,
+    "iop_decoder_strings": 0,
+    "ee_output_strings": 26,
+    "iop_output_strings": 21,
+    "ee_decoder_examples": [
+      "E1060101 ADXB_DecodeHeaderAdx: ",
+      "E04102501 adxsjd_decode_prep: ",
+      "E03010901 ADXB_DecodeHeader: "
+    ],
+    "iop_output_examples": [
+      "CRI ADX Driver : PSM Thread Priority  = %d",
+      "CRI ADX Driver : DTX Thread Priority  = %d",
+      "DTX Ver.1.10 Build:Feb 28 2005 19:25:04",
+      "IOPRNA Ver.1.32 Build:Feb 28 2005 19:25:04",
+      "E0110120: ioprna_create_rmt: can't create PSM",
+      "E0100902: IOPRNA_Init can't open DTX"
+    ],
+    "decoder_side": "EE"
+  },
+  "assets": {
+    "files": 12019,
+    "bytes": 4549579943,
+    "scanned_bytes": 1726973875,
+    "archives": [
+      {
+        "name": "BTL.CVM",
+        "files": 4355,
+        "bytes": 931949374
+      },
+      {
+        "name": "BGM.CVM",
+        "files": 223,
+        "bytes": 258730054
+      },
+      {
+        "name": "DATA.CVM",
+        "files": 7441,
+        "bytes": 3358900515
+      }
+    ],
+    "tmx_textures": 8477,
+    "tmx_files": 645,
+    "adx_streams": 12797,
+    "adx_hours": 11.39109590277774,
+    "movies": 42,
+    "renderware_chunk_versions": {
+      "3.7.0.2 build 0x2d": 490,
+      "3.7.0.2 build 0x37": 74222
+    }
+  }
+}
