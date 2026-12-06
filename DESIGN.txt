@@ -333,11 +333,22 @@ rasterizer-ordered views where the device has them).
   upload to the functions and draw paths that use it and records what it
   does (transform, clipping and culling, ambient, directional and point
   lights, fog, skinning, environment maps, effects). Each program a draw path
-  uses has a hand-written HLSL equivalent. p3fes-tool also translates each
-  microprogram ahead of time into a C++ model (tool only; the game never runs
-  VU1 code) and checks the HLSL against it on captured draws: positions
-  within tolerance, lit colours equal after 8-bit quantisation, the same
-  culling.
+  uses gets an HLSL equivalent, chosen per program:
+  - Generated: p3fes-tool translates the program's per-vertex arithmetic
+    (its transform, lighting and fog loops) to HLSL ahead of time. Only where
+    analysis proves its output layout fixed: every GIF tag it sends (PRIM,
+    NLOOP, register list) is constant, so the translation emits D3D11
+    vertices directly. Its inputs come from the renderer's own buffers, laid
+    out by the binding from the draw's meaning, never from the game's VIF
+    streams. Positions stay in float before the GS's fixed-point
+    conversion, so resolution scale and widescreen still apply.
+  - Hand-written: everything else, including any program whose output
+    depends on data in VU memory.
+  knowledge/ records each program's choice and its evidence. p3fes-tool
+  also translates each microprogram ahead of time into a C++ model (tool
+  only; the game never runs VU1 code) and checks the HLSL, generated or
+  hand-written, against it on captured draws: positions within tolerance,
+  lit colours equal after 8-bit quantisation, the same culling.
 - The game's own drawing: each Atlus function that builds GS packets
   (sprites, fonts, bust-ups, menus, effects, shadows, screen effects, movie
   frames) is bound at the function that has the meaning, with its
