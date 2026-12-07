@@ -40,7 +40,8 @@ cbuffer Mesh : register(b1)
     float4 m_ambient;    // rgb: the ambient lights times the surface's ambient coefficient; w: directional lights
     float4 m_light_dir[4]; // xyz: the world direction each directional light travels
     float4 m_light_col[4]; // rgb: its colour times the surface's diffuse coefficient
-    float4 m_unit;         // x: the GS colour of 1.0 (128 textured, 255 untextured)
+    float4 m_unit;         // x: the GS colour of 1.0 (128 textured, 255 untextured); y: fogged; z: fog end; w: fog scale
+    float4 m_env[4];       // the environment map pass: rows 0-2 the matrix; row 3 x on, y the coefficient
 };
 
 struct VSIn
@@ -62,10 +63,31 @@ struct PSIn
     nointerpolation float2 zflat : TEXCOORD2;
 };
 
-PSIn VSMesh(VSIn v)
+// The bone matrices of a skinned mesh (V-PS2ALL-SKIN): x of the first vector is the count, then three rows a bone, the
+// transposed 3 x 4 matrix (right, up, at, pos as columns), so that a row's dot product with (p, 1) is one coordinate.
+cbuffer Bones : register(b2)
+{
+    float4 m_bone_count;
+    float4 m_bones[768];
+};
+
+struct VSInSkin
+{
+    float4 pos : POSITION;
+    float2 st : TEXCOORD0;
+    float4 col : COLOR0;
+    float fog : TEXCOORD1;
+    float zconst : TEXCOORD2;
+    float3 nrm : NORMAL;
+    uint bones : BLENDINDICES; // four bone numbers a byte each, the first in the low byte
+    float4 weights : BLENDWEIGHT;
+};
+
+// The transform, lighting and fog of a model-space position and normal (VSMesh and VSMeshSkin).
+PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
 {
     PSIn o;
-    float3 p = mul(float4(v.pos.xyz, 1.0), m_model_view).xyz;
+    float3 p = mul(float4(model_pos, 1.0), m_model_view).xyz;
     // The homogeneous position D3D11 clips, linear in the camera-space position so that a triangle that crosses the
     // camera plane is clipped properly (the divide by w is the rasteriser's). With w = z' (1 for a parallel camera):
     //   x_ndc * w = 2 * x' * (raster_w / target_w) - w,   y_ndc * w = w - 2 * y' * (raster_h / target_h)
@@ -81,7 +103,11 @@ PSIn VSMesh(VSIn v)
     float z = parallel ? 1.0 : max(p.z, 1.0e-4);
     float zgs = clamp(parallel ? m_depth.x * p.z + m_depth.y : m_depth.x / z + m_depth.y, 0.0, 65535.0);
     float q = 1.0 / z;
-    o.zqf = float4(zgs, q, v.fog, 0.0);
+    // The fog (V-PS2ALL-FOG): RenderWare's linear fog from the camera's constants, F = (z - end) * -255 / (end - fogPlane),
+    // 255 (no fog) up to the fog plane and 0 (the fog colour) at the end, which is the far plane unless the driver's own
+    // fog distance replaces it.
+    float fog = m_unit.y != 0.0 ? clamp((p.z - m_unit.z) * m_unit.w, 0.0, 255.0) : v.fog;
+    o.zqf = float4(zgs, q, fog, 0.0);
     o.st = v.st * q;
     // The colour the program gives the GS (V-PS2ALL-LIGHTING): the vertex colour as a factor (the prelit colour, white, or 0
     // for a lit mesh without prelit colours) plus, for a lit mesh, the ambient lights and each directional light's colour
@@ -90,7 +116,7 @@ PSIn VSMesh(VSIn v)
     float3 c = v.col.rgb / 128.0;
     if (m_raster.w != 0.0)
     {
-        float3 n = v.nrm.x * m_normal[0].xyz + v.nrm.y * m_normal[1].xyz + v.nrm.z * m_normal[2].xyz;
+        float3 n = model_nrm.x * m_normal[0].xyz + model_nrm.y * m_normal[1].xyz + model_nrm.z * m_normal[2].xyz;
         float len = length(n);
         n = len > 0.0 ? n / len : n;
         c += m_ambient.rgb;
@@ -98,7 +124,54 @@ PSIn VSMesh(VSIn v)
             if (float(i) < m_ambient.w)
                 c += m_light_col[i].rgb * max(0.0, -dot(n, m_light_dir[i].xyz));
     }
-    o.col = float4(min(c * m_colour.rgb * m_unit.x, 255.0), v.col.a * m_colour.a);
+    // The environment map pass (V-PS2ALL-ENVMAP, the program group at 0x006d16d0): the normal through the environment
+    // matrix gives s = (1 - n'.x) * 0.5 and t = (1 - n'.y) * 0.5 (the constants {1, 1, 0.5, 0.5} at 0x006b5150), times
+    // q like any texture coordinate, and the colour is the first pass's times the coefficient, clamped by the GS's 8
+    // bits; alpha stays.
+    float3 lit = c * m_colour.rgb * m_unit.x;
+    if (m_env[3].x != 0.0)
+    {
+        float3 ne = model_nrm.x * m_env[0].xyz + model_nrm.y * m_env[1].xyz + model_nrm.z * m_env[2].xyz;
+        o.st = float2((1.0 - ne.x) * 0.5, (1.0 - ne.y) * 0.5) * q;
+        lit *= m_env[3].y;
+    }
+    o.col = float4(min(lit, 255.0), v.col.a * m_colour.a);
     o.zflat = float2(zgs, 0.0);
     return o;
+}
+
+PSIn VSMesh(VSIn v)
+{
+    return mesh_vertex(v.pos.xyz, v.nrm, v);
+}
+
+// RenderWare's skin (V-PS2ALL-SKIN; the model is vu1_model.h's ps2all_skin): the bind-pose position and normal weighted
+// through up to four bone matrices; a weight of 0 or a bone past the count adds nothing, and a vertex with no weight at
+// all keeps its bind pose. The matrices take the vertex to the atomic's own space, so mesh_vertex is unchanged.
+PSIn VSMeshSkin(VSInSkin s)
+{
+    VSIn v;
+    v.pos = s.pos, v.st = s.st, v.col = s.col, v.fog = s.fog, v.zconst = s.zconst, v.nrm = s.nrm;
+    float3 p = float3(0.0, 0.0, 0.0), n = float3(0.0, 0.0, 0.0);
+    float sum = 0.0;
+    uint count = (uint)m_bone_count.x;
+    [unroll] for (uint k = 0; k < 4; ++k)
+    {
+        float w = s.weights[k];
+        uint b = (s.bones >> (8 * k)) & 255;
+        if (w != 0.0 && b < count)
+        {
+            float4 r0 = m_bones[3 * b], r1 = m_bones[3 * b + 1], r2 = m_bones[3 * b + 2];
+            float4 q = float4(s.pos.xyz, 1.0);
+            p += w * float3(dot(r0, q), dot(r1, q), dot(r2, q));
+            n += w * float3(dot(r0.xyz, s.nrm), dot(r1.xyz, s.nrm), dot(r2.xyz, s.nrm));
+            sum += w;
+        }
+    }
+    if (sum == 0.0)
+    {
+        p = s.pos.xyz;
+        n = s.nrm;
+    }
+    return mesh_vertex(p, n, v);
 }

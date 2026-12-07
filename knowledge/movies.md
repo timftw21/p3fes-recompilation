@@ -45,11 +45,30 @@ its table.
   `cprm[0x1C]`, comes from mwPlyCalcWorkCprmSfd) holds two pictures of the
   maximum size in RGBA8. The create fails (returns 0 and says so on stderr) when
   two pictures do not fit. **observed**.
-- **M-PATH** The game names its movies on a device ("VOL:P3CTOP2.SFD") whose
-  default directory CRI's file system keeps. The native finds the file of that
-  name in DATA.CVM, BTL.CVM or BGM.CVM (the movies are in DATA.CVM's SFD/ and
-  SOUND/). The first movie of the boot is `VOL:P3CTOP2.SFD`, the title's loop is
-  `VOL:P3CTOP.SFD`. A name nothing holds puts the player in the error state.
+- **M-PATH** The game's movie start wrapper 0x001023f0 (ply, path, loop) is
+  given a path with its directory ("sfd/P3CT003.sfd"): it normalises it
+  (0x00101010), splits it into a name and a directory (0x00101100), makes the
+  directory current through 0x00101520 (which loads CRI's directory record with
+  0x00566b08 for the `VOL:` device, DATA.CVM, or `BTL:`) and starts the player
+  with the name alone on the device ("VOL:P3CT003.SFD"). The wrapper is observed
+  (`movie_start_observe`, `platform-bindings.tsv`) and the native opens the
+  wrapper's path when its file name is the started one; otherwise it falls back to
+  the first file of that name in DATA.CVM, BTL.CVM or BGM.CVM. The directory
+  matters: DATA.CVM holds two P3CT003.SFD, `SFD/` (640 x 368, four ADX streams,
+  the walk to school on 4/7) and `SOUND/` (512 x 448, no audio). The name alone
+  opened the second, whose pictures did not fit the 640 x 368 player the game
+  made, so the movie never showed and the console printed the misfit at every
+  frame (the user's report, `data/local/references/user-2026-12-07/3-movie-terminal.jpg`).
+  The first movie of the boot is `VOL:P3CTOP2.SFD` (sfd/P3CTOP2.sfd), the title's
+  loop is `VOL:P3CTOP.SFD`. A name nothing holds puts the player in the error
+  state. **observed**.
+- **M-FIT** A picture fits a player when its RGBA pixels fit one of the two
+  frame slots of the work area (`width * height * 4` against `max_width *
+  max_height * 4`, rounded to 256 bytes), not when its width and height are each
+  within the maximum: the work area is bytes. A picture that does not fit is not
+  given (no new frame) and is counted in the report's `frames_too_large`; it is
+  said once per movie on stderr. UNVERIFIED: what CRI's player does with a
+  stream larger than its creation parameters (no movie of the game needs it now).
 - **M-STATUS** 0 stopped, 1 preparing, 2 playing, 3 play ended, 4 error
   (0x00581840 maps SFD's states to them; the game ends the movie at 3 or 4). A
   destroyed or unknown handle reads 4.

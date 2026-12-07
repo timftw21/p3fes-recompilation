@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <atomic>
 #include <vector>
 
 #include "common/bytes.h"
@@ -80,6 +81,15 @@ struct Vertex {
 };
 static_assert(sizeof(Vertex) == 44);
 
+// The bones of a skinned DrawMesh vertex (knowledge/vu1_programs.md V-PS2ALL-SKIN): four bone numbers a byte each (the
+// first in the low byte, RpSkin's vertexBoneIndices) and their weights (vertexBoneWeights). The vertex shader weights the
+// model-space position and normal through the draw's bone matrices.
+struct SkinVertex {
+    u32 bones = 0;
+    float weights[4] = {0, 0, 0, 0};
+};
+static_assert(sizeof(SkinVertex) == 20);
+
 // The GS state a draw needs (DESIGN.txt section 4, "GS semantics"). Field values are the GS's own codes (ALPHA's A, B,
 // C and D, TEST's methods), so that the renderer's mapping to D3D11 state is the table in knowledge/render_rules.md.
 struct GsState {
@@ -101,6 +111,9 @@ struct GsState {
     u8 fog_colour[3] = {};
     Handle texture = 0, palette = 0; // a texture handle, or a render target handle when texture_is_target
     bool texture_is_target = false;  // the texture is a render target read as a texture (a frame or depth buffer)
+    // A render target read as a texture: the texture's size (TEX0's TW and TH, a camera texture raster's own size, read
+    // from the target's top left corner); 0: the target's whole size.
+    u16 target_texture_size[2] = {0, 0};
     bool textured = false;
     u8 function = 0;           // TEX0.TFX: MODULATE 0, DECAL 1, HIGHLIGHT 2, HIGHLIGHT2 3
     bool tcc = true;           // texture colour component: RGBA (1) or RGB (0)
@@ -147,10 +160,17 @@ struct MeshTransform {
     float light_direction[4][4] = {};      // xyz: the world direction each directional light travels
     float light_colour[4][4] = {};         // rgb: its colour times the surface's diffuse coefficient
     // x: the GS colour of 1.0 for this mesh, 128 when it is textured (the texture is modulated: 0x80 is 1.0) and 255 when it
-    // is not (the bridge scales the material colour by 128 / 255 / 255 or by 1 / 255: V-PS2ALL-LIGHTING); y, z, w unused.
+    // is not (the bridge scales the material colour by 128 / 255 / 255 or by 1 / 255: V-PS2ALL-LIGHTING); y: 1 when the
+    // draw is fogged (the vertex's F is computed, V-PS2ALL-FOG), z: the fog's end distance, w: its scale, so that
+    // F = clamp((camera z - end) * scale, 0, 255) with scale = -255 / (end - RwCamera::fogPlane).
     float colour_unit[4] = {128, 0, 0, 0};
+    // MatFX's environment map pass (V-PS2ALL-ENVMAP): rows 0 to 2 the 3 x 3 environment matrix (the atomic's LTM times
+    // the inverse of the environment frame's, orthonormal; a model-space normal times it is n'), row 3 x 1 when this
+    // draw is the environment pass (s = (1 - n'.x) / 2, t = (1 - n'.y) / 2) and y the effect's coefficient (the colour
+    // is multiplied by it).
+    float env[16] = {};
 };
-static_assert(sizeof(MeshTransform) == 336);
+static_assert(sizeof(MeshTransform) == 400);
 
 // A recorded list: commands in the order the game made the calls, the states and vertices they refer to, and the pixel
 // data of its uploads.
@@ -161,6 +181,14 @@ public:
     std::vector<Vertex> vertices;
     std::vector<MeshTransform> meshes; // the transforms of the DrawMesh commands
     std::vector<float> normals;        // model-space normals of DrawMesh vertices, three floats each (Command::c)
+    // Skinned DrawMesh commands: their vertices' bones (Command::address is the first + 1, 0 when the mesh is not skinned)
+    // and the bone matrices, 12 floats a bone in vu1_model.h's ps2all_skin layout (right, up, at, pos rows; Command::reserved
+    // is the first bone, Command::handle the count). `generation` counts clears, so a recorder can tell whether matrices it
+    // added are still in this list.
+    std::vector<SkinVertex> skin;
+    std::vector<float> bones;
+    inline static std::atomic<u64> generations{0};
+    u64 generation = ++generations;
     std::vector<u8> pool; // upload data, copied when the call was made (the guest may overwrite it afterwards)
 
     // The state the next draw uses; appended as a SetState command only when it differs from the current one.
@@ -205,7 +233,9 @@ public:
     // A mesh of count model-space vertices (a triangle list) drawn with transform; normal (three floats a vertex, or null)
     // goes to the normal pool, whose first vertex is c (kNoNormals: none).
     static constexpr u32 kNoNormals = 0xFFFF'FFFF;
-    void draw_mesh(const Vertex* v, u32 count, const MeshTransform& transform, const float* normal = nullptr) {
+    // skin (one a vertex, or null) skins the mesh with bone_count matrices from the bone pool at first_bone (add_bones).
+    void draw_mesh(const Vertex* v, u32 count, const MeshTransform& transform, const float* normal = nullptr,
+                   const SkinVertex* skin_of = nullptr, u32 first_bone = 0, u32 bone_count = 0) {
         Command c;
         c.op = Cmd::DrawMesh;
         c.prim = static_cast<u8>(Prim::Triangle);
@@ -218,16 +248,31 @@ public:
             c.c = static_cast<u32>(normals.size() / 3);
             normals.insert(normals.end(), normal, normal + size_t{count} * 3);
         }
+        if (skin_of && bone_count) {
+            c.address = static_cast<u32>(skin.size()) + 1;
+            c.reserved = first_bone, c.handle = bone_count;
+            skin.insert(skin.end(), skin_of, skin_of + count);
+        }
         vertices.insert(vertices.end(), v, v + count);
         meshes.push_back(transform);
         commands.push_back(c);
         ++draws;
     }
 
+    // Adds count bone matrices (12 floats each) to the pool and returns the first one's number.
+    u32 add_bones(const float* m, u32 count) {
+        const u32 first = static_cast<u32>(bones.size() / 12);
+        bones.insert(bones.end(), m, m + size_t{count} * 12);
+        return first;
+    }
+
     void clear() {
         commands.clear();
         meshes.clear();
         normals.clear();
+        skin.clear();
+        bones.clear();
+        generation = ++generations;
         states.clear();
         vertices.clear();
         pool.clear();

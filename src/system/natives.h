@@ -124,6 +124,7 @@
     X(mwply_get_cur_frm)                                                                                               \
     X(mwply_rel_cur_frm)                                                                                               \
     X(mwply_stop_loop)                                                                                                 \
+    X(movie_start_observe) /* the game's movie start wrapper 0x001023f0, observed: the path with its directory */     \
     X(rw_im2d_render_primitive)                                                                                        \
     X(rw_im2d_render_line)                                                                                             \
     X(rw_im2d_render_triangle)                                                                                         \
@@ -140,6 +141,7 @@
     X(rw_bridge_46cd90)                                                                                                \
     X(rw_bridge_46d6f0)                                                                                                \
     X(rw_bridge_4a2790) /* the bridge of the second PS2All callback set (0x006b5060, 0x006b50f0) */                \
+    X(skin_matrices_observe) /* RenderWare's skin set-up 0x0046b510, observed: whose bones the matrix cache holds */ \
 
 namespace p3fes::system {
 

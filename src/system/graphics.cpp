@@ -40,6 +40,8 @@ constexpr u32 kGp = 0x007D'2CF0;
 constexpr u32 kReadPtr = kGp - 0x4350, kWritePtr = kGp - 0x4354, kBusy = kGp - 0x4340, kFlip = kGp - 0x4344,
               kFlipSwap = kGp - 0x4348, kFlipEnv = kGp - 0x434C, kCountdown = kGp - 0x4360, kLimit = kGp - 0x4390,
               kCounter = kGp - 0x4368, kCompensate = kGp - 0x4358, kFieldFlag = kGp - 0x435C;
+// The RenderWare driver's images of the GS registers its render state setter keeps (G-RW-BLEND).
+constexpr u32 kRwPrim = kGp - 0x4F30, kRwAlpha = kGp - 0x4288, kRwTest = kGp - 0x42B0;
 // The RenderWare driver's display variables (0x004e1060 writes them from the video mode it selects).
 constexpr u32 kDriverFlags = 0x0096'5754, kDriverWidth = 0x0096'5748, kDriverHeight = 0x0096'574C,
               kDriverDepth = 0x0096'5750;
@@ -246,6 +248,9 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
                 const graphics::Vertex& v = g.list.vertices[c.a + i];
                 x0 = std::min(x0, v.x), y0 = std::min(y0, v.y), x1 = std::max(x1, v.x), y1 = std::max(y1, v.y);
             }
+            std::fputs(std::format("    atest {} method {} ref {} fail {} date {} datm {} fbmsk {:08x} zmask {}\n", st->alpha_test,
+                                   st->alpha_method, st->alpha_ref, st->alpha_fail, st->dest_alpha_test, st->dest_alpha_method,
+                                   st->frame_mask, st->depth_mask).c_str(), stderr);
             std::fputs(std::format("draw prim {} n {} tex {} pal {} blend {} ztest {} box {:.0f},{:.0f} {:.0f},{:.0f} uv0 {:.3f},{:.3f} col {:.0f},{:.0f},{:.0f},{:.0f} target {} textured {} abcd {}{}{}{} fix {} uvlast {:.3f},{:.3f} frame {} bil {}\n",
                                    c.prim, c.count, st->texture, st->palette, st->blend, st->depth_test, x0, y0, x1, y1,
                                    g.list.vertices[c.a].u, g.list.vertices[c.a].v, g.list.vertices[c.a].r,
@@ -790,6 +795,8 @@ GraphicsState::RasterRecord* raster_among(GraphicsState& g, const Context& c) {
     return nullptr;
 }
 
+} // namespace
+
 // A texture raster the game built without RasterCreate (G-RW-ADOPT). The Atlus sprite code keeps arrays of 0x90-byte
 // RwRasters: the first comes from RwRasterCreate, the others it fills in itself (parent = the raster, pixels, palette,
 // width, height, depth, stride, type 4 and the format byte), and the driver draws and uploads them like any other. The
@@ -816,8 +823,6 @@ GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster) {
     ++g.adopted_rasters;
     return &(g.rasters[raster] = r);
 }
-
-} // namespace
 
 // RasterCreate(raster, 0, flags) (0x004db350, standard 4): the core has filled the raster's width, height, depth and
 // type before the call. A camera or depth raster is a render target, a texture a texture (camera textures are both).
@@ -1113,6 +1118,7 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
         s.depth = g.camera.depth;
     }
     s.textured = r.textured, s.texture = r.texture, s.palette = r.palette, s.texture_is_target = r.texture_is_target;
+    s.target_texture_size[0] = r.target_texture_size[0], s.target_texture_size[1] = r.target_texture_size[1];
     s.wrap_s = r.wrap_s, s.wrap_t = r.wrap_t, s.bilinear = r.bilinear;
     s.blend = r.blend, s.blend_a = r.blend_a, s.blend_b = r.blend_b, s.blend_c = r.blend_c, s.blend_d = r.blend_d;
     s.blend_fix = r.blend_fix;
@@ -1120,7 +1126,31 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
     std::memcpy(s.fog_colour, r.fog_colour, sizeof s.fog_colour);
     s.depth_test = r.depth_test, s.depth_mask = r.depth_mask;
     s.function = 0, s.tcc = true, s.gouraud = r.gouraud;
-    s.blend = s.blend && g.rw_vertex_alpha; // RenderWare blends only with VERTEXALPHAENABLE (G-RW-VERTEXALPHA, UNVERIFIED)
+    // The blend and the alpha test are what the driver's own register images hold when the draw is made (G-RW-BLEND):
+    // fpRenderStateSet keeps PRIM at gp - 0x4f30 (ABE, bit 6: VERTEXALPHAENABLE or a texture raster whose format is
+    // not 888), ALPHA_1 at gp - 0x4288 (from its 6 x 6 table at 0x0077ef80 by SRCBLEND and DESTBLEND; -1 for a pair the
+    // GS has no form for, which leaves the register as it was) and TEST_1 at gp - 0x42b0 (ATE follows the texture's
+    // alpha, ALPHATESTFUNCTION and ALPHATESTFUNCTIONREF set ATST, AREF and AFAIL KEEP). Reading them is exact by
+    // construction: the translated setter has run for every state the game set.
+    const u64 prim = rd64(kRwPrim), alpha = rd64(kRwAlpha), test = rd64(kRwTest);
+    s.blend = ((prim >> 6) & 1) != 0;
+    if (alpha != ~0ull && alpha != 0) { // 0: the setter has not run yet (no entry of the table is 0)
+        g.rw_alpha_last = alpha;
+        g.rw_alpha_seen = true;
+    }
+    if (g.rw_alpha_seen) {
+        const u64 a = g.rw_alpha_last;
+        s.blend_a = a & 3, s.blend_b = (a >> 2) & 3, s.blend_c = (a >> 4) & 3, s.blend_d = (a >> 6) & 3;
+        s.blend_fix = static_cast<u8>(a >> 32);
+    }
+    if (test != 0) {
+        s.alpha_test = (test & 1) != 0;
+        s.alpha_method = (test >> 1) & 7, s.alpha_ref = static_cast<u8>(test >> 4), s.alpha_fail = (test >> 12) & 3;
+        // DATE and DATM (G-RW-DATE): no render state sets them, but the game writes them into the image itself (the field
+        // shadow's mask quads draw only where the protagonist's pixels have alpha bit 7 set), and the driver sends the
+        // image as it is.
+        s.dest_alpha_test = ((test >> 14) & 1) != 0, s.dest_alpha_method = static_cast<u8>((test >> 15) & 1);
+    }
     return s;
 }
 
@@ -1158,6 +1188,13 @@ void rw_im2d_render_primitive(Context& c) {
     if (type < 1 || type > 5 || count == 0 || !vertices) return;
     std::vector<graphics::Vertex> v(count);
     for (u32 i = 0; i < count; ++i) v[i] = im2d_vertex(vertices + 0x40 * i);
+    // A diagnostic: P3FES_IM2D_AT=<present> prints that present's Im2D draws with their caller and the driver's register
+    // images (PRIM, ALPHA_1, TEST_1).
+    if (static const char* at = std::getenv("P3FES_IM2D_AT"); at && g.presents == std::strtoull(at, nullptr, 10))
+        std::fputs(std::format("im2d type {} count {} ra {:08x} frame {} prim {:x} alpha {:x} test {:x} rgba0 {:.0f} {:.0f} {:.0f} {:.0f} rgba_last {:.0f} {:.0f} {:.0f} {:.0f}\n",
+                               type, count, static_cast<u32>(c.gpr[31].lo), g.camera.frame, rd64(kRwPrim), rd64(kRwAlpha),
+                               rd64(kRwTest), v[0].r, v[0].g, v[0].b, v[0].a, v[count - 1].r, v[count - 1].g, v[count - 1].b,
+                               v[count - 1].a).c_str(), stderr);
     im2d_draw(g, kIm2dPrims[type], v);
 }
 
@@ -1237,6 +1274,8 @@ void rw_packet_open(Context& c) {
 void rw_queue_enqueue(Context& c) { ++gfx().enqueue_by_caller[sender_of(c)]; }
 // The render state setter of the device (0x004d6b90, RwDevice.fpRenderStateSet(state, value)): RenderWare 3's states
 // are kept as the GS state the next draw would use. A state or a blend pair the table below does not map is counted.
+Handle raster_texture_handle(GraphicsState& g, u32 raster, Handle own, u16 size[2]); // below (G-RW-CAMTEX)
+
 void rw_render_state_set(Context& c) {
     GraphicsState& g = gfx();
     ++g.rw_state_sets;
@@ -1265,9 +1304,10 @@ void rw_render_state_set(Context& c) {
         s.textured = value != 0;
         s.texture = 0;
         s.palette = 0;
+        s.target_texture_size[0] = s.target_texture_size[1] = 0;
         if (auto it = g.rasters.find(value); it != g.rasters.end() || adopt_raster(g, value)) {
             if (it == g.rasters.end()) it = g.rasters.find(value);
-            s.texture = it->second.handle;
+            s.texture = raster_texture_handle(g, value, it->second.handle, s.target_texture_size);
             s.palette = it->second.palette;
             s.texture_is_target = it->second.is_target;
         } else if (value) {
@@ -1350,6 +1390,23 @@ Handle raster_render_target(GraphicsState& g, u32 raster, bool depth) {
     return h;
 }
 } // namespace
+
+// The handle a raster is read through as a texture (G-RW-CAMTEX): a camera texture raster (type 5) is the render target
+// of its page, the one a camera drawing into it writes (raster_render_target), not the handle RasterCreate gave it, and
+// its texture is the raster's own size (at the next powers of two, as TEX0's TW and TH) at the target's top left corner,
+// not the whole target; any other raster is its own handle and size (0).
+Handle raster_texture_handle(GraphicsState& g, u32 raster, Handle own, u16 size[2]) {
+    size[0] = size[1] = 0;
+    if (raster && (rd8(raster + 0x20) & 7) == 5) {
+        const Handle h = raster_render_target(g, raster, false);
+        if (h) {
+            size[0] = static_cast<u16>(std::bit_ceil(std::clamp<u32>(rd32(raster + kRasterWidth), 1, 1024)));
+            size[1] = static_cast<u16>(std::bit_ceil(std::clamp<u32>(rd32(raster + kRasterHeight), 1, 1024)));
+            return h;
+        }
+    }
+    return own;
+}
 
 // CameraBeginUpdate(0, camera, 0) (0x004d84c0, standard 1): the camera's frame buffer and depth buffer are the targets
 // the draws until CameraEndUpdate go to.
@@ -1682,6 +1739,7 @@ void write_renderer_report(JsonWriter& out, const GraphicsState& g) {
         out.field("texture_uploads", f.texture_uploads).field("texture_cache_hits", f.texture_cache_hits);
         out.field("palette_uploads", f.palette_uploads).field("render_target_switches", f.target_switches);
         out.field("clears", f.clears).field("uploads", f.uploads).field("skipped_draws", f.skipped_draws);
+        out.field("mesh_draws", f.mesh_draws).field("skinned_draws", f.skinned_draws).field("bone_uploads", f.bone_uploads);
         if (f.gpu_ms >= 0) out.field("gpu_ms", f.gpu_ms);
         out.end_object();
     };
@@ -1800,6 +1858,16 @@ void write_graphics_report(JsonWriter& out, const GraphicsState& g) {
     out.field("ps2all_skipped", g.ps2all_skipped).field("ps2all_triangles", g.ps2all_triangles);
     out.field("ps2all_cache_hits", g.ps2all_cache_hits).field("ps2all_cache_misses", g.ps2all_cache_misses);
     out.field("ps2all_lit", g.ps2all_lit).field("ps2all_local_lights_not_applied", g.ps2all_local_lights);
+    out.field("ps2all_fogged", g.ps2all_fogged).field("ps2all_skinned", g.ps2all_skinned);
+    out.field("ps2all_skin_vertices", g.ps2all_skin_vertices).field("ps2all_bone_sets", g.ps2all_bone_sets);
+    out.field("ps2all_dual_passes", g.ps2all_dual_passes).field("ps2all_env_passes", g.ps2all_env_passes);
+    out.field("ps2all_uv_transformed", g.ps2all_uv_transformed);
+    out.field("im3d_draws", g.im3d_draws).field("im3d_triangles", g.im3d_triangles).field("im3d_skipped", g.im3d_skipped);
+    out.field("ps2all_opaque", g.ps2all_blended[0]).field("ps2all_blended", g.ps2all_blended[1]);
+    out.key("ps2all_bridge_index").begin_array();
+    for (const auto& [key, count] : g.ps2all_bridge_index)
+        out.begin_object().field("index", key & 0xFFFF).field("two_coordinate_sets", (key >> 16) != 0).field("meshes", count).end_object();
+    out.end_array();
     out.key("ps2all_geometry_flags").begin_array();
     for (const auto& [flags, count] : g.ps2all_flags)
         out.begin_object().field("flags", hex(flags)).field("meshes", count).end_object();

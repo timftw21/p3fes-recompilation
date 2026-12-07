@@ -182,6 +182,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     out.field("kernel_calls", r.kernel_calls).field("thread_switches", r.thread_switches);
     out.field("interrupts_delivered", r.interrupts_delivered);
     out.field("interrupts_with_no_handler", r.interrupts_unhandled);
+    out.field("handler_chains_stopped", r.handler_chains_stopped);
     out.field("safe_point_slow_paths", r.slow_safe_points).field("timer_events", r.events_run);
     out.field("alarms_fired", r.alarms_fired).field("tlb_entries_set", r.tlb_entries_set);
     out.field("intc_mask", hex32(r.intc_mask)).field("dmac_mask", hex32(r.dmac_mask));

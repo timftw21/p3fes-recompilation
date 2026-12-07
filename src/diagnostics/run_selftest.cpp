@@ -329,6 +329,23 @@ void handler_counts_to_three(Context& c) {
     if (g_flag++ == 2) ksys(c, iWakeup, 1);
 }
 
+// K-INTC-CHAIN: a handler that returns a negative value ends the chain for that interrupt. The gate, queued first like the
+// game's 0x0019d320, returns -1 at every other VBLANK, so the counting handler after it runs at every second one.
+u32 g_gate = 0;
+void handler_gate(Context& c) {
+    note(21);
+    c.gpr[2].lo = (g_gate++ & 1) == 0 ? ~0ull : 0;
+}
+void main_gated_vblanks(Context& c) {
+    g_gate = 0;
+    ksys(c, AddIntc, kVblankStart, kHandler2, 0, 0, 0);
+    ksys(c, AddIntc, kVblankStart, kHandler, 0, 0, 0); // next 0: queued before the counter
+    ksys(c, EnableIntc, kVblankStart);
+    ksys(c, Sleep);
+    note(40);
+    ksys(c, KExit, 0);
+}
+
 // A DMAC handler that is raised while the thread has interrupts disabled waits for EI; the safe point after EI
 // delivers it. COP0 Count follows the back-edges exactly.
 u32 g_count_delta = 0;
@@ -578,6 +595,17 @@ int thread_selftest(JsonWriter& out) {
               exited(s) && s.trace == std::vector<int>{11, 11, 11, 40} && s.result.vblanks == 3 &&
                   s.result.cycles > 14'000'000ull && s.result.cycles < 15'000'000ull && s.host_time.count() < 1.0,
               describe(s) + std::format(" cycles {} host {:.3f}s", s.result.cycles, s.host_time.count()));
+    }
+    {
+        Scenario s = base(main_gated_vblanks);
+        s.table.push_back({kHandler, handler_gate});
+        s.table.push_back({kHandler2, handler_counts_to_three});
+        run_scenario(s);
+        check("a handler that returns -1 ends the chain (K-INTC-CHAIN): a gate queued first lets the handler after it run "
+              "at every second VBLANK",
+              exited(s) && s.trace == std::vector<int>{21, 21, 11, 21, 21, 11, 21, 21, 11, 40} && s.result.vblanks == 6 &&
+                  s.result.handler_chains_stopped == 3,
+              describe(s) + std::format(" vblanks {} stopped {}", s.result.vblanks, s.result.handler_chains_stopped));
     }
     {
         Scenario s = base(main_dmac_and_count);

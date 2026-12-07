@@ -13,6 +13,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -29,6 +31,7 @@
 #include "gs_vs_full.h"
 #include "gs_vs_main.h"
 #include "vu1_vs_ps2all.h"
+#include "vu1_vs_ps2all_skin.h"
 
 namespace p3fes::render {
 
@@ -118,11 +121,20 @@ struct Renderer::Impl {
 
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh;
+    ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh, vs_mesh_skin;
     ComPtr<ID3D11PixelShader> ps_main, ps_present;
-    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11InputLayout> layout, layout_skin; // the second adds the bones of a skinned DrawMesh (stream 1)
     ComPtr<ID3D11Buffer> cb_draw, cb_present, cb_mesh, vertex_buffer;
     size_t vertex_capacity = 0;
+    // Skinned DrawMesh commands (V-PS2ALL-SKIN): the bones of each expanded vertex (stream 1, filled only for skinned
+    // ranges; the others are never read), and the bone matrices of the draw in a constant buffer (b2), uploaded when they
+    // change (the meshes of one atomic share them).
+    ComPtr<ID3D11Buffer> skin_buffer, cb_bones;
+    size_t skin_capacity = 0;
+    std::vector<graphics::SkinVertex> expanded_skin;
+    const float* bones_bound = nullptr;
+    u32 bones_bound_count = 0;
+    std::array<float, 4 + 768 * 4> bone_constants{};
     ComPtr<ID3D11RasterizerState> rasterizer, rasterizer_mesh; // the second clips at the camera's near and far planes
     ComPtr<ID3D11DepthStencilState> no_depth;
     ComPtr<ID3D11BlendState> no_blend;
@@ -270,6 +282,9 @@ struct Renderer::Impl {
         if (!check(dev->CreateVertexShader(g_vs_full, sizeof(g_vs_full), nullptr, &vs_full),
                    "CreateVertexShader(full)"))
             return false;
+        if (!check(dev->CreateVertexShader(g_vs_mesh_skin, sizeof(g_vs_mesh_skin), nullptr, &vs_mesh_skin),
+                   "CreateVertexShader(mesh skin)"))
+            return false;
         if (!check(dev->CreateVertexShader(g_vs_mesh, sizeof(g_vs_mesh), nullptr, &vs_mesh), "CreateVertexShader(mesh)"))
             return false;
         if (!check(dev->CreatePixelShader(g_ps_main, sizeof(g_ps_main), nullptr, &ps_main), "CreatePixelShader(main)"))
@@ -288,6 +303,13 @@ struct Renderer::Impl {
         // Made against the mesh shader, whose inputs are the widest (the 2D shader ignores the normal).
         if (!check(dev->CreateInputLayout(elements, 6, g_vs_mesh, sizeof(g_vs_mesh), &layout), "CreateInputLayout"))
             return false;
+        D3D11_INPUT_ELEMENT_DESC skin_elements[8];
+        std::copy_n(elements, 6, skin_elements);
+        skin_elements[6] = {"BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+        skin_elements[7] = {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 4, D3D11_INPUT_PER_VERTEX_DATA, 0};
+        if (!check(dev->CreateInputLayout(skin_elements, 8, g_vs_mesh_skin, sizeof(g_vs_mesh_skin), &layout_skin),
+                   "CreateInputLayout(skin)"))
+            return false;
         const auto make_cb = [&](u32 bytes, ComPtr<ID3D11Buffer>& out) {
             D3D11_BUFFER_DESC d{};
             d.ByteWidth = bytes;
@@ -295,7 +317,8 @@ struct Renderer::Impl {
             d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             return check(dev->CreateBuffer(&d, nullptr, &out), "CreateBuffer(constants)");
         };
-        if (!make_cb(sizeof(DrawConstants), cb_draw) || !make_cb(32, cb_present) || !make_cb(sizeof(graphics::MeshTransform), cb_mesh))
+        if (!make_cb(sizeof(DrawConstants), cb_draw) || !make_cb(32, cb_present) || !make_cb(sizeof(graphics::MeshTransform), cb_mesh) ||
+            !make_cb(static_cast<u32>(sizeof(bone_constants)), cb_bones))
             return false;
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
@@ -381,6 +404,23 @@ struct Renderer::Impl {
             vertex_capacity = cap;
         else
             vertex_capacity = 0;
+    }
+
+    // The bones of the skinned vertices (stream 1), as long as the expanded list up to its last skinned range.
+    void upload_skin() {
+        const size_t count = expanded_skin.size();
+        if (!skin_buffer || skin_capacity < count) {
+            const size_t cap = std::max({count, size_t{4096}, skin_capacity * 2});
+            D3D11_BUFFER_DESC d{};
+            d.ByteWidth = UINT(cap * sizeof(graphics::SkinVertex));
+            d.Usage = D3D11_USAGE_DEFAULT;
+            d.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            skin_buffer.Reset();
+            skin_capacity = SUCCEEDED(dev->CreateBuffer(&d, nullptr, &skin_buffer)) ? cap : 0;
+        }
+        if (!skin_buffer) return;
+        const D3D11_BOX box{0, 0, 0, UINT(count * sizeof(graphics::SkinVertex)), 1, 1};
+        ctx->UpdateSubresource(skin_buffer.Get(), 0, &box, expanded_skin.data(), 0, 0);
     }
 
     // A buffer's UpdateSubresource copies the whole box: the box limits it to the vertices given.
@@ -684,7 +724,27 @@ struct Renderer::Impl {
     struct DrawRange {
         u32 first = 0, count = 0;
         const graphics::MeshTransform* mesh = nullptr; // a DrawMesh: drawn through the VU1 equivalent vertex shader
+        const float* bones = nullptr;                  // a skinned DrawMesh: its bone matrices (12 floats a bone)
+        u32 bone_count = 0;
     };
+
+    // The bone matrices of a skinned draw into b2, transposed to three rows a bone (vu1_ps2all.hlsl's Bones).
+    void bind_bones(const float* bones, u32 count) {
+        count = std::min<u32>(count, 256);
+        if (bones != bones_bound || count != bones_bound_count) {
+            bone_constants[0] = float(count);
+            for (u32 b = 0; b < count; ++b) {
+                const float* m = bones + 12 * b; // right, up, at, pos (x y z each)
+                float* r = bone_constants.data() + 4 + 12 * b;
+                for (u32 j = 0; j < 3; ++j) r[4 * j] = m[j], r[4 * j + 1] = m[3 + j], r[4 * j + 2] = m[6 + j], r[4 * j + 3] = m[9 + j];
+            }
+            ctx->UpdateSubresource(cb_bones.Get(), 0, nullptr, bone_constants.data(), 0, 0);
+            bones_bound = bones, bones_bound_count = count;
+            ++cur.bone_uploads;
+        }
+        ID3D11Buffer* cb = cb_bones.Get();
+        ctx->VSSetConstantBuffers(2, 1, &cb);
+    }
 
     // Binds what a draw with `s` needs and draws `range` of the expanded vertex buffer. False when it cannot draw.
     bool draw(const GsState& s, DrawRange range) {
@@ -707,7 +767,9 @@ struct Renderer::Impl {
             if (s.texture_is_target) {
                 Target* tt = use_target(s.texture, 0, 0);
                 if (tt) {
-                    ti.width = tt->w, ti.height = tt->h, ti.format = psm::class_of(tt->psm);
+                    ti.width = s.target_texture_size[0] ? s.target_texture_size[0] : tt->w;
+                    ti.height = s.target_texture_size[1] ? s.target_texture_size[1] : tt->h;
+                    ti.format = psm::class_of(tt->psm);
                     texture_info = &ti;
                     tex_srv = tt->srv.Get();
                     if (tt == fbt || tt == zt) {
@@ -757,13 +819,25 @@ struct Renderer::Impl {
         ctx->RSSetScissorRects(1, &rect);
         if (range.mesh) {
             ctx->UpdateSubresource(cb_mesh.Get(), 0, nullptr, range.mesh, 0, 0);
-            ctx->VSSetShader(vs_mesh.Get(), nullptr, 0);
+            const bool skinned = range.bones && range.bone_count && skin_buffer;
+            if (skinned) {
+                bind_bones(range.bones, range.bone_count);
+                ctx->IASetInputLayout(layout_skin.Get());
+                const UINT stride = sizeof(graphics::SkinVertex), offset = 0;
+                ID3D11Buffer* sb = skin_buffer.Get();
+                ctx->IASetVertexBuffers(1, 1, &sb, &stride, &offset);
+            }
+            ctx->VSSetShader(skinned ? vs_mesh_skin.Get() : vs_mesh.Get(), nullptr, 0);
             ctx->RSSetState(rasterizer_mesh.Get());
             ID3D11Buffer* mesh_cb = cb_mesh.Get();
             ctx->VSSetConstantBuffers(1, 1, &mesh_cb);
             ctx->Draw(range.count, range.first);
             ctx->VSSetShader(vs_main.Get(), nullptr, 0);
             ctx->RSSetState(rasterizer.Get());
+            if (skinned) {
+                ctx->IASetInputLayout(layout.Get());
+                ++cur.skinned_draws;
+            }
             ++cur.mesh_draws;
         } else {
             ctx->Draw(range.count, range.first);
@@ -984,6 +1058,7 @@ struct Renderer::Impl {
 
         // Pass 1: the expanded triangle list of every draw and clear, in command order.
         std::vector<GpuVertex> expanded;
+        expanded_skin.clear();
         expanded.reserve(list.vertices.size() * 2 + 64);
         std::vector<DrawRange> ranges(list.commands.size());
         {
@@ -1018,6 +1093,14 @@ struct Renderer::Impl {
                     }
                     r.count = static_cast<u32>(expanded.size()) - r.first;
                     r.mesh = &list.meshes[c.b];
+                    // A skinned mesh: its vertices' bones into stream 1 at the same places, and its bone matrices.
+                    if (c.address != 0 && size_t{c.address} - 1 + r.count <= list.skin.size() &&
+                        (size_t{c.reserved} + c.handle) * 12 <= list.bones.size()) {
+                        expanded_skin.resize(r.first);
+                        expanded_skin.insert(expanded_skin.end(), list.skin.data() + c.address - 1,
+                                             list.skin.data() + c.address - 1 + r.count);
+                        r.bones = list.bones.data() + size_t{c.reserved} * 12, r.bone_count = c.handle;
+                    }
                     ranges[i] = r;
                 } else if (c.op == Cmd::Clear) {
                     // A clear is a sprite over the rectangle (the whole target when the size is 0).
@@ -1046,6 +1129,8 @@ struct Renderer::Impl {
                 upload_vertices(expanded.data(), expanded.size());
             }
         }
+        if (!expanded_skin.empty()) upload_skin();
+        bones_bound = nullptr, bones_bound_count = 0;
         bind_common();
         {
             const UINT stride = sizeof(GpuVertex), offset = 0;
@@ -1143,6 +1228,30 @@ struct Renderer::Impl {
                     (shot_frames.contains(c.a) || (options.screenshot_every && c.a % options.screenshot_every == 0))) {
                     unbind_uavs();
                     take_screenshot(c.a, p);
+                }
+                // A diagnostic: P3FES_DUMP_TARGET=<present>:<handle> writes that render target as it is at the present, its
+                // colour and its alpha (doubled) as two PNGs in the screenshot folder.
+                if (static const char* dump = std::getenv("P3FES_DUMP_TARGET"); dump && !options.screenshot_dir.empty()) {
+                    const u64 at = std::strtoull(dump, nullptr, 10);
+                    const char* colon = std::strchr(dump, ':');
+                    const auto it = colon ? targets.find(static_cast<Handle>(std::strtoul(colon + 1, nullptr, 10))) : targets.end();
+                    if (c.a == at && it != targets.end() && it->second.tex) {
+                        unbind_uavs();
+                        std::vector<u32> words;
+                        if (read_words(it->second, 0, 0, it->second.w, it->second.h, words)) {
+                            std::vector<u8> colour(words.size() * 4), alpha(words.size() * 4);
+                            for (size_t k = 0; k < words.size(); ++k) {
+                                for (u32 b = 0; b < 3; ++b) colour[4 * k + b] = static_cast<u8>(words[k] >> (8 * b));
+                                colour[4 * k + 3] = 255;
+                                const u8 a = static_cast<u8>(std::min<u32>((words[k] >> 24) * 2, 255));
+                                alpha[4 * k] = alpha[4 * k + 1] = alpha[4 * k + 2] = a, alpha[4 * k + 3] = 255;
+                            }
+                            std::string error;
+                            const auto name = std::format("target_{}_{:06d}", it->first, c.a);
+                            write_png(options.screenshot_dir / (name + "_rgb.png"), it->second.w, it->second.h, colour.data(), error);
+                            write_png(options.screenshot_dir / (name + "_alpha.png"), it->second.w, it->second.h, alpha.data(), error);
+                        }
+                    }
                 }
                 break;
             }
@@ -1354,6 +1463,7 @@ FrameStats Renderer::totals() const {
         t.palette_uploads += f.palette_uploads, t.target_switches += f.target_switches, t.clears += f.clears;
         t.uploads += f.uploads, t.readbacks += f.readbacks, t.targets_made += f.targets_made,
             t.skipped_draws += f.skipped_draws;
+        t.mesh_draws += f.mesh_draws, t.skinned_draws += f.skinned_draws, t.bone_uploads += f.bone_uploads;
         if (f.gpu_ms >= 0) t.gpu_ms = std::max(t.gpu_ms, 0.0) + f.gpu_ms;
     }
     return t;

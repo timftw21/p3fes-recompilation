@@ -520,6 +520,66 @@ void ps2all(Context& c) {
     g_trace.counters[3] = g.ps2all_native;
     g_trace.counters[4] = g.ps2all_draws;
     finish(c);
+}
+// ---- step 5: RenderWare's Im3D bridge records the stash's vertices as a DrawMesh (G-RW-IM3D) ----
+void im3d(Context& c) {
+    GraphicsState& g = gfx();
+    const auto wf = [](u32 a, float v) { guest_write<float>(a, v); };
+    const u32 camera = kA, raster = kA + 0x100, pipe = kA + 0x200, stash = kA + 0x300, ltm = kA + 0x380,
+              vertices = kA + 0x400, indices = kA + 0x500;
+    for (u32 row = 0; row < 4; ++row)
+        for (u32 col = 0; col < 4; ++col) wf(camera + 0x20 + 16 * row + 4 * col, row == col ? 1.0f : 0.0f);
+    wf(camera + 0x80, 1.0f), wf(camera + 0x84, 100.0f), wf(camera + 0x8C, 1000.0f), wf(camera + 0x90, -50.0f);
+    wr32(camera + 0x60, raster), wr32(raster + 0x0C, 16), wr32(raster + 0x10, 16);
+    g.camera.address = camera;
+    // The LTM moves the vertices by (0, 0, 10).
+    for (u32 row = 0; row < 4; ++row)
+        for (u32 col = 0; col < 4; ++col) wf(ltm + 16 * row + 4 * col, row == col ? 1.0f : 0.0f);
+    wf(ltm + 48 + 8, 10.0f);
+    // Four RxObjSpace3DVertex (36 bytes: position, colour bytes, normal, u, v) drawn as an indexed triangle fan.
+    const float quad[4][3] = {{-5, -5, 0}, {5, -5, 0}, {5, 5, 0}, {-5, 5, 0}};
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 p = vertices + 36 * i;
+        for (u32 k = 0; k < 3; ++k) wf(p + 4 * k, quad[i][k]);
+        wr32(p + 0xC, 255u | 128u << 8 | 0u << 16 | 64u << 24);
+        wf(p + 0x1C, i == 1 || i == 2 ? 1.0f : 0.0f), wf(p + 0x20, i >= 2 ? 1.0f : 0.0f);
+    }
+    const u16 fan[4] = {0, 1, 2, 3};
+    for (u32 i = 0; i < 4; ++i) guest_write<u16>(indices + 2 * i, fan[i]);
+    wr32(stash, 0x19), wr32(stash + 4, ltm), wr32(stash + 0xC, vertices), wr32(stash + 0x24, 5);
+    wr32(stash + 0x28, indices), wr32(stash + 0x2C, 4);
+    wr32(pipe + 8, stash), wr32(pipe + 0x44, 0xFEFF'FFFFu); // the fixed material's colour (alpha 0xfe)
+    constexpr u32 kGpValue = 0x007D'2CF0;
+    const u64 prim_was = rd64(kGpValue - 0x4F30);
+    wr64(kGpValue - 0x4F30, prim_was & ~u64{0x50}); // TME and ABE clear: untextured; the bridge's own rule blends
+    const size_t before = g.list.commands.size();
+    c.gpr[4].lo = pipe;
+    natives::rw_bridge_4a2790(c);
+    g_trace.counters[0] = g.im3d_draws;
+    g_trace.counters[1] = g.list.commands.size() - before;
+    g_trace.counters[2] = g.list.vertices.size();
+    if (!g.list.meshes.empty()) {
+        const graphics::MeshTransform& t = g.list.meshes.back();
+        g_trace.values[0] = std::bit_cast<u32>(t.model_view[14]);
+        g_trace.values[1] = std::bit_cast<u32>(t.colour_scale[3]);
+        g_trace.values[2] = static_cast<u32>(t.colour_unit[0]);
+    }
+    if (g.list.vertices.size() >= 6) {
+        const graphics::Vertex& v = g.list.vertices[g.list.vertices.size() - 6 + 4]; // the second triangle's second vertex: 2
+        g_trace.values[3] = std::bit_cast<u32>(v.x), g_trace.values[4] = std::bit_cast<u32>(v.u);
+        g_trace.values[5] = std::bit_cast<u32>(v.g), g_trace.values[6] = std::bit_cast<u32>(v.a);
+    }
+    if (!g.list.states.empty()) {
+        const graphics::GsState& s = g.list.states.back();
+        g_trace.values[7] = (s.blend ? 1u : 0u) | (s.textured ? 2u : 0u);
+    }
+    // Lines are not drawn: counted as skipped.
+    wr32(stash + 0x24, 1);
+    natives::rw_bridge_4a2790(c);
+    g_trace.counters[3] = g.im3d_skipped;
+    g_trace.counters[4] = g.im3d_draws;
+    wr64(kGpValue - 0x4F30, prim_was);
+    finish(c);
 }// ---- scripted input (run --input): port 1's pad follows the script ----
 void pad_script(Context& c) {
     call(c, 0x0051'1138, 0);        // scePadInit
@@ -593,6 +653,13 @@ void draw2d(Context& c) {
         args(c, state, value);
         natives::rw_render_state_set(c);
     }
+    // The register images the translated setter leaves (G-RW-BLEND): PRIM with ABE (vertex alpha on), ALPHA_1 0x44 (source
+    // alpha 5 with the destination index kept at its start value, inverse source alpha: destination 9 is outside the
+    // driver's table) and TEST_1 with the alpha test on (an 8888 raster), GEQUAL 0x40, AFAIL FB_ONLY.
+    constexpr u32 kGpImages = 0x007D'2CF0;
+    const u64 saved_prim = rd64(kGpImages - 0x4F30), saved_alpha = rd64(kGpImages - 0x4288), saved_test = rd64(kGpImages - 0x42B0);
+    wr64(kGpImages - 0x4F30, saved_prim | 0x40), wr64(kGpImages - 0x4288, 0x44);
+    wr64(kGpImages - 0x42B0, 1u | 5u << 1 | 0x40u << 4 | 1u << 12);
     g.camera.active = false;
     const size_t draws_before = g.list.draws;
     args(c, 4, verts, 4);
@@ -603,8 +670,21 @@ void draw2d(Context& c) {
     g_trace.values[3] = d.op == graphics::Cmd::Draw && d.count == 4 && d.prim == static_cast<u8>(graphics::Prim::TriangleStrip);
     const graphics::Vertex& last = g.list.vertices[d.a + 3];
     g_trace.values[4] = static_cast<u32>(last.r) | static_cast<u32>(last.a) << 8; // 255 -> 128, 128 -> 64
-    g_trace.values[5] = g.list.current_state().textured && g.list.current_state().texture != 0 &&
-                        !g.list.current_state().depth_test && g.list.current_state().blend;
+    {
+        const graphics::GsState& cs = g.list.current_state();
+        g_trace.values[5] = cs.textured && cs.texture != 0 && !cs.depth_test && cs.blend && cs.blend_a == 0 && cs.blend_b == 1 &&
+                            cs.blend_c == 0 && cs.blend_d == 1 && cs.alpha_test && cs.alpha_method == 5 && cs.alpha_ref == 0x40 &&
+                            cs.alpha_fail == 1 && !cs.dest_alpha_test;
+    }
+    // DATE and DATM as the game writes them through the driver's register setter 0x004d7f60 (the field shadow's mask
+    // quads: TEST_1 0x3c803, alpha test ALWAYS, destination alpha test on pixels with alpha bit 7 set; G-RW-DATE).
+    wr64(kGpImages - 0x42B0, 0x3C803);
+    natives::rw_im2d_render_primitive(c);
+    {
+        const graphics::GsState& cs = g.list.current_state();
+        if (!(cs.dest_alpha_test && cs.dest_alpha_method == 1 && cs.alpha_method == 1)) g_trace.values[5] = 0;
+    }
+    wr64(kGpImages - 0x4F30, saved_prim), wr64(kGpImages - 0x4288, saved_alpha), wr64(kGpImages - 0x42B0, saved_test);
     // Lines, triangles and indexed primitives.
     args(c, verts, 4, 1, 2);
     natives::rw_im2d_render_line(c);
@@ -1001,7 +1081,9 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
                    "RwIm2DRenderPrimitive records one strip Draw of four vertices and returns 1");
             expect(t.values[4] == (128u | 64u << 8), "Im2D colour and alpha 0 to 255 are scaled to the GS's 0 to 128 (128 / 255)",
                    std::format("0x{:x}", t.values[4]));
-            expect(t.values[5] == 1, "the Draw's state is RenderWare's: the texture, no depth test, blending");
+            expect(t.values[5] == 1, "the Draw's state is RenderWare's: the texture, no depth test, and the blend and alpha test the "
+                                     "driver's PRIM, ALPHA_1 and TEST_1 images hold (G-RW-BLEND), with TEST_1's destination "
+                                     "alpha test (G-RW-DATE)");
             expect(t.values[6] == 1 && t.values[7] == 1 && t.values[8] == 1,
                    "the Im2D line, triangle and indexed primitive take their vertices by index (stride 0x40, 16-bit indices)");
             expect(t.counters[2] == 2 && t.counters[3] == 0x13,
@@ -1058,6 +1140,27 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
                    std::format("{} {} {} {}", t.counters[5], t.counters[6], t.counters[7], t.counters[8]));
             expect(t.counters[3] == 1 && t.counters[4] == 3,
                    "a native geometry (no vertex arrays) is counted and not drawn (three meshes were drawn before it)");
+            flush();
+        }
+        {
+            g_trace = Trace{};
+            Outcome o = run_scenario(paths, im3d);
+            const Trace t = g_trace;
+            expect(o.exited(), "the Im3D scenario ends cleanly", o.describe());
+            expect(t.counters[0] == 1 && t.counters[1] == 2 && t.counters[2] == 6,
+                   "the Im3D bridge records an indexed triangle fan of four vertices as one SetState and one DrawMesh of two "
+                   "triangles",
+                   std::format("{} draws, {} commands, {} vertices", t.counters[0], t.counters[1], t.counters[2]));
+            expect(std::bit_cast<float>(t.values[0]) == 10.0f && std::bit_cast<float>(t.values[3]) == 5.0f &&
+                       std::bit_cast<float>(t.values[4]) == 1.0f,
+                   "the vertices are the stash's model-space positions and coordinates, through its LTM and the camera");
+            expect(std::abs(std::bit_cast<float>(t.values[5]) - 128.0f * 128.0f / 255.0f) < 1e-3f &&
+                       std::abs(std::bit_cast<float>(t.values[6]) - 64.0f * 128.0f / 255.0f) < 1e-3f &&
+                       std::abs(std::bit_cast<float>(t.values[1]) - 254.0f / 255.0f) < 1e-6f && t.values[2] == 255,
+                   "the colour is the vertex's bytes in the GS's units times the fixed material's colour, at 255 untextured");
+            expect(t.values[7] == 1, "Im3D blends (the fixed material's alpha is 0xfe) and is untextured while PRIM's TME is clear",
+                   std::format("{}", t.values[7]));
+            expect(t.counters[3] == 1 && t.counters[4] == 1, "a line primitive is counted as skipped and not drawn");
             flush();
         }        {
             g_trace = Trace{};

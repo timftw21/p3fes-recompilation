@@ -402,6 +402,7 @@ RunResult Kernel::run(cpu::GuestFn main_function) {
     r.vblanks = vblanks_;
     r.interrupts_delivered = delivered_;
     r.interrupts_unhandled = unhandled_;
+    r.handler_chains_stopped = chains_stopped_;
     r.kernel_calls = calls_;
     r.thread_switches = switches_;
     r.slow_safe_points = slow_;
@@ -728,8 +729,14 @@ void Kernel::deliver_interrupts(u32 pc) {
             const size_t count = std::min(chain.size(), intc_handlers[cause].size());
             std::copy_n(intc_handlers[cause].begin(), count, chain.begin());
             if (count == 0) ++unhandled_;
+            // A handler that returns a negative value ends the chain: the ones after it do not run for this
+            // interrupt (K-INTC-CHAIN). The game's VBLANK gate 0x0019d320, queued first, returns -1 on even fields so
+            // that RenderWare's flip handler after it runs every other field: the game's 30 frames a second.
             for (size_t i = 0; i < count; ++i)
-                call_handler(chain[i].function, main_gp, cause, chain[i].argument, pc, 0, 0, cause, pc);
+                if (call_handler(chain[i].function, main_gp, cause, chain[i].argument, pc, 0, 0, cause, pc) < 0) {
+                    ++chains_stopped_;
+                    break;
+                }
             continue;
         }
         if (const u32 ready = dmac_pending & dmac_mask) {
@@ -742,7 +749,10 @@ void Kernel::deliver_interrupts(u32 pc) {
             std::copy_n(dmac_handlers[channel].begin(), count, chain.begin());
             if (count == 0) ++unhandled_;
             for (size_t i = 0; i < count; ++i)
-                call_handler(chain[i].function, main_gp, channel, chain[i].argument, pc, 0, 0, channel, pc);
+                if (call_handler(chain[i].function, main_gp, channel, chain[i].argument, pc, 0, 0, channel, pc) < 0) {
+                    ++chains_stopped_;
+                    break;
+                }
             continue;
         }
         if (!pending_alarms_.empty()) {

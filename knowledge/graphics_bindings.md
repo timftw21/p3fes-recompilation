@@ -388,7 +388,7 @@ rules); this section is what the bindings record for it.
 - **G-IM2D-COLOUR** Colour and alpha are scaled by 128 / 255 (the factor the
   driver clears with: G-RW-CAMERA), so a white vertex is the GS's 1.0 for
   MODULATE. UNVERIFIED: the driver's own scaling of Im2D colours was not read.
-- **G-BLEND-UNMAPPED** The movie sets source blend 5 (source alpha) and
+- **G-BLEND-UNMAPPED** (superseded by G-RW-BLEND: destination 9 is outside the driver's table, so the destination stays what it was) The movie sets source blend 5 (source alpha) and
   destination blend 9 (destination colour), a pair the GS has no form for;
   any pair with source alpha not otherwise mapped is drawn as source alpha over.
   UNVERIFIED: what the driver's table does with it.
@@ -410,7 +410,7 @@ rules); this section is what the bindings record for it.
   at a write unlock (the driver converts them in place afterwards: reading them
   again gave noise). UNVERIFIED for rasters filled by direct stores with no
   lock.
-- **G-RW-VERTEXALPHA** Im2D draws blend only while VERTEXALPHAENABLE (render state 12) is set; SHADEMODE (state 7) flat is 1 and Gouraud 2. The two were counted as unmapped (80,000 sets in a menu run). UNVERIFIED: that the driver ignores the blend pair otherwise.
+- **G-RW-VERTEXALPHA** (the blend part is superseded by G-RW-BLEND below) Im2D draws blend only while VERTEXALPHAENABLE (render state 12) is set; SHADEMODE (state 7) flat is 1 and Gouraud 2. The two were counted as unmapped (80,000 sets in a menu run). UNVERIFIED: that the driver ignores the blend pair otherwise.
 - **G-HELPERS** 0x004ec100 and 0x004f1020 open packets and are run by the
   driver's camera functions (accounted) and by the engine's own drawing and
   Im2D handlers (not): `rw_helper_enter` records the caller of the last run and
@@ -475,3 +475,83 @@ rules); this section is what the bindings record for it.
   read, 2 converting, 3 done), kind 0x1ac, the data 8, the result 0xc). Its
   `malloc` grows the C heap through `sbrk` (0x00503860), which asks `EndOfHeap`:
   see K-HEAP in `kernel_semantics.md`.
+
+## Step 5 fixes: the driver's own register images (2026-12-07)
+
+- **G-RW-BLEND** A RenderWare draw's blend and alpha test are what the PS2
+  driver's render state setter 0x004d6b90 (translated) leaves in its images of
+  the GS registers, read when the draw is recorded (`rw_draw_state`):
+  - PRIM at gp - 0x4f30: ABE (bit 6) is set when VERTEXALPHAENABLE is set or
+    the texture raster's format is not 888 (`cFormat & 0xf != 6`, the word at
+    gp - 0x4238, 0x004d6cc4); FGE (bit 5) follows FOGENABLE; TME (bit 4) a
+    texture raster.
+  - ALPHA_1 at gp - 0x4288 (register 0x42): SRCBLEND and DESTBLEND map through
+    the jump tables at 0x007bcc90 and 0x007bcc60 to an index 0 to 5 (ZERO 1,
+    ONE 2, SRCALPHA 5, INVSRCALPHA 6, DESTALPHA 7, INVDESTALPHA 8; any other
+    value returns 0 and changes nothing), the pair picks a word of the 6 x 6
+    table at 0x0077ef80 (`[destination][source]`), FIX is 0x80 for ONE, ONE,
+    and a pair the GS has no form for is -1: the image becomes -1 and no
+    register write is queued, so the GS keeps its ALPHA (the binding keeps the
+    last valid image). The starting indices are SRCALPHA and INVSRCALPHA (the
+    data words 2 and 3 at gp - 0x4f28 and gp - 0x4f24).
+  - TEST_1 at gp - 0x42b0 (register 0x47): ATE follows the texture raster's
+    alpha as ABE does; ALPHATESTFUNCTION (29, table 0x007bcc30) and
+    ALPHATESTFUNCTIONREF (30: `value * 0.50196`) set ATST and AREF and turn
+    AFAIL to KEEP.
+  The title screen's glow, logo and "press any button" box were drawn as source
+  alpha over by the recalled pairs of G-RW-STATE; with the driver's table they
+  match the reference (`data/local/references/user-2026-12-07/4-title-reference.jpg`).
+  An image of 0 (the setter never ran) keeps the old defaults. **observed** from the
+  setter's code; exact by construction for every state the game sets. The PS2All
+  bridges set ABE, ATE and CLAMP themselves (`vu1_programs.md` V-PS2ALL-BLEND).
+- **G-FOGCOL** FOGCOLOR (15) is stored as FOGCOL with red and blue swapped
+  (`((v >> 16) & 0xff) | (v & 0xff00) | ((v & 0xff) << 16)`, image at gp - 0x42a0),
+  which is what `rw_render_state_set` already did. FOGTYPE (16) accepts only 1
+  (linear); 2 and 3 return 0. **observed**.
+
+## Step 5 fixes: immediate mode 3D and the field shadow (2026-12-07)
+
+- **G-RW-IM3D** The pipeline whose callback set is {0x004a26d0, 0x004a2780,
+  0x004a2790, 0x004a2ba0} (the tables at 0x006b5060 and 0x006b50f0) is
+  RenderWare's immediate mode 3D. Its object set-up 0x004a2560 takes the
+  engine's stash at 0x00960548 (+0 the RwIm3DTransform flags: 1 UV, 8 XYZ,
+  0x10 RGBA; +4 the LTM, null for world space, multiplied by the camera's view
+  matrix with 0x004c2f30; +0xc the vertices; +0x24 the RwPrimitiveType; +0x28
+  the 16-bit indices, null when unindexed; +0x2c the index count) and puts in
+  the pipe data a fixed mesh header (0x0077dec0, flags from the primitive type
+  through the table at 0x00960070 + 0x27, rpMESHHEADERUNINDEXED 0x100 without
+  indices) and a fixed material (0x0077dee0, colour 0xfeffffff). The
+  instancer 0x004a2bb0 reads a vertex (RxObjSpace3DVertex, 36 bytes) as the
+  position at +0, the colour bytes R, G, B, A at +0xc and u, v at +0x1c and
+  +0x20; the normal (+0x10) is not sent. The bridge 0x004a2790 scales the
+  material colour like the stock bridge (128 / 255 / 255 with PRIM's TME, else
+  1 / 255) and turns ABE on when the material alpha is not 255 or the texture
+  has alpha (gp - 0x423c, gp - 0x4238): with the fixed material's 0xfe, Im3D
+  always blends. `im3d_record` (observed, `platform-bindings.tsv` 0x004a2790)
+  records the triangles as one unlit DrawMesh through the stash's LTM and the
+  current camera, with the render states' texture, ALPHA_1, TEST_1 and fog.
+  Triangle lists, strips and fans are drawn; lines and points are counted as
+  `im3d_skipped`. `P3FES_NO_IM3D=1` leaves Im3D out; `P3FES_IM3D_DEBUG=1`
+  prints each present's first Im3D draw with its vertices. **observed**.
+- **G-RW-CAMTEX** A camera texture raster (type 5) read as a texture is the
+  render target of its GS page (the word at +8 of its raster extension, the
+  target a camera drawing into it writes), not the handle RasterCreate gave
+  it, and the texture is the raster's own size (at the next powers of two, as
+  TEX0's TW and TH) at the target's top left corner, not the whole target
+  (`GsState::target_texture_size`). Before, the field shadow's 128 x 128 raster
+  was drawn into as target 12 and read as the empty target 10, and then as the
+  whole 640 x 448 target. **observed**; `run --selftest render` checks the size.
+- **G-RW-DATE** The driver's register setter 0x004d7f60 (register, value)
+  writes ALPHA_1 (2: the image at gp - 0x4288) and TEST_1 (3: the low 16 bits,
+  ATE to DATM, into the image at gp - 0x42b0, keeping its depth test bits) and
+  sends the register at once. The game uses it for what no render state sets:
+  the field shadow's mask quads (0x0019c4b0, through 0x001997e0) draw with
+  TEST_1 0x317fb (alpha test GEQUAL 127, AFAIL FB_ONLY: the top rows cleared)
+  and 0x3c803 (alpha test ALWAYS, DATE and DATM: only where the destination's
+  alpha has bit 7 set, the protagonist's pixels). `rw_draw_state` now takes
+  DATE and DATM from the image too. **observed**.
+- **G-DUMP-TARGET** Diagnostics, off unless set: `P3FES_DUMP_TARGET=<present>:<handle>`
+  writes a render target as it is at that present (colour, and alpha doubled)
+  as two PNGs in the screenshot folder; `P3FES_IM2D_AT=<present>` prints that
+  present's Im2D draws with their caller and the driver's PRIM, ALPHA_1 and
+  TEST_1 images; `P3FES_IM3D_DEBUG=1` prints each present's first Im3D draw.

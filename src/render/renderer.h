@@ -54,7 +54,7 @@ struct FrameStats {
     u64 frame = 0;
     u32 commands = 0, draws = 0, vertices = 0, state_changes = 0, texture_uploads = 0, texture_cache_hits = 0,
         palette_uploads = 0, target_switches = 0, clears = 0, uploads = 0, readbacks = 0, targets_made = 0,
-        skipped_draws = 0, mesh_draws = 0;
+        skipped_draws = 0, mesh_draws = 0, skinned_draws = 0, bone_uploads = 0;
     double gpu_ms = -1; // -1: not measured
     bool present = false;
     bool operator==(const FrameStats&) const = default;

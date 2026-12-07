@@ -29,6 +29,7 @@ changed. Findings go in this README.
 | `asset_extensions.tsv`, `asset_directories.tsv`, `asset_magics.tsv` | CVM files by extension, top directory and first bytes |
 | `texture_formats.tsv` | TMX textures, standalone and embedded in other files: pixel and palette formats, counts, sizes |
 | `renderware_chunks.tsv` | RenderWare chunks in the assets (validated: a container chunk that opens with a struct of the same stamp), by type and library version |
+| `renderware_material_effects.tsv` | RenderWare MatFX material data (chunk 0x120, read whole as RenderWare's stream layout) by effect and slot types, with example files and texture names |
 | `graphics_bindings.md` | **hand-written:** what each graphics binding means (the virtual display and its presents, the registers the services answer, libgraph, libdma, the RenderWare driver's DMA queue and raster functions, the draw list), each rule with its source and, where nothing settles it, UNVERIFIED |
 | `renderware.tsv` | **hand-written:** RenderWare 3.7.0.2's PS2 driver as the game links it: the device, its 28 standard functions, the driver's queue functions, the pipelines and the plugins, each with its evidence, its status (observed, bound, translated) and its calls before the first present |
 | `render_rules.md` | **hand-written:** the renderer's rules (src/render/): how the draw list becomes pixels (the formats, the GS's pixel pipeline in the pixel shader, texture sampling, the frame mask and clamps, presentation) and the reinterpretations, each rule with its source and, where nothing settles it, UNVERIFIED |
@@ -579,3 +580,168 @@ changed. Findings go in this README.
 - **Palettes in the GS's order** (`graphics_bindings.md` G-RW-PAL-CSM1): the map and character textures' 256-entry palettes are CSM1-ordered like their pixels; they were uploaded as linear, which speckled every such texture.
 - **The colour unit** (V-PS2ALL-LIGHTING): the bridge scales the material colour by 128 / 255 / 255 for a textured draw and by 1 / 255 for an untextured one, so 1.0 is the GS's 128 or 255; untextured meshes (the school's plain walls) had been drawn at half brightness. Against the references, after the capture's own 1.27 brightening (measured on the 2D banner), the lit hallway is within about 20%.
 - **Still flat:** the school lobby's floor, which the reference shows as reflective marble (translucent floor meshes are drawn; the reflection pass is not identified).
+## Findings from step 5 (the owner's six reports) (2026-12-07)
+
+The owner played `p3fes.exe` and reported six problems (their pictures are in
+`data/local/references/user-2026-12-07/`). Each is fixed at a software interface;
+nothing new reads a packet, a VIF code or a microprogram.
+
+- **The game ran twice as fast (30 frames a second is the console's).** The EE
+  kernel ends an interrupt handler chain when a handler returns a negative value,
+  and the game depends on it: its VBLANK gate 0x0019d320, queued first at boot,
+  returns -1 on even fields, so RenderWare's flip handler 0x004d47f0 and 0x00197fe0
+  after it run at every second VBLANK. The native kernel ignored the return value,
+  so the game flipped and ran its main loop at every blank (37,000 presents in
+  37,231 blanks). Now a new frame comes every second blank: 300 presents in exactly
+  600 blanks on the title, 600 in 1,202 in the room, 29.97 a second; the pacer was
+  right all along (59.94 blanks a host second, 0 hitches in `p3fes --smoke-test`).
+  `kernel_semantics.md` K-INTC-CHAIN, K-FRAME-RATE; `run --selftest threads` has a
+  gate case; the report counts `handler_chains_stopped`. The input scripts are
+  keyed to presents and still work: the game advances one frame per present as
+  before, but movies and loads now take half as many presents (the 4/7 room is at
+  present 28,800 of `journey_to_lobby.txt`, the walk-to-school movie from about
+  29,500, the school lobby still at 36,500).
+- **The stop `unknown_indirect_target` at 0x002a3a54.** The call goes through the
+  engine's state table at 0x006939f0: 40 records of 20 bytes {enter, leave, flag,
+  flag, name string}, indexed by the state number (0x002a38f0; a second table at
+  0x00699280, blocks of 40 records with no name, is used through 0x002f8840). The
+  record rule of the analysis (step 5, RenderWare 3D) allowed only small numbers
+  beside the pointers, so the name pointers hid 27 enter and leave functions
+  (0x002b3690 and others). A record's other words may now also be the address of
+  something in the image outside the code range, and every record table is judged
+  before pointers are taken from it (a record whose optional function is zero made
+  the run look too short). The census moves from 12,883 to 13,016 functions (135
+  new, 106 of them starting with `addiu sp`, the rest short leaves; two one-word
+  padding entries that a data word named are gone), 1,162,354 instructions, 552
+  jump tables. All 27 targets are translated; the owner's path to the stop is not
+  known, so it was not replayed headless.
+- **The movie before school did not play.** DATA.CVM has two P3CT003.SFD: `SFD/`
+  (640 x 368, the movie) and `SOUND/` (512 x 448, silent). The player opened the
+  file by name alone and got the second, whose pictures did not fit the 640 x 368
+  player, and said so at every frame. The game's movie start wrapper 0x001023f0 is
+  now observed for the full path (`movies.md` M-PATH); a misfit is judged by bytes
+  and said once per movie (M-FIT). The movie plays all 1,180 frames.
+- **The room had no textures and no fog.** Its walls and floor are
+  `rpGEOMETRYTEXTURED2` geometry (two coordinate sets) without
+  `rpGEOMETRYTEXTURED`, which the bridge recording required (`vu1_programs.md`
+  V-PS2ALL-UV); the school lobby's floor and carpets were the same. Fog is now
+  RenderWare's linear fog from the constants the driver's camera update 0x004eec20
+  gives the program (V-PS2ALL-FOG, in the shader and its model). The room matches
+  the owner's reference; the second coordinate set (a light map?) is still not
+  drawn.
+- **The title screen.** Every RenderWare 2D draw was drawn as source alpha over:
+  the blend pairs were recalled, and blending followed VERTEXALPHAENABLE only. The
+  driver's setter keeps images of PRIM, ALPHA_1 and TEST_1 (`graphics_bindings.md`
+  G-RW-BLEND): its 6 x 6 blend table at 0x0077ef80, blending also for textures with
+  alpha, and the alpha test from ALPHATESTFUNCTION. The draws now read those images.
+  The logo shows, the black ellipse and the box behind "PRESS ANY BUTTON" are gone.
+- **Characters stood in the T-pose.** The bridge recording now skins on the CPU
+  with RpSkin's indices and weights and the matrix cache RenderWare's skin set-up
+  0x0046b510 fills (observed), so the 3D transform is unchanged
+  (V-PS2ALL-SKIN). 672,490 meshes are skinned in the Journey run.
+- **Checks** (all pass):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `selftest` | as before | 0 |
+  | `run --selftest threads` | 25 (new: a handler chain ended by -1) | 0 |
+  | `run --selftest services`, `audio`, `cards`, `input`, `play`, `fault` | 71, 52, 26, 21, 20, 6 | 0 |
+  | `run --selftest graphics` | 86 (the 2D draw case now checks the driver's register images) | 0 |
+  | `run --selftest render` | 77 (new: four fog cases, three skin cases) | 0 |
+  | `cpu --unicorn` | 39,110 | 0 |
+  | `cpu --unicorn-functions --sample 2000` | 7,956 | 0 (5 explained) |
+  | `cpu --model` | 9,514,788 | 0 |
+
+  `recompile --stage all` twice writes nothing the second time (141 files
+  unchanged), `extract` and `census` leave `knowledge/` unchanged, two runs to
+  the room with screenshots and `--audio-capture` give identical files, the
+  Journey script still reaches the school lobby, and `p3fes --smoke-test 12` holds
+  59.94 blanks a host second with no hitch.
+- **UNVERIFIED rules added:** K-INTC-CHAIN (whether a positive value also stops),
+  M-FIT (what CRI's player does with an oversized stream), V-PS2ALL-FOG (the
+  clamp and the distance used), V-PS2ALL-SKIN (vertices with no weight).
+- **Open:** the second texture coordinate set of the rooms (light maps or a
+  detail pass), skinning in the vertex shader (DESIGN.txt section 4) instead of the
+  CPU, and the PS2All meshes' own blend (still source alpha over).
+
+## Findings from step 5 (the three open issues) (2026-12-07)
+
+- **The second texture coordinate set is MatFX's.** The six "Atlus bridges" of
+  the table at 0x006b4ee4 are RenderWare MatFX's PS2 bridges, one per effect type
+  (0 none, 1 bump, 2 environment, 3 bump and environment, 4 dual, 5 UV transform, 6
+  dual with UV transform), picked by the material's MatFX data; each effect slot
+  caches its pass's ALPHA, FOGCOL and TEST. The dual pass draws the second texture
+  with the second coordinate set in the GS's second context: the dormitory room's
+  light maps (`f007_002_k1` to `k3`) and shadow maps, the school lobby's floor
+  emblem and the light on the entrance's floor and lockers, all visible in the
+  reference frames. Meshes without an effect never read the second set (their
+  program loads the coordinates as `.xy`). The binding records the dual pass as a
+  second DrawMesh and applies the UV transforms (`vu1_programs.md`
+  V-PS2ALL-MATFX, V-PS2ALL-UV); 82,649 dual passes in the Journey run. The
+  environment map (the school's `env01`, additive) and the bump maps are PENDING.
+- **The PS2All meshes' blend** is the bridges' own: ABE when the material colour's
+  alpha is not 255 or the texture has alpha (two rules, by bridge), the alpha test
+  with it, ALPHA_1 from the render state, CLAMP and TEX1 from the RwTexture's own
+  address modes and filter (`vu1_programs.md` V-PS2ALL-BLEND).
+- **Skinning runs in the vertex shader** (`VSMeshSkin`): the bones and weights of
+  each vertex go in a second vertex stream and the matrices RenderWare's skin
+  set-up leaves in its cache in a constant buffer, uploaded once per set-up
+  (V-PS2ALL-SKIN). The CPU skinning of the first fix is gone; `run --selftest
+  render` checks that the GPU's skinned triangle covers exactly the model's pixels.
+- **Diagnostics added** (off unless set): `P3FES_EXT_DEBUG` dumps each material's
+  MatFX data once; the report's `ps2all_bridge_index` counts meshes by effect and
+  by whether the geometry has two coordinate sets, and `ps2all_dual_passes`,
+  `ps2all_uv_transformed`, `ps2all_blended`, `ps2all_opaque`, `ps2all_bone_sets`
+  and the renderer's `skinned_draws` and `bone_uploads` count the new work.
+- **Checks** (all pass): `selftest`; `run --selftest` threads 25, services 71,
+  audio 52, cards 26, input 21, play 20, graphics 86, fault 6, render 80 (new: the
+  skinned vertex shader against the model); `cpu --unicorn`, `cpu --unicorn-functions
+  --sample 2000` and `cpu --model` with 0 mismatches; `recompile --stage all` writes
+  nothing new; `extract` and `census` leave `knowledge/` unchanged; two runs to the
+  school lobby with screenshots and `--audio-capture` give identical files; the
+  Journey script still reaches the lobby; `p3fes --smoke-test 30` holds 59.94 blanks
+  a host second with no hitch.
+
+## Findings from step 5 (environment maps) (2026-12-07)
+
+- **MatFX's environment map is drawn** (`vu1_programs.md` V-PS2ALL-ENVMAP): the
+  second pass of effect 2, with texture coordinates from the normal through the
+  environment matrix (the atomic's LTM times the inverse of the camera's, or of the
+  effect's own frame) as the program group at 0x006d16d0 computes them, s = (1 -
+  n'.x) / 2 and t = (1 - n'.y) / 2, and the first pass's colour times the effect's
+  coefficient, blended additively as the effect's cached ALPHA says. The C++ model
+  and four `run --selftest render` cases check it.
+- **Where it shows:** the dormitory's env materials are off screen on the Journey's
+  path to the school (drawn every frame from presents 25,956 to 26,274 and 28,346
+  to 29,510, but outside the view); in The Answer the dormitory window's glass has
+  one from present 5,156 to 13,263, which now gets a faint additive sheen. No
+  reference frame of that scene is catalogued, so it is not compared.
+- **Not drawn:** MatFX's bump maps (effects 1 and 3); none is met in the runs.
+- **Checks** (all pass): `selftest`; `run --selftest` threads 25, services 71, audio 52, cards 26, input 21, play 20, graphics 86, fault 6, render 84 (new: four environment map cases); `cpu --unicorn`, `cpu --unicorn-functions --sample 2000` and `cpu --model` with 0 mismatches; `recompile --stage all` writes nothing new; `extract` and `census` leave `knowledge/` unchanged; two runs to the school lobby give identical screenshots and audio (and the same files as before this change: the Journey's env meshes are off screen); the Journey script reaches the lobby; `p3fes --smoke-test 30` holds 59.94 blanks a host second with no hitch.
+
+## Findings from step 5 (bump maps and the field shadow) (2026-12-07)
+
+- **No bump maps on the disc.** The census now reads every MatFX material chunk
+  (0x120) in the files it reads whole (`renderware_material_effects.tsv`): 321
+  environment map materials (92 files), 60 dual (21), 357 UV transform (195) and 463
+  dual with UV transform (140), and no bump map (1) or bump and environment map (3).
+  The bridges 0x0046c5b0 and 0x0046d6f0 are RenderWare's MatFX code, linked in
+  whole; they stay undrawn (`vu1_programs.md` V-PS2ALL-MATFX).
+- **No floor reflection.** The earlier note that the school lobby's floor is
+  reflective marble came from a blurred 720p frame; the owner's sharper frame of
+  the same scene shows plain tiles. What it does show is the protagonist's shadow
+  on the carpet, which was missing.
+- **The protagonist's shadow** (`vu1_programs.md` "the field shadow",
+  `graphics_bindings.md` G-RW-IM3D, G-RW-CAMTEX, G-RW-DATE): the game renders the
+  protagonist each frame with a parallel 128 x 128 shadow camera into a camera
+  texture raster, masks it with three Im2D quads (the upper rows cleared, the legs
+  given an alpha gradient through the destination alpha test) and lays it on the
+  floor with one RenderWare Im3D draw whose coordinates it projects itself. Im3D's
+  bridge 0x004a2790 (the "second callback set") was only observed and drew nothing;
+  `im3d_record` now draws the engine stash's triangles. The raster was read through
+  RasterCreate's handle instead of the target the camera draws into, and at the
+  whole 640 x 448 target's size; and `rw_draw_state` dropped TEST_1's DATE and DATM,
+  which the game sets with the driver's register setter 0x004d7f60. With all four
+  fixed the legs' shadow lies at the protagonist's feet and fades upward, as in the
+  reference; the other students have none there either.
+- **Checks** (all pass): `selftest`; `run --selftest` threads 25, services 71, audio 52, cards 26, input 21, play 20, graphics 92 (new: six Im3D checks and the destination alpha test), fault 6, render 85 (new: a camera texture read at its own size); `cpu --unicorn`, `cpu --unicorn-functions --sample 2000` and `cpu --model` with 0 mismatches; `recompile --stage all` writes nothing new; `extract` and `census` leave `knowledge/` unchanged; two runs to the school lobby give identical screenshots and audio (the pictures differ from before by the shadow, the audio is the same file); the Journey script reaches the lobby with 4,635 Im3D draws and none skipped; `p3fes --smoke-test 30` holds 59.94 blanks a host second with no hitch.

@@ -37,6 +37,42 @@ inline ScreenVertex ps2all_transform(const graphics::MeshTransform& t, float px,
     return o;
 }
 
+// One vertex through RenderWare's skin (V-PS2ALL-SKIN), done on the CPU before the DrawMesh is recorded: the weighted sum of
+// the bind-pose position (and normal) through up to four bone matrices. `bones` holds each bone's matrix from the skin
+// matrix cache as 12 floats (the right, up, at and pos rows, x y z each: p' = p.x right + p.y up + p.z at + pos);
+// `indices` packs the four bone numbers a byte each (the first in the low byte, RpSkin's vertexBoneIndices) and
+// `weights` are RpSkin's vertexBoneWeights. A weight of 0 or a bone past the count adds nothing; a vertex with no weight
+// at all keeps its bind pose (UNVERIFIED: what the microprogram gives it).
+inline void ps2all_skin(const float* bones, unsigned bone_count, unsigned indices, const float weights[4], const float p[3],
+                        const float* n, float out_p[3], float* out_n) {
+    float sum = 0;
+    out_p[0] = out_p[1] = out_p[2] = 0;
+    if (out_n) out_n[0] = out_n[1] = out_n[2] = 0;
+    for (unsigned k = 0; k < 4; ++k) {
+        const float w = weights[k];
+        const unsigned b = (indices >> (8 * k)) & 255u;
+        if (w == 0.0f || b >= bone_count) continue;
+        const float* m = bones + 12 * b;
+        sum += w;
+        for (unsigned j = 0; j < 3; ++j) {
+            out_p[j] += w * (p[0] * m[j] + p[1] * m[3 + j] + p[2] * m[6 + j] + m[9 + j]);
+            if (out_n && n) out_n[j] += w * (n[0] * m[j] + n[1] * m[3 + j] + n[2] * m[6 + j]);
+        }
+    }
+    if (sum == 0.0f) {
+        for (unsigned j = 0; j < 3; ++j) out_p[j] = p[j];
+        if (out_n && n)
+            for (unsigned j = 0; j < 3; ++j) out_n[j] = n[j];
+    }
+}
+
+// The fog value F the PS2All program gives the GS for a camera-space z (V-PS2ALL-FOG): `vertex_fog` (255) when the draw
+// is not fogged, else RenderWare's linear fog from the camera's constants, clamped to the GS's 8 bits.
+inline float ps2all_fog(const graphics::MeshTransform& t, float camera_z, float vertex_fog = 255.0f) {
+    if (t.colour_unit[1] == 0.0f) return vertex_fog;
+    return std::clamp((camera_z - t.colour_unit[2]) * t.colour_unit[3], 0.0f, 255.0f);
+}
+
 // The colour the PS2All program gives the GS (V-PS2ALL-LIGHTING), the shader's arithmetic in float: `colour` is the
 // draw list's vertex colour (0x80 is 1.0: the prelit colour, white, or 0 for a lit mesh without one) and `nx, ny, nz` its
 // model-space normal; the result is in the GS's units.
@@ -56,7 +92,17 @@ inline void ps2all_colour(const graphics::MeshTransform& t, float nx, float ny, 
             for (int k = 0; k < 3; ++k) c[k] += t.light_colour[i][k] * cosine;
         }
     }
-    for (int k = 0; k < 3; ++k) out[k] = std::min(c[k] * t.colour_scale[k] * t.colour_unit[0], 255.0f);
+    // The environment map pass multiplies the colour by the coefficient before the clamp (V-PS2ALL-ENVMAP).
+    const float env = t.env[12] != 0.0f ? t.env[13] : 1.0f;
+    for (int k = 0; k < 3; ++k) out[k] = std::min(c[k] * t.colour_scale[k] * t.colour_unit[0] * env, 255.0f);
     out[3] = colour[3] * t.colour_scale[3];
+}
+
+// The texture coordinates of the environment map pass (V-PS2ALL-ENVMAP), before the perspective divisor: the model-space
+// normal through the environment matrix (rows 0 to 2 of MeshTransform::env), s = (1 - n'.x) / 2, t = (1 - n'.y) / 2.
+inline void ps2all_env_st(const graphics::MeshTransform& t, float nx, float ny, float nz, float& s, float& tt) {
+    const float* m = t.env;
+    const float ex = nx * m[0] + ny * m[4] + nz * m[8], ey = nx * m[1] + ny * m[5] + nz * m[9];
+    s = (1.0f - ex) * 0.5f, tt = (1.0f - ey) * 0.5f;
 }
 } // namespace p3fes::render::vu1

@@ -122,6 +122,57 @@ std::string_view rw_chunk_name(u32 type) {
     }
 }
 
+// RenderWare MatFX's material data (the material extension's chunk 0x120): the effect type, then two slots, each its
+// type and data (librw's and the RenderWare stream's layout: bump map {coefficient, has texture [texture chunk], has
+// texture [texture chunk]}, environment map {coefficient, frame buffer alpha, has texture [texture chunk]}, dual {source
+// blend, destination blend, has texture [texture chunk]}, UV transform and none nothing). Gives the effect, the two
+// slot types and the textures' names, or nothing when the bytes do not read as that.
+struct MatFxMaterial {
+    u32 effect = 0, slot[2] = {};
+    std::vector<std::string> textures;
+};
+
+std::optional<MatFxMaterial> parse_matfx_material(std::span<const u8> b, u64 at, u64 end) {
+    MatFxMaterial m;
+    const auto word = [&](u32& out) {
+        if (at + 4 > end) return false;
+        out = load<u32>(b, at);
+        at += 4;
+        return true;
+    };
+    // A texture chunk: {struct, string name, string mask, extension}; the name is the first string's text.
+    const auto texture = [&]() {
+        if (at + 12 > end || load<u32>(b, at) != 0x06) return false;
+        const u64 size = load<u32>(b, at + 4), body = at + 12;
+        if (size > end - body) return false;
+        u64 p = body;
+        if (p + 12 <= body + size && load<u32>(b, p) == 0x01) p += 12 + load<u32>(b, p + 4);
+        if (p + 12 <= body + size && load<u32>(b, p) == 0x02) {
+            const u64 n = std::min<u64>(load<u32>(b, p + 4), body + size - p - 12);
+            std::string name;
+            for (u64 k = 0; k < n && b[p + 12 + k] >= 0x20 && b[p + 12 + k] < 0x7f; ++k) name += char(b[p + 12 + k]);
+            m.textures.push_back(name);
+        }
+        at = body + size;
+        return true;
+    };
+    const auto optional_texture = [&]() {
+        u32 has = 0;
+        if (!word(has) || has > 1) return false;
+        return has == 0 || texture();
+    };
+    if (!word(m.effect) || m.effect > 6) return std::nullopt;
+    for (u32& type : m.slot) {
+        u32 a = 0, c = 0;
+        if (!word(type) || type > 6) return std::nullopt;
+        if (type == 1 && !(word(a) && optional_texture() && optional_texture())) return std::nullopt;
+        if (type == 2 && !(word(a) && word(c) && c <= 1 && optional_texture())) return std::nullopt;
+        if (type == 4 && !(word(a) && word(c) && a <= 15 && c <= 15 && optional_texture())) return std::nullopt;
+    }
+    if (at != end) return std::nullopt;
+    return m;
+}
+
 std::string rw_version_text(u32 stamp) {
     const u32 version = (((stamp >> 14) & 0x3ff00) + 0x30000) | ((stamp >> 16) & 0x3f);
     return std::format("{}.{}.{}.{} build 0x{:x}", version >> 16, (version >> 12) & 15, (version >> 8) & 15,
@@ -221,6 +272,13 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
     };
     std::map<AudioKey, AudioStat> audio;
     std::map<std::pair<u32, std::string>, u64> rw_chunks;  // (type, version text) -> count
+    struct MatFxStat {
+        u64 materials = 0;
+        std::set<std::string> files;
+        std::vector<std::string> examples;
+        std::map<std::string, u64> textures;
+    };
+    std::map<std::tuple<u32, u32, u32>, MatFxStat> matfx;  // (effect, slot 0 type, slot 1 type)
     std::vector<Movie> movies;
     u64 total_files = 0, total_bytes = 0, scanned_bytes = 0;
 
@@ -303,6 +361,15 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
                                 load<u32>(b, at + 12) == 0x01 && load<u32>(b, at + 20) == stamp &&
                                 load<u32>(b, at + 16) <= size - 12)
                                 ++rw_chunks[{type, rw_version_text(stamp)}];
+                            // MatFX's material data has no struct chunk: it must read whole as the layout says.
+                            if (type == 0x120 && size >= 12 && size <= b.size() - at - 12)
+                                if (const auto m = parse_matfx_material(b, at + 12, at + 12 + size)) {
+                                    MatFxStat& s = matfx[{m->effect, m->slot[0], m->slot[1]}];
+                                    ++s.materials;
+                                    const std::string where = cvm.name + "/" + e.path;
+                                    if (s.files.insert(where).second && s.examples.size() < 4) s.examples.push_back(where);
+                                    for (const std::string& t : m->textures) ++s.textures[t];
+                                }
                         }
                     }
                 }
@@ -355,6 +422,20 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
         for (const auto& [k, n] : rw_chunks)
             t += std::format("0x{:x}\t{}\t{}\t{}\n", k.first, rw_chunk_name(k.first), k.second, n);
         write_text(knowledge / "renderware_chunks.tsv", t);
+        // MatFX's materials by effect (RenderWare's numbers: 0 none, 1 bump map, 2 environment map, 3 bump and
+        // environment map, 4 dual, 5 UV transform, 6 dual and UV transform), with their textures' names.
+        t = "effect\tslot0\tslot1\tmaterials\tfiles\texample_files\ttextures\n";
+        for (const auto& [k, s] : matfx) {
+            std::string examples, names;
+            for (const std::string& x : s.examples) examples += (examples.empty() ? "" : ",") + x;
+            u32 shown = 0;
+            for (const auto& [name, n] : s.textures)
+                if (shown++ < 12) names += std::format("{}{} ({})", names.empty() ? "" : ",", name, n);
+            if (s.textures.size() > 12) names += std::format(",... {} names", s.textures.size());
+            t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", std::get<0>(k), std::get<1>(k), std::get<2>(k), s.materials,
+                             s.files.size(), examples, names.empty() ? "-" : names);
+        }
+        write_text(knowledge / "renderware_material_effects.tsv", t);
     }
 
     out.key("assets").begin_object();

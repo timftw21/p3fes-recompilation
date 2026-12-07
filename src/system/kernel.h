@@ -177,7 +177,7 @@ struct RunResult {
     std::optional<cpu::GuestStop> stop;
     std::optional<cpu::Context> context; // the context of the thread (or handler) that stopped
     u64 cycles = 0;
-    u64 vblanks = 0, interrupts_delivered = 0, interrupts_unhandled = 0, kernel_calls = 0, thread_switches = 0,
+    u64 vblanks = 0, interrupts_delivered = 0, interrupts_unhandled = 0, handler_chains_stopped = 0, kernel_calls = 0, thread_switches = 0,
         slow_safe_points = 0, events_run = 0, alarms_fired = 0;
     std::vector<ThreadSnapshot> threads;
     std::vector<HandlerSnapshot> handlers;
@@ -367,7 +367,7 @@ private:
     std::array<u64, 2> ready_mask_{};
 
     // Counters for the report.
-    u64 vblanks_ = 0, delivered_ = 0, unhandled_ = 0, calls_ = 0, switches_ = 0, slow_ = 0, events_run_ = 0,
+    u64 vblanks_ = 0, delivered_ = 0, unhandled_ = 0, chains_stopped_ = 0, calls_ = 0, switches_ = 0, slow_ = 0, events_run_ = 0,
         alarms_fired_ = 0;
     std::array<u64, 600> call_counts_{};
 };

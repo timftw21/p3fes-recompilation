@@ -114,8 +114,24 @@ struct Found {
     const IsoEntry* entry = nullptr;
 };
 
+std::string upper_base(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\:");
+    std::string base = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    if (const size_t semi = base.find(';'); semi != std::string::npos) base.erase(semi);
+    for (char& ch : base) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    return base;
+}
+
 Found find_file(Services& s, const std::string& raw) {
     open_volumes(s);
+    // The directory comes from the path the game's start wrapper was given (M-PATH): the wrapper splits it, makes the
+    // directory CRI's current one (0x00101520) and starts the player with the name alone. Two movies share a name
+    // (SFD/P3CT003.SFD, 640 x 368, and SOUND/P3CT003.SFD, 512 x 448), so the name alone is not enough.
+    if (const std::string& full = s.movie.requested_path; !full.empty() && upper_base(full) == upper_base(raw)) {
+        const std::string path = normalise(full);
+        for (const auto& v : s.movie.volumes)
+            if (const IsoEntry* e = v->find(path)) return {v.get(), e};
+    }
     const std::string path = normalise(raw);
     for (const auto& v : s.movie.volumes)
         if (const IsoEntry* e = v->find(path)) return {v.get(), e};
@@ -267,6 +283,7 @@ void start_movie(Context& c, bool loop) {
     if (!media::audio_sink()) media::set_audio_sink(&g_movie_audio); // a self-test may have put its own sink there
     MovieRecord record;
     record.path = p->path;
+    if (upper_base(s.movie.requested_path) == upper_base(p->path)) record.requested = s.movie.requested_path;
     record.started_cycle = s.kernel.now();
     ++s.movie.starts;
     if (!open_decoder(s, *p, record)) {
@@ -278,6 +295,7 @@ void start_movie(Context& c, bool loop) {
         p->last_index = -1;
         p->frames_delivered = p->frames_skipped = 0;
         p->holding = false;
+        p->misfit_reported = false;
         p->slot = 0;
     }
     p->record = s.movie.played.size();
@@ -320,12 +338,18 @@ void mwply_get_cur_frm(Context& c) {
     if (index <= p->last_index) return;
     media::VideoFrame frame;
     if (!p->decoder->frame(static_cast<u64>(index), frame)) return; // the movie ended before this time
+    // The work area holds two pictures of the maximum size (M-HANDLE); a picture fits when its pixels do (M-FIT), not
+    // its width and height one by one. Reported once per movie, never per frame.
     const u64 frame_bytes = (u64{p->max_width} * p->max_height * 4 + 255) & ~u64{255};
-    if (frame.width > p->max_width || frame.height > p->max_height) {
-        std::fputs(std::format("mwPlyGetCurFrm: a {} x {} picture does not fit the {} x {} the player was made for\n",
-                               frame.width, frame.height, p->max_width, p->max_height)
-                       .c_str(),
-                   stderr);
+    if (u64{frame.width} * frame.height * 4 > frame_bytes) {
+        ++s.movie.frames_too_large;
+        if (!p->misfit_reported) {
+            p->misfit_reported = true;
+            std::fputs(std::format("mwPlyGetCurFrm: {}: a {} x {} picture does not fit the work area of a {} x {} player\n",
+                                   p->path, frame.width, frame.height, p->max_width, p->max_height)
+                           .c_str(),
+                       stderr);
+        }
         return;
     }
     const u32 buffer = p->work + p->slot * static_cast<u32>(frame_bytes);
@@ -360,6 +384,14 @@ void mwply_rel_cur_frm(Context& c) {
     if (MoviePlayer* p = player_of(arg32(c, 0))) p->holding = false;
 }
 
+// The game's movie start wrapper (0x001023f0: (ply, path, loop)), observed: it splits the path into a directory and a
+// name, makes the directory CRI's current one and starts the player with the name. The native keeps the whole path for
+// the start that follows (M-PATH).
+void movie_start_observe(Context& c) {
+    const u32 path = arg32(c, 1);
+    services().movie.requested_path = path ? guest_string(path) : std::string();
+}
+
 // 0x00584338, called before the destroy of a looping movie: clears the loop flag (mwPlySetLpFlg(ply, 0)) and unlinks the
 // stream.
 void mwply_stop_loop(Context& c) {
@@ -372,9 +404,11 @@ void write_movie_report(JsonWriter& out, const MovieState& m) {
     out.begin_object();
     out.field("creates", m.creates).field("destroys", m.destroys).field("starts", m.starts);
     out.field("get_frame_calls", m.get_frames).field("frames_given", m.frames_given);
+    out.field("frames_too_large", m.frames_too_large);
     out.key("played").begin_array();
     for (const MovieRecord& r : m.played) {
         out.begin_object().field("path", r.path).field("width", r.width).field("height", r.height);
+        if (!r.requested.empty()) out.field("requested", r.requested);
         out.field("fps", r.fps_den ? static_cast<double>(r.fps_num) / r.fps_den : 0.0);
         out.field("audio_streams", r.audio_streams).field("frames_delivered", r.frames_delivered);
         out.field("frames_skipped", r.frames_skipped).field("frames_decoded", r.frames_total);

@@ -132,6 +132,8 @@ struct GraphicsState {
     graphics::GsState rw_state;
     u32 rw_source_blend = 2, rw_dest_blend = 1; // rwBLENDONE and rwBLENDZERO
     bool rw_vertex_alpha = false;               // rwRENDERSTATEVERTEXALPHAENABLE
+    u64 rw_alpha_last = 0;                      // the driver's last valid ALPHA_1 image (G-RW-BLEND)
+    bool rw_alpha_seen = false;
     struct Camera {
         u32 address = 0;
         graphics::Handle frame = 0,
@@ -158,11 +160,32 @@ struct GraphicsState {
     struct Ps2AllMesh {
         std::vector<graphics::Vertex> vertices; // a triangle list
         std::vector<float> normals;             // three floats a vertex, or empty
+        std::vector<u16> source;                // the geometry's vertex each one was made from (for skinning)
+        std::vector<float> uv2;                 // the second texture coordinate set, two floats a vertex, or empty
+        std::vector<graphics::SkinVertex> skin; // a skinned geometry's bones, one a vertex, or empty
     };
     std::unordered_map<u64, std::shared_ptr<const Ps2AllMesh>> ps2all_cache;
+    // Skinning (V-PS2ALL-SKIN): the atomic whose bone matrices RenderWare's skin set-up 0x0046b510 last put in the matrix
+    // cache (observed), a serial of those set-ups, and where the last set's matrices went in the draw list's bone pool (the
+    // list's generation tells whether they are still there). The bone buffer is reused.
+    u32 skin_atomic = 0;
+    u64 skin_serial = 0, skin_done_serial = ~0ull, skin_list_generation = ~0ull;
+    u32 skin_first_bone = 0, skin_bone_count = 0;
+    std::vector<float> skin_bones;
+    u64 ps2all_bone_sets = 0;
+    // MatFX (V-PS2ALL-MATFX): reused buffers for UV-transformed and dual-pass vertices, and counters.
+    std::vector<graphics::Vertex> matfx_vertices, matfx_dual_vertices;
+    u64 ps2all_dual_passes = 0, ps2all_env_passes = 0, ps2all_uv_transformed = 0, ps2all_blended[2] = {};
     u64 ps2all_lit = 0, ps2all_local_lights = 0; // meshes lit (V-PS2ALL-LIGHTING); sector lights met and not applied
+    u64 ps2all_fogged = 0;                       // meshes drawn with fog (V-PS2ALL-FOG)
+    std::vector<graphics::Vertex> im3d_vertices; // RenderWare Im3D (G-RW-IM3D): the triangles of the current draw
+    u64 im3d_draws = 0, im3d_triangles = 0, im3d_skipped = 0;
+    u64 ps2all_skinned = 0, ps2all_skin_vertices = 0; // skinned meshes and the vertices skinned (V-PS2ALL-SKIN)
     u64 ps2all_cache_hits = 0, ps2all_cache_misses = 0;
     std::map<u32, u64> ps2all_flags; // the geometry flags of the meshes drawn, by count
+    // Meshes by the Atlus bridge index their material selects (0x0046ea80: the extension at the offset in the word at
+    // gp - 0x45b8, its word +0x80; 0 the stock bridge) and by whether the geometry has two coordinate sets.
+    std::map<u32, u64> ps2all_bridge_index;
     u64 ps2all_skip_reason[4] = {}; // atomic, mesh or header; geometry, frame or camera; native; vertices or indices or material
     std::vector<RasterRecord> rw_create_samples; // the first creations, to check the structure's offsets
 

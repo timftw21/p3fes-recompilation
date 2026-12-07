@@ -284,3 +284,188 @@ material's texture, with MODULATE.
   culls nothing, and the reference (15:22) shows a wall. The game may hide map
   parts by zone: PENDING. `run --headless` reports the unbound
   builders (`packet_builders` with `accounted` false) as the queue of what to bind next.
+
+## Step 5 fixes: two coordinate sets, fog and skinning (2026-12-07)
+
+Same sources (the game's code read with `p3fes-tool inspect`, runs that draw);
+still no microprogram has been read, so the per-vertex arithmetic below is
+RenderWare's as its EE code prepares it.
+
+- **V-PS2ALL-UV** A geometry flagged `rpGEOMETRYTEXTURED2` (0x80: two texture
+  coordinate sets) and not `rpGEOMETRYTEXTURED` (4) is textured too: its first set
+  (RpGeometry +0x34) is the material texture's. The dormitory room at 4/7 Early
+  Morning (walls and floor, flags 0xfb) and the school lobby's tiled floor and
+  carpets are such geometry; they were drawn untextured, which the player saw as
+  a grey room (the F9 capture `data/local/debug/frame_20261207_113947`). The
+  second set (+0x38) belongs to MatFX's dual pass (V-PS2ALL-MATFX below): the
+  pipelines of these meshes instance it (the descriptor 0x006b5270 lists the
+  clusters xyz, uv2, rgba and normal; RenderWare's `PS2uv2.csl` definition at
+  0x0077e2b0 unpacks both pairs as one V4-32), but the stock bridge's program
+  loads that quadword as `.xy` only (`lq.xy vf7, 1(vi1)` in the first of the 28
+  programs at 0x006b5170, 0x006c2940), so a mesh without a MatFX effect never
+  reads the second pair. **observed** (the run's untextured-mesh diagnostic
+  `P3FES_TEX_DEBUG`, the picture against the user's reference, the program's
+  disassembly).
+- **V-PS2ALL-FOG** With FOGENABLE set (PRIM's FGE), a PS2All vertex gets a fog
+  value from the constants the driver's camera update 0x004eec20 writes for the
+  program: the end is `RwCamera::farPlane` (+0x84) when the word at gp - 0x41dc is
+  set, else the driver's own fog distance (the float at gp - 0x41e0, written by
+  0x004d7ff8), and the scale is `-255 / (end - RwCamera::fogPlane (+0x88))`
+  (0x004eee04 to 0x004eee3c; 0xc37f0000 is -255.0). The shader computes
+  `F = clamp((z - end) * scale, 0, 255)` from the camera-space z and the pixel
+  shader applies the GS's fog with FOGCOL (`render_rules.md` R-FOG). The draw
+  list carries it in `MeshTransform::colour_unit` y (fogged), z (end), w (scale);
+  `vu1_model.h` `ps2all_fog` is the model and `run --selftest render` checks four
+  cases. In the Journey run to the lobby 473,463 of 529,570 meshes are fogged.
+  UNVERIFIED: the clamp to 0 to 255 (the program's own arithmetic) and the use of
+  camera z rather than another distance.
+- **V-PS2ALL-SKIN** Skinned characters (the five skin stubs 0x00472130 to
+  0x00472230 and the pipelines whose instance callbacks are 0x004718a0 and
+  0x0046eb90) are deformed by the vertex shader `VSMeshSkin`
+  (`src/render/shaders/vu1_ps2all.hlsl`):
+  - RpSkin is the skin plugin's geometry extension (offset: the word at
+    0x0095de18): +0 bone count, +0xc skin-to-bone matrices (0x0048a3e0), +0x14
+    four bone numbers a vertex (a byte each, the first in the low byte), +0x18
+    four float weights a vertex, +0x1c the split data the palette upload
+    0x0046b8e0 uses (bone limit, remap, mesh run lengths).
+  - RenderWare's skin set-up 0x0046b510 (translated, observed by
+    `skin_matrices_observe`) fills the matrix cache (`*0x0095de1c`, 64 bytes a
+    bone) for the atomic before its meshes are bridged: skin-to-bone times the
+    bone's matrix from the atomic's RpHAnimHierarchy (atomic extension offset at
+    0x0095de14), times the inverse of the atomic's LTM unless the hierarchy keeps
+    local-space matrices (flag 0x4000); through the bone frames' LTMs when it has
+    none (flag 2); identities without a hierarchy. So the cache takes a bind-pose
+    vertex to the atomic's own space and the transform of V-PS2ALL-TRANSFORM is
+    unchanged.
+  - `ps2all_record` keeps each triangle vertex's four bone numbers and weights
+    with the cached mesh (`graphics::SkinVertex`, read once from RpSkin), copies
+    the cache's matrices into the draw list's bone pool once per set-up (12 floats
+    a bone; every mesh of the atomic and its MatFX passes share them) and records
+    the DrawMesh with both. The renderer puts the vertices' bones in a second
+    vertex stream (only skinned ranges are filled; nothing else reads it) and the
+    matrices, transposed to three rows a bone, in constant buffer b2 (up to 256
+    bones; uploaded when they change). The shader weights the position and the
+    normal through the four bones; a weight of 0 or a bone past the count adds
+    nothing and a vertex with no weight keeps its bind pose (UNVERIFIED), as the
+    C++ model `vu1_model.h` `ps2all_skin` does. `run --selftest render` checks the
+    model and that the GPU's skinned triangle covers exactly the model's pixels.
+    In the Journey run to the lobby 672,490 meshes are skinned from 154,919 bone
+    sets. The 4/7 room shows the poses of the reference (Yukari's arms down, the
+    protagonist's hands in his pockets). This is DESIGN.txt section 4's "skinning
+    runs in the vertex shader from RpSkin's matrices"; the CPU version of the
+    first fix is gone.
+- **V-PS2ALL-BLEND** A PS2All mesh's blend and alpha test are what its bridge
+  writes in the driver's register images (`graphics_bindings.md` G-RW-BLEND) before
+  the program kicks the mesh:
+  - ABE (PRIM bit 6) when the material colour's alpha (pipe data +0x47) is not
+    255 (the bridge stores that in the vertex alpha flag at gp - 0x423c) or the
+    base texture has alpha;
+  - the texture has alpha when its raster's `cFormat & 0xf` is 1 (1555) or 5
+    (8888) for the stock bridge 0x004a0e00 and the UV-transform bridge 0x00472270
+    (0x004a0e44), and when it is anything but 6 (888) for the dual and
+    environment bridges (0x0046cd90, 0x0046d6f0, 0x0046e170, 0x00472970: `li v0, 6`
+    then `beq`);
+  - ATE follows the texture's alpha in the first two and is always on in the
+    others (0x004a134c, 0x00472b3c);
+  - ALPHA_1 is the render state's: no bridge writes it for the first pass;
+  - the texture's own address modes and filter (RwTexture +0x50) give CLAMP and
+    TEX1, not the render states (0x004a0eb4, 0x0049ca50).
+  Before, every mesh was drawn source alpha over with the render states' wrap and
+  filter. In the Journey run 1,598,476 meshes blend (almost every texture of the
+  game is 8888 or a palette of 8888) and 2,316 do not. **observed** from the
+  bridges' code.
+- **V-PS2ALL-MATFX** The six "Atlus bridges" of the table at 0x006b4ee4 are
+  RenderWare MatFX's PS2 bridges, one per effect type, which the dispatcher
+  0x0046ea80 picks by the material's MatFX data (the material extension at the
+  offset in the word at gp - 0x45b8; two effect slots of 0x40 bytes, each with its
+  effect type at +0x20; the material's effect at +0x80): 0 none (the stock
+  bridge), 1 bump map (0x0046c5b0), 2 environment map (0x0046cd90), 3 bump and
+  environment map (0x0046d6f0), 4 dual (0x0046e170), 5 UV transform (0x00472270),
+  6 dual with UV transform (0x00472970). RenderWare's own effect numbers. Each
+  slot caches the GS registers of its pass: +0x28 ALPHA, +0x30 FOGCOL (0x01000000:
+  use the render state's), +0x38 TEST. What is drawn:
+  - **UV transform** (5, 6): the base coordinates go through the 2D affine part of
+    the RwMatrix at slot +0 (u' = u right.x + v up.x + pos.x, v' = u right.y +
+    v up.y + pos.y; a null matrix is the identity, 0x00472ffc): the bridge puts
+    the right, up and pos rows' x and y of both matrices in the program's
+    constants (0x004731e4 to 0x00473210). UNVERIFIED: the row-vector order (the
+    game's matrices seen so far are identities).
+  - **Dual** (4, 6): after the first pass the program draws the triangles again in
+    the GS's second context (the packet at 0x00473090: PRIM 0x258, that is CTXT,
+    ABE, TME and IIP, FGE from the pipe data; TEX0_2, TEX1_2 and CLAMP_2 of the
+    second texture; ALPHA_2 the slot's +0x28; TEST_2 the slot's +0x38 with TEST_1's
+    depth test; FOGCOL the slot's +0x30; ZBUF_2 the depth buffer) with the second
+    texture (effect 4: slot 0 +0; effect 6: slot 1 +0x40) and the second coordinate
+    set (through the matrix at +4 for effect 6). The binding records a second
+    DrawMesh with that state and the second set's coordinates; the vertex colours
+    are the first pass's (UNVERIFIED: what the program gives the second pass). In
+    the dormitory the second textures are the room's light maps (`f007_002_k1` to
+    `k3`, source alpha over) and shadow maps (`f007_001_shadow01`); in the school
+    they draw the lobby's floor emblem and the light on the entrance's floor and
+    lockers, which the reference frames at 13:03 and 15:05 show. 82,649 dual
+    passes in the Journey run.
+  - **Environment map** (2): V-PS2ALL-ENVMAP below.
+  - **Bump maps** (1, 3) are not drawn, and nothing on the disc uses them: the
+    census reads every MatFX material chunk (0x120) in every file it reads whole
+    (`renderware_material_effects.tsv`) and finds effects 2 (321 materials, in 92
+    files), 4 (60, 21), 5 (357, 195) and 6 (463, 140), no 1 or 3. The bridges
+    0x0046c5b0 and 0x0046d6f0 are RenderWare's own MatFX code, linked in whole.
+    A material packed in a compressed file would not be counted (UNVERIFIED that
+    the game has none).
+- **V-PS2ALL-ENVMAP** MatFX's environment map pass. The bridge 0x0046cd90 reads
+  slot 0 of the MatFX data: +0 the environment frame (null: the current camera's,
+  the word at 0x00960070 then its frame at +4), +4 the texture, +8 the coefficient,
+  +0x28 ALPHA, +0x30 FOGCOL, +0x38 TEST. 0x0046b060 makes the environment matrix:
+  the atomic's LTM times the inverse of the frame's LTM (only the inverse when the
+  atomic's object type byte is 0xff), orthonormalised by 0x004c2fb0 unless the
+  product is flagged orthonormal; it is cached by atomic, frame and the frame
+  counter at 0x00960078. The bridge puts the matrix's right, up and at rows in the
+  program's constants with the coefficient in the third row's w (VU addresses
+  0x3c3 to 0x3c5, packet 0x0046d5a0 to 0x0046d5c0) and {1, 1, 0.5, 0.5} from
+  0x006b5150 at 0x3c6, and the second pass's registers like the dual pass's
+  (context 2, PRIM 0x258). The program group for effect 2 (four programs from
+  0x006d16d0, index = effect x 4 + variant in the code array at 0x006b5170; read
+  at 0x006d4140 to 0x006d4230) computes per vertex: n' = n.x right + n.y up + n.z at
+  (the model-space normal), s = (n'.x - 1) x -0.5 and t = (n'.y - 1) x -0.5, each
+  times q; the colour is the first pass's colour from the input buffer times the
+  coefficient (rgb only), clamped to 255. The binding computes the matrix on the CPU
+  (`env_matrix`, Gram-Schmidt for the orthonormalisation: UNVERIFIED against
+  RenderWare's own order, which only matters for a scaled frame) and records a
+  second DrawMesh whose `MeshTransform::env` holds the rows, the flag and the
+  coefficient; `VSMesh` replaces the texture coordinates and scales the colour
+  (`vu1_model.h` `ps2all_env_st` and `ps2all_colour` are the model, `run
+  --selftest render` checks four cases). UNVERIFIED: that the colour in the input
+  buffer is the lit colour before the clamp (the program's lighting stage writes
+  it back as floats), and the normals' scale (the program reads them from the
+  instance; RpGeometry's float normals are used). The game's env materials met so
+  far: the dormitory's `f007_003_env01` (coefficient 0.5) and `f007_001_obj01`
+  (0.3), ALPHA 0x68 (additive, FIX 0x80), FOGCOL 0 (the fog fades the sheen out).
+  In the Journey run to the school they are never on screen (the room's mesh lies
+  below the view, y 429 to 1,810 of 448; the hallway's to the right); in The
+  Answer the dormitory window's glass shows them from present 5,156 to 13,263 (a
+  sheen of up to 10 levels on the near-white panes at present 6,000).
+  `P3FES_NO_ENVMAP=1` leaves the pass out for comparison; with `P3FES_EXT_DEBUG`
+  each present with an env pass is listed with the mesh's projected extent.
+
+## Step 5 fixes: the field shadow (2026-12-07)
+
+- **V-IM3D** RenderWare's immediate mode 3D reaches VU1 through the pipeline
+  whose bridge is 0x004a2790 (`graphics_bindings.md` G-RW-IM3D): the stash's
+  vertices, one draw per RwIm3DRender call. Its program is not read; the
+  binding draws the triangles with the generic mesh shader, unlit: the vertex
+  colour times the fixed material's colour (0xfeffffff) in the GS's units, the
+  stash's LTM (or world space) times the camera, fog as V-PS2ALL-FOG
+  (UNVERIFIED for Im3D: the field shadow is not fogged), texture coordinates as
+  given (a projected texture's coordinates are computed by the game on the EE).
+- **The protagonist's shadow** on the field: each frame the game renders the
+  protagonist with the shadow camera (parallel, 128 x 128, its own lights) into a
+  camera texture raster cleared to 0, so the figure's pixels have alpha 0x80 and
+  the rest 0; three Im2D quads then shape it (0x0019c4b0: rows 0 to 48 cleared,
+  48 to 76 a gradient from alpha 0 to 0x80, 76 to 128 alpha 0x80, all black and
+  the last two only on the figure, G-RW-DATE); then one Im3D draw lays the floor
+  polygons under the protagonist with coordinates projected from the shadow
+  camera and that raster as the texture, alpha blended. Four things were
+  missing: Im3D was not drawn, the raster was read through the wrong handle and
+  at the whole target's size (G-RW-CAMTEX), and the mask ignored DATE. The reference (owner's frame of the
+  school lobby, 4/7 Early Morning) shows the shadow on the carpet beside the
+  protagonist; the other students have none, as here.

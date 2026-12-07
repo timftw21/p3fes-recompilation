@@ -317,11 +317,13 @@ struct MoviePlayer {
     s64 last_index = -1;  // the last frame handed to the game
     u32 slot = 0;         // which of the two frame buffers in the work area the next frame goes to
     bool holding = false; // between GetCurFrm and RelCurFrm
+    bool misfit_reported = false; // a picture larger than the work area was reported once for this movie
     u64 frames_delivered = 0, frames_skipped = 0;
     size_t record = 0; // index of this movie in MovieState::played
 };
 struct MovieRecord {
     std::string path;
+    std::string requested; // the full path the game's start wrapper 0x001023f0 was given (directory included)
     u32 width = 0, height = 0, fps_num = 0, fps_den = 0, audio_streams = 0;
     u64 frames_delivered = 0, frames_skipped = 0, frames_total = 0, audio_samples = 0;
     u64 started_cycle = 0;
@@ -331,7 +333,8 @@ struct MovieState {
     std::array<MoviePlayer, 4> players;
     std::vector<std::unique_ptr<IsoVolume>> volumes; // the CVM archives' ISO volumes, opened at the first movie
     bool volumes_open = false;
-    u64 creates = 0, destroys = 0, starts = 0, get_frames = 0, frames_given = 0;
+    std::string requested_path; // the last path given to the game's movie start wrapper 0x001023f0 (M-PATH)
+    u64 creates = 0, destroys = 0, starts = 0, get_frames = 0, frames_given = 0, frames_too_large = 0;
     std::vector<MovieRecord> played; // one per started movie
 };
 

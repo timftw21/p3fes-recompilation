@@ -473,6 +473,11 @@ void Analysis::scan_pointers() {
     // plausible start, and no more than one pointer in four that is neither (a function may follow data or end in a
     // branch). Step 5 (RenderWare 3D): the script's command functions around 0x001c2160 and the second function of the
     // 0x0069c520 records were found by nothing else. The pipelines' tables at 0x006b4fb0 are eight-word records {0x131, kind,\n    // function, 0, 0, 0, 0, 0}: the callbacks of RenderWare's PS2All pipelines (0x004a2560 ...).
+    // The other words of a record are small numbers or the address of something in the image outside the code range (a
+    // name: the game's state table at 0x006939f0 is {enter, leave, flag, flag, name string}, 20 bytes, and its functions
+    // are called through 0x002a3a54 and nothing else names them).
+    const u32 image_end = image_.base() + static_cast<u32>(img.size());
+    const auto plain_word = [&](u32 w) { return w < 0x10000 || (w >= image_.base() && w < image_end && (w < lo || w >= hi)); };
     const auto record_kind = [&](size_t k, u32 stride, u32 mask) {
         if (k + stride > code_.size()) return 0;
         bool empty = true, pointer = false;
@@ -484,7 +489,7 @@ void Analysis::scan_pointers() {
                 if (w == 0) continue; // an optional function
                 if (!candidate(k + j)) return 0;
                 pointer = true;
-            } else if (w >= 0x10000) {
+            } else if (!plain_word(w)) {
                 return 0;
             }
         }
@@ -502,7 +507,7 @@ void Analysis::scan_pointers() {
                 bool shape = k0 + stride <= code_.size();
                 for (u32 m = 0; shape && m < stride; ++m) {
                     if (candidate(k0 + m)) mask |= 1u << m;
-                    else if (load<u32>(img, (k0 + m) * 4) >= 0x10000) shape = false;
+                    else if (!plain_word(load<u32>(img, (k0 + m) * 4))) shape = false;
                 }
                 if (!shape || !((mask >> j) & 1) || record_kind(k0, stride, mask) != 1) continue;
                 const auto tried_key = [&](size_t word) { return (u64{word} << 16) | (u64{stride} << 8) | mask; };
@@ -556,6 +561,11 @@ void Analysis::scan_pointers() {
         if (load<u32>(img, (i - 2) * 4) == 0 && load<u32>(img, (i - 1) * 4) == 0) return false;
         return !is_code(value) && plausible_function_start(value, false, true);
     };
+    // Judge every record table before taking pointers from them: a record whose optional function is zero gives a
+    // narrower shape than its neighbours (0x006939f0's third record has no leave function), and the run found from a
+    // later, fuller record must still cover it.
+    for (size_t i = 0; i < code_.size(); ++i)
+        if (candidate(i)) (void)in_record_table(i);
     for (size_t i = 0; i < code_.size(); ++i) {
         if (code_[i]) continue;
         const u32 value = load<u32>(img, i * 4);

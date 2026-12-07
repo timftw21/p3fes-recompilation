@@ -679,6 +679,25 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         const bool ok = run_scene(sc, f) && g_renderer->read_target(3, 0, 0, 8, 8, g);
         expect(ok && at(g, 8, 1, 1) == word(11, 22, 33, 0x80) && at(g, 8, 6, 6) == word(0, 0, 0, 0x80),
                "a render target can be sampled as a texture by a draw into another target");
+        // A camera texture raster smaller than its target (G-RW-CAMTEX): the texture is the raster's size at the target's
+        // top left corner, so coordinates 0 to 1 span the 4 x 4 block, not the whole 8 x 8 target.
+        Scene sk(8, 8);
+        s = sk.base();
+        sk.fill(1, word(0, 0, 0, 0x80));
+        sk.set(s);
+        sk.sprite(0, 0, 4, 4, 11, 22, 33, 0x80);
+        Command ck;
+        ck.op = Cmd::CreateTarget;
+        ck.handle = 3, ck.a = 8, ck.b = 8, ck.c = psm::CT32;
+        sk.list.add(ck);
+        s.frame = 3, s.depth = 0, s.textured = true, s.texture = 1, s.texture_is_target = true, s.function = 1;
+        s.target_texture_size[0] = s.target_texture_size[1] = 4;
+        sk.set(s);
+        sk.sprite(0, 0, 8, 8, 0x80, 0x80, 0x80, 0x80);
+        std::vector<u32> fk, gk;
+        const bool okk = run_scene(sk, fk) && g_renderer->read_target(3, 0, 0, 8, 8, gk);
+        expect(okk && at(gk, 8, 1, 1) == word(11, 22, 33, 0x80) && at(gk, 8, 6, 6) == word(11, 22, 33, 0x80),
+               "a render target read as a smaller texture maps coordinates 0 to 1 onto that size at its top left corner");
         // The same target as the draw's own destination goes through a copy.
         Scene sd(8, 8);
         s = sd.base();
@@ -975,6 +994,191 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             expect(near(px & 255, out[0]) && near((px >> 8) & 255, out[1]) && near((px >> 16) & 255, out[2]),
                    "the shader's lit colour is the model's (within one step of the conversion)",
                    std::format("pixel {}, model {} {} {}", hex8(px), out[0], out[1], out[2]));
+        }
+    }
+    // ---- step 5: RenderWare's linear fog in the same shader (V-PS2ALL-FOG) against the model and the GS's fog ----
+    {
+        Scene sc(16, 16);
+        GsState st = sc.base();
+        st.fog = true, st.fog_colour[0] = 200, st.fog_colour[1] = 100, st.fog_colour[2] = 0;
+        sc.set(st);
+        graphics::MeshTransform t;
+        t.raster_w = 16, t.raster_h = 16;
+        t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
+        t.model_view[0] = 0.5f, t.model_view[8] = 0.5f, t.model_view[5] = 0.5f, t.model_view[9] = 0.5f;
+        // Fog from the plane at 5 to the end at 20: scale -255 / 15 = -17, so F = (10 - 20) * -17 = 170 at camera z 10.
+        t.colour_unit[1] = 1.0f, t.colour_unit[2] = 20.0f, t.colour_unit[3] = -255.0f / 15.0f;
+        Vertex v[3];
+        v[0].x = -5, v[0].y = -5, v[0].z = 10;
+        v[1].x = 5, v[1].y = -5, v[1].z = 10;
+        v[2].x = 0, v[2].y = 5, v[2].z = 10;
+        for (Vertex& q : v) q.r = q.g = q.b = q.a = 128, q.fog = 255;
+        sc.list.draw_mesh(v, 3, t);
+        // A second mesh past the end of the fog (camera z 30): F is 0, the fog colour.
+        graphics::MeshTransform t2 = t;
+        t2.model_view[14] = 20.0f;
+        for (Vertex& q : v) q.x -= 8, q.y -= 8;
+        sc.list.draw_mesh(v, 3, t2);
+        std::vector<u32> f;
+        const bool ok = run_scene(sc, f, nullptr);
+        expect(ok, "a fogged DrawMesh renders");
+        if (ok) {
+            const float fog_model = render::vu1::ps2all_fog(t, 10.0f);
+            expect(std::abs(fog_model - 170.0f) < 1e-3f && render::vu1::ps2all_fog(t, 30.0f) == 0.0f &&
+                       render::vu1::ps2all_fog(t, 2.0f) == 255.0f && render::vu1::ps2all_fog(graphics::MeshTransform{}, 50.0f, 7.0f) == 7.0f,
+                   "the model's fog: 170 at z 10, 0 past the end, 255 before the plane, the vertex's F when not fogged",
+                   std::format("{}", fog_model));
+            model::Rgba c{128, 128, 128, 128};
+            const model::Rgba e = model::fog(c, int(fog_model), 200u | 100u << 8);
+            const u32 px = at(f, 16, 8, 10);
+            const auto near = [](u32 a, int b) { return std::abs(int(a) - b) <= 1; };
+            expect(near(px & 255, e.r) && near((px >> 8) & 255, e.g) && near((px >> 16) & 255, e.b),
+                   "the shader's fogged colour is the GS's fog of the model's F (within one step)",
+                   std::format("pixel {}, expected {} {} {}", hex8(px), e.r, e.g, e.b));
+            const u32 far_px = at(f, 16, 3, 2);
+            expect(far_px == 0 || (near(far_px & 255, 200) && near((far_px >> 8) & 255, 100) && (far_px >> 16 & 255) <= 1),
+                   "past the fog's end a mesh is the fog colour", std::format("pixel {}", hex8(far_px)));
+        }
+    }
+    // ---- step 5: RenderWare's skin (V-PS2ALL-SKIN), the CPU function the bridge recording uses ----
+    {
+        // Bone 0 moves by (10, 0, 0); bone 1 turns 90 degrees about z (x to y). Rows: right, up, at, pos.
+        const float bones[24] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 10, 0, 0, 0, 1, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0};
+        const float p[3] = {1, 0, 0}, n[3] = {1, 0, 0};
+        float op[3], on[3];
+        const float half[4] = {0.5f, 0.5f, 0, 0};
+        render::vu1::ps2all_skin(bones, 2, 0u | 1u << 8, half, p, n, op, on);
+        const bool blend_ok = std::abs(op[0] - 5.5f) < 1e-6f && std::abs(op[1] - 0.5f) < 1e-6f && op[2] == 0 &&
+                              std::abs(on[0] - 0.5f) < 1e-6f && std::abs(on[1] - 0.5f) < 1e-6f && on[2] == 0;
+        expect(blend_ok, "skin: half of a moved bone and half of a turned bone take (1,0,0) to (5.5,0.5,0), its normal to (0.5,0.5,0)",
+               std::format("({} {} {}) n ({} {} {})", op[0], op[1], op[2], on[0], on[1], on[2]));
+        const float one[4] = {1, 0, 0, 0};
+        render::vu1::ps2all_skin(bones, 2, 1u, one, p, n, op, on);
+        expect(std::abs(op[1] - 1.0f) < 1e-6f && std::abs(op[0]) < 1e-6f && std::abs(on[1] - 1.0f) < 1e-6f,
+               "skin: one weight on the turned bone turns the vertex and its normal", std::format("({} {} {})", op[0], op[1], op[2]));
+        const float none[4] = {0, 0, 0, 0};
+        render::vu1::ps2all_skin(bones, 2, 0u, none, p, n, op, on);
+        const float past[4] = {1, 0, 0, 0};
+        float pp[3];
+        render::vu1::ps2all_skin(bones, 2, 5u, past, p, nullptr, pp, nullptr);
+        expect(op[0] == 1 && op[1] == 0 && pp[0] == 1 && pp[1] == 0,
+               "skin: a vertex with no weight, or only a bone past the count, keeps its bind pose",
+               std::format("({} {}) ({} {})", op[0], op[1], pp[0], pp[1]));
+    }
+    // ---- step 5: MatFX's environment map pass (V-PS2ALL-ENVMAP) against the model ----
+    {
+        Scene sc(16, 16);
+        const u32 texels[4] = {word(200, 100, 50, 0x80), word(10, 20, 30, 0x80), word(40, 50, 60, 0x80), word(120, 240, 80, 0x80)};
+        sc.texture(1, 2, 2, psm::CT32, texels, sizeof texels);
+        GsState st = sc.base();
+        st.textured = true, st.texture = 1, st.function = 0, st.tcc = true, st.bilinear = false;
+        sc.set(st);
+        graphics::MeshTransform t;
+        t.raster_w = 16, t.raster_h = 16;
+        t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
+        t.model_view[0] = 0.5f, t.model_view[8] = 0.5f, t.model_view[5] = 0.5f, t.model_view[9] = 0.5f;
+        t.env[0] = t.env[5] = t.env[10] = 1.0f; // the identity: n' = n
+        t.env[12] = 1.0f, t.env[13] = 0.5f;     // the environment pass, coefficient 0.5
+        Vertex v[3];
+        v[0].x = -5, v[0].y = -5, v[0].z = 10;
+        v[1].x = 5, v[1].y = -5, v[1].z = 10;
+        v[2].x = 0, v[2].y = 5, v[2].z = 10;
+        for (Vertex& q : v) q.r = q.g = q.b = q.a = 128, q.u = q.v = 0.9f; // the vertex's own coordinates are not used
+        // Normals (0.5, 0.5, -0.7071): s = t = 0.25, texel (0, 0); a second mesh with (-0.5, -0.5, -0.7071): texel (1, 1).
+        const float n1[9] = {0.5f, 0.5f, -0.7071f, 0.5f, 0.5f, -0.7071f, 0.5f, 0.5f, -0.7071f};
+        const float n2[9] = {-0.5f, -0.5f, -0.7071f, -0.5f, -0.5f, -0.7071f, -0.5f, -0.5f, -0.7071f};
+        sc.list.draw_mesh(v, 3, t, n1);
+        graphics::MeshTransform t2 = t;
+        t2.model_view[14] = 10.0f; // further away: smaller and up to the left
+        sc.list.draw_mesh(v, 3, t2, n2);
+        std::vector<u32> f;
+        const bool ok = run_scene(sc, f, nullptr);
+        expect(ok, "an environment map pass renders");
+        if (ok) {
+            float s0, t0, s1, t1;
+            render::vu1::ps2all_env_st(t, n1[0], n1[1], n1[2], s0, t0);
+            render::vu1::ps2all_env_st(t, n2[0], n2[1], n2[2], s1, t1);
+            const float in[4] = {128, 128, 128, 128};
+            float col[4];
+            render::vu1::ps2all_colour(t, 0, 0, -1, in, col);
+            expect(std::abs(s0 - 0.25f) < 1e-6f && std::abs(t0 - 0.25f) < 1e-6f && std::abs(s1 - 0.75f) < 1e-6f &&
+                       std::abs(t1 - 0.75f) < 1e-6f && col[0] == 64.0f && col[3] == 128.0f,
+                   "the model: s = (1 - n'.x) / 2 and t = (1 - n'.y) / 2, the colour times the coefficient (128 to 64)",
+                   std::format("({} {}) ({} {}) colour {} {}", s0, t0, s1, t1, col[0], col[3]));
+            // MODULATE with colour 64: (texel * 64) >> 7.
+            const auto mod = [](u32 texel, u32 shift) { return ((texel >> shift) & 255) * 64 >> 7; };
+            const u32 a = at(f, 16, 8, 10), b = at(f, 16, 4, 3); // the second mesh is (2,2)-(6,2)-(4,6)
+            expect((a & 255) == mod(texels[0], 0) && ((a >> 8) & 255) == mod(texels[0], 8) && ((a >> 16) & 255) == mod(texels[0], 16),
+                   "the GPU's environment pass samples texel (0, 0) for the first normal at half colour", hex8(a));
+            expect((b & 255) == mod(texels[3], 0) && ((b >> 8) & 255) == mod(texels[3], 8) && ((b >> 16) & 255) == mod(texels[3], 16),
+                   "and texel (1, 1) for the opposite normal", hex8(b));
+        }
+    }
+    // ---- step 5: the skinned vertex shader (VSMeshSkin) against the skin model and the transform model ----
+    {
+        Scene sc(16, 16);
+        GsState st = sc.base();
+        sc.set(st);
+        graphics::MeshTransform t;
+        t.raster_w = 16, t.raster_h = 16;
+        t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
+        t.model_view[0] = 0.5f, t.model_view[8] = 0.5f, t.model_view[5] = 0.5f, t.model_view[9] = 0.5f;
+        Vertex v[3];
+        v[0].x = -5, v[0].y = -5, v[0].z = 10;
+        v[1].x = 5, v[1].y = -5, v[1].z = 10;
+        v[2].x = 0, v[2].y = 5, v[2].z = 10;
+        for (Vertex& q : v) q.r = q.g = q.b = q.a = 128;
+        // Bone 0 moves by (4, 0, 0); bone 1 by (-4, 0, 0). The first two vertices follow bone 0, the third is half and half
+        // (it stays), so the triangle's base moves right by 4 and its apex does not.
+        const float bones[24] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, -4, 0, 0};
+        graphics::SkinVertex sk[3];
+        sk[0].bones = 0, sk[0].weights[0] = 1;
+        sk[1].bones = 0, sk[1].weights[0] = 1;
+        sk[2].bones = 0u | 1u << 8, sk[2].weights[0] = 0.5f, sk[2].weights[1] = 0.5f;
+        const u32 first = sc.list.add_bones(bones, 2);
+        sc.list.draw_mesh(v, 3, t, nullptr, sk, first, 2);
+        std::vector<u32> f;
+        const bool ok = run_scene(sc, f, nullptr);
+        expect(ok, "a skinned DrawMesh renders through VSMeshSkin");
+        if (ok) {
+            // The model: each vertex skinned, then transformed.
+            float win[3][2];
+            for (u32 k = 0; k < 3; ++k) {
+                const float p[3] = {v[k].x, v[k].y, v[k].z};
+                float q[3];
+                render::vu1::ps2all_skin(bones, 2, sk[k].bones, sk[k].weights, p, nullptr, q, nullptr);
+                const auto s2 = render::vu1::ps2all_transform(t, q[0], q[1], q[2]);
+                win[k][0] = s2.x, win[k][1] = s2.y;
+            }
+            // (-1,-5,10), (9,-5,10), (0,5,10): window (7.2, 4), (15.2, 4), (8, 12).
+            const bool model_ok = std::abs(win[0][0] - 7.2f) < 1e-3f && std::abs(win[1][0] - 15.2f) < 1e-3f &&
+                                  std::abs(win[2][0] - 8.0f) < 1e-3f && std::abs(win[2][1] - 12.0f) < 1e-3f;
+            expect(model_ok, "the model skins the base right by 4 and leaves the half-and-half apex where it was",
+                   std::format("({} {}) ({} {}) ({} {})", win[0][0], win[0][1], win[1][0], win[1][1], win[2][0], win[2][1]));
+            // Pixel centres inside the model's triangle are covered, those outside are not (the unskinned triangle covers
+            // (5, 6), the skinned one does not; (13, 5) only the skinned one covers).
+            const auto inside = [&](float px, float py) {
+                const auto edge = [](const float* a, const float* b, float x, float y) {
+                    return (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+                };
+                const float e0 = edge(win[0], win[1], px, py), e1 = edge(win[1], win[2], px, py), e2 = edge(win[2], win[0], px, py);
+                return (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
+            };
+            u32 agree = 0, total = 0;
+            for (u32 y = 0; y < 16; ++y)
+                for (u32 x = 0; x < 16; ++x) {
+                    const float cx = x + 0.5f, cy = y + 0.5f;
+                    // Pixels on an edge (within half a pixel) are left out: the rasteriser's tie rule decides them.
+                    bool near_edge = false;
+                    for (float dx : {-0.5f, 0.5f})
+                        for (float dy : {-0.5f, 0.5f}) near_edge |= inside(cx + dx, cy + dy) != inside(cx, cy);
+                    if (near_edge) continue;
+                    ++total;
+                    agree += (at(f, 16, x, y) != 0) == inside(cx, cy);
+                }
+            expect(agree == total && total > 100 && at(f, 16, 13, 5) != 0 && at(f, 16, 5, 6) == 0,
+                   "the GPU's skinned triangle covers exactly the model's pixels",
+                   std::format("{} of {} agree; (13,5) {} (5,6) {}", agree, total, hex8(at(f, 16, 13, 5)), hex8(at(f, 16, 5, 6))));
         }
     }
     // ---- the threaded renderer gives the same pixels and the statistics count what was drawn ----
