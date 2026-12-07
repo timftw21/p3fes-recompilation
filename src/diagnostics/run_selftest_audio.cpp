@@ -541,13 +541,14 @@ void kit_cases() {
         expect(early == 1 && r3.mixer.synth().active_voices() == 0,
                "sound kit: a voice whose sample has the end flag and no repeat ends with its data");
     }
-    // Pitch: a looped 28-sample block repeats every 28 output samples at 0x1000 and every 14 at 0x2000.
+    // Pitch: a looped 28-sample block repeats every 28 output samples at 0x1000 and every 56 at 0x0800.
     {
         for (const u32 rate : {48000u, 24000u}) {
             KitRig r;
             std::vector<u8> hd = make_hd(rate, 0x00FF, 0x0000 | 11);
             // A block whose nibbles differ, so that the loop has a shape.
             put_block(r.memory, 0x5010, 0, kVagLoopStart | kVagEnd | kVagRepeat);
+            r.memory[0x5010] = 4; // Exercise pitch with an audible waveform after integer interpolation.
             for (int i = 0; i < 14; ++i)
                 r.memory[0x5010 + 2 + i] = static_cast<u8>(((i * 3 + 1) & 0xF) << 4 | ((i * 5) & 0xF));
             const std::vector<u8> sq = make_sq({{0x00, 0x90, 0x00, 0x00, 0x7F, 0x00, 0xFF}});

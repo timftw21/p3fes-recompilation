@@ -48,7 +48,9 @@ private:
     u16 adsr1_ = 0, adsr2_ = 0;
     bool increase_ = false, exponential_ = false;
     s32 step_ = 0;
-    s32 cycles_ = 1, counter_ = 1;
+    s32 increment_ = 0, counter_ = 0;
+    u32 shift_ = 0;
+    bool hold_ = false;
     s32 sustain_level_ = 0;
 };
 
@@ -73,7 +75,6 @@ struct Voice {
     u32 loop_block = 0;
     bool ended_flag = false; // the block being played carries the end flag; stop after it (or loop)
     bool loop_after = false;
-    bool stop_after = false;
     AdpcmState adpcm;
     s16 buf[3 + kVagBlockSamples] = {};
     u32 index = 0; // position inside the block, 0..27

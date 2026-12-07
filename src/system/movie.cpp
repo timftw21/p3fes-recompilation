@@ -18,6 +18,26 @@
 
 namespace p3fes::system {
 
+void MovieAudioQueue::submit(const s16* pcm, u32 frames, u32 rate, u32 channels, double time) {
+    Block block{time, rate, channels, {pcm, pcm + size_t{frames} * channels}};
+    std::lock_guard lock(mutex_);
+    blocks_.push_back(std::move(block));
+}
+
+void MovieAudioQueue::drain(audio::Mixer& mixer, u32 slot, double until) {
+    for (;;) {
+        Block block;
+        {
+            std::lock_guard lock(mutex_);
+            if (blocks_.empty() || blocks_.front().time >= until) return;
+            block = std::move(blocks_.front());
+            blocks_.pop_front();
+        }
+        mixer.queue_pcm(slot, block.channels, block.rate, block.samples.data(),
+                        static_cast<u32>(block.samples.size() / block.channels));
+    }
+}
+
 namespace natives {
 
 using cpu::Context;
@@ -36,48 +56,15 @@ MovieState& movies() { return services().movie; }
 // The movies' audio (DESIGN.txt section 5). The decoder hands each block of samples to this queue on its own thread; the
 // EE thread moves the blocks the video has reached into the mixer's movie slot (mwPlyGetCurFrm), so the samples reach
 // the mixer at the same virtual times in every run and start with the movie's first picture.
-class MovieAudioQueue final : public media::AudioSink {
-public:
-    void submit(const s16* interleaved, u32 frames, u32 rate, u32 channels, double time) override {
-        Block b{time, rate, channels, std::vector<s16>(interleaved, interleaved + size_t{frames} * channels)};
-        std::lock_guard lock(mutex_);
-        blocks_.push_back(std::move(b));
-    }
-    // Moves every block that starts before `until` (seconds of movie time) into the mixer's movie slot.
-    void drain(audio::Mixer& mixer, double until) {
-        std::lock_guard lock(mutex_);
-        while (!blocks_.empty() && blocks_.front().time < until) {
-            const Block& b = blocks_.front();
-            if (b.channels >= 1 && b.channels <= 2 && b.rate)
-                mixer.queue_pcm(audio::kMovieSlot, b.channels, b.rate, b.samples.data(),
-                                static_cast<u32>(b.samples.size() / b.channels));
-            blocks_.pop_front();
-        }
-    }
-    void clear() {
-        std::lock_guard lock(mutex_);
-        blocks_.clear();
-    }
-
-private:
-    struct Block {
-        double time = 0;
-        u32 rate = 0, channels = 0;
-        std::vector<s16> samples;
-    };
-    std::mutex mutex_;
-    std::deque<Block> blocks_;
-};
-MovieAudioQueue g_movie_audio;
-
 // How far ahead of the picture just given the audio is moved into the mixer (seconds): the mixer's stream ring holds
 // more than a second, so this only keeps it from running dry between two frames.
 constexpr double kAudioLead = 0.25;
 
 // Ends the movie slot's stream and forgets what the decoder queued (the decoder is gone or about to be replaced).
-void stop_audio(Services& s) {
-    g_movie_audio.clear();
-    if (s.audio) s.audio->mixer.close_pcm(audio::kMovieSlot);
+void stop_audio(Services& s, MoviePlayer& p) {
+    p.decoder.reset();
+    p.audio.reset();
+    if (s.audio) s.audio->mixer.close_pcm(p.audio_slot);
 }
 
 MoviePlayer* player_of(u32 handle) {
@@ -172,7 +159,8 @@ bool open_decoder(Services& s, MoviePlayer& p, MovieRecord& record) {
         volume->read(entry, offset, std::span<u8>(out, n));
         return n;
     };
-    auto decoder = std::make_unique<media::MovieDecoder>(std::move(read), entry.size);
+    p.audio = std::make_unique<MovieAudioQueue>();
+    auto decoder = std::make_unique<media::MovieDecoder>(std::move(read), entry.size, 0, 12, p.audio.get());
     if (std::string why; !decoder->open(why)) {
         record.error = why;
         return false;
@@ -203,6 +191,13 @@ void update(Services& s, MoviePlayer& p) {
     if (p.state == kPreparing && p.decoder && now >= p.play_cycle) p.state = kPlaying;
     if (p.state != kPlaying || !p.decoder) return;
     if (!p.decoder->finished()) return;
+    if (const auto error = p.decoder->error(); !error.empty()) {
+        movies().played[p.record].error = error;
+        finish_record(p);
+        stop_audio(s, p);
+        p.state = kError;
+        return;
+    }
     const s64 index = index_at(p, now);
     if (index < static_cast<s64>(p.decoder->frames_total())) return;
     if (p.loop) {
@@ -211,7 +206,7 @@ void update(Services& s, MoviePlayer& p) {
         finish_record(p);
         MovieRecord record = movies().played[p.record];
         p.decoder.reset();
-        g_movie_audio.clear(); // the new decoder's audio starts at movie time 0 again; the slot's stream continues
+        if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, std::numeric_limits<double>::infinity());
         if (!open_decoder(s, p, record)) {
             p.state = kError;
             movies().played[p.record].error = record.error;
@@ -221,6 +216,7 @@ void update(Services& s, MoviePlayer& p) {
         p.last_index = -1;
         return;
     }
+    if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, std::numeric_limits<double>::infinity());
     finish_record(p);
     p.state = kPlayEnd;
 }
@@ -243,6 +239,7 @@ void mwply_create(Context& c) {
             slot = &p;
             break;
         }
+    if (u64{w} * h > work_size / 8 || u64{work} + work_size > (u64{1} << 32)) return set_result(c, 0);
     const u64 frame_bytes = (u64{w} * h * 4 + 255) & ~u64{255};
     if (!slot || !work || w == 0 || h == 0 || 2 * frame_bytes > work_size) {
         std::fputs(std::format("mwPlyCreate: no player (work 0x{:08x}, {} bytes, maximum {} x {}, 2 frames need {})\n", work,
@@ -253,6 +250,7 @@ void mwply_create(Context& c) {
     }
     *slot = MoviePlayer{};
     slot->used = true;
+    slot->audio_slot = audio::kMovieSlot + static_cast<u32>(slot - s.movie.players.data());
     slot->handle = work;
     slot->work = work, slot->work_size = work_size, slot->max_width = w, slot->max_height = h;
     slot->state = kStopped;
@@ -265,8 +263,8 @@ void mwply_destroy(Context& c) {
     MoviePlayer* p = player_of(arg32(c, 0));
     if (!p) return;
     finish_record(*p);
+    stop_audio(services(), *p);
     *p = MoviePlayer{};
-    stop_audio(services());
     ++movies().destroys;
 }
 
@@ -278,9 +276,7 @@ void start_movie(Context& c, bool loop) {
     p->path = guest_string(arg32(c, 1));
     p->loop = loop;
     finish_record(*p);
-    p->decoder.reset();
-    stop_audio(s);
-    if (!media::audio_sink()) media::set_audio_sink(&g_movie_audio); // a self-test may have put its own sink there
+    stop_audio(s, *p);
     MovieRecord record;
     record.path = p->path;
     if (upper_base(s.movie.requested_path) == upper_base(p->path)) record.requested = s.movie.requested_path;
@@ -366,7 +362,7 @@ void mwply_get_cur_frm(Context& c) {
         // Never "whatever the decoder thread has reached by now", which depends on thread timing and would make the
         // mixer's input differ between runs: audio_reached() stops at a point fixed by the file and the frames taken.
         const double until = shown + kAudioLead;
-        g_movie_audio.drain(s.audio->mixer, std::min(until, p->decoder->audio_reached(until)));
+        p->audio->drain(s.audio->mixer, p->audio_slot, std::min(until, p->decoder->audio_reached(until)));
     }
     wr32(out + 0x00, buffer);
     wr32(out + 0x04, static_cast<u32>(frame.index));

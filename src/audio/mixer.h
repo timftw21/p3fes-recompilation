@@ -56,7 +56,8 @@ enum class CommandKind : u8 {
 };
 
 struct Command {
-    u64 at = 0;
+    u64 at = 0, order = 0;
+    std::array<u64, 2> boundary{}; // producer positions at flush or close
     CommandKind kind = CommandKind::KillVoices;
     u8 slot = 0;
     u16 a = 0;
@@ -91,9 +92,11 @@ private:
 
 // One channel of a PCM stream: a ring the control side writes and the mixer reads, with the resampler's position.
 struct StreamChannel {
-    std::vector<s16> ring = std::vector<s16>(kStreamRing);
-    std::atomic<u64> written{0}; // total samples pushed
-    u64 pos = 0;                 // render side: read position in the stream's samples, 32.32 fixed point
+    // Each sample carries its position so an overwrite cannot mix different generations of filter history.
+    std::vector<std::atomic<u64>> ring = std::vector<std::atomic<u64>>(kStreamRing);
+    std::atomic<u64> written{0};
+    u64 pos = 0, history_start = 0;
+    u32 fraction = 0; // numerator with denominator kSampleRate
     float gain_l = 0, gain_r = 0;
 };
 
@@ -185,6 +188,7 @@ public:
     void write_capture(const fs::path& wav) const;
     void set_sink(AudioSink* sink) { sink_ = sink; }
 
+    // Query after the render callback has stopped, or on the virtual render thread.
     MixerStats stats() const;
     void write_report(JsonWriter& out) const;
     const StreamSlot& stream(u32 slot) const { return streams_[slot]; }
@@ -192,7 +196,7 @@ public:
 
 private:
     void apply(const Command& c);
-    void render_block(float* l, float* r, u32 frames);
+    void collect_commands(u64 now);
     void mix_streams(float* l, float* r, u32 frames);
     void measure(const float* l, const float* r, u32 frames);
 
@@ -200,6 +204,8 @@ private:
     std::array<u32, kStreamSlots> pcm_channels_{},
         pcm_rate_{}; // what queue_pcm last set a slot up with (the control side's view)
     CommandRing commands_;
+    std::vector<Command> pending_;
+    u64 next_order_ = 0;
     std::unique_ptr<Synth> synth_;
     std::atomic<u64> position_{0};
     float master_l_ = 1, master_r_ = 1;

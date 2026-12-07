@@ -304,6 +304,20 @@ struct CriState {
 // handle (the work buffer's address, which the game only stores and passes back), a state as the library reports it
 // (0 stopped, 1 preparing, 2 playing, 3 play ended, 4 error), and the frame clock: frame k is the current frame from
 // play_cycle + k frames of the movie's rate on the virtual clock.
+class MovieAudioQueue final : public media::AudioSink {
+public:
+    void submit(const s16* interleaved, u32 frames, u32 rate, u32 channels, double time) override;
+    void drain(audio::Mixer& mixer, u32 slot, double until);
+private:
+    struct Block {
+        double time;
+        u32 rate, channels;
+        std::vector<s16> samples;
+    };
+    std::mutex mutex_;
+    std::deque<Block> blocks_;
+};
+
 struct MoviePlayer {
     bool used = false;
     u32 handle = 0;
@@ -312,6 +326,8 @@ struct MoviePlayer {
     u32 frame_sync = 0;
     bool loop = false;
     std::string path;
+    u32 audio_slot = 0;
+    std::unique_ptr<MovieAudioQueue> audio;
     std::unique_ptr<media::MovieDecoder> decoder;
     u64 play_cycle = 0;   // the virtual time of frame 0 (the start of the movie)
     s64 last_index = -1;  // the last frame handed to the game
@@ -330,8 +346,8 @@ struct MovieRecord {
     std::string error;
 };
 struct MovieState {
-    std::array<MoviePlayer, 4> players;
     std::vector<std::unique_ptr<IsoVolume>> volumes; // the CVM archives' ISO volumes, opened at the first movie
+    std::array<MoviePlayer, 4> players; // decoders join before their volumes are destroyed
     bool volumes_open = false;
     std::string requested_path; // the last path given to the game's movie start wrapper 0x001023f0 (M-PATH)
     u64 creates = 0, destroys = 0, starts = 0, get_frames = 0, frames_given = 0, frames_too_large = 0;

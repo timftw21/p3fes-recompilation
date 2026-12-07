@@ -751,16 +751,8 @@ void draw2d(Context& c) {
 }
 
 // Sofdec's player natives against a real movie of the disc: create, start, status, the frame clock and the frame object.
-struct CountingSink : media::AudioSink {
-    std::atomic<u64> frames{0};
-    std::atomic<u32> rate{0}, channels{0};
-    void submit(const s16*, u32 n, u32 r, u32 ch, double) override { frames += n, rate = r, channels = ch; }
-};
-CountingSink g_sink;
-
 void sofdec(Context& c) {
     Services& s = *running_services();
-    media::set_audio_sink(&g_sink);
     const u32 cprm = kA, work = 0x0050'0000;
     std::memset(guest_ptr(cprm), 0, 0x30);
     wr32(cprm + 0x00, 1), wr32(cprm + 0x04, 5'000'000), wr32(cprm + 0x08, 640), wr32(cprm + 0x0C, 448);
@@ -803,8 +795,9 @@ void sofdec(Context& c) {
     args(c, ply, kC);
     natives::mwply_get_cur_frm(c);
     g_trace.counters[2] = rd32(kC + 0x24);
-    g_trace.counters[6] = g_sink.frames.load();
-    g_trace.counters[7] = g_sink.rate.load() | g_sink.channels.load() << 24;
+    g_trace.counters[6] = s.audio->mixer.stats().samples_pushed;
+    const auto& info = s.movie.players[0].decoder->info();
+    g_trace.counters[7] = info.audio_rate | info.audio_channels << 24;
     args(c, ply);
     natives::mwply_destroy(c);
     args(c, ply);
@@ -822,7 +815,6 @@ void sofdec(Context& c) {
     args(c, ply2);
     natives::mwply_get_stat(c);
     g_trace.counters[5] = static_cast<u32>(c.gpr[2].lo);
-    media::set_audio_sink(nullptr);
     finish(c);
 }
 

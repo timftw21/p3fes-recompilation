@@ -64,8 +64,9 @@ int movie_command(const Paths& paths, const std::map<std::string, std::string>& 
     media::VideoFrame frame;
     u64 next = 0;
     std::ranges::sort(wanted);
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
     for (const u64 index : wanted) {
-        if (!decoder.frame(index, frame)) break;
+        if (!decoder.frame(index, frame)) { ok = false; break; }
         const fs::path path = dir / std::format("{}_{:05}.png", stem, frame.index);
         std::string error;
         const bool wrote = render::write_png(path, frame.width, frame.height, frame.rgba.data(), error);
@@ -78,6 +79,10 @@ int movie_command(const Paths& paths, const std::map<std::string, std::string>& 
     media::VideoFrame skip;
     while (decoder.frame(next, skip)) ++next;
     out.field("frames_total", decoder.frames_total()).field("audio_sample_frames", decoder.audio_samples());
+    if (const auto error = decoder.error(); !error.empty()) {
+        out.field("error", error);
+        ok = false;
+    }
     out.field("ok", ok).end_object();
     return ok ? 0 : 1;
 }

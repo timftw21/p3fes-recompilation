@@ -159,6 +159,7 @@ void Services::signal_event(u32 id) {
 }
 
 void Services::finish() {
+    if (options.live_audio) set_audio_source(nullptr, nullptr); // finish mixing before taking its final statistics
     audio->advance(kernel.now());
     if (!options.audio_capture.empty()) audio->mixer.write_capture(options.audio_capture);
 }

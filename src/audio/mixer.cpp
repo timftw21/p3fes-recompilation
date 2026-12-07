@@ -66,6 +66,7 @@ float resampler_tap(u32 tap, float phase) {
 // ---------------------------------------------------------------------------------------------------------
 
 Mixer::Mixer() : synth_(std::make_unique<Synth>()) {
+    pending_.reserve(kCommandRing);
     (void)kernel(); // build the table now, not on the audio thread
     scratch_l_.assign(kChunk, 0.0f);
     scratch_r_.assign(kChunk, 0.0f);
@@ -75,24 +76,35 @@ Mixer::Mixer() : synth_(std::make_unique<Synth>()) {
 Mixer::~Mixer() = default;
 
 void Mixer::post(const Command& c) {
-    if (commands_.push(c)) return;
+    if ((c.kind == CommandKind::StreamConfig || c.kind == CommandKind::StreamFlush ||
+         c.kind == CommandKind::StreamClose) && c.slot >= kStreamSlots) return;
+    Command command = c;
+    command.order = next_order_++;
+    if (commands_.push(command)) return;
     if (virtual_) {
-        advance_to(std::max(c.at, position_.load()));
-        if (commands_.push(c)) return;
+        advance_to(std::max(c.at, position()));
+        collect_commands(position());
+        if (commands_.push(command)) return;
     }
     ++stats_.commands_dropped;
 }
 
 void Mixer::stream_push(u32 slot, u32 channel, const s16* samples, u32 count) {
+    if (slot >= kStreamSlots || channel >= 2 || !count) return;
     StreamChannel& sc = streams_[slot].channel[channel];
     u64 w = sc.written.load(std::memory_order_relaxed);
-    for (u32 i = 0; i < count; ++i) sc.ring[(w + i) & (kStreamRing - 1)] = samples[i];
+    const u32 first = count > kStreamRing ? count - kStreamRing : 0;
+    for (u32 i = first; i < count; ++i) {
+        const u64 index = w + i;
+        sc.ring[index & (kStreamRing - 1)].store((index << 16) | static_cast<u16>(samples[i]), std::memory_order_relaxed);
+    }
     sc.written.store(w + count, std::memory_order_release);
     stats_.samples_pushed += count;
 }
 
 void Mixer::stream_config(u64 at, u32 slot, u32 channels, u32 rate, const float gain[2], const float pan[2]) {
     // The pans are -15 (left) to +15 (right), 0 the centre; a constant-power law (knowledge/audio_rules.md A-PAN).
+    if (slot >= kStreamSlots) return;
     Command c;
     c.at = at;
     c.kind = CommandKind::StreamConfig;
@@ -135,17 +147,21 @@ void Mixer::close_pcm(u32 slot) {
 }
 
 void Mixer::stream_flush(u64 at, u32 slot) {
+    if (slot >= kStreamSlots) return;
     Command c;
     c.at = at;
     c.kind = CommandKind::StreamFlush;
+    for (unsigned ch = 0; ch < 2; ++ch) c.boundary[ch] = streams_[slot].channel[ch].written.load();
     c.slot = static_cast<u8>(slot);
     post(c);
 }
 
 void Mixer::stream_close(u64 at, u32 slot) {
+    if (slot >= kStreamSlots) return;
     Command c;
     c.at = at;
     c.kind = CommandKind::StreamClose;
+    for (unsigned ch = 0; ch < 2; ++ch) c.boundary[ch] = streams_[slot].channel[ch].written.load();
     c.slot = static_cast<u8>(slot);
     post(c);
 }
@@ -213,11 +229,16 @@ void Mixer::apply(const Command& c) {
         }
         break;
     }
-    case CommandKind::StreamFlush:
-        for (StreamChannel& sc : streams_[c.slot].channel) sc.pos = sc.written.load(std::memory_order_acquire) << 32;
-        break;
     case CommandKind::StreamClose:
         streams_[c.slot].open = false;
+        [[fallthrough]];
+    case CommandKind::StreamFlush:
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            auto& sc = streams_[c.slot].channel[ch];
+            sc.pos = sc.history_start = c.boundary[ch];
+            sc.fraction = 0;
+            streams_[c.slot].starved[ch] = false;
+        }
         break;
     case CommandKind::VoiceOn:
         synth_->voice_on(c.voice);
@@ -245,53 +266,57 @@ void Mixer::mix_streams(float* l, float* r, u32 frames) {
     const KernelTable& k = kernel();
     for (StreamSlot& s : streams_) {
         if (!s.open) continue;
-        const u64 step = (static_cast<u64>(s.rate) << 32) / kSampleRate;
+        u64 written[2]{}, skip = 0;
         for (u32 ch = 0; ch < s.channels; ++ch) {
             StreamChannel& sc = s.channel[ch];
-            const u64 written = sc.written.load(std::memory_order_acquire);
-            if (sc.gain_l == 0 && sc.gain_r == 0) {
-                // Muted: the position still advances with the samples that exist.
-            }
-            for (u32 i = 0; i < frames; ++i) {
-                u64 ipos = sc.pos >> 32;
-                if (written > kStreamRing - 64 && ipos + (kStreamRing - 64) < written) {
-                    // The writer has lapped the reader: skip to the oldest sample that is still intact.
-                    ipos = written - (kStreamRing - 64);
-                    sc.pos = ipos << 32;
-                    overruns_.fetch_add(1, std::memory_order_relaxed);
-                }
-                if (ipos >=
-                    written) { // nothing to play (yet): counted once each time a stream that had samples runs dry
-                    if (!s.starved[ch] && written != 0) ++s.underruns;
+            written[ch] = sc.written.load(std::memory_order_acquire);
+            const u64 oldest = written[ch] > kStreamRing ? written[ch] - kStreamRing : 0;
+            if (oldest > sc.pos) skip = std::max(skip, oldest - sc.pos);
+            sc.history_start = std::max(sc.history_start, oldest);
+        }
+        if (skip) {
+            for (u32 ch = 0; ch < s.channels; ++ch) s.channel[ch].pos += skip;
+            overruns_.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (u32 i = 0; i < frames; ++i) {
+            float sample[2]{};
+            bool available = true;
+            for (u32 ch = 0; ch < s.channels; ++ch) {
+                StreamChannel& sc = s.channel[ch];
+                if (sc.pos >= written[ch]) {
+                    if (!s.starved[ch] && written[ch] > sc.history_start) ++s.underruns;
                     s.starved[ch] = true;
+                    available = false;
                     continue;
                 }
-                s.starved[ch] = false;
-                float v;
+                const auto read = [&](u64 index) {
+                    const u64 cell = sc.ring[index & (kStreamRing - 1)].load(std::memory_order_relaxed);
+                    if ((cell ^ (index << 16)) >> 16) available = false;
+                    return static_cast<float>(static_cast<s16>(cell));
+                };
                 if (s.rate == kSampleRate) {
-                    v = static_cast<float>(sc.ring[ipos & (kStreamRing - 1)]);
+                    sample[ch] = read(sc.pos);
                 } else {
-                    const float frac = static_cast<float>(static_cast<u32>(sc.pos)) * (1.0f / 4294967296.0f);
-                    const float scaled = frac * kPhases;
-                    const u32 p0 = static_cast<u32>(scaled);
-                    const float w = scaled - static_cast<float>(p0);
-                    const float* h0 = k.h[p0];
-                    const float* h1 = k.h[p0 + 1];
-                    const s64 first =
-                        static_cast<s64>(ipos) - 8 - 7; // the delay of 8 samples keeps every tap in the past
-                    float acc = 0;
+                    const u32 phase = sc.fraction * kPhases;
+                    const u32 p = phase / kSampleRate;
+                    const float blend = static_cast<float>(phase % kSampleRate) / kSampleRate;
                     for (u32 j = 0; j < kTaps; ++j) {
-                        const s64 idx = first + j;
-                        if (idx < 0) continue;
-                        acc += static_cast<float>(sc.ring[static_cast<u64>(idx) & (kStreamRing - 1)]) *
-                               (h0[j] * (1.0f - w) + h1[j] * w);
+                        const u32 back = kTaps - 1 - j;
+                        if (sc.pos - sc.history_start < back) continue;
+                        const float h = k.h[p][j] + blend * (k.h[p + 1][j] - k.h[p][j]);
+                        sample[ch] += read(sc.pos - back) * h;
                     }
-                    v = acc;
                 }
-                v *= 1.0f / 32768.0f;
-                l[i] += v * sc.gain_l;
-                r[i] += v * sc.gain_r;
-                sc.pos += step;
+            }
+            if (!available) continue; // starved stereo channels resume on the same sample
+            for (u32 ch = 0; ch < s.channels; ++ch) {
+                StreamChannel& sc = s.channel[ch];
+                s.starved[ch] = false;
+                l[i] += sample[ch] * (sc.gain_l / 32768.0f);
+                r[i] += sample[ch] * (sc.gain_r / 32768.0f);
+                const u64 next = u64{sc.fraction} + s.rate;
+                sc.pos += next / kSampleRate;
+                sc.fraction = static_cast<u32>(next % kSampleRate);
             }
         }
     }
@@ -312,20 +337,34 @@ void Mixer::measure(const float* l, const float* r, u32 frames) {
     stats_.frames += frames;
 }
 
+void Mixer::collect_commands(u64 now) {
+    const auto later = [](const Command& a, const Command& b) {
+        return a.at != b.at ? a.at > b.at : a.order > b.order;
+    };
+    for (;;) {
+        while (pending_.size() < pending_.capacity()) {
+            const Command* next = commands_.peek();
+            if (!next) break;
+            pending_.push_back(*next);
+            std::push_heap(pending_.begin(), pending_.end(), later);
+            commands_.pop();
+        }
+        if (pending_.empty() || pending_.front().at > now) return;
+        std::pop_heap(pending_.begin(), pending_.end(), later);
+        const Command& due = pending_.back();
+        if (due.at < now) ++stats_.commands_late;
+        apply(due);
+        pending_.pop_back();
+    }
+}
+
 void Mixer::render(float* out, u32 frames) {
     u32 done = 0;
     while (done < frames) {
         u32 n = std::min(frames - done, kChunk);
         const u64 pos = position_.load(std::memory_order_relaxed);
-        while (const Command* c = commands_.peek()) {
-            if (c->at > pos) {
-                n = static_cast<u32>(std::min<u64>(n, c->at - pos));
-                break;
-            }
-            if (c->at < pos) ++stats_.commands_late;
-            apply(*c);
-            commands_.pop();
-        }
+        collect_commands(pos);
+        if (!pending_.empty()) n = static_cast<u32>(std::min<u64>(n, pending_.front().at - pos));
         float* l = scratch_l_.data();
         float* r = scratch_r_.data();
         std::fill_n(l, n, 0.0f);
@@ -338,8 +377,8 @@ void Mixer::render(float* out, u32 frames) {
         }
         measure(l, r, n);
         for (u32 i = 0; i < n; ++i) {
-            out[2 * (done + i)] = l[i];
-            out[2 * (done + i) + 1] = r[i];
+            out[size_t{2} * (done + i)] = l[i];
+            out[size_t{2} * (done + i) + 1] = r[i];
         }
         position_.store(pos + n, std::memory_order_release);
         done += n;
@@ -357,7 +396,7 @@ void Mixer::advance_to(u64 target) {
             capture_.resize(at + size_t{n} * 2);
             for (u32 i = 0; i < n * 2; ++i) {
                 const float v = std::clamp(interleaved_[i], -1.0f, 1.0f);
-                capture_[at + i] = static_cast<s16>(std::lrintf(v * 32767.0f));
+                capture_[at + i] = static_cast<s16>(std::clamp(std::lround(v * 32768.0f), -32768L, 32767L));
             }
         }
         if (sink_) sink_->submit(interleaved_.data(), n);
@@ -421,8 +460,10 @@ MixerThread::~MixerThread() {
 // ---------------------------------------------------------------------------------------------------------
 
 void write_wav16(const fs::path& path, const std::vector<s16>& interleaved, u32 rate) {
+    if (!rate || rate > UINT32_MAX / 4 || interleaved.size() % 2 || interleaved.size() > (UINT32_MAX - 36u) / 2)
+        fail("invalid stereo PCM dimensions for a RIFF/WAVE file");
     const u32 data_bytes = static_cast<u32>(interleaved.size() * 2);
-    std::vector<u8> file(44 + data_bytes);
+    std::array<u8, 44> file{};
     const auto put32 = [&](size_t at, u32 v) { std::memcpy(&file[at], &v, 4); };
     const auto put16 = [&](size_t at, u16 v) { std::memcpy(&file[at], &v, 2); };
     std::memcpy(&file[0], "RIFF", 4);
@@ -437,8 +478,10 @@ void write_wav16(const fs::path& path, const std::vector<s16>& interleaved, u32 
     put16(34, 16); // bits
     std::memcpy(&file[36], "data", 4);
     put32(40, data_bytes);
-    if (data_bytes) std::memcpy(&file[44], interleaved.data(), data_bytes);
-    write_file(path, file);
+    OutputFile output(path);
+    output.write(file);
+    if (data_bytes) output.write({reinterpret_cast<const u8*>(interleaved.data()), data_bytes});
+    output.close();
 }
 
 } // namespace p3fes::audio

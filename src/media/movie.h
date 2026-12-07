@@ -41,10 +41,6 @@ public:
     virtual void submit(const s16* interleaved, u32 frames, u32 sample_rate, u32 channels, double time_seconds) = 0;
 };
 
-// The sink movies play into (null: the samples are dropped but counted). Set it before a movie starts.
-void set_audio_sink(AudioSink* sink);
-AudioSink* audio_sink();
-
 struct MovieInfo {
     u32 width = 0, height = 0;
     u32 fps_num = 30000, fps_den = 1001; // the frame rate (the video stream's, 29.97 when it names none)
@@ -57,7 +53,7 @@ class MovieDecoder {
 public:
     // `audio_stream` is the index among the file's audio streams that is decoded and sent to the sink; `ahead` is how
     // many decoded frames the worker keeps.
-    MovieDecoder(ReadAt read, u64 size, u32 audio_stream = 0, size_t ahead = 12);
+    MovieDecoder(ReadAt read, u64 size, u32 audio_stream = 0, size_t ahead = 12, AudioSink* sink = nullptr);
     ~MovieDecoder();
     MovieDecoder(const MovieDecoder&) = delete;
     MovieDecoder& operator=(const MovieDecoder&) = delete;
@@ -80,7 +76,7 @@ public:
     u64 frames_total() const { return total_.load(); }
     u64 frames_decoded() const { return decoded_.load(); }
     u64 audio_samples() const { return audio_samples_.load(); } // sample frames sent to the sink
-    const std::string& error() const { return error_; }
+    std::string error() const { std::lock_guard lock(mutex_); return error_; }
 
 private:
     struct Impl;
@@ -93,10 +89,10 @@ private:
     MovieInfo info_;
     std::unique_ptr<Impl> impl_;
 
-    std::mutex mutex_;
+    AudioSink* sink_; // owned by the caller until the decoder joins its worker
+    mutable std::mutex mutex_;
     std::condition_variable wake_worker_, wake_consumer_;
     std::deque<VideoFrame> ready_;
-    u64 wanted_ = 0; // the lowest frame index the consumer still wants
     bool stopping_ = false, info_ready_ = false;
     bool worker_full_ = false;  // the worker waits for room in `ready_`
     double audio_seconds_ = 0;  // movie time the audio sent to the sink has reached
