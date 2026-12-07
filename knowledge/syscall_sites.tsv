@@ -1,7 +1,7 @@
 pc	number	name	function
 0x001001c8	60	SetupThread	0x00100008
 0x001001e4	61	SetupHeap	0x00100008
-0x00100224	35	ExitThread	0x00100220
+0x00100224	35	ExitThread	0x00100220 (ExitThread)
 0x004f915c	128	_GetGsDxDyOffset	0x004f9158 (_GetGsDxDyOffset)
 0x00502d64	2	SetGsCrt	0x00502d60 (SetGsCrt)
 0x00502d84	4	KExit	0x00502d80 (KExit)

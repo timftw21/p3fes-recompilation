@@ -61,7 +61,11 @@ struct alignas(16) Context {
 
     u32 cop0[32];  // the COP0 registers the game can read; Status holds the interrupt-enable state
 
-    u8 pending_event;  // non-zero when a safe point must run the runtime (interrupts, timers, preemption)
+    u8 pending_event;  // non-zero when a safe point must run the runtime (an asynchronous request: a stop)
+    // Loop back-edges count down this budget; at zero the safe point's slow path runs and advances the virtual
+    // clock by what was used (runtime.h, system/kernel.cpp). One unit stands for kCyclesPerBackEdge EE cycles.
+    s32 budget;
+    u32 thread_id;  // the guest thread this context belongs to (0: none), for stop reports
 };
 
 // A translated guest function: it reads its arguments from the context and leaves its results there.
@@ -84,12 +88,17 @@ static_assert(offsetof(Context, vu_clip) == 1240 && offsetof(Context, vu_cmsar0)
 static_assert(offsetof(Context, vi) == 1248);
 static_assert(offsetof(Context, cop0) == 1280);
 static_assert(offsetof(Context, pending_event) == 1408);
+static_assert(offsetof(Context, budget) == 1412 && offsetof(Context, thread_id) == 1416);
+
+// A budget no run uses up: contexts that no kernel drives (the CPU checks) never reach the slow path.
+inline constexpr s32 kUnlimitedBudget = 0x4000'0000;
 
 // All registers zero, VF0 = (0, 0, 0, 1.0f), the kernel's interrupt state (IE and EIE set, kernel mode).
 inline void context_reset(Context& c) {
     c = Context{};
     c.vf[0][3] = 0x3F80'0000;
     c.cop0[cop0reg::Status] = status_bit::IE | status_bit::EIE;
+    c.budget = kUnlimitedBudget;
 }
 
 // EI and DI change EIE only where the manual allows: in kernel mode, in exception or error level, or when

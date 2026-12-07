@@ -1,0 +1,127 @@
+#pragma once
+// The Direct3D 11 renderer (DESIGN.txt section 4): it consumes the native draw lists the bound graphics calls record
+// (src/system/draw_list.h) on a render thread with the immediate context. Render targets, textures and palettes are
+// D3D11 resources made from the calls that make them: no GS local memory exists. The GS's pixel pipeline (texture
+// function, fog, alpha test and its fail modes, destination alpha test, depth test, blend, clamp, masks) is one pixel
+// shader on rasterizer-ordered views (src/render/shaders/gs.hlsl); knowledge/render_rules.md records every rule and
+// what is UNVERIFIED. Headless runs render offscreen on the GPU (WARP when there is none).
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/file.h"
+#include "system/draw_list.h"
+
+namespace p3fes::render {
+
+class Renderer;
+
+// What a window needs of the render thread (src/ui/presenter.cpp). Every call is on the render thread, so the
+// immediate context is the sink's to use inside it; none may block for long. The renderer has no window of its own.
+class FrameSink {
+public:
+    virtual ~FrameSink() = default;
+    virtual void before_list(Renderer&, const graphics::DrawList&) {}
+    // After a list was drawn; `presented` when it ended in a present (the game showing a new display buffer).
+    virtual void after_list(Renderer&, const graphics::DrawList&, bool presented) { (void)presented; }
+    // Every few milliseconds while no list is waiting: the overlay and the window's own redraws.
+    virtual void idle(Renderer&) {}
+    // The renderer is gone (its thread has ended): the device stays alive in the sink's own references.
+    virtual void renderer_closed() {}
+};
+
+struct RendererOptions {
+    FrameSink* sink = nullptr;          // play: the window; null for headless runs
+    bool force_warp = false;            // use WARP even when there is a GPU
+    bool debug_layer = false;           // the D3D11 debug layer (run --d3d-debug)
+    bool threaded = true;               // a render thread; false: draw lists run on the caller's thread at submit
+    fs::path screenshot_dir;            // where screenshots go (empty: none can be taken)
+    std::vector<u64> screenshot_frames; // the presents to write a PNG of
+    u64 screenshot_every = 0;           // and every Nth present, 0: none
+};
+
+struct DeviceInfo {
+    std::string adapter;
+    bool warp = false;
+    bool rov = false; // rasterizer-ordered views are supported
+    u32 feature_level = 0;
+    u64 video_memory = 0;
+};
+
+// What the renderer did for one list (one frame): the statistics next to the step 3 summary (DESIGN.txt section 7).
+struct FrameStats {
+    u64 frame = 0;
+    u32 commands = 0, draws = 0, vertices = 0, state_changes = 0, texture_uploads = 0, texture_cache_hits = 0,
+        palette_uploads = 0, target_switches = 0, clears = 0, uploads = 0, readbacks = 0, targets_made = 0,
+        skipped_draws = 0, mesh_draws = 0;
+    double gpu_ms = -1; // -1: not measured
+    bool present = false;
+    bool operator==(const FrameStats&) const = default;
+};
+
+struct ScreenshotRecord {
+    u64 frame = 0;
+    fs::path path;
+    u32 width = 0, height = 0;
+    bool ok = false;
+    std::string error;
+};
+
+class Renderer {
+public:
+    // Makes the device, the shaders and the states (everything is created here: nothing is compiled or created lazily).
+    // Returns null and sets `error` when no device can draw (no rasterizer-ordered views, no adapter).
+    static std::unique_ptr<Renderer> create(const RendererOptions& options, std::string& error);
+    ~Renderer();
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+
+    const DeviceInfo& device() const;
+
+    // Draws the list (and takes the screenshots it asks for). With a render thread this returns when the list is
+    // queued.
+    void submit(graphics::DrawList&& list);
+    // Waits until every submitted list has been drawn.
+    void wait_idle();
+
+    // The words of a rectangle of a render target as the GS keeps them (R in the low byte, A in the high byte for a
+    // frame buffer; the Z the GS keeps for a depth buffer). Waits for the drawing first. False for an unknown handle.
+    bool read_target(graphics::Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words);
+    // The display buffer as an RGBA8 image of out_w x out_h (the presentation pass: bilinear stretch of the display
+    // area (x, y, w, h) of the target). Waits for the drawing first.
+    bool present_image(graphics::Handle target, u32 x, u32 y, u32 w, u32 h, u32 out_w, u32 out_h,
+                       std::vector<u8>& rgba);
+    // Writes the last presented display buffer to a PNG (4:3 at the buffer's width). Waits for the drawing first.
+    bool screenshot_last(const fs::path& path, std::string& error);
+    bool has_presented() const;
+
+    // ---- for a FrameSink, on the render thread only ----
+    void* d3d_device() const;  // ID3D11Device*
+    void* d3d_context() const; // ID3D11DeviceContext*, the immediate context
+    // The 4:3 size the presented display area is shown at (its width, three quarters of that high).
+    bool presented_size(u32& width, u32& height) const;
+    // Draws the last presented display area, stretched to width x height, into an ID3D11RenderTargetView (the
+    // presentation pass). False when nothing was presented.
+    bool draw_presented(void* render_target_view, u32 width, u32 height);
+    // The same image as RGBA8 (a screenshot), without waiting for the drawing.
+    bool capture_presented(std::vector<u8>& rgba, u32& width, u32& height);
+    // The statistics of the list `lag` lists back (0 the latest); the GPU time of a list is known a few lists later.
+    FrameStats recent_stats(size_t lag) const;
+
+    std::vector<FrameStats> frame_stats() const; // after wait_idle()
+    std::vector<ScreenshotRecord> screenshots() const;
+    std::string last_error() const;
+    // Totals over every frame so far.
+    FrameStats totals() const;
+
+private:
+    Renderer();
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// stb_image_write's PNG encoder behind one function (src/render/png.cpp).
+bool write_png(const fs::path& path, u32 width, u32 height, const u8* rgba, std::string& error);
+
+} // namespace p3fes::render

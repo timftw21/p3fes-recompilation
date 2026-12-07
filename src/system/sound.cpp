@@ -1,0 +1,313 @@
+// libsdr and the Standard Kit as natives (DESIGN.txt sections 3 and 5; knowledge/iop_services.md S-SOUND rules). The
+// game's whole sound path is the sceSdRemote RPC (server 0x80000701) with three function numbers: SetParam (0x8010),
+// the callback init (0xe620) and the kit channel (0x90f0), behind which SKSOUND, SKHSYNTH and SKSESQ answer 0x40-byte
+// packets. The natives stand at the library's functions: sceSdRemoteInit, sceSdRemote, sceSdRemoteCallbackInit and
+// the eight kit wrappers, so no packet is built or decoded. The state is a native synthesizer's: core parameters, sound
+// memory, banks, tracks, sequence data and players with the ids and error codes the kit returns. The banks and
+// sequences are parsed by audio/sound_kit.cpp, the sequencer runs on the virtual clock and the mixer
+// (audio/mixer.cpp) renders the voices: the status the game queries is the sequencer's real state.
+
+#include <algorithm>
+#include <cstring>
+
+#include "system/guest_memory.h"
+#include "system/natives.h"
+#include "system/services.h"
+
+namespace p3fes::system {
+
+namespace natives {
+
+using cpu::Context;
+
+namespace {
+
+// The kit's error codes (knowledge/iop_services.md S-KIT-ERRORS; read from the IOP modules' code, not from a console).
+constexpr s32 kNoSlot = -101, kBadParameter = -102, kNotLoaded = -201, kInUse = -202, kBadCommand = -310;
+constexpr u32 kSpu2Size = 2u << 20;
+
+// The IOP's own name for a missing argument: -1 means "allocate".
+bool allocate_request(u32 id) { return static_cast<s32>(id) < 0; }
+
+SoundState& sound() {
+    SoundState& s = services().sound;
+    if (s.spu2_ram.empty()) {
+        s.spu2_ram.assign(kSpu2Size, 0);
+        services().audio->mixer.bind_sound_memory(s.spu2_ram.data(), kSpu2Size); // never reallocated from here on
+    }
+    return s;
+}
+
+audio::AudioSystem& audio() { return *services().audio; }
+u64 now_samples() { return audio::Mixer::samples_at(services().kernel.now()); }
+// The sequencer and the mixer follow the virtual clock to the time of a kit call.
+void tick() { audio().advance(services().kernel.now()); }
+
+// The effect the kit's mode, enable and volume operations describe: the hall reverb with the volume the game sets.
+void refresh_effect(const SoundState& s) {
+    const bool enabled = s.effect_enable[1] != 0 && (s.effect_mode[1] & 0xFF) != 0;
+    const auto volume = s.params.find(0xB80);
+    audio().kit.set_effect(now_samples(), enabled, volume == s.params.end() ? 0 : volume->second);
+}
+
+std::span<const u8> iop_bytes(u32 address, u32 size) {
+    Services& sv = services();
+    if (!sv.iop.contains(address, size)) return {};
+    return {sv.iop.data(address), size};
+}
+
+template <class Array> s32 first_free(const Array& entries, u32 mask, u32 want) {
+    for (size_t i = 0; i < entries.size(); ++i)
+        if ((entries[i].flags & mask) == want) return static_cast<s32>(i);
+    return -1;
+}
+
+} // namespace
+
+// sceSdRemoteInit() (0x00512868): binds the sceSdRemote server and waits for it; here the server is native.
+void sdr_remote_init(Context& c) {
+    sound().remote_up = true;
+    set_result(c, 0);
+}
+
+// sceSdRemote(flag, command, ...) (0x005129c0). The game issues SetParam (0x8010: entry, value) and the callback
+// init (0xe620) here; the kit channel (0x90f0) is bound at its wrappers. Any other command is not bound and stops.
+void sdr_remote(Context& c) {
+    SoundState& s = sound();
+    const u32 command = arg32(c, 1);
+    ++s.remote_calls;
+    switch (command) {
+    case 0x8010: // sceSdSetParam(entry, value)
+        s.params[arg32(c, 2)] = arg32(c, 3);
+        return set_result(c, 0);
+    case 0xE620: // the IOP creates its callback thread: nothing here
+        return set_result(c, 0);
+    default:
+        stop_iop(c, "sceSdRemote", 0x8000'0701u, command, std::format("command 0x{:x}: not bound", command));
+    }
+}
+
+// sceSdRemoteCallbackInit(priority) (0x00512d48): the game never installs an interrupt handler, so the IOP never calls
+// the EE back; the library's handler table is cleared and a thread id is reported.
+void sdr_remote_callback_init(Context& c) {
+    for (const u32 word : {0x0078'27A0u, 0x0078'27A4u, 0x0078'27A8u, 0x0078'27ACu, 0x0078'27B0u, 0x0078'27B4u,
+                           0x0078'27B8u, 0x0078'27BCu, 0x0078'27C0u})
+        wr32(word, 0);
+    wr32(0x0078'27C4, 1);
+    set_result(c, 1);
+}
+
+// W1 (0x0051db00) SKSOUND "set" (p0 unused, p1 = the operation, p2.. its values): master volume of core 1, mute,
+// effect enable, effect mode and volume, SPDIF mode.
+void sk_set(Context& c) {
+    SoundState& s = sound();
+    ++s.kit_calls;
+    const u32 op = arg32(c, 1), p2 = arg32(c, 2), p3 = arg32(c, 3), p4 = arg32(c, 4);
+    switch (op) {
+    case 0x80: // master volume of core 1: 7-bit left and right to 15 bits
+        s.params[0x981] = (p2 * 129) & 0x7FFF;
+        s.params[0xA81] = (p3 * 129) & 0x7FFF;
+        audio().kit.set_master(now_samples(), std::min(p2, 127u), std::min(p3, 127u));
+        break;
+    case 0x81: s.mute = {p2 & 0xFFFF, p2 & 0xFFFF}; break;
+    case 0x82:
+        s.effect_enable = {p2 & 0xFFFF, p2 & 0xFFFF};
+        refresh_effect(s);
+        break;
+    case 0x83: // effect mode on both cores
+        s.effect_mode = {p2, p2};
+        s.effect_delay = {p3, p3};
+        s.effect_feedback = {p4, p4};
+        refresh_effect(s);
+        break;
+    case 0x84: { // effect volume: 7-bit to 15 bits
+        const u32 left = static_cast<u32>(static_cast<u64>(p2) * 32767 / 127), right = static_cast<u32>(static_cast<u64>(p3) * 32767 / 127);
+        s.params[0xB80] = s.params[0xB81] = left;
+        s.params[0xC80] = s.params[0xC81] = right;
+        refresh_effect(s);
+        break;
+    }
+    case 0x8F: s.spdif_mode = p2 & 0xFFFF; break;
+    default: stop_iop(c, "SKSOUND set", 0x8000'0701u, 0x90F0, std::format("operation 0x{:x}: not bound", op));
+    }
+    set_result(c, 0);
+}
+
+// W2 (0x0051dbc0) VoiceTrans: copies `size` bytes from the IOP address space to sound memory (a blocking transfer).
+void sk_voice_trans(Context& c) {
+    SoundState& s = sound();
+    Services& services_ = services();
+    ++s.kit_calls;
+    const u32 iop = arg32(c, 1), spu2 = arg32(c, 2), size = arg32(c, 3);
+    if (!services_.iop.contains(iop, size) || spu2 > kSpu2Size || size > kSpu2Size - spu2)
+        stop_iop(c, "SKSOUND voice transfer", 0x8000'0701u, 0x90F0,
+                 std::format("IOP 0x{:x} to sound memory 0x{:x}, {} bytes: out of range", iop, spu2, size));
+    std::memcpy(s.spu2_ram.data() + spu2, services_.iop.data(iop), size);
+    ++s.voice_trans_calls;
+    s.voice_trans_bytes += size;
+    set_result(c, static_cast<s32>(size));
+}
+
+// W3 (0x0051dc70) SKHSYNTH create(type, id, p2..p5): banks (HD, BD or both) and entries that instantiate a bank.
+// The HD is in IOP memory (p2, p3); the BD is already in sound memory (at p2 for a BD alone, at p4 with the HD).
+void hsyn_create(Context& c) {
+    SoundState& s = sound();
+    ++s.kit_calls;
+    const u32 type = arg32(c, 0), id = arg32(c, 1), p2 = arg32(c, 2), p3 = arg32(c, 3), p4 = arg32(c, 4), p5 = arg32(c, 5);
+    if (type >= 1 && type <= 3) {
+        s32 index = allocate_request(id) ? first_free(s.banks, 3, 0) : static_cast<s32>(id);
+        if (index < 0 || index >= static_cast<s32>(s.banks.size())) return set_result(c, kNoSlot);
+        KitBank& bank = s.banks[static_cast<size_t>(index)];
+        audio::SoundKit& kit = audio().kit;
+        if (type & 1) {
+            bank.hd_address = p2, bank.hd_size = p3;
+            bank.flags |= 1;
+            std::string error;
+            if (!kit.bank_hd(static_cast<u32>(index), iop_bytes(p2, p3), error)) s.kit_error = "bank HD: " + error;
+        }
+        if (type == 2) {
+            bank.bd_address = p2, bank.bd_size = p3;
+            bank.flags |= 2;
+            kit.bank_bd(static_cast<u32>(index), p2, p3);
+        } else if (type == 3) {
+            bank.bd_address = p4, bank.bd_size = p5;
+            bank.flags |= 2;
+            kit.bank_bd(static_cast<u32>(index), p4, p5);
+        }
+        ++s.banks_created;
+        return set_result(c, index);
+    }
+    if (type == 5) { // an entry that plays a bank
+        if (p2 >= s.banks.size() || (s.banks[p2].flags & 3) != 3) return set_result(c, kNotLoaded);
+        if (p3 > 15) return set_result(c, kBadParameter);
+        s32 track = allocate_request(id) ? first_free(s.tracks, 3, 0) : static_cast<s32>(id);
+        if (track < 0 || track >= static_cast<s32>(s.tracks.size())) return set_result(c, kNoSlot);
+        KitTrack& t = s.tracks[static_cast<size_t>(track)];
+        t.flags |= 2;
+        t.bank = p2;
+        ++s.entries_created;
+        return set_result(c, track);
+    }
+    set_result(c, kBadCommand);
+}
+
+// W4 (0x0051dd48) SKHSYNTH delete(type, id).
+void hsyn_delete(Context& c) {
+    SoundState& s = sound();
+    ++s.kit_calls;
+    const u32 type = arg32(c, 0), id = arg32(c, 1);
+    if (type == 5) {
+        if (id >= s.tracks.size()) return set_result(c, kNoSlot);
+        s.tracks[id].flags &= ~2u;
+        return set_result(c, 0);
+    }
+    if (type >= 1 && type <= 3) {
+        if (id >= s.banks.size()) return set_result(c, kNoSlot);
+        s.banks[id] = KitBank{};
+        audio().kit.bank_deleted(id);
+        return set_result(c, 0);
+    }
+    set_result(c, kBadCommand);
+}
+
+// W5 (0x0051ddf0) SKSESQ create(type, id, p2, p3): sequence data (type 0) or a player on a track (type 5).
+void sesq_create(Context& c) {
+    SoundState& s = sound();
+    ++s.kit_calls;
+    const u32 type = arg32(c, 0), id = arg32(c, 1), p2 = arg32(c, 2), p3 = arg32(c, 3);
+    if (type == 0) {
+        s32 index = allocate_request(id) ? first_free(s.sequence_data, 1, 0) : static_cast<s32>(id);
+        if (index < 0 || index >= static_cast<s32>(s.sequence_data.size())) return set_result(c, kNoSlot);
+        s.sequence_data[static_cast<size_t>(index)] = KitSequenceData{1, p2, p3};
+        std::string error;
+        if (!audio().kit.data_created(static_cast<u32>(index), iop_bytes(p2, p3), error))
+            s.kit_error = "sequence data: " + error;
+        return set_result(c, index);
+    }
+    if (type == 5) {
+        s32 track = allocate_request(id) ? first_free(s.tracks, 3, 0) : static_cast<s32>(id);
+        if (track < 0 || track >= static_cast<s32>(s.tracks.size())) return set_result(c, kNoSlot);
+        KitTrack& t = s.tracks[static_cast<size_t>(track)];
+        if (t.flags & 1) return set_result(c, kInUse);
+        if (p2 >= s.sequence_data.size()) return set_result(c, kNoSlot);
+        if (!(s.sequence_data[p2].flags & 1)) return set_result(c, kNotLoaded);
+        t.flags |= 1;
+        t.kind = 10;
+        t.data = p2;
+        ++s.players_created;
+        return set_result(c, track);
+    }
+    set_result(c, kBadCommand);
+}
+
+// W6 (0x0051deb0) SKSESQ delete(type, id).
+void sesq_delete(Context& c) {
+    SoundState& s = sound();
+    ++s.kit_calls;
+    const u32 type = arg32(c, 0), id = arg32(c, 1);
+    if (type == 0) {
+        if (id >= s.sequence_data.size()) return set_result(c, kNoSlot);
+        s.sequence_data[id] = KitSequenceData{};
+        audio().kit.data_deleted(id);
+        return set_result(c, 0);
+    }
+    if (type == 5) {
+        if (id >= s.tracks.size()) return set_result(c, kNoSlot);
+        if (!(s.tracks[id].flags & 1)) return set_result(c, kNotLoaded);
+        tick();
+        audio().kit.stop_track(id, now_samples());
+        s.tracks[id].flags &= ~0x80001u;
+        return set_result(c, 0);
+    }
+    set_result(c, kBadCommand);
+}
+
+// W7 (0x0051df58) SKSESQ control(player, op, kind, p3, p4): op 0 and 7 start a sequence (p3 the set, p4 the
+// sequence in it; the handle comes back and is released when the sequence ends), op 2 stops the sequence whose
+// handle is p3.
+void sesq_ctl(Context& c) {
+    SoundState& s = sound();
+    ++s.kit_calls;
+    const u32 player = arg32(c, 0), op = arg32(c, 1), kind = arg32(c, 2);
+    if (kind != 10) return set_result(c, 0);
+    if (player >= s.tracks.size()) return set_result(c, kNoSlot);
+    KitTrack& track = s.tracks[player];
+    if ((track.flags & 3) != 3) return set_result(c, kNotLoaded);
+    tick();
+    if (op == 0 || op == 7) {
+        const u32 handle = s.sequence_handle_counter++ & 31;
+        audio().kit.start(handle, player, track.bank, track.data, arg32(c, 3) & 0xFFFF, arg32(c, 4) & 0xFFFF,
+                          now_samples());
+        track.flags |= 0x80010;
+        ++s.sequences_started;
+        return set_result(c, static_cast<s32>(handle));
+    }
+    if (op == 2) {
+        if (!audio().kit.stop(arg32(c, 3) & 31, now_samples())) return set_result(c, kBadParameter);
+        if (audio().kit.active_on_track(player) == 0) track.flags &= ~0x80000u;
+        ++s.sequences_stopped;
+        return set_result(c, 0);
+    }
+    set_result(c, kBadCommand);
+}
+
+// W8 (0x0051e028) SKSESQ query(player, selector, kind, handle): the game ignores every result. The status is the
+// sequencer's: selector 1 says whether the sequence `handle` is still playing, selector 0 how many are playing on the
+// player's track (knowledge/audio_rules.md A-KIT-QUERY, UNVERIFIED).
+void sesq_query(Context& c) {
+    SoundState& s = sound();
+    ++s.kit_calls;
+    const u32 player = arg32(c, 0), selector = arg32(c, 1), kind = arg32(c, 2);
+    if (kind != 10) return set_result(c, 0);
+    tick();
+    switch (selector) {
+    case 0: return set_result(c, static_cast<s32>(audio().kit.active_on_track(player)));
+    case 1: return set_result(c, audio().kit.active(arg32(c, 3) & 31) ? 1 : 0);
+    case 3: return set_result(c, 0);
+    default: return set_result(c, kBadCommand);
+    }
+}
+
+} // namespace natives
+
+} // namespace p3fes::system

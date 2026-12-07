@@ -1,6 +1,9 @@
 #include "recompiler/ee_analysis.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <set>
+#include <unordered_set>
 
 namespace p3fes::ee {
 
@@ -52,15 +55,20 @@ Analysis::Analysis(const EeImage& image) : image_(image), code_(image.image().si
     // new function appears.
     for (int round = 0; round < 64; ++round) {
         while (!pending_.empty()) {
-            const u32 start = pending_.back();
-            pending_.pop_back();
+            // The lowest address first: a function is explored before the labels inside it that a table of code
+            // pointers also names.
+            const auto lowest = std::ranges::min_element(pending_);
+            const u32 start = *lowest;
+            pending_.erase(lowest);
             explore(start);
         }
         const size_t before = seeds_.size();
         scan_pointers();
         if (seeds_.size() == before && pending_.empty()) break;
     }
+    std::erase_if(data_pointers_, [&](const std::pair<u32, u32>& p) { return !seeds_.contains(p.second); });
     build_functions();
+    find_flow_refs();
 }
 
 bool Analysis::is_code(u32 va) const {
@@ -73,19 +81,37 @@ void Analysis::add_seed(u32 va, Seed seed) {
     if (inserted) pending_.push_back(va);
 }
 
-bool Analysis::plausible_function_start(u32 va) const {
+bool Analysis::plausible_function_start(u32 va, bool after_branch, bool slot_before) const {
     if (!image_.contains(va, 4) || (va & 3) || is_code(va)) return false;
-    // What precedes a function: the end of another (jr ra or j and its delay slot), possibly zero padding.
-    u32 p = va;
-    for (int pad = 0; pad < 8 && p >= image_.base() + 4 && image_.word(p - 4) == 0 && !is_code(p - 4); ++pad) p -= 4;
-    if (p >= image_.base() + 8) {
-        const u32 before = image_.word(p - 8);
+    // What precedes a function: the end of another (jr ra or j and its delay slot), possibly zero padding. The
+    // delay slot is a zero word (a nop) in nearly every function, so for an address built in code (`after_branch`)
+    // a zero word before `va` is tried both as padding and as the slot: a function that follows one the analysis
+    // never reached has its predecessor's slot as data (the timer 0 handler at 0x00196fe0 was missed that way,
+    // step 3). Not for words in data: that rule takes float tables and other data for code (it doubled the code).
+    const auto follows_a_function_end = [&](u32 q) {
+        if (q < image_.base() + 8) return true;
+        const u32 before = image_.word(q - 8);
         const Insn b = decode(before);
-        const bool ends = before == kJrRa || b.op == Op::J || (b.op == Op::JR) || b.op == Op::ERET;
-        if (!ends) return false;
+        bool ends = before == kJrRa || b.op == Op::J || (b.op == Op::JR) || b.op == Op::ERET;
+        // A function can also end in an unconditional branch (`b`, BEQ zero, zero, or BGEZ zero) and its delay slot:
+        // the libc function before 0x00523cc0 does, and the address the code builds for that one was missed (step 3).
+        // Only for an address built in code: the same rule applied to words in data takes the case labels of a
+        // switch for functions (258 of them), because the case before each ends in a branch.
+        if (after_branch) ends = ends || (b.op == Op::BEQ && b.rs == 0 && b.rt == 0) || (b.op == Op::BGEZ && b.rs == 0);
+        return ends;
+    };
+    bool follows = false;
+    u32 p = va;
+    for (u32 pad = 0;; ++pad, p -= 4) {
+        if ((after_branch || slot_before) && follows_a_function_end(p)) {
+            follows = true;
+            break;
+        }
+        if (pad >= 8 || p < image_.base() + 4 || image_.word(p - 4) != 0 || is_code(p - 4)) break;
     }
+    if (!follows && !follows_a_function_end(p)) return false;
     // What follows: valid instructions up to a return.
-    for (u32 a = va, n = 0; n < 4096 && image_.contains(a, 4); a += 4, ++n) {
+    for (u32 a = va, n = 0; n < 32768 && image_.contains(a, 4); a += 4, ++n) { // 0x001c8620 is 1,500 instructions before its first return
         const u32 w = image_.word(a);
         const Insn in = decode(w);
         if (in.op == Op::Invalid) return false;
@@ -107,7 +133,12 @@ void Analysis::explore(u32 fn_start) {
                 break;
             }
             const size_t index = (pc - image_.base()) / 4;
-            if (code_[index]) break;
+            if (code_[index]) {
+                // A word of a table of function pointers that another function's flow reaches is a label inside that
+                // function, not a function (step 3, phase C): the table is a jump table after all.
+                if (table_seeds_.erase(pc)) seeds_.erase(pc);
+                break;
+            }
             code_[index] = 1;
             const Insn in = decode(image_.word(pc));
             if (in.op == Op::Invalid) {
@@ -232,7 +263,10 @@ void Analysis::explore(u32 fn_start) {
 void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector<u32>& successors) {
     // CodeWarrior's switch: sltiu c, i, N; beq c, zero, default; sll t, i, 2; lui b, hi; addu b, b, t;
     // lw x, lo(b); jr x. Walk back from the jr through straight-line code to find each piece.
-    const u32 lowest = std::max(fn_start, jr_pc >= 0x1000 ? jr_pc - 0x1000 : 0u);
+    // The walk back does not stop at `fn_start`: the jump may be reached first from a label after it (a function the
+    // analysis found through a table of code pointers before the one that holds the switch, step 3 phase C).
+    const u32 lowest = jr_pc >= image_.base() + 0x1000 ? jr_pc - 0x1000 : image_.base();
+    const u32 origin = std::min(fn_start, lowest);
     const auto find_def = [&](u32 from, int reg, Insn& out) -> u32 {
         for (u32 a = from; a >= lowest && a >= image_.base(); a -= 4) {
             const Insn in = decode(image_.word(a));
@@ -319,8 +353,8 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
         const u32 entry = *base + i * 4;
         if (!image_.contains(entry, 4)) break;
         const u32 target = image_.word(entry);
-        const bool plausible = (target & 3) == 0 && image_.contains(target, 4) && target >= fn_start &&
-                               target - fn_start < 0x40000 && decode(image_.word(target)).op != Op::Invalid;
+        const bool plausible = (target & 3) == 0 && image_.contains(target, 4) && target >= origin &&
+                               target - origin < 0x40000 && decode(image_.word(target)).op != Op::Invalid;
         if (!plausible) {
             if (table.bounded) {
                 unresolved_.push_back({jr_pc, std::format("table 0x{:08x} entry {} is 0x{:08x}", *base, i, target)});
@@ -349,13 +383,179 @@ void Analysis::scan_pointers() {
         }
     if (lo >= hi) return;
     // Addresses built in code.
+    // An address built in code that lies in code the analysis reached but is no function start: a function that follows
+    // `jr ra` and its delay slot (and zero padding) is entered only through that address (0x00100230 after the syscall
+    // stub 0x00100220 is a callback of the scheduler), so it splits the function it was folded into.
+    const auto follows_return = [&](u32 va) {
+        for (u32 p = va, pad = 0; pad < 9 && p >= image_.base() + 8; p -= 4, ++pad) {
+            if (image_.word(p - 8) == kJrRa) return true;
+            // A system call stub that never returns (ExitThread's) ends in `syscall` and zero padding.
+            if (pad >= 1 && image_.word(p - 4) == 0x0000000Cu) return true;
+            if (image_.word(p - 4) != 0) return false;
+        }
+        return false;
+    };
     for (const ConstantRef& c : constants_)
-        if (c.kind == RefKind::Address && c.value >= lo && c.value < hi && !seeds_.contains(c.value) &&
-            plausible_function_start(c.value))
-            add_seed(c.value, Seed::CodePointer);
+        if (c.kind == RefKind::Address && c.value >= lo && c.value < hi && !seeds_.contains(c.value)) {
+            if (plausible_function_start(c.value, true))
+                add_seed(c.value, Seed::CodePointer);
+            else if (is_code(c.value) && (c.value & 3) == 0 && follows_return(c.value))
+                add_seed(c.value, Seed::CodePointer);
+        }
     // Words in data.
     data_pointers_.clear();
     const auto img = image_.image();
+    // A word is a candidate code pointer when it is aligned and inside the code range. A run of at least four in a row
+    // is a table of function pointers (RenderWare's and the Atlus engine's callback tables), and there a function that
+    // follows one the analysis never reached is accepted by the rule for addresses built in code (its predecessor's
+    // delay slot is the zero word before it): the table at 0x007c9fc0 holds the engine's plug-in callbacks, among them
+    // 0x0058c308 (step 3, phase C). A single such word is still not taken: float tables are full of them.
+    const auto candidate = [&](size_t i) {
+        if (i >= code_.size() || code_[i]) return false;
+        const u32 v = load<u32>(img, i * 4);
+        return v >= lo && v < hi && !(v & 3);
+    };
+    // A run is a table of function pointers only when every entry is one: a function the analysis knows, or a plausible
+    // start by the rule above. A jump table's case labels are a run of code pointers too, but some of them are inside
+    // code the analysis has reached and the cases that end in a branch do not follow a function end. Zero words (up to
+    // three in a row) may separate the entries: the method tables of CRI's objects and the engine's structures hold
+    // pointers with gaps (0x007a79b0), and a run needs four entries.
+    const auto member = [&](size_t i) {
+        return i < code_.size() && !code_[i] && (candidate(i) || load<u32>(img, i * 4) == 0);
+    };
+    const auto extend = [&](size_t from, bool forward) {
+        size_t at = from, zeros = 0;
+        for (;;) {
+            const size_t next = forward ? at + 1 : at - 1;
+            if (!forward && at == 0) break;
+            if (!member(next)) break;
+            zeros = candidate(next) ? 0 : zeros + 1;
+            if (zeros > 3) break;
+            at = next;
+        }
+        while (at != from && !candidate(at)) at = forward ? at - 1 : at + 1; // do not end on a zero
+        return at;
+    };
+    std::vector<s8> run_verdict(code_.size(), -1); // per word: -1 not looked at, 0 not a table, 1 a table
+    const auto in_table_run = [&](size_t i) {
+        if (run_verdict[i] >= 0) return run_verdict[i] == 1;
+        const size_t first = extend(i, false), last = extend(i, true);
+        size_t entries = 0;
+        bool table = true;
+        for (size_t k = first; table && k <= last; ++k) {
+            if (!candidate(k)) continue;
+            ++entries;
+            const u32 v = load<u32>(img, k * 4);
+            if (seeds_.contains(v)) continue;
+            table = !is_code(v) && plausible_function_start(v, false, true);
+        }
+        table = table && entries >= 4;
+        std::fill(run_verdict.begin() + static_cast<std::ptrdiff_t>(first),
+                  run_verdict.begin() + static_cast<std::ptrdiff_t>(last) + 1, static_cast<s8>(table ? 1 : 0));
+        return table;
+    };
+    // Three code pointers in a row, each a plausible function start by the rule above, are a table too: the engine's state
+    // tables hold {enter, update, leave} triples with a name next to them (0x005e4d00, whose first entry 0x001924d0 no
+    // other code or run refers to). A jump table's labels and float tables fail the all-plausible test.
+    const auto in_triple = [&](size_t i) {
+        const auto good = [&](size_t k) {
+            if (k >= code_.size() || !candidate(k)) return false;
+            const u32 v = load<u32>(img, k * 4);
+            return seeds_.contains(v) || (!is_code(v) && plausible_function_start(v, false, true));
+        };
+        for (size_t first = i >= 2 ? i - 2 : 0; first <= i; ++first)
+            if (good(first) && good(first + 1) && good(first + 2)) return true;
+        return false;
+    };
+    // Tables of records of two to eight words in which some words are function pointers and the rest are small integers
+    // (below 0x10000) or zero: the script command table at 0x007b92b0 is {function, argument count}, and the record table
+    // at 0x0069c520 is {function, function, size, size}. At least four records, each pointer a known function or a
+    // plausible start, and no more than one pointer in four that is neither (a function may follow data or end in a
+    // branch). Step 5 (RenderWare 3D): the script's command functions around 0x001c2160 and the second function of the
+    // 0x0069c520 records were found by nothing else. The pipelines' tables at 0x006b4fb0 are eight-word records {0x131, kind,\n    // function, 0, 0, 0, 0, 0}: the callbacks of RenderWare's PS2All pipelines (0x004a2560 ...).
+    const auto record_kind = [&](size_t k, u32 stride, u32 mask) {
+        if (k + stride > code_.size()) return 0;
+        bool empty = true, pointer = false;
+        for (u32 j = 0; j < stride; ++j) {
+            if (code_[k + j]) return 0;
+            const u32 w = load<u32>(img, (k + j) * 4);
+            if (w) empty = false;
+            if ((mask >> j) & 1) {
+                if (w == 0) continue; // an optional function
+                if (!candidate(k + j)) return 0;
+                pointer = true;
+            } else if (w >= 0x10000) {
+                return 0;
+            }
+        }
+        (void)empty;
+        return pointer ? 1 : 2; // a record with no function (a zero callback and a small number) is a gap
+    };
+    std::vector<s8> record_verdict(code_.size(), -1);
+    std::unordered_set<u64> record_tried; // (word, stride, pointer mask) of the runs already judged
+    const auto in_record_table = [&](size_t i) {
+        if (record_verdict[i] >= 0) return record_verdict[i] == 1;
+        for (u32 stride = 2; stride <= 8; ++stride)
+            for (u32 j = 0; j < stride && j <= i; ++j) {
+                const size_t k0 = i - j;
+                u32 mask = 0;
+                bool shape = k0 + stride <= code_.size();
+                for (u32 m = 0; shape && m < stride; ++m) {
+                    if (candidate(k0 + m)) mask |= 1u << m;
+                    else if (load<u32>(img, (k0 + m) * 4) >= 0x10000) shape = false;
+                }
+                if (!shape || !((mask >> j) & 1) || record_kind(k0, stride, mask) != 1) continue;
+                const auto tried_key = [&](size_t word) { return (u64{word} << 16) | (u64{stride} << 8) | mask; };
+                if (record_tried.contains(tried_key(i))) continue;
+                // The run: contiguous matching records, with at most 64 words of empty ones in a row (a table has gaps, a zeroed
+                // area is no table) and at most 8192 records.
+                size_t first = k0, last = k0, empties = 0, count = 0;
+                while (first >= stride && count < 4096) {
+                    const int kind = record_kind(first - stride, stride, mask);
+                    if (!kind || (kind == 2 && ++empties > 64 / stride)) break;
+                    if (kind == 1) empties = 0;
+                    first -= stride, ++count;
+                }
+                empties = 0;
+                while (count < 8192) {
+                    const int kind = record_kind(last + stride, stride, mask);
+                    if (!kind || (kind == 2 && ++empties > 64 / stride)) break;
+                    if (kind == 1) empties = 0;
+                    last += stride, ++count;
+                }
+                for (size_t k = first; k <= last + stride - 1 && k < code_.size(); ++k) record_tried.insert(tried_key(k));
+                size_t records = 0, pointers = 0, good = 0;
+                for (size_t k = first; k <= last; k += stride) {
+                    if (record_kind(k, stride, mask) != 1) continue;
+                    ++records;
+                    for (u32 m = 0; m < stride; ++m) {
+                        const u32 v = load<u32>(img, (k + m) * 4);
+                        if (!((mask >> m) & 1) || v == 0) continue;
+                        ++pointers;
+                        if (seeds_.contains(v) || (!is_code(v) && plausible_function_start(v, false, true))) ++good;
+                    }
+                }
+                if (records >= 4 && good >= 4 && good * 4 >= pointers * 3) {
+                    for (size_t k = first; k <= last; k += stride)
+                        for (u32 m = 0; m < stride; ++m) record_verdict[k + m] = 1;
+                    return true;
+                }
+            }
+        record_verdict[i] = 0;
+        return false;
+    };
+    // A function pointer alone in a record of small numbers: the two words before it and the two after it are all below
+    // 0x10000 (a tag, a kind, zeros), and the target follows a function's end and its padding and returns. RenderWare's
+    // pipeline tables hold callbacks as {0x131, kind, function, 0, ...} records that come one or two at a time (0x006b5110:
+    // the PS2All object setup 0x004a2560).
+    const auto isolated_callback = [&](size_t i, u32 value) {
+        if (i < 2 || i + 2 >= code_.size()) return false;
+        for (const size_t k : {i - 2, i - 1, i + 1, i + 2})
+            if (code_[k] || load<u32>(img, k * 4) >= 0x10000) return false;
+        // At least one of the neighbours is a number rather than padding.
+        if (load<u32>(img, (i - 2) * 4) == 0 && load<u32>(img, (i - 1) * 4) == 0) return false;
+        return !is_code(value) && plausible_function_start(value, false, true);
+    };
     for (size_t i = 0; i < code_.size(); ++i) {
         if (code_[i]) continue;
         const u32 value = load<u32>(img, i * 4);
@@ -364,6 +564,18 @@ void Analysis::scan_pointers() {
         if (seeds_.contains(value)) {
             data_pointers_.emplace_back(word_va, value);
         } else if (plausible_function_start(value)) {
+            add_seed(value, Seed::DataPointer);
+            data_pointers_.emplace_back(word_va, value);
+        } else if (in_triple(i)) {
+            table_seeds_.insert(value);
+            add_seed(value, Seed::DataPointer);
+            data_pointers_.emplace_back(word_va, value);
+        } else if (in_table_run(i) || (in_record_table(i) && plausible_function_start(value, false, true))) {
+            table_seeds_.insert(value);
+            add_seed(value, Seed::DataPointer);
+            data_pointers_.emplace_back(word_va, value);
+        } else if (isolated_callback(i, value)) {
+            table_seeds_.insert(value);
             add_seed(value, Seed::DataPointer);
             data_pointers_.emplace_back(word_va, value);
         }
@@ -439,6 +651,110 @@ const Function* Analysis::function_containing(u32 va) const {
     if (it == functions_.begin()) return nullptr;
     --it;
     return va < it->second.end ? &it->second : nullptr;
+}
+
+}  // namespace p3fes::ee
+
+namespace p3fes::ee {
+
+// Loads and stores whose base register holds a constant across branches (step 3, phase C). `explore` forgets the
+// registers at every basic block, which is right for the census (it lists what a block builds and uses at once) but
+// misses hardware accesses after a branch: the second access to a register the code set up with lui. This pass runs a
+// forward flow over each function's reached code (a register is a constant at a point only when every path to it
+// agrees; a call keeps the registers the EABI saves) and records the accesses it finds that `explore` did not and that
+// are hardware registers. The generated code compares the real address with the constant before it takes the
+// hardware path, so a constant that is wrong could only cost a missed hook, never a wrong access.
+void Analysis::find_flow_refs() {
+    using Regs = std::array<std::optional<u32>, 32>;
+    std::set<u32> known;
+    for (const ConstantRef& c : constants_)
+        if (c.kind != RefKind::Address) known.insert(c.pc);
+    const auto meet = [](const Regs& a, const Regs& b) {
+        Regs r;
+        for (size_t i = 0; i < 32; ++i) r[i] = a[i] == b[i] ? a[i] : std::nullopt;
+        return r;
+    };
+    const auto clobber_call = [](Regs r) {
+        for (unsigned i = 1; i < 32; ++i)
+            if (!((i >= 16 && i <= 23) || i == 28 || i == 29 || i == 30)) r[i] = std::nullopt;
+        return r;
+    };
+    const auto apply = [&](const Insn& in, Regs& r) {
+        std::optional<u32> produced;
+        if (in.op == Op::LUI) produced = in.uimm << 16;
+        else if ((in.op == Op::ADDIU || in.op == Op::DADDIU) && in.rs == kGp && image_.gp())
+            produced = image_.gp() + static_cast<u32>(in.imm);
+        else if ((in.op == Op::ADDIU || in.op == Op::DADDIU) && r[in.rs])
+            produced = *r[in.rs] + static_cast<u32>(in.imm);
+        else if (in.op == Op::ORI && r[in.rs]) produced = *r[in.rs] | in.uimm;
+        else if (in.op == Op::ADDIU && in.rs == 0) produced = static_cast<u32>(in.imm);
+        else if ((in.op == Op::OR || in.op == Op::ADDU || in.op == Op::DADDU) && in.rt == 0)
+            produced = in.rs == 0 ? std::optional<u32>(0) : r[in.rs];
+        else if ((in.op == Op::OR || in.op == Op::ADDU || in.op == Op::DADDU) && in.rs == 0) produced = r[in.rt];
+        if (const int w = gpr_written(in); w > 0) r[w] = produced;
+    };
+    for (const auto& [start, f] : functions_) {
+        const u32 words = (f.end - f.start) / 4;
+        if (words == 0 || words > 40000) continue;
+        std::vector<std::optional<Regs>> in(words);
+        std::vector<u32> work;
+        const auto flow = [&](u32 pc, const Regs& r) {
+            if (pc < f.start || pc >= f.end || !is_code(pc)) return;
+            const u32 i = (pc - f.start) / 4;
+            if (!in[i]) {
+                in[i] = r;
+                work.push_back(i);
+            } else if (const Regs m = meet(*in[i], r); m != *in[i]) {
+                in[i] = m;
+                work.push_back(i);
+            }
+        };
+        for (const JumpTable& t : jump_tables_)
+            if (t.jr_pc >= f.start && t.jr_pc < f.end)
+                for (const u32 target : t.targets) flow(target, Regs{});
+        flow(f.start, Regs{});
+        const auto note = [&](u32 pc, const Insn& insn, const Regs& r) {
+            const Class cls = op_class(insn.op);
+            if ((cls != Class::Load && cls != Class::Store) || !r[insn.rs] || known.contains(pc)) return;
+            const u32 value = *r[insn.rs] + static_cast<u32>(insn.imm);
+            if (value < 0x10000000u || value >= 0x14000000u) return;
+            flow_refs_.push_back({pc, value, cls == Class::Load ? RefKind::Load : RefKind::Store,
+                                  static_cast<u8>(access_size(insn.op))});
+            known.insert(pc);
+        };
+        while (!work.empty()) {
+            const u32 i = work.back();
+            work.pop_back();
+            const u32 pc = f.start + i * 4;
+            Regs r = *in[i];
+            const Insn insn = decode(image_.word(pc));
+            note(pc, insn, r);
+            apply(insn, r);
+            if (!has_delay_slot(insn.op)) {
+                if (insn.op != Op::ERET && insn.op != Op::BREAK) flow(pc + 4, r);
+                continue;
+            }
+            const u32 slot = pc + 4;
+            if (!image_.contains(slot, 4)) continue;
+            const Insn ds = decode(image_.word(slot));
+            Regs after = r;
+            note(slot, ds, r);
+            apply(ds, after);
+            switch (insn.op) {
+                case Op::J: flow(jump_target(insn, pc), after); break;
+                case Op::JAL: case Op::JALR: flow(pc + 8, clobber_call(after)); break;
+                case Op::JR: break;
+                default:
+                    if (is_link(insn.op)) {
+                        flow(pc + 8, clobber_call(after));
+                    } else if (is_conditional_branch(insn.op)) {
+                        flow(branch_target(insn, pc), after);
+                        flow(pc + 8, is_likely(insn.op) ? r : after);
+                    }
+                    break;
+            }
+        }
+    }
 }
 
 }  // namespace p3fes::ee

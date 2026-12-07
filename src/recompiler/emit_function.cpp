@@ -133,6 +133,8 @@ Reach FunctionEmitter::reach(u32 target, u32 from) {
         if (primary_) state_.report.unknown_targets.push_back(target);
         return Reach::Unknown;
     }
+    if (primary_ && info_.bound.contains(owner->start))
+        state_.report.landings_in_bound.push_back({from, target, owner->start});
     if (primary_ && state_.landing_seen.emplace(from, target).second)
         state_.report.landings.push_back({from, target, owner->start});
     state_.extras.emplace(target, ExtraRef{owner->start, from});
@@ -156,11 +158,11 @@ std::string FunctionEmitter::go(u32 target, u32 from, bool as_jump) {
     if (target <= from) {  // a back-edge is a safe point and keeps loads from being cached across iterations
         // The runtime reads the context only on the slow path, so only that path writes the registers back
         // (the runtime puts the context back as it found it: runtime.h).
-        text =
-            ctx_.promoted
-                ? std::format("barrier(); if (__builtin_expect(c.pending_event != 0, 0)) {{ {}safe_point(c, {}); }} ",
-                              kWriteBack, hex32(from))
-                : std::format("poll_loop(c, {}); ", hex32(from));
+        text = ctx_.promoted
+                   ? std::format("barrier(); if (__builtin_expect(--c.budget < 0 || c.pending_event != 0, 0)) {{ {}"
+                                 "safe_point(c, {}); }} ",
+                                 kWriteBack, hex32(from))
+                   : std::format("poll_loop(c, {}); ", hex32(from));
         if (primary_) ++state_.report.back_edges;
     }
     return text + std::format("goto {};", label_name(target));
@@ -392,6 +394,13 @@ GeneratedFunction FunctionEmitter::run() {
             if (falls) text += flow_to(a + 8, a, i);
         }
         if (!text.empty() && text.back() != '\n') text += '\n';
+        // The diagnostic build looks for an interrupt at the start of every basic block: the first statement,
+        // every branch target and every statement after a branch or call.
+        if (ctx_.block_safe_points && i > 0 &&
+            (targets_.contains(a) || has_delay_slot(insn_at(emitted_[i - 1]).op))) {
+            text = std::format("{{ {}safe_point(c, {}); }}\n", kWriteBack, hex32(a)) + text;
+            if (primary_) ++state_.report.back_edges;
+        }
         node_.text = std::move(text);
         node_.fx = spell_.fx;
         writes_ |= node_.fx.writes;
@@ -410,7 +419,12 @@ GeneratedFunction FunctionEmitter::run() {
     text += std::format("void {}(Context& c) {{\n", function_name(entry_));
     if (uses_ra0_) text += "P3FES_RA0(c);\n";
     // The safe point comes before the registers are loaded: nothing is written back yet.
-    text += std::format("poll(c, {});\n", hex32(entry_));
+    text += ctx_.block_safe_points ? std::format("safe_point(c, {});\n", hex32(entry_))
+                                   : std::format("poll(c, {});\n", hex32(entry_));
+    // An observed function calls its native first, with the registers it was called with (they are in the context).
+    if (primary_ && entry_ == f_.start)
+        if (const auto observed = info_.observed.find(f_.start); observed != info_.observed.end())
+            text += std::format("p3fes::system::natives::{}(c);\n", observed->second->native);
     text += assembled.declarations;
     if (!primary_) {
         text += std::format("goto {};\n", label_name(entry_));
@@ -522,6 +536,15 @@ void summarize_functions(ProgramInfo& info) {
     // A first pass over every function, its text and report discarded, finds out what each does to the
     // registers and which 128-bit ones it uses by halves.
     for (const auto& [start, f] : info.analysis.functions()) {
+        if (const auto bound = info.bound.find(start); bound != info.bound.end()) {
+            // A bound function's body is never run: a call to it changes what its row says it writes, or everything
+            // (a native may write any register, and a native that stops writes none the caller can see).
+            FunctionSummary summary;
+            summary.opaque = bound->second->writes_all;
+            summary.writes = bound->second->writes_all ? RegSet{} : bound->second->writes;
+            info.summaries.emplace(start, summary);
+            continue;
+        }
         ProgramState discarded;
         FunctionEmitter first(info, discarded, f, start, info.ctx);
         first.run();
@@ -545,7 +568,34 @@ void summarize_functions(ProgramInfo& info) {
     }
 }
 
+namespace {
+
+// The thunk of a bound function: the guest function's address calls native code and its body is not run.
+GeneratedFunction emit_thunk(const BindingRow& row, const Function& f, ProgramState& state) {
+    GeneratedFunction out;
+    out.address = out.container = f.start;
+    out.instructions = 0;  // nothing of the guest function is translated
+    ++state.report.bound_functions;
+    state.report.bound_instructions += f.instructions;
+    std::string body;
+    if (row.kind == "native" || row.kind == "iop")
+        body = std::format("    p3fes::system::natives::{}(c);\n", row.native);
+    else if (row.kind == "unbound")
+        body = std::format("    unbound_function(c, {}, \"{}\");\n", hex32(f.start), row.name);
+    else
+        body = "    // intentionally empty (knowledge/platform-bindings.tsv)\n    (void)c;\n";
+    out.text = std::format("// guest function 0x{:08x} bound: {} ({}, {})\nvoid {}(Context& c) {{\n{}}}\n", f.start,
+                           row.name, row.kind, row.library, function_name(f.start), body);
+    return out;
+}
+
+}  // namespace
+
 GeneratedFunction emit_function(const ProgramInfo& info, ProgramState& state, const Function& f, u32 entry) {
+    // The thunk replaces the function's own entry. An address inside its range that other code branches to (a
+    // tail jump into the end of what the analysis took for one function) keeps the translated original.
+    if (const auto bound = info.bound.find(f.start); bound != info.bound.end() && entry == f.start)
+        return emit_thunk(*bound->second, f, state);
     EmitContext ctx = info.ctx;
     if (ctx.promoted) ctx.split = info.summaries.at(f.start).split;
     return FunctionEmitter(info, state, f, entry, ctx).run();

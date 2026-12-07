@@ -50,6 +50,9 @@ struct Effects {
 struct EmitContext {
     bool promoted = true;
     bool exact_flags = false;  // compute every flag, whatever reads them
+    // A diagnostic build: the safe point's slow path (which delivers interrupts and preempts) runs at the start of
+    // every basic block, not only at loop back-edges and function entries (DESIGN.txt section 3).
+    bool block_safe_points = false;
     FlagPlan plan;             // the flag classes reached code reads (used when exact_flags is off)
     // The registers of the function being translated that are kept as two 64-bit locals (`r5` and `r5h`) rather
     // than one 128-bit vector: the ones whose halves the code mostly uses one at a time (a callee-saved register

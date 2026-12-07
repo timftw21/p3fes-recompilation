@@ -1,0 +1,79 @@
+#pragma once
+// The player's settings (DESIGN.txt section 11), kept in data/user/settings.json. Pure code: no SDL. A missing
+// file gives the defaults; a value out of range is clamped; unknown keys are ignored so that an older build reads a
+// newer file.
+
+#include <string>
+
+#include "common/file.h"
+#include "ui/input_map.h"
+
+namespace p3fes::ui {
+
+enum class WindowMode : u8 { Windowed, Borderless, Fullscreen };
+enum class DateFormat : u8 { YearMonthDay, MonthDayYear, DayMonthYear };
+
+struct DisplaySettings {
+    WindowMode mode = WindowMode::Windowed;
+    int monitor = 0; // the index SDL lists the displays in
+    int scale = 1;   // internal resolution scale: 1 is the reference (the others are not built yet)
+    bool vsync = true;
+    int window_width = 1280, window_height = 960; // the windowed size
+    bool operator==(const DisplaySettings&) const = default;
+};
+
+struct SystemSettings {
+    bool time_zone_from_host = true; // the host's current time zone, else time_zone_minutes east of UTC
+    int time_zone_minutes = 0;
+    DateFormat date_format = DateFormat::YearMonthDay;
+    bool clock_24h = true;
+    bool operator==(const SystemSettings&) const = default;
+};
+
+struct EnhancementSettings {
+    bool original = true; // the one switch that turns every enhancement off (there are none yet)
+    bool operator==(const EnhancementSettings&) const = default;
+};
+
+struct AudioSettings {
+    float volume = 0.8f;
+    std::string device; // an output device's name; empty: the system default
+    bool operator==(const AudioSettings&) const = default;
+};
+
+struct ControlSettings {
+    bool playstation_labels = true;
+    float rumble = 1.0f; // strength 0 to 1
+    float dead_zone = 0.2f;
+    input::Bindings bindings = input::default_bindings();
+    bool operator==(const ControlSettings&) const = default;
+};
+
+struct Settings {
+    DisplaySettings display;
+    SystemSettings system;
+    EnhancementSettings enhancements;
+    AudioSettings audio;
+    ControlSettings controls;
+    bool operator==(const Settings&) const = default;
+};
+
+inline constexpr int kSettingsVersion = 1;
+
+std::string settings_to_json(const Settings& settings);
+// Parses the text over the defaults. False with a message when the text is not valid JSON (the settings are then the
+// defaults).
+bool settings_from_json(std::string_view text, Settings& settings, std::string& error);
+
+// data/user/settings.json: a missing file is not an error. Saving writes a temporary file and renames it.
+bool load_settings(const fs::path& path, Settings& settings, std::string& error);
+bool save_settings(const fs::path& path, const Settings& settings, std::string& error);
+
+// The time zone offset, minutes east of UTC, the settings give (the host's when asked for).
+int time_zone_minutes(const SystemSettings& system);
+int host_time_zone_minutes();
+
+std::string_view window_mode_name(WindowMode mode);
+std::string_view date_format_name(DateFormat format);
+
+} // namespace p3fes::ui

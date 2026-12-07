@@ -10,6 +10,7 @@
 #include "cpu/guest.h"
 #include "diagnostics/cpu_check.h"
 #include "diagnostics/unicorn_oracle.h"
+#include "recompiler/bindings.h"
 #include "recompiler/branch_tests.h"
 #include "recompiler/ee_analysis.h"
 #include "recompiler/ps2_tables.h"
@@ -330,7 +331,8 @@ void check_division_edges(const guest_tests::FormTest& test, const ee::Insn& in,
             if (in.rs) c.gpr[in.rs].lo = sx(a);
             if (in.rt) c.gpr[in.rt].lo = sx(b);
             run_guest(c, test.function);
-            const Division want = division_rule(in.op, a, b);
+            // A register that is $zero reads 0 whatever the case says (a form such as divu zero, zero, a0).
+            const Division want = division_rule(in.op, in.rs ? a : 0, in.rt ? b : 0);
             ++report.cases;
             if (c.lo.lo != want.lo || c.hi.lo != want.hi)
                 findings.add({test.name, std::format("a={} b={}", h64(a), h64(b)),
@@ -745,7 +747,15 @@ bool stopped_on_wide_address(Oracle& oracle, const EeImage& image, u32 start) {
 
 }  // namespace
 
-std::vector<LeafCandidate> leaf_candidates(const ee::Analysis& analysis, std::map<std::string, u32>& rejected) {
+std::set<u32> bound_function_addresses(const Paths& paths) {
+    std::set<u32> out;
+    const Bindings bindings = load_bindings(paths.knowledge / "platform-bindings.tsv");
+    for (const auto& [address, row] : bindings.by_address) out.insert(address);
+    return out;
+}
+
+std::vector<LeafCandidate> leaf_candidates(const ee::Analysis& analysis, std::map<std::string, u32>& rejected,
+                                           const std::set<u32>& bound) {
     std::vector<LeafCandidate> candidates;
 #if P3FES_HAVE_GUEST
     std::map<u32, const ee::ConstantRef*> refs;
@@ -754,6 +764,10 @@ std::vector<LeafCandidate> leaf_candidates(const ee::Analysis& analysis, std::ma
     std::map<u32, const ee::JumpTable*> tables;
     for (const ee::JumpTable& t : analysis.jump_tables()) tables.emplace(t.jr_pc, &t);
     for (const auto& [start, f] : analysis.functions()) {
+        if (bound.contains(start)) {
+            ++rejected["bound to native code (platform-bindings.tsv)"];
+            continue;
+        }
         bool r2 = false;
         const std::string why = not_a_candidate(analysis, f, refs, tables, r2);
         if (why.empty()) candidates.push_back({start, r2});
@@ -762,6 +776,7 @@ std::vector<LeafCandidate> leaf_candidates(const ee::Analysis& analysis, std::ma
 #else
     (void)analysis;
     (void)rejected;
+    (void)bound;
 #endif
     return candidates;
 }
@@ -777,7 +792,7 @@ u64 run_unicorn_functions(const Paths& paths, const CpuOptions& options, JsonWri
     const ee::Analysis analysis(image);
     using Candidate = LeafCandidate;
     std::map<std::string, u32> rejected;
-    const std::vector<Candidate> candidates = leaf_candidates(analysis, rejected);
+    const std::vector<Candidate> candidates = leaf_candidates(analysis, rejected, bound_function_addresses(paths));
     std::vector<Candidate> chosen;
     if (options.only) {
         for (const Candidate& c : candidates)

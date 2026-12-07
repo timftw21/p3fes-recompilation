@@ -1,0 +1,1818 @@
+// The graphics bindings (DESIGN.txt sections 3 and 4). Nothing here emulates the GS, the DMAC, the VIF, the GIF or a
+// VU: there is no GS local memory, no packet is read, no register list is walked, no microprogram runs. What the game
+// asks of the hardware is answered where the meaning is:
+//
+//  - the GS's privileged registers (CSR, IMR, the display registers) are answered by a virtual display, from the clock
+//    and the vertical blank (a word-sized view of state, like the EE timers: the generator turns each proven access
+//    into a call here);
+//  - the DMAC's status and control registers are stored and the two scratchpad channels (8 and 9) copy at once, the
+//    way the functions that start them are bound as native copies (DESIGN.txt section 3); a transfer on any other
+//    channel, and every VIF, GIF and IPU register, stops the run naming the register;
+//  - libgraph's and libdma's functions that send or wait for GS packets, the game's own DMA queue (the functions
+//    0x004d4350 and 0x004d47f0) and its set-up functions are bound natively and record what they mean in the native
+//    draw list (system/draw_list.h): presents, render targets, state, waits, transfers.
+//
+// knowledge/graphics_bindings.md gives each rule with its source and what is UNVERIFIED.
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+#include "cpu/runtime.h"
+#include "render/gs_layout.h"
+#include "recompiler/ps2_tables.h"
+#include "system/guest_memory.h"
+#include "system/natives.h"
+#include "system/services.h"
+
+namespace p3fes::system {
+
+namespace {
+
+using cpu::Context;
+using graphics::Cmd;
+using graphics::Command;
+using graphics::Handle;
+
+// ---- the guest's variables the game's queue uses (gp-relative: gp is 0x007D2CF0) ----
+constexpr u32 kGp = 0x007D'2CF0;
+constexpr u32 kReadPtr = kGp - 0x4350, kWritePtr = kGp - 0x4354, kBusy = kGp - 0x4340, kFlip = kGp - 0x4344,
+              kFlipSwap = kGp - 0x4348, kFlipEnv = kGp - 0x434C, kCountdown = kGp - 0x4360, kLimit = kGp - 0x4390,
+              kCounter = kGp - 0x4368, kCompensate = kGp - 0x4358, kFieldFlag = kGp - 0x435C;
+// The RenderWare driver's display variables (0x004e1060 writes them from the video mode it selects).
+constexpr u32 kDriverFlags = 0x0096'5754, kDriverWidth = 0x0096'5748, kDriverHeight = 0x0096'574C,
+              kDriverDepth = 0x0096'5750;
+
+constexpr u32 kGsBase = 0x1200'0000;
+// The base of a render target RenderWare made with a raster: the driver places it in the GS's memory later, so no page.
+constexpr u32 kNoBase = 0xFFFF'FFFFu;
+constexpr u32 kGsRevision = 0x1B; // CSR.REV (UNVERIFIED, G-CSR-ID)
+// A transfer the queue started completes after this long (UNVERIFIED, G-TRANSFER-TIME): the DMAC interrupt that follows
+// is what the game's queue waits for.
+constexpr u64 kTransferCycles = 512;
+
+enum Path : u32 { kPathVif1 = 1, kPathGif = 2, kPathVif0 = 3, kPathOther = 4 };
+
+GraphicsState& gfx() { return services().graphics; }
+Kernel& krn() { return services().kernel; }
+
+u8 rd8(u32 a) { return guest_read<u8>(a); }
+void wr8(u32 a, u8 v) { guest_write<u8>(a, v); }
+
+// Calls a translated guest function from a native on the context that is running (the callee keeps what the ABI makes
+// it keep). The callers of a bound function reload every register, so the native may leave them changed.
+u64 call_guest(Context& c, u32 address, u64 a0, u64 a1 = 0) {
+    cpu::GuestFn fn = cpu::lookup_function(address);
+    if (!fn) throw cpu::GuestStop(cpu::StopReason::UnknownIndirectTarget, address, address, 0, "a graphics native");
+    const u64 ra = c.gpr[31].lo;
+    c.gpr[4].lo = a0;
+    c.gpr[5].lo = a1;
+    fn(c);
+    c.gpr[31].lo = ra;
+    return c.gpr[2].lo;
+}
+
+// The guest function that called the bound function `c` is in (the instruction before the return address' delay slot).
+u32 sender_of(const Context& c) {
+    const u32 ra = static_cast<u32>(c.gpr[31].lo);
+    return cpu::function_containing(ra >= 8 ? ra - 8 : ra);
+}
+
+// Whether the packets a function builds are bound by their meaning (see rw_packet_open): the sky driver and two camera
+// set-up builders.
+bool in_driver(u32 function) { return function >= 0x004D'4000 && function < 0x004E'3000; }
+// Whether the packets a function builds are bound by their meaning. The two helpers 0x004ec100 and 0x004f1020 are run by the
+// driver's camera functions (their packets are the camera's set-up) and by the engine's own drawing functions (their packets
+// are its sprites): which one is told by the helper's caller (rw_helper_enter records it).
+bool accounted_builder(u32 function) {
+    if (function == 0x004E'C100 || function == 0x004F'1020) return in_driver(gfx().helper_caller);
+    return in_driver(function);
+}
+
+// ---- the frame's counters and the draw list ----
+
+void add_command(GraphicsState& g, const Command& cmd) { g.list.add(cmd); }
+
+// Returns the handle of the render target for a frame or depth buffer at `base` (in 2,048-word pages), creating it (and
+// its CreateTarget command) the first time a call names it. `blocks` is the buffer's width in 64-pixel units.
+Handle target_at(GraphicsState& g, u32 base, u32 blocks, u32 format, bool depth) {
+    for (TargetRecord& t : g.targets)
+        if (t.base == base && t.depth == depth) {
+            if (blocks) t.width_blocks = blocks;
+            if (blocks) t.width = blocks * 64;
+            if (format) t.format = format;
+            return t.handle;
+        }
+    TargetRecord t;
+    t.handle = static_cast<Handle>(g.targets.size() + 1);
+    t.base = base;
+    t.width_blocks = blocks;
+    t.width = blocks * 64;
+    t.format = format;
+    t.depth = depth;
+    g.targets.push_back(t);
+    Command cmd;
+    cmd.op = Cmd::CreateTarget;
+    cmd.handle = t.handle;
+    cmd.prim = depth ? 1 : 0;
+    cmd.a = t.width;
+    cmd.c = format;
+    cmd.d = base;
+    add_command(g, cmd);
+    ++g.current.targets;
+    return t.handle;
+}
+
+// A transfer of GS packets the game's builders made: recorded with its path, its address and the quadwords the call
+// gave (0 when it did not), never read. When the address is the header of a microprogram upload of
+// knowledge/vu_code.tsv the draw path's program is recorded too (G-PROGRAM).
+void record_transfer(GraphicsState& g, u32 path, u32 address, u32 qwords, u32 sender) {
+    // For the person who binds the sender: the first quadwords as raw hex (nothing interprets them; DESIGN.txt section
+    // 4), with --stop-on-opaque, or for every transfer with P3FES_DUMP_OPAQUE set in the environment.
+    if (g.options.stop_on_opaque || std::getenv("P3FES_DUMP_OPAQUE")) {
+        if (address >= 0x0010'0000 && address < 0x0200'0000 && (address & 15) == 0) {
+            std::string dump;
+            for (u32 i = 0; i < 16 && address + 16 * i + 16 <= 0x0200'0000; ++i)
+                dump += std::format("  {:08x}: {:016x} {:016x}\n", address + 16 * i, rd64(address + 16 * i + 8),
+                                    rd64(address + 16 * i));
+            std::fputs(std::format("opaque transfer from 0x{:08x} on the {} path, packets at 0x{:08x}, {} quadwords "
+                                   "given; first quadwords (high, low):\n{}",
+                                   sender, path == kPathGif ? "GIF" : "VIF1", address, qwords, dump)
+                           .c_str(),
+                       stderr);
+        }
+    }
+    // The queue runner (0x004d4350) hands over what the driver's functions enqueued: its transfers are stopped at where they
+    // were built (rw_packet_open), not here.
+    if (g.options.stop_on_opaque && sender != 0x004D'4350) {
+        cpu::GuestStop stop(cpu::StopReason::OpaqueTransfer, sender, address,
+                            u64{qwords} | (path == kPathGif ? u64{1} << 32 : 0), path == kPathGif ? "GIF" : "VIF1");
+        stop.function = sender;
+        throw stop;
+    }
+    Command cmd;
+    cmd.op = Cmd::Opaque;
+    cmd.a = path;
+    cmd.b = qwords;
+    cmd.address = address;
+    add_command(g, cmd);
+    ++g.current.opaque_transfers;
+    g.current.opaque_qwords += qwords;
+    (path == kPathGif ? g.transfers_gif : path == kPathVif1 ? g.transfers_vif1 : g.transfers_other) += 1;
+    if (sender) ++g.opaque_by_sender[sender], ++g.current.opaque_senders[sender];
+    const auto it = std::ranges::find(g.vu_headers, address & 0x0FFF'FFFFu);
+    if (path == kPathVif1 && it != g.vu_headers.end()) {
+        Command p;
+        p.op = Cmd::Program;
+        p.a = static_cast<u32>(it - g.vu_headers.begin());
+        p.address = address;
+        add_command(g, p);
+        ++g.current.programs;
+        ++g.programs_seen[static_cast<u32>(address & 0x0FFF'FFFFu)];
+    }
+}
+
+void transfer_complete(u64 channel, u64) { running_kernel()->raise_dmac(static_cast<u32>(channel)); }
+
+// A started transfer completes after kTransferCycles with the channel's DMAC interrupt, as the game's queue expects.
+void complete_later(u32 channel) {
+    Kernel& k = krn();
+    k.schedule_native(k.now() + kTransferCycles, &transfer_complete, channel, 0);
+}
+
+void note_wait(GraphicsState& g, u32 what) {
+    Command cmd;
+    cmd.op = Cmd::Wait;
+    cmd.a = what;
+    add_command(g, cmd);
+    ++g.current.waits;
+}
+
+// ---- presents ----
+
+void read_driver_variables(GraphicsState& g) {
+    g.driver_flags = rd32(kDriverFlags);
+    g.driver_width = rd32(kDriverWidth);
+    g.driver_height = rd32(kDriverHeight);
+    g.driver_depth = rd32(kDriverDepth);
+}
+
+[[noreturn]] void frame_limit_reached(const GraphicsState& g) {
+    cpu::GuestStop s(cpu::StopReason::Frames, 0, g.presents, g.options.frame_limit, "run --frames");
+    throw s;
+}
+
+void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
+    Kernel& k = krn();
+    FrameSummary f = g.current;
+    f.frame = ++g.presents;
+    // A diagnostic: P3FES_HEAP_TRACE=<n> prints the game's allocation counter (gp - 0x4e44) every n presents.
+    if (static const char* heap_trace = std::getenv("P3FES_HEAP_TRACE"); heap_trace && f.frame % static_cast<u64>(std::max(1, std::atoi(heap_trace))) == 0)
+        std::fprintf(stderr, "HEAP frame=%llu live=%u allocations=%u brk=%08x\n", static_cast<unsigned long long>(f.frame), rd32(kGp - 0x4E44), rd32(kGp - 0x4E38), rd32(0x0077F494));
+    f.cycles = k.now();
+    f.vblank = k.display().fields;
+    f.draws = g.list.draws;
+    f.vertices = static_cast<u32>(g.list.vertices.size());
+    f.state_changes = g.list.state_changes;
+    f.buffer = buffer;
+    f.circuit = circuit;
+    for (const TargetRecord& t : g.targets)
+        if (!t.depth && t.base == buffer.fbp) f.target = t.handle;
+    Command cmd;
+    cmd.op = Cmd::Present;
+    cmd.handle = f.target;
+    cmd.a = static_cast<u32>(f.frame);
+    {
+        // The display area the circuit shows (DISPLAY: DW and DH, magnified horizontally by MAGH + 1; ps2tek).
+        const u64 d = g.gs.display[circuit];
+        cmd.b = static_cast<u32>((((d >> 32) & 0xFFF) + 1) / (((d >> 23) & 0xF) + 1));
+        cmd.c = static_cast<u32>(((d >> 44) & 0x7FF) + 1);
+        cmd.d = buffer.dbx | buffer.dby << 16;
+    }
+    add_command(g, cmd);
+    f.commands = g.list.commands.size();
+    // A diagnostic: P3FES_DUMP_DRAWS_AT=<present> prints that frame's draws (texture handle, palette, blend, bounding box).
+    if (static const char* at = std::getenv("P3FES_DUMP_DRAWS_AT"); at && g.presents == std::strtoull(at, nullptr, 10)) {
+        const graphics::GsState* st = nullptr;
+        for (const Command& c : g.list.commands) {
+            if (c.op == Cmd::SetState) st = &g.list.states[c.handle];
+            if (c.op != Cmd::Draw || !st) continue;
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            for (u32 i = 0; i < c.count; ++i) {
+                const graphics::Vertex& v = g.list.vertices[c.a + i];
+                x0 = std::min(x0, v.x), y0 = std::min(y0, v.y), x1 = std::max(x1, v.x), y1 = std::max(y1, v.y);
+            }
+            std::fputs(std::format("draw prim {} n {} tex {} pal {} blend {} ztest {} box {:.0f},{:.0f} {:.0f},{:.0f} uv0 {:.3f},{:.3f} col {:.0f},{:.0f},{:.0f},{:.0f}\n",
+                                   c.prim, c.count, st->texture, st->palette, st->blend, st->depth_test, x0, y0, x1, y1,
+                                   g.list.vertices[c.a].u, g.list.vertices[c.a].v, g.list.vertices[c.a].r,
+                                   g.list.vertices[c.a].g, g.list.vertices[c.a].b, g.list.vertices[c.a].a).c_str(), stderr);
+        }
+    }
+
+    g.shown_target = f.target;
+    read_driver_variables(g);
+    g.frames.push_back(f);
+    g.current = FrameSummary{};
+    if (g.renderer) g.renderer->submit(std::move(g.list));
+    g.list.clear();
+    if (g.options.frame_limit && g.presents >= g.options.frame_limit) frame_limit_reached(g);
+}
+
+// DISPFBn was written: the display buffer the game shows (G-PRESENT). The first selection of a circuit is the display
+// set-up; a later change of the frame buffer an enabled circuit shows is a present.
+void on_display_buffer(GraphicsState& g, u32 circuit, u64 value) {
+    DisplayBuffer b;
+    b.valid = true;
+    b.fbp = static_cast<u32>(value & 0x1FF);
+    b.fbw = static_cast<u32>((value >> 9) & 0x3F);
+    b.psm = static_cast<u32>((value >> 15) & 0x1F);
+    b.dbx = static_cast<u32>((value >> 32) & 0x7FF);
+    b.dby = static_cast<u32>((value >> 43) & 0x7FF);
+    ++g.display_sets;
+    // The call that shows a buffer is the call that makes its render target when no draw environment named it yet.
+    {
+        const Handle h = target_at(g, b.fbp, b.fbw, b.psm, false);
+        TargetRecord& t = g.targets[h - 1];
+        if (t.height == 0) t.height = rd32(kDriverHeight);
+    }
+    const DisplayBuffer old = g.shown[circuit];
+    g.shown[circuit] = b;
+    // The circuit the frame is counted by: circuit 1 when it is enabled, else circuit 2. The game flips both together
+    // (it shows one frame buffer twice, a line apart, blended at half alpha), and the flip must count once (G-PRESENT).
+    const u32 reference = (g.gs.pmode & 1) ? 0 : 1;
+    const bool enabled = ((g.gs.pmode >> circuit) & 1) != 0;
+    if (!old.valid || !enabled || circuit != reference || old == b) return;
+    present(g, circuit, b);
+}
+
+// ---- the virtual display: the GS's privileged registers ----
+
+u64 gs_read(u32 offset) {
+    GraphicsState& g = gfx();
+    ++g.gs.reads;
+    switch (offset) {
+    case 0x1000: { // CSR
+        const DisplayState& d = krn().display();
+        u64 v = (u64{0x55} << 24) | (u64{kGsRevision} << 16);
+        v |= u64{1} << 14; // FIFO empty
+        v |= u64{1} << 1;  // FINISH: the game's drawing is complete as soon as it is sent (G-CSR-FINISH)
+        if (d.fields > g.vsint_cleared_fields) v |= u64{1} << 3; // VSINT
+        v |= u64{d.field_parity} << 13;
+        return v;
+    }
+    case 0x1010: return krn().gs_imr;
+    case 0x0000: return g.gs.pmode;
+    case 0x0010: return g.gs.smode1;
+    case 0x0020: return g.gs.smode2;
+    case 0x0030: return g.gs.srfsh;
+    case 0x0040: return g.gs.synch1;
+    case 0x0050: return g.gs.synch2;
+    case 0x0060: return g.gs.syncv;
+    case 0x0070: return g.gs.dispfb[0];
+    case 0x0080: return g.gs.display[0];
+    case 0x0090: return g.gs.dispfb[1];
+    case 0x00A0: return g.gs.display[1];
+    case 0x00B0: return g.gs.extbuf;
+    case 0x00C0: return g.gs.extdata;
+    case 0x00D0: return g.gs.extwrite;
+    case 0x00E0: return g.gs.bgcolor;
+    case 0x1040: return g.gs.busdir;
+    case 0x1080: return g.gs.siglblid;
+    default: return 0;
+    }
+}
+
+u64 gs_read_quiet(u32 offset) {
+    GraphicsState& g = gfx();
+    const u64 reads = g.gs.reads;
+    const u64 v = gs_read(offset);
+    g.gs.reads = reads;
+    return v;
+}
+
+void gs_write(u32 offset, u64 v) {
+    GraphicsState& g = gfx();
+    ++g.gs.writes;
+    switch (offset) {
+    case 0x1000: // CSR: writing 1 to SIGNAL, FINISH, HSINT, VSINT or EDWINT clears it; FLUSH resets the FIFO; RESET
+                 // resets the GS
+        if (v & 8) g.vsint_cleared_fields = krn().display().fields;
+        if (v & 0x200) {
+            ++g.gs.resets;
+            g.vsint_cleared_fields = krn().display().fields;
+        }
+        break;
+    case 0x1010: krn().gs_imr = v; break;
+    case 0x0000: g.gs.pmode = v; break;
+    case 0x0010: g.gs.smode1 = v; break;
+    case 0x0020: g.gs.smode2 = v; break;
+    case 0x0030: g.gs.srfsh = v; break;
+    case 0x0040: g.gs.synch1 = v; break;
+    case 0x0050: g.gs.synch2 = v; break;
+    case 0x0060: g.gs.syncv = v; break;
+    case 0x0070:
+        g.gs.dispfb[0] = v;
+        on_display_buffer(g, 0, v);
+        break;
+    case 0x0080: g.gs.display[0] = v; break;
+    case 0x0090:
+        g.gs.dispfb[1] = v;
+        on_display_buffer(g, 1, v);
+        break;
+    case 0x00A0: g.gs.display[1] = v; break;
+    case 0x00B0: g.gs.extbuf = v; break;
+    case 0x00C0: g.gs.extdata = v; break;
+    case 0x00D0: g.gs.extwrite = v; break;
+    case 0x00E0: g.gs.bgcolor = v; break;
+    case 0x1040: g.gs.busdir = v; break;
+    case 0x1080: g.gs.siglblid = v; break;
+    default: break;
+    }
+}
+
+// ---- the scratchpad channels ----
+
+constexpr u32 kSprBase = 0x7000'0000, kSprSize = 0x4000;
+
+// A transfer on channel 8 (from the scratchpad) or 9 (to it), normal mode: a copy between the scratchpad at SADR and
+// main memory at MADR, `qwc` quadwords, finished at once. Chain and interleave modes are not modelled and stop.
+void spr_start(u32 index, DmacChannel& ch, u32 pc, u32 chcr_address) {
+    GraphicsState& g = gfx();
+    const u32 mode = (ch.chcr >> 2) & 3;
+    if (mode != 0) cpu::hardware_access(pc, chcr_address, 4, true);
+    const u32 bytes = (ch.qwc & 0xFFFF) * 16;
+    const u32 sadr = ch.sadr & 0x3FF0;
+    u8* memory = guest_ptr(ch.madr & 0x7FFF'FFF0u);
+    u8* spr = guest_ptr(kSprBase);
+    const u32 first = std::min(bytes, kSprSize - sadr); // the scratchpad address wraps at 16 KB
+    if (index == 0) {                                   // channel 8: scratchpad to memory
+        std::memcpy(memory, spr + sadr, first);
+        if (first < bytes) std::memcpy(memory + first, spr, bytes - first);
+    } else { // channel 9: memory to scratchpad
+        std::memcpy(spr + sadr, memory, first);
+        if (first < bytes) std::memcpy(spr, memory + first, bytes - first);
+    }
+    ch.madr += bytes;
+    ch.sadr = (sadr + bytes) & 0x3FF0;
+    ch.qwc = 0;
+    ch.chcr &= ~0x100u; // STR clears when the transfer is done
+    ++ch.transfers;
+    ch.bytes += bytes;
+    g.dmac_stat |= 1u << (8 + index); // CIS8 or CIS9
+}
+
+u64 dmac_read(u32 address, u32 pc, u32 size) {
+    GraphicsState& g = gfx();
+    ++g.stat_reads;
+    switch (address) {
+    case 0x1000'3820: return g.vif_err[0];
+    case 0x1000'3C20: return g.vif_err[1];
+    case 0x1000'F000: return krn().intc_stat; // INTC I_STAT: the kernel's interrupt state
+    case 0x1000'F010: return krn().intc_mask;
+    case 0x1000'E000: return g.dmac_ctrl;
+    case 0x1000'E010: return g.dmac_stat;
+    case 0x1000'E020: return g.dmac_pcr;
+    case 0x1000'E030: return g.dmac_sqwc;
+    case 0x1000'E040: return g.dmac_rbsr;
+    case 0x1000'E050: return g.dmac_rbor;
+    case 0x1000'E060: return g.dmac_stadr;
+    case 0x1000'F520: return g.dmac_enabler;
+    default: break;
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        const u32 base = 0x1000'D000 + 0x400 * i;
+        if (address < base || address >= base + 0x100) continue;
+        DmacChannel& ch = g.spr[i];
+        switch (address - base) {
+        case 0x00: return ch.chcr;
+        case 0x10: return ch.madr;
+        case 0x20: return ch.qwc;
+        case 0x30: return ch.tadr;
+        case 0x80: return ch.sadr;
+        default: break;
+        }
+    }
+    cpu::hardware_access(pc, address, size, false);
+}
+
+void dmac_write(u32 address, u64 value, u32 pc, u32 size) {
+    GraphicsState& g = gfx();
+    ++g.stat_writes;
+    const u32 v = static_cast<u32>(value);
+    switch (address) {
+    case 0x1000'3820: g.vif_err[0] = v & 7; return;
+    case 0x1000'3C20: g.vif_err[1] = v & 7; return;
+    case 0x1000'F000: krn().intc_stat &= ~v; return;         // INTC I_STAT: a 1 acknowledges the cause
+    case 0x1000'F010: krn().intc_mask ^= v & 0x7FFF; return; // I_MASK: a 1 toggles the cause's mask bit
+    case 0x1000'E000: g.dmac_ctrl = v; return;
+    case 0x1000'E010: // D_STAT: the low half clears the status bits written as 1, the high half toggles the masks
+        g.dmac_stat = (g.dmac_stat & ~(v & 0xFFFF)) ^ (v & 0xFFFF'0000u);
+        return;
+    case 0x1000'E020: g.dmac_pcr = v; return;
+    case 0x1000'E030: g.dmac_sqwc = v; return;
+    case 0x1000'E040: g.dmac_rbsr = v; return;
+    case 0x1000'E050: g.dmac_rbor = v; return;
+    case 0x1000'E060: g.dmac_stadr = v; return;
+    case 0x1000'F590: g.dmac_enablew = v, g.dmac_enabler = v; return;
+    default: break;
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        const u32 base = 0x1000'D000 + 0x400 * i;
+        if (address < base || address >= base + 0x100) continue;
+        DmacChannel& ch = g.spr[i];
+        switch (address - base) {
+        case 0x00:
+            ch.chcr = (v & ~0x100u) | (ch.chcr & 0x100u);
+            if (v & 0x100) {
+                ch.chcr |= 0x100u;
+                spr_start(i, ch, pc, address);
+            }
+            return;
+        case 0x10: ch.madr = v; return;
+        case 0x20: ch.qwc = v & 0xFFFF; return;
+        case 0x30: ch.tadr = v; return;
+        case 0x80: ch.sadr = v & 0x3FF0; return;
+        default: break;
+        }
+    }
+    cpu::hardware_access(pc, address, size, true);
+}
+
+u64 hardware_load(Context&, u32 pc, u32 address, u32 size) {
+    const u32 a = address & 0x1FFF'FFFFu;
+    if (a >= kGsBase && a < kGsBase + 0x2000)
+        return size == 4 ? static_cast<u32>(gs_read(a - kGsBase)) : gs_read(a - kGsBase);
+    return dmac_read(a, pc, size);
+}
+
+void hardware_store(Context&, u32 pc, u32 address, u32 size, u64 value) {
+    const u32 a = address & 0x1FFF'FFFFu;
+    if (a >= kGsBase && a < kGsBase + 0x2000) {
+        // A word store writes the low half of the 64-bit register and keeps the high half.
+        if (size == 4) value = (gs_read_quiet(a - kGsBase) & ~0xFFFF'FFFFull) | (value & 0xFFFF'FFFFull);
+        return gs_write(a - kGsBase, value);
+    }
+    dmac_write(a, value, pc, size);
+}
+
+// CPCOND0 (BC0F, BC0T): true when every channel D_PCR selects is idle. A transfer is never in flight in a bound
+// service's sense of the word: the scratchpad copies finish at once and the others are records.
+bool cop0_condition_idle(Context&, u32) {
+    ++gfx().bc0_tests;
+    return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------------------
+// State and the services that hold it
+// ---------------------------------------------------------------------------------------------------------
+
+GraphicsState& graphics_state() { return services().graphics; }
+
+void stop_hardware(u32 pc, u32 address, u32 size, bool store) { cpu::hardware_access(pc, address, size, store); }
+
+void GraphicsState::load_programs() {
+    vu_headers.clear();
+    if (options.knowledge.empty()) return;
+    std::ifstream in(options.knowledge / "vu_code.tsv");
+    std::string line;
+    bool header = true;
+    while (std::getline(in, line)) {
+        if (header) {
+            header = false;
+            continue;
+        }
+        if (line.empty()) continue;
+        const size_t tab = line.find('\t');
+        try {
+            vu_headers.push_back(static_cast<u32>(std::stoul(line.substr(0, tab), nullptr, 16)));
+        } catch (const std::exception&) {
+        }
+    }
+}
+
+namespace {
+void trace_call(u32 target, u32) { ++graphics_state().indirect_calls[target]; }
+} // namespace
+
+void install_graphics_hooks(Services& s) {
+    s.graphics.options.knowledge = s.options.knowledge;
+    s.graphics.options.frame_limit = s.options.frame_limit;
+    s.graphics.options.trace_calls = s.options.trace_calls;
+    s.graphics.options.stop_on_opaque = s.options.stop_on_opaque;
+    s.graphics.screenshot_last = s.options.screenshot_last;
+    s.graphics.screenshot_dir = s.options.screenshot_dir;
+    if (s.options.render) {
+        render::RendererOptions ro;
+        ro.force_warp = s.options.render_warp;
+        ro.debug_layer = s.options.render_debug;
+        ro.sink = s.options.render_sink;
+        ro.screenshot_dir = s.options.screenshot_dir;
+        ro.screenshot_frames = s.options.screenshot_frames;
+        ro.screenshot_every = s.options.screenshot_every;
+        std::string why;
+        s.graphics.renderer = render::Renderer::create(ro, why);
+        if (!s.graphics.renderer) fail("the renderer could not start: {}", why);
+    }
+    if (s.options.trace_calls) cpu::set_call_trace(&trace_call);
+    s.graphics.load_programs();
+    cpu::set_hardware_handlers(&hardware_load, &hardware_store);
+    cpu::set_cop0_condition_handler(&cop0_condition_idle);
+}
+
+void remove_graphics_hooks() {
+    cpu::set_call_trace(nullptr);
+    cpu::set_hardware_handlers(nullptr, nullptr);
+    cpu::set_cop0_condition_handler(nullptr);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The natives
+// ---------------------------------------------------------------------------------------------------------
+
+namespace natives {
+
+// The C library's last-resort serial write (0x00504bc0, called with a character): it waits for the console port's
+// transmit FIFO and stores the byte at SIO's TXFIFO. No serial port is attached to the console this run stands in
+// for, so the byte goes nowhere; the result is the character, as the library returns it.
+void tty_serial_write(Context& c) {
+    // A diagnostic: P3FES_TTY=1 echoes the bytes the game writes to its console to stderr.
+    static const bool echo = std::getenv("P3FES_TTY") != nullptr;
+    if (echo) std::fputc(static_cast<int>(arg64(c, 0) & 0xFF), stderr);
+    set_result64(c, arg64(c, 0));
+}
+
+// sceGsResetPath (0x004f9050): resets VIF1, the GIF and VU1 and sends VIF1 its start-up codes. None of them exists
+// here: nothing is queued anywhere that the reset would have to clear.
+void gs_reset_path(Context&) {}
+
+// sceDmaReset(mode) (0x004fa918): clears every channel's registers and the DMAC's, sets D_CTRL's DMA enable for mode 1,
+// and returns the old DMA enable bit. The channels the game starts through pointers are natives; the shadow registers
+// of the scratchpad channels and D_CTRL, D_STAT, D_PCR, D_SQWC, D_RBSR and D_RBOR return to zero.
+u32 dma_reset_state(u32 mode) {
+    GraphicsState& g = gfx();
+    const u32 old = g.dmac_ctrl & 1;
+    for (DmacChannel& ch : g.spr) ch.chcr = ch.madr = ch.qwc = ch.tadr = ch.sadr = 0;
+    g.dmac_stat = g.dmac_pcr = g.dmac_sqwc = g.dmac_rbsr = g.dmac_rbor = 0;
+    g.dmac_ctrl = mode == 1 ? 1 : 0;
+    return old;
+}
+void dma_reset(Context& c) { set_result(c, static_cast<s32>(dma_reset_state(arg32(c, 0)))); }
+
+// The function that resets VU0's and VU1's FBRST, VIF0, VIF1 and the GIF, then calls sceGsResetPath and sceDmaReset(1)
+// (0x004d6b10, called by the RenderWare driver's display set-up).
+void gs_reset_all(Context& c) { set_result(c, static_cast<s32>(dma_reset_state(1))); }
+
+// ---- sceDma: the channel is the register block's address (sceDmaGetChan returns it from the table at 0x0077f2d0) ----
+
+namespace {
+
+// The second context's draw environment (libgraph's sceGsSetDefDrawEnv for context 2: FRAME_2, ZBUF_2, XYOFFSET_2,
+// SCISSOR_2, PRMODECONT, COLCLAMP, DTHE and TEST_2, the A+D addresses in this order). Recorded as the state draws with
+// PRIM's context bit set would use (`state2`); the draw list has no use for it yet.
+bool draw_env_context2(GraphicsState& g, u32 address) {
+    constexpr u8 kAddresses[8] = {0x4D, 0x4F, 0x19, 0x41, 0x1A, 0x46, 0x45, 0x48};
+    for (u32 i = 0; i < 8; ++i)
+        if (rd64(address + 0x10 * i + 8) != kAddresses[i]) return false;
+    const auto reg = [&](u32 i) { return rd64(address + 0x10 * i); };
+    const u64 frame = reg(0), zbuf = reg(1), xyoffset = reg(2), scissor = reg(3), test = reg(7);
+    graphics::GsState s = g.state2;
+    s.frame = target_at(g, static_cast<u32>(frame & 0x1FF), static_cast<u32>((frame >> 16) & 0x3F),
+                        static_cast<u32>((frame >> 24) & 0x3F), false);
+    s.frame_mask = static_cast<u32>(frame >> 32);
+    s.depth_mask = (zbuf >> 32) & 1;
+    s.depth = target_at(g, static_cast<u32>(zbuf & 0x1FF), g.targets[s.frame - 1].width_blocks,
+                        static_cast<u32>((zbuf >> 24) & 0xF), true);
+    s.offset[0] = static_cast<s32>(xyoffset & 0xFFFF), s.offset[1] = static_cast<s32>((xyoffset >> 32) & 0xFFFF);
+    for (u32 i = 0; i < 4; ++i) s.scissor[i] = static_cast<s32>((scissor >> (16 * i)) & 0x7FF);
+    s.alpha_test = test & 1, s.alpha_method = static_cast<u8>((test >> 1) & 7), s.alpha_ref = static_cast<u8>((test >> 4) & 0xFF);
+    s.alpha_fail = static_cast<u8>((test >> 12) & 3), s.dest_alpha_test = (test >> 14) & 1;
+    s.dest_alpha_method = static_cast<u8>((test >> 15) & 1), s.depth_test = (test >> 16) & 1;
+    s.depth_method = static_cast<u8>((test >> 17) & 3);
+    g.state2 = s;
+    ++g.draw_env2_calls;
+    return true;
+}
+struct Channel {
+    u32 number;
+    u32 path;
+};
+Channel channel_of(const Context& c, u32 pc_hint) {
+    const u32 base = arg32(c, 0);
+    u32 number = 99;
+    for (u32 n = 0; n < 10; ++n) {
+        const u32 b = n < 3    ? 0x1000'8000 + 0x1000 * n
+                      : n == 3 ? 0x1000'B000
+                      : n == 4 ? 0x1000'B400
+                      : n < 8  ? 0x1000'C000 + 0x400 * (n - 5)
+                               : 0x1000'D000 + 0x400 * (n - 8);
+        if (base == b) number = n;
+    }
+    if (number == 99) cpu::hardware_access(pc_hint, base, 4, true);
+    Channel ch;
+    ch.number = number;
+    ch.path = number == 1 ? kPathVif1 : number == 2 ? kPathGif : number == 0 ? kPathVif0 : kPathOther;
+    return ch;
+}
+
+// A send or receive started on the channel `ch` of a call: the scratchpad channels copy at once, the paths of the GS
+// record the transfer (the caller's meaning is not known here), the others stop naming the channel.
+void start_transfer(Context& c, const Channel& ch, u32 address, u32 qwc, bool to_memory, bool chain) {
+    GraphicsState& g = gfx();
+    const u32 sender = sender_of(c);
+    const u32 chcr_address = arg32(c, 0);
+    if (ch.number == 8 || ch.number == 9) {
+        DmacChannel& spr = g.spr[ch.number - 8];
+        if (chain) cpu::hardware_access(sender, chcr_address, 4, true);
+        spr.madr = address & 0x7FFF'FFF0u;
+        spr.qwc = qwc;
+        spr.chcr = 0x100;
+        spr_start(ch.number - 8, spr, sender, chcr_address);
+        return;
+    }
+    if (ch.path != kPathGif && ch.path != kPathVif1) cpu::hardware_access(sender, chcr_address, 4, true);
+    if (to_memory) cpu::hardware_access(sender, chcr_address, 4, false); // a transfer from the GS: not bound here
+    // The display set-up's packets (G-GS-DEFAULTS): a 13-quadword register packet and a VIF1 chain, sent once by the driver's
+    // open (0x004e1060) before any frame. Their meaning is the GS's start-up state (GsState's defaults hold the values the
+    // chain sets, TEXA among them), a clear of the first 1024 x 1024 pixels to transparent black (the render targets start
+    // black) and the VU1 start-up (no VU1 code runs): nothing is left to record.
+    if (sender == 0x004E'1060 && g.presents == 0 && ((!chain && ch.path == kPathGif && qwc == 13) || (chain && ch.path == kPathVif1))) {
+        ++g.display_setup_packets;
+        return;
+    }
+    record_transfer(g, ch.path, address, chain ? 0 : qwc, sender);
+    ++g.queue_sends;
+}
+
+} // namespace
+
+// sceDmaSend(chan, addr) (0x004fac20): starts a source-chain transfer at the tag `addr`. Returns the CHCR value
+// written.
+void dma_send_chain(Context& c) {
+    const Channel ch = channel_of(c, sender_of(c));
+    start_transfer(c, ch, arg32(c, 1), 0, false, true);
+    set_result(c, 0x105);
+}
+
+// sceDmaSendN(chan, addr, qwc) (0x004fac88): a normal-mode transfer of `qwc` quadwords from memory.
+void dma_send_normal(Context& c) {
+    const Channel ch = channel_of(c, sender_of(c));
+    start_transfer(c, ch, arg32(c, 1), arg32(c, 2), false, false);
+    set_result(c, 0x101);
+}
+
+// sceDmaRecvN(chan, addr, qwc) (0x004fadc0): a normal-mode transfer to memory (the scratchpad channels only: the
+// GS's image readback is sceGsExecStoreImage's).
+void dma_recv_normal(Context& c) {
+    const Channel ch = channel_of(c, sender_of(c));
+    start_transfer(c, ch, arg32(c, 1), arg32(c, 2), true, false);
+    set_result(c, 0x100);
+}
+
+// sceDmaSync(chan, mode, timeout) (0x004faec0): mode 1 answers whether the channel is busy, any other mode waits for
+// it. No transfer is ever pending (the scratchpad copies finish at once and the GS paths are records): 0.
+void dma_sync(Context& c) {
+    (void)channel_of(c, sender_of(c));
+    note_wait(gfx(), 3);
+    set_result(c, 0);
+}
+
+// ---- libgraph ----
+
+// The scratchpad transfer functions of the Sony library wrapped by the game (0x00580f10, 0x00580fe8, 0x00581070): a
+// copy between main memory and the scratchpad through channel 8 or 9, started with a store to the channel's SADR
+// through the pointer sceDmaGetChan returns (a register the guest window does not map) and sceDmaRecvN or sceDmaSendN.
+// Bound as native copies, completed at once (DESIGN.txt section 3).
+namespace {
+void spr_copy_now(u32 index, u32 madr, u32 sadr, s32 bytes) {
+    DmacChannel& ch = gfx().spr[index];
+    ch.madr = madr;
+    ch.sadr = sadr & 0x3FF0;
+    ch.qwc = static_cast<u32>((bytes < 0 ? bytes + 15 : bytes) >> 4) & 0xFFFF;
+    ch.chcr = 0x100 | (index == 1 ? 1u : 0u);
+    spr_start(index, ch, 0, index == 0 ? 0x1000D000u : 0x1000D400u);
+}
+} // namespace
+
+// spr_read(sadr, bytes, address) (0x00580f10): bytes of the scratchpad from `sadr` to main memory at `address`.
+void spr_to_memory(Context& c) {
+    spr_copy_now(0, arg32(c, 2), arg32(c, 0), static_cast<s32>(arg32(c, 1)));
+    set_result(c, 0);
+}
+
+// spr_write(address, bytes, sadr) (0x00580fe8): bytes from main memory at `address` to the scratchpad at `sadr`.
+void spr_from_memory(Context& c) {
+    spr_copy_now(1, arg32(c, 0), arg32(c, 2), static_cast<s32>(arg32(c, 1)));
+    set_result(c, 0);
+}
+
+// spr_wait(channel) (0x00581070): waits until the channel is idle (sceDmaSync mode 1 with a time limit). It always is.
+void spr_wait(Context&) {}
+
+// ---- RenderWare 3.7.0.2's PS2 driver: the device's standard functions, observed ----
+//
+// The function stays translated (its bookkeeping of the raster and of the GS's memory is what the game's code reads
+// back); the native runs first, with the arguments the function was called with, and records what the call means in the
+// draw list. The standard function table is at 0x0077f040 (knowledge/renderware.tsv), RwStandardFunc being
+// (void* pOut, void* pInOut, RwInt32 n). RwRaster's layout is RenderWare 3's (librw is the format reference): parent
+// +0, pixels +4, palette +8, width +0xc, height +0x10, depth +0x14, stride +0x18, type +0x20, flags +0x21, format
+// +0x23.
+
+namespace {
+
+constexpr u32 kRasterWidth = 0x0C, kRasterHeight = 0x10, kRasterDepth = 0x14, kRasterPixels = 0x04;
+
+// The GS pixel format of a RenderWare raster: its palette bits and format nibble (rwRASTERFORMAT1555 0x100, 565 0x200,
+// 4444 0x300, LUM8 0x400, 8888 0x500, 888 0x600, 16 0x700, 24 0x800, 32 0x900, 555 0xA00; PAL4 0x2000, PAL8 0x4000)
+// as the game's rasters name them in the creation flags (G-RW-FORMAT, UNVERIFIED).
+u32 psm_of(u32 flags) {
+    if (flags & 0x4000) return 0x14; // PSMT4 (rwRASTERFORMATPAL4)
+    if (flags & 0x2000) return 0x13; // PSMT8 (rwRASTERFORMATPAL8)
+    switch ((flags >> 8) & 0xF) {
+    case 5:
+    case 9: return 0; // 8888, 32: PSMCT32
+    case 6:
+    case 8: return 1;  // 888, 24: PSMCT24
+    default: return 2; // 1555, 565, 4444, 555, 16: PSMCT16
+    }
+}
+
+GraphicsState::RasterRecord* raster_among(GraphicsState& g, const Context& c) {
+    for (const unsigned i : {1u, 0u, 2u})
+        if (const auto it = g.rasters.find(arg32(c, i)); it != g.rasters.end()) return &it->second;
+    return nullptr;
+}
+
+} // namespace
+
+// RasterCreate(raster, 0, flags) (0x004db350, standard 4): the core has filled the raster's width, height, depth and
+// type before the call. A camera or depth raster is a render target, a texture a texture (camera textures are both).
+void rw_raster_create(Context& c) {
+    GraphicsState& g = gfx();
+    const u32 flags = arg32(c, 2);
+    // The raster is the first of the first two arguments whose fields look like a raster's.
+    u32 raster = arg32(c, 0);
+    for (const unsigned i : {0u, 1u}) {
+        const u32 p = arg32(c, i);
+        if (p < 0x0010'0000 || (p & 3)) continue;
+        const u32 w = rd32(p + kRasterWidth), h = rd32(p + kRasterHeight), d = rd32(p + kRasterDepth);
+        if (w >= 1 && w <= 4096 && h >= 1 && h <= 4096 && (d == 4 || d == 8 || d == 16 || d == 24 || d == 32)) {
+            raster = p;
+            break;
+        }
+    }
+    GraphicsState::RasterRecord r;
+    r.address = raster;
+    r.width = rd32(raster + kRasterWidth);
+    r.height = rd32(raster + kRasterHeight);
+    r.depth = rd32(raster + kRasterDepth);
+    r.type = flags & 7; // rwRASTERTYPENORMAL 0, ZBUFFER 1, CAMERA 2, TEXTURE 4, CAMERATEXTURE 5
+    r.is_target = r.type == 2 || r.type == 1 || r.type == 5;
+    r.format = flags;
+    r.psm = psm_of(flags);
+    ++g.rw_creates;
+    Command cmd;
+    cmd.a = r.width, cmd.b = r.height, cmd.c = r.psm, cmd.d = flags;
+    if (r.type == 4) { // a texture raster lives in the GS at the next powers of two (the game's texture coordinates assume them)
+        cmd.a = std::bit_ceil(std::max(r.width, 1u)), cmd.b = std::bit_ceil(std::max(r.height, 1u));
+    }
+    if (r.type == 2 || r.type == 1 || r.type == 5) { // camera, depth buffer, camera texture
+        cmd.op = Cmd::CreateTarget;
+        cmd.prim = r.type == 1 ? 1 : 0;
+        r.handle = static_cast<Handle>(g.targets.size() + 1);
+        TargetRecord t;
+        t.handle = r.handle, t.base = kNoBase, t.width = r.width, t.height = r.height, t.format = r.psm,
+        t.depth = r.type == 1;
+        g.targets.push_back(t);
+        ++g.current.targets;
+    } else {
+        cmd.op = Cmd::CreateTexture;
+        r.handle = static_cast<Handle>(++g.texture_count);
+        ++g.current.textures;
+    }
+    cmd.handle = r.handle;
+    cmd.address = raster;
+    add_command(g, cmd);
+    g.rasters[raster] = r;
+    if (g.rw_create_samples.size() < 8) g.rw_create_samples.push_back(r);
+}
+
+// RasterDestroy(raster) (0x004dd2e0, standard 5).
+void rw_raster_destroy(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.rw_destroys;
+    const auto it = g.rasters.find(arg32(c, 0));
+    if (it == g.rasters.end()) return;
+    Command cmd;
+    cmd.op = Cmd::Destroy;
+    cmd.handle = it->second.handle;
+    cmd.prim = static_cast<u8>(it->second.is_target ? graphics::Kind::Target : graphics::Kind::Texture);
+    add_command(g, cmd);
+    g.rasters.erase(it);
+}
+
+// RasterLock(&pixels, raster, mode | level << 8) (0x004de0a0, standard 0xf): a read lock fetches the raster's pixels
+// from the GS (sceGsExecStoreImage), a write lock hands out its memory; the data goes back at the unlock.
+void rw_raster_lock(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.rw_locks;
+    GraphicsState::RasterRecord* r = raster_among(g, c);
+    if (!r) return;
+    r->lock_mode = arg32(c, 2) & 0xFF;
+    if (r->lock_mode & 2) { // rwRASTERLOCKREAD
+        Command cmd;
+        cmd.op = Cmd::Readback;
+        cmd.handle = r->handle;
+        cmd.c = r->width, cmd.d = r->height;
+        add_command(g, cmd);
+        ++g.current.readbacks;
+    }
+}
+
+// A diagnostic for whoever binds a texture path: with P3FES_DUMP_UPLOADS=<dir> the first 80 raster uploads are written as
+// PNGs (indexed formats as grey levels, 16-bit as 1555), named by their order, size and pixel format.
+void dump_upload(const char* label, u32 handle, u32 w, u32 h, u32 psm, const u8* data, size_t bytes) {
+    static const char* dir = std::getenv("P3FES_DUMP_UPLOADS");
+    static const char* from = std::getenv("P3FES_DUMP_FROM_PRESENT"); // start after this present
+    static int count = 0;
+    if (!dir || count >= 80 || !w || !h) return;
+    if (from && gfx().presents < std::strtoull(from, nullptr, 10)) return;
+    std::vector<u8> rgba(size_t{w} * h * 4, 255);
+    for (size_t i = 0; i < size_t{w} * h; ++i) {
+        u8 r = 0, g = 0, b = 0, a = 255;
+        if (psm == 0 && i * 4 + 4 <= bytes) r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2], a = 255;
+        else if (psm == 1 && i * 3 + 3 <= bytes) r = data[i * 3], g = data[i * 3 + 1], b = data[i * 3 + 2];
+        else if (psm == 0x13 && i < bytes) r = g = b = data[i];
+        else if (psm == 0x14 && i / 2 < bytes) r = g = b = static_cast<u8>((((i & 1) ? data[i / 2] >> 4 : data[i / 2]) & 15) * 17);
+        else if (psm == 2 && i * 2 + 2 <= bytes) {
+            const u16 v = static_cast<u16>(data[i * 2] | data[i * 2 + 1] << 8);
+            r = static_cast<u8>((v & 31) << 3), g = static_cast<u8>(((v >> 5) & 31) << 3), b = static_cast<u8>(((v >> 10) & 31) << 3);
+        }
+        rgba[i * 4] = r, rgba[i * 4 + 1] = g, rgba[i * 4 + 2] = b, rgba[i * 4 + 3] = a;
+    }
+    std::string why;
+    fs::create_directories(dir);
+    write_file(fs::path(dir) / std::format("up_{:03}.bin", count), std::span<const u8>(data, bytes));
+    render::write_png(fs::path(dir) / std::format("up_{:03}_{}_h{}_{}x{}_psm{:x}.png", count++, label, handle, w, h, psm), w,
+                      h, rgba.data(), why);
+}
+
+// ---- R-REINTERPRET-T4 and -T8 (step 5, text): the PS2 driver's 4-bit and 8-bit rasters ----
+//
+// The driver uploads such a raster's pixels as a 16-bit (PSMT4) or 32-bit (PSMT8) image of half the width and height
+// (0x004efa00 with the raster extension's flags at +0x36: bit 2 and a PSMT4 format, bit 1 and a PSMT8 format; a raster
+// whose pixels were read from a file has the same upload as a packet chain at +0x24) and samples it as PSMT4 or PSMT8, so
+// the pixel buffer holds the GS's own order (the font code at 0x003b3f90 writes glyphs through a table of that order).
+// There is no GS memory: the pixels are converted once, here, to the linear texels the renderer samples
+// (render/gs_layout.h). Only raw pixels are in that order: a raster locked with rwRASTERLOCKRAW (mode & 8, the font code) or
+// uploaded without a write unlock; a plain write lock gives linear pixels that the driver itself converts afterwards.
+namespace {
+u32 add_raster_pixels(GraphicsState& g, const GraphicsState::RasterRecord& r, u32 pixels, size_t bytes, bool native) {
+    if (native && (r.psm == 0x13 || r.psm == 0x14)) {
+        const u32 ext = r.address + rd32(kGp - 0x4248); // the driver's extension (G-RW-CAMERA)
+        const u32 flags = rd8(ext + 0x36), format = (rd32(ext + 8) >> 20) & 0x3F;
+        if (format == r.psm && (flags & (r.psm == 0x14 ? 4u : 2u))) {
+            // The driver uploads the whole GS block: 32 x 16 texels of PSMT4 and 16 x 16 of PSMT8 at least.
+            const u32 w = std::max(r.width, r.psm == 0x14 ? 32u : 16u), h = std::max(r.height, 16u);
+            const size_t source = size_t{w / 2} * (h / 2) * (r.psm == 0x14 ? 2 : 4);
+            thread_local std::vector<u8> linear;
+            render::gs_layout::unswizzle(r.psm, r.width, r.height, guest_ptr(pixels), source, linear);
+            ++g.reinterpreted_uploads;
+            return g.list.add_pixels(linear.data(), linear.size());
+        }
+    }
+    return g.list.add_pixels(guest_ptr(pixels), bytes);
+}
+} // namespace
+
+// RasterUnlock(0, raster, 0) (0x004dece0, standard 0x10): a raster locked for writing is uploaded to the GS. The pixels
+// are copied into the draw list's pool now (the guest may reuse its buffer before the renderer draws). A raster's pixel
+// data is the RwRaster's pixels pointer at +4: width x height texels of the raster's depth, rows packed (G-RW-LOCK).
+void rw_raster_unlock(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.rw_unlocks;
+    GraphicsState::RasterRecord* r = raster_among(g, c);
+    if (!r) return;
+    if (r->lock_mode & 1) { // rwRASTERLOCKWRITE
+        const u32 pixels = rd32(arg32(c, 1) + kRasterPixels);
+        const u64 bits = u64{r->width} * r->height *
+                         (r->psm == 0x14   ? 4
+                          : r->psm == 0x13 ? 8
+                          : r->psm == 1    ? 24
+                          : r->psm == 2    ? 16
+                                           : 32);
+        const u64 bytes = std::min<u64>((bits + 7) / 8, 32u << 20);
+        Command cmd;
+        cmd.op = Cmd::Upload;
+        cmd.handle = r->handle;
+        cmd.prim = static_cast<u8>(r->is_target ? graphics::Kind::Target : graphics::Kind::Texture);
+        cmd.c = r->width, cmd.d = r->height;
+        cmd.reserved = r->psm;
+        cmd.address = pixels && bytes ? add_raster_pixels(g, *r, pixels, static_cast<size_t>(bytes), (r->lock_mode & 8) != 0) : 0;
+        r->uploaded = true;
+        if (pixels && bytes) dump_upload(std::format("unlock_d{}_f{:x}", r->depth, r->format).c_str(), r->handle, r->width, r->height, r->psm, guest_ptr(pixels), static_cast<size_t>(bytes));
+        add_command(g, cmd);
+        ++g.current.uploads;
+    }
+    r->lock_mode = 0;
+}
+
+// RasterLockPalette(&palette, raster, mode) (0x004def10, standard 23) and RasterUnlockPalette(0, raster, 0)
+// (0x004defd0, standard 24): a PAL8 or PAL4 raster's palette is RwRGBA entries (the pointer at +8), 256 or 16 of them;
+// the unlock uploads them as the raster's CLUT. The driver copies the entries verbatim (0x004f0c70 moves the bytes from the
+// pointer at +8 into its packet), so an entry's alpha is already the GS's 0 to 0x80 (G-RW-PALETTE); only 0xFF is read as 0x80.
+void rw_raster_lock_palette(Context&) {}
+
+namespace {
+void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r) {
+    if (!r) return;
+    const u32 entries = r->psm == 0x14 ? 16 : 256;
+    const u32 palette = rd32(r->address + 8);
+    if (!palette) return;
+    if (!r->palette) {
+        r->palette = static_cast<Handle>(++g.palette_count);
+        Command make;
+        make.op = Cmd::CreatePalette;
+        make.handle = r->palette;
+        make.a = entries, make.c = 0;
+        add_command(g, make);
+        ++g.current.palettes;
+    }
+    std::vector<u32> words(entries);
+    for (u32 i = 0; i < entries; ++i) {
+        const u32 rgba = rd32(palette + 4 * i);
+        const u32 a = rgba >> 24;
+        words[i] = (rgba & 0x00FF'FFFFu) | (a == 255 ? 0x80u : a) << 24; // verbatim: the driver copies the entries (G-RW-PALETTE)
+    }
+    {
+        u64 h = 0xCBF29CE484222325ull;
+        for (const u32 w : words) h = (h ^ w) * 0x100000001B3ull;
+        if (h == r->palette_hash && r->palette) return;
+        r->palette_hash = h;
+    }
+    Command up;
+    up.op = Cmd::Upload;
+    up.handle = r->palette;
+    up.prim = static_cast<u8>(graphics::Kind::Palette);
+    up.c = entries, up.d = 1;
+    up.reserved = 0;
+    up.address = g.list.add_pixels(words.data(), words.size() * 4);
+    add_command(g, up);
+    ++g.current.uploads;
+}
+} // namespace
+
+void rw_raster_unlock_palette(Context& c) {
+    GraphicsState& g = gfx();
+    record_palette(g, raster_among(g, c));
+}
+
+namespace {
+u64 fnv(const u8* p, size_t n) {
+    u64 h = 0xCBF29CE484222325ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+size_t raster_bytes(const GraphicsState::RasterRecord& r) {
+    const u64 bits = u64{r.width} * r.height *
+                     (r.psm == 0x14 ? 4 : r.psm == 0x13 ? 8 : r.psm == 1 ? 24 : r.psm == 2 ? 16 : 32);
+    return static_cast<size_t>(std::min<u64>((bits + 7) / 8, 32u << 20));
+}
+} // namespace
+
+// The RenderWare driver's raster upload to GS memory (0x004efa00, (raster, GS address)): called by the residency functions
+// (0x004f1780 and 0x004f02e0, translated: their cache of GS pages is guest state) the first time a raster is used. There is no
+// GS memory here: the native records an Upload of the raster's pixels (and its palette) when they changed since the last one
+// (a hash of the bytes; G-RW-RESIDENT, UNVERIFIED that no guest write bypasses the residency call).
+
+void rw_raster_resident(Context& c) {
+    GraphicsState& g = gfx();
+    set_result(c, 1);
+    const auto it = g.rasters.find(arg32(c, 0));
+    if (it == g.rasters.end()) return;
+    GraphicsState::RasterRecord& r = it->second;
+    if (r.is_target) return;
+    const u32 pixels = rd32(r.address + kRasterPixels);
+    if (!r.uploaded && pixels >= 0x0010'0000 && pixels < 0x0200'0000) {
+        const size_t bytes = raster_bytes(r);
+        const u64 h = fnv(guest_ptr(pixels), bytes);
+        if (h != r.pixel_hash && bytes) {
+            r.pixel_hash = h;
+            Command cmd;
+            cmd.op = Cmd::Upload;
+            cmd.handle = r.handle;
+            cmd.prim = static_cast<u8>(graphics::Kind::Texture);
+            cmd.c = r.width, cmd.d = r.height;
+            cmd.reserved = r.psm;
+            cmd.address = add_raster_pixels(g, r, pixels, bytes, true);
+            add_command(g, cmd);
+            ++g.current.uploads;
+            ++g.resident_uploads;
+            dump_upload("resident", r.handle, r.width, r.height, r.psm, guest_ptr(pixels), bytes);
+        }
+    }
+    if (r.psm == 0x13 || r.psm == 0x14) record_palette(g, &r);
+}
+
+
+// The state a RenderWare draw uses: the draw environment's (frame, scissor, tests) with RenderWare's render states
+// (texture, addressing, filter, blend, fog, depth test and write) on top, drawn into the camera's targets.
+graphics::GsState rw_draw_state(GraphicsState& g) {
+    graphics::GsState s = g.state;
+    const graphics::GsState& r = g.rw_state;
+    if (g.camera.active && g.camera.frame) {
+        s.frame = g.camera.frame;
+        s.depth = g.camera.depth;
+    }
+    s.textured = r.textured, s.texture = r.texture, s.palette = r.palette, s.texture_is_target = r.texture_is_target;
+    s.wrap_s = r.wrap_s, s.wrap_t = r.wrap_t, s.bilinear = r.bilinear;
+    s.blend = r.blend, s.blend_a = r.blend_a, s.blend_b = r.blend_b, s.blend_c = r.blend_c, s.blend_d = r.blend_d;
+    s.blend_fix = r.blend_fix;
+    s.fog = r.fog;
+    std::memcpy(s.fog_colour, r.fog_colour, sizeof s.fog_colour);
+    s.depth_test = r.depth_test, s.depth_mask = r.depth_mask;
+    s.function = 0, s.tcc = true, s.gouraud = r.gouraud;
+    s.blend = s.blend && g.rw_vertex_alpha; // RenderWare blends only with VERTEXALPHAENABLE (G-RW-VERTEXALPHA, UNVERIFIED)
+    return s;
+}
+
+namespace {
+// One RwIm2DVertex of the PS2 driver (0x40 bytes) as a draw-list vertex.
+graphics::Vertex im2d_vertex(u32 p) {
+    constexpr float kScale = 128.0f / 255.0f;
+    graphics::Vertex o;
+    o.x = guest_read<float>(p), o.y = guest_read<float>(p + 4), o.z = guest_read<float>(p + 8);
+    o.u = guest_read<float>(p + 0x10), o.v = guest_read<float>(p + 0x14);
+    o.r = guest_read<float>(p + 0x20) * kScale, o.g = guest_read<float>(p + 0x24) * kScale;
+    o.b = guest_read<float>(p + 0x28) * kScale, o.a = guest_read<float>(p + 0x2C) * kScale;
+    return o;
+}
+void im2d_draw(GraphicsState& g, graphics::Prim prim, const std::vector<graphics::Vertex>& v) {
+    if (v.empty() || v.size() > 0xFFFF) return;
+    g.list.set_state(rw_draw_state(g));
+    g.list.draw(prim, v.data(), static_cast<u16>(v.size()));
+    ++g.im2d_draws;
+}
+constexpr graphics::Prim kIm2dPrims[6] = {graphics::Prim::Point,     graphics::Prim::Line,          graphics::Prim::LineStrip,
+                                          graphics::Prim::Triangle,  graphics::Prim::TriangleStrip, graphics::Prim::TriangleFan};
+} // namespace
+
+// RwIm2DRenderPrimitive (0x004edba0, the device's Im2D slot 8): (primitive type, vertices, count). The primitive types are
+// RenderWare's (1 line list, 2 polyline, 3 triangle list, 4 strip, 5 fan) and the vertices RwIm2DVertex of the PS2 driver:
+// 0x40 bytes, x, y and z at +0, +4 and +8, u and v at +0x10 and +0x14, the colour as four floats of 0 to 255 at +0x20. The
+// original sorts the primitive into a packet (through the table at 0x0077f1b0); the native records a Draw. The driver
+// scales the 0-255 colour and alpha to the GS's 0-128 by 128/255 (the factor it clears with: G-RW-CAMERA), so a white vertex
+// is the GS's 1.0 (UNVERIFIED for the colour; the alpha follows the clear).
+void rw_im2d_render_primitive(Context& c) {
+    GraphicsState& g = gfx();
+    const u32 type = arg32(c, 0), vertices = arg32(c, 1), count = std::min<u32>(arg32(c, 2), 0xFFFF);
+    set_result(c, 1);
+    if (type < 1 || type > 5 || count == 0 || !vertices) return;
+    std::vector<graphics::Vertex> v(count);
+    for (u32 i = 0; i < count; ++i) v[i] = im2d_vertex(vertices + 0x40 * i);
+    im2d_draw(g, kIm2dPrims[type], v);
+}
+
+// RwIm2DRenderLine (0x004eca60): (vertices, count, index 1, index 2): a line between two of the vertices.
+void rw_im2d_render_line(Context& c) {
+    set_result(c, 1);
+    const u32 vertices = arg32(c, 0);
+    if (!vertices) return;
+    im2d_draw(gfx(), graphics::Prim::Line, {im2d_vertex(vertices + 0x40 * arg32(c, 2)), im2d_vertex(vertices + 0x40 * arg32(c, 3))});
+}
+
+// RwIm2DRenderTriangle (0x004ecce0): (vertices, count, index 1, 2 and 3).
+void rw_im2d_render_triangle(Context& c) {
+    set_result(c, 1);
+    const u32 vertices = arg32(c, 0);
+    if (!vertices) return;
+    im2d_draw(gfx(), graphics::Prim::Triangle,
+              {im2d_vertex(vertices + 0x40 * arg32(c, 2)), im2d_vertex(vertices + 0x40 * arg32(c, 3)),
+               im2d_vertex(vertices + 0x40 * arg32(c, 4))});
+}
+
+// RwIm2DRenderIndexedPrimitive (0x004eeb50): (primitive type, vertices, vertex count, 16-bit indices, index count).
+void rw_im2d_render_indexed(Context& c) {
+    set_result(c, 1);
+    const u32 type = arg32(c, 0), vertices = arg32(c, 1), indices = arg32(c, 3), count = std::min<u32>(arg32(c, 4), 0xFFFF);
+    if (type < 1 || type > 5 || !vertices || !indices || !count) return;
+    std::vector<graphics::Vertex> v(count);
+    for (u32 i = 0; i < count; ++i) v[i] = im2d_vertex(vertices + 0x40 * guest_read<u16>(indices + 2 * i));
+    im2d_draw(gfx(), kIm2dPrims[type], v);
+}
+
+// game_upload_image(raster, data, w16, h16) (0x00191d70): the Atlus engine's upload of a picture to the GS memory of a RenderWare
+// raster: it builds a GS image load (BITBLTBUF, TRXPOS, TRXREG, TRXDIR and IMAGE tags, 0x00191ec0) of w16 x 16 by h16 x 16
+// PSMCT32 pixels from `data` and sends it through the driver (0x004d5000). Bound at its meaning: an Upload of those pixels
+// to the raster's texture (the movie frames: knowledge/movies.md M-DRAW).
+void game_upload_image(Context& c) {
+    GraphicsState& g = gfx();
+    const auto it = g.rasters.find(arg32(c, 0));
+    if (it == g.rasters.end()) return;
+    GraphicsState::RasterRecord& r = it->second;
+    const u32 data = arg32(c, 1), w = arg32(c, 2) * 16, h = arg32(c, 3) * 16;
+    if (!data || !w || !h || w > 2048 || h > 2048) return;
+    Command cmd;
+    cmd.op = Cmd::Upload;
+    cmd.handle = r.handle;
+    cmd.prim = static_cast<u8>(r.is_target ? graphics::Kind::Target : graphics::Kind::Texture);
+    cmd.c = w, cmd.d = h;
+    cmd.reserved = 0; // PSMCT32
+    cmd.address = g.list.add_pixels(guest_ptr(data), size_t{w} * h * 4);
+    add_command(g, cmd);
+    ++g.current.uploads;
+    ++g.game_image_uploads;
+}
+
+// The driver's packet open (0x004d59d0, 0x004d54e0 and 0x004d5fe0: they reserve room for a packet in the scratchpad buffer
+// and write its header): every function that builds GS packets calls one of them first, so the callers are the builders of
+// what the queue later hands over as opaque transfers (G-PACKET-OPEN). A builder is accounted when its packets are bound by
+// their meaning: the sky driver's functions (0x004d4000 to 0x004e3000: the queue, the camera functions, the render states,
+// the raster create, lock and unlock, the raster show), and the two camera set-up builders 0x004ec100 and 0x004f1020, which
+// run once or twice per camera begin update (3,696 and 3,101 packets in 3,170 updates) in frames that draw nothing but
+// clears (an inference: their packets are never read). `run --stop-on-opaque` stops at any other builder, before its packet
+// is sent, naming it.
+void rw_helper_enter(Context& c) { gfx().helper_caller = sender_of(c); }
+void rw_packet_open(Context& c) {
+    GraphicsState& g = gfx();
+    const u32 builder = sender_of(c);
+    ++g.packet_opens_by_builder[builder];
+    ++g.current.packet_builders[builder];
+    if (g.options.stop_on_opaque && !accounted_builder(builder)) {
+        cpu::GuestStop stop(cpu::StopReason::OpaqueTransfer, builder, 0, u64{1} << 33, "packet builder");
+        stop.function = (builder == 0x004E'C100 || builder == 0x004F'1020) ? g.helper_caller : builder;
+        throw stop;
+    }
+}
+// The driver's packet close and enqueue (0x004d4df0, called by the camera functions, RasterShowRaster and the lock
+// functions): counts which functions queue transfers, so that every opaque transfer names the builders behind it.
+void rw_queue_enqueue(Context& c) { ++gfx().enqueue_by_caller[sender_of(c)]; }
+// The render state setter of the device (0x004d6b90, RwDevice.fpRenderStateSet(state, value)): RenderWare 3's states
+// are kept as the GS state the next draw would use. A state or a blend pair the table below does not map is counted.
+void rw_render_state_set(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.rw_state_sets;
+    const u32 state = arg32(c, 0), value = arg32(c, 1);
+    graphics::GsState& s = g.rw_state;
+    const auto wrap = [](u32 v) {
+        return static_cast<u8>(v == 3 ? 1 : 0);
+    }; // rwTEXTUREADDRESSCLAMP: CLAMP, else REPEAT
+    const auto blend = [&] {
+        const u32 src = g.rw_source_blend, dst = g.rw_dest_blend;
+        s.blend = !(src == 2 && dst == 1);
+        if (!s.blend) return;
+        if (src == 5 && dst == 6)
+            s.blend_a = 0, s.blend_b = 1, s.blend_c = 0, s.blend_d = 1; // source alpha over
+        else if (src == 5 && dst == 2)
+            s.blend_a = 0, s.blend_b = 2, s.blend_c = 0, s.blend_d = 1; // additive by alpha
+        else if (src == 2 && dst == 2)
+            s.blend_a = 0, s.blend_b = 2, s.blend_c = 2, s.blend_d = 1; // additive
+        else if (src == 5)
+            s.blend_a = 0, s.blend_b = 1, s.blend_c = 0, s.blend_d = 1; // source alpha with a destination factor the GS has no form for: source alpha over (UNVERIFIED)
+        else
+            ++g.rw_blends_unmapped;
+    };
+    switch (state) {
+    case 1: // rwRENDERSTATETEXTURERASTER
+        s.textured = value != 0;
+        s.texture = 0;
+        s.palette = 0;
+        if (const auto it = g.rasters.find(value); it != g.rasters.end()) {
+            s.texture = it->second.handle;
+            s.palette = it->second.palette;
+            s.texture_is_target = it->second.is_target;
+        }
+        break;
+    case 2: s.wrap_s = s.wrap_t = wrap(value); break; // TEXTUREADDRESS
+    case 3: s.wrap_s = wrap(value); break;            // TEXTUREADDRESSU
+    case 4: s.wrap_t = wrap(value); break;            // TEXTUREADDRESSV
+    case 7: s.gouraud = value != 1; break;            // SHADEMODE: flat 1, Gouraud 2
+    case 12: g.rw_vertex_alpha = value != 0; break;   // VERTEXALPHAENABLE: blending uses the alpha
+    case 6: s.depth_test = value != 0; break;         // ZTESTENABLE
+    case 8: s.depth_mask = value == 0; break;         // ZWRITEENABLE
+    case 9:
+        s.bilinear = value == 2 || value >= 4; // TEXTUREFILTER: LINEAR, MIPLINEAR, LINEARMIPNEAREST, LINEARMIPLINEAR
+        break;
+    case 10: g.rw_source_blend = value, blend(); break; // SRCBLEND
+    case 11: g.rw_dest_blend = value, blend(); break;   // DESTBLEND
+    case 14: s.fog = value != 0; break;                 // FOGENABLE
+    case 15:                                            // FOGCOLOR: RGBA, the red in the low byte
+        s.fog_colour[0] = static_cast<u8>(value >> 16), s.fog_colour[1] = static_cast<u8>(value >> 8),
+        s.fog_colour[2] = static_cast<u8>(value);
+        break;
+    default:
+        ++g.rw_states_unmapped;
+        ++g.rw_unmapped_states[u64{state} << 32 | value];
+        break;
+    }
+}
+
+// ---- the device's camera functions (step 4) ----
+//
+// Where the RenderWare driver put a raster in the GS's memory is kept in the extension plugin it registered: the
+// extension's offset in a raster is the word at gp - 0x4248, and the packed address (the frame buffer or depth buffer
+// page in bits 5-13, its width in 64-pixel units in bits 14-19 and the pixel format in bits 20-25, the layout the
+// camera functions at 0x004d84c0 and 0x004d8f40 turn into FRAME_1) is the word at +8 (G-RW-CAMERA, UNVERIFIED beyond
+// what those two functions read). A camera raster is therefore the render target of its page: the same handle the draw
+// environment and the display buffer name.
+
+namespace {
+
+constexpr u32 kRasterExtOffset = kGp - 0x4248;
+
+// The render target a camera's frame or depth raster is. A camera texture raster (type 5) has its own page, in the
+// extension word above. The raster of the display camera (type 2) has none: the driver draws it into the back buffer of
+// its double buffer, FRAME_1 being the word at 0x009649f0 or 0x00964b60 by the parity of the flip counter at gp -
+// 0x4278 (0x004d8dd8 and 0x004d940c read exactly this) and ZBUF_1 the word at gp - 0x42c0. A raster with no page at all
+// is its own target (the handle RasterCreate made).
+Handle raster_render_target(GraphicsState& g, u32 raster, bool depth) {
+    if (!raster) return 0;
+    const auto own = [&]() -> Handle {
+        const auto it = g.rasters.find(raster);
+        return it == g.rasters.end() ? 0 : it->second.handle;
+    };
+    const u32 height = rd32(raster + kRasterHeight);
+    if ((rd8(raster + 0x20) & 7) == 5) {
+        const u32 parent = rd32(raster);
+        const u32 ext = (parent ? parent : raster) + rd32(kRasterExtOffset);
+        const u32 word = rd32(ext + 8);
+        if (word == 0) return own();
+        const Handle h = target_at(g, (word >> 5) & 0x1FF, (word >> 14) & 0x3F, (word >> 20) & 0x3F, depth);
+        TargetRecord& t = g.targets[h - 1];
+        if (!depth && t.height < height) t.height = height;
+        return h;
+    }
+    constexpr u32 kFrameWords[2] = {0x0096'4B60, 0x0096'49F0};
+    const u64 frame = rd64(kFrameWords[rd32(kGp - 0x4278) & 1]);
+    if (depth) {
+        const u64 zbuf = rd64(kGp - 0x42C0);
+        return target_at(g, static_cast<u32>(zbuf & 0x1FF), 0, static_cast<u32>((zbuf >> 24) & 0xF), true);
+    }
+    const Handle h = target_at(g, static_cast<u32>(frame & 0x1FF), static_cast<u32>((frame >> 16) & 0x3F),
+                               static_cast<u32>((frame >> 24) & 0x3F), false);
+    TargetRecord& t = g.targets[h - 1];
+    if (t.height < height) t.height = height;
+    return h;
+}
+} // namespace
+
+// CameraBeginUpdate(0, camera, 0) (0x004d84c0, standard 1): the camera's frame buffer and depth buffer are the targets
+// the draws until CameraEndUpdate go to.
+void rw_camera_begin_update(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.rw_camera_begins;
+    const u32 camera = arg32(c, 1);
+    g.camera.address = camera;
+    g.camera.frame = raster_render_target(g, rd32(camera + 0x60), false);
+    g.camera.depth = raster_render_target(g, rd32(camera + 0x64), true);
+    g.camera.active = true;
+}
+
+// CameraEndUpdate(0, camera, 0) (0x004d8e80, standard 10).
+void rw_camera_end_update(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.rw_camera_ends;
+    (void)c;
+    g.camera.active = false;
+}
+
+// CameraClear(camera, colour, flags) (0x004d8f40, standard 21): fills the camera's frame buffer raster with the RwRGBA
+// colour (rwCAMERACLEARIMAGE, 1) and its depth buffer raster with 0 (rwCAMERACLEARZ, 2) over the raster's rectangle:
+// the driver's packets are 32-pixel-wide sprites, here one Clear. The alpha is scaled to the GS's 0x80 = 1.0 the way
+// the driver scales it (a float multiply by 0x3f008312 and a truncation).
+void rw_camera_clear(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.rw_camera_clears;
+    const u32 camera = arg32(c, 0), colour = arg32(c, 1), flags = arg32(c, 2);
+    const u32 frame_raster = rd32(camera + 0x60), depth_raster = rd32(camera + 0x64);
+    Command cmd;
+    cmd.op = Cmd::Clear;
+    cmd.handle = (flags & 1) || (flags & 2) ? raster_render_target(g, frame_raster, false) : 0;
+    cmd.count = static_cast<u16>((flags & 2) ? raster_render_target(g, depth_raster, true) : 0);
+    const u8 r = rd8(colour), gg = rd8(colour + 1), b = rd8(colour + 2), a = rd8(colour + 3);
+    const float scaled = static_cast<float>(a) * std::bit_cast<float>(0x3f008312u);
+    cmd.a = u32(r) | u32(gg) << 8 | u32(b) << 16 | static_cast<u32>(static_cast<s32>(scaled)) << 24;
+    cmd.b = flags & 3;
+    cmd.c = 0;
+    const u32 x = static_cast<u16>(guest_read<s16>(frame_raster + 0x1C)),
+              y = static_cast<u16>(guest_read<s16>(frame_raster + 0x1E));
+    cmd.address = x | y << 16;
+    cmd.reserved = (rd32(frame_raster + kRasterWidth) & 0xFFFF) | rd32(frame_raster + kRasterHeight) << 16;
+    if (cmd.handle) {
+        if (flags & 1) ++g.clear_colours[cmd.a];
+        add_command(g, cmd);
+        ++g.current.clears;
+    }
+}
+// The clear packet that follows a double buffer's draw environment (libgraph's sceGsClear: the A+D entries TEST_1,
+// PRIM, RGBAQ, XYZ2 twice and TEST_1 again, in this order: the library's structure, G-DRAWENV-CLEAR). When the six
+// entries are where the library puts them and the primitive is a sprite, the clear is a sprite draw under the
+// environment's state (so the frame mask, the depth mask and the scissor apply as they would) and the packet is not
+// opaque.
+bool draw_env_clear(GraphicsState& g, u32 entries, u32 count) {
+    constexpr u8 kAddresses[6] = {0x47, 0x00, 0x01, 0x05, 0x05, 0x47};
+    if (count != 6) return false;
+    for (u32 i = 0; i < 6; ++i)
+        if (rd64(entries + 0x10 * i + 8) != kAddresses[i]) return false;
+    const auto data = [&](u32 i) { return rd64(entries + 0x10 * i); };
+    if ((data(1) & 7) != 6) return false; // a sprite
+    const u64 test = data(0), rgbaq = data(2), a = data(3), b = data(4);
+    graphics::GsState s = g.state;
+    s.alpha_test = test & 1;
+    s.alpha_method = static_cast<u8>((test >> 1) & 7);
+    s.alpha_ref = static_cast<u8>((test >> 4) & 0xFF);
+    s.alpha_fail = static_cast<u8>((test >> 12) & 3);
+    s.dest_alpha_test = (test >> 14) & 1;
+    s.dest_alpha_method = static_cast<u8>((test >> 15) & 1);
+    s.depth_test = (test >> 16) & 1;
+    s.depth_method = static_cast<u8>((test >> 17) & 3);
+    s.blend = false, s.textured = false, s.fog = false;
+    graphics::Vertex v[2];
+    const auto xy = [&](u64 xyz, float& x, float& y) {
+        x = static_cast<float>(static_cast<s32>(xyz & 0xFFFF) - s.offset[0]) / 16.0f;
+        y = static_cast<float>(static_cast<s32>((xyz >> 16) & 0xFFFF) - s.offset[1]) / 16.0f;
+    };
+    xy(a, v[0].x, v[0].y);
+    xy(b, v[1].x, v[1].y);
+    v[1].z = static_cast<float>(b >> 32);
+    v[1].r = static_cast<float>(rgbaq & 255), v[1].g = static_cast<float>((rgbaq >> 8) & 255);
+    v[1].b = static_cast<float>((rgbaq >> 16) & 255), v[1].a = static_cast<float>((rgbaq >> 24) & 255);
+    g.list.set_state(s);
+    g.list.draw(graphics::Prim::Sprite, v, 2);
+    g.list.set_state(g.state);
+    ++g.draw_env_clears;
+    return true;
+}
+// sceGsPutDrawEnv(giftag) (0x004f9850): sends the draw environment (a GIF tag and the A+D entries of a
+// sceGsDrawEnv1: FRAME_1, ZBUF_1, XYOFFSET_1, SCISSOR_1, PRMODECONT, COLCLAMP, DTHE, TEST_1, then, in the double
+// buffer's case, a clear packet) to the GIF. The library's structure is fixed: when the eight entries are where
+// sceGsSetDefDrawEnv puts them, the state they set is recorded; any other layout, and the entries after the eighth, are
+// recorded as a transfer. The result is 0 (the library returns -1 when DMA channel 2 does not terminate).
+void gs_put_draw_env(Context& c) {
+    GraphicsState& g = gfx();
+    const u32 env = arg32(c, 0);
+    ++g.draw_env_calls;
+    const u64 tag = rd64(env);
+    const u32 qwords = static_cast<u32>(tag & 0x7FFF) + 1;
+    constexpr u8 kAddresses[8] = {0x4C, 0x4E, 0x18, 0x40, 0x1A, 0x46, 0x45, 0x47};
+    bool standard = qwords >= 9;
+    for (u32 i = 0; standard && i < 8; ++i) standard = rd64(env + 0x18 + 0x10 * i) == kAddresses[i];
+    if (!standard) {
+        ++g.draw_env_nonstandard;
+        record_transfer(g, kPathGif, env, qwords, sender_of(c));
+        set_result(c, 0);
+        return;
+    }
+    auto reg = [&](u32 i) { return rd64(env + 0x10 + 0x10 * i); };
+    const u64 frame = reg(0), zbuf = reg(1), xyoffset = reg(2), scissor = reg(3), colclamp = reg(5), dthe = reg(6),
+              test = reg(7);
+    graphics::GsState state = g.state;
+    const Handle fb_handle = target_at(g, static_cast<u32>(frame & 0x1FF), static_cast<u32>((frame >> 16) & 0x3F),
+                                       static_cast<u32>((frame >> 24) & 0x3F), false);
+    state.frame = fb_handle;
+    state.frame_mask = static_cast<u32>(frame >> 32);
+    const u32 zbp = static_cast<u32>(zbuf & 0x1FF);
+    state.depth_mask = (zbuf >> 32) & 1;
+    state.depth = target_at(g, zbp, g.targets[fb_handle - 1].width_blocks, static_cast<u32>((zbuf >> 24) & 0xF), true);
+    state.offset[0] = static_cast<s32>(xyoffset & 0xFFFF);
+    state.offset[1] = static_cast<s32>((xyoffset >> 32) & 0xFFFF);
+    state.scissor[0] = static_cast<s32>(scissor & 0x7FF);
+    state.scissor[1] = static_cast<s32>((scissor >> 16) & 0x7FF);
+    state.scissor[2] = static_cast<s32>((scissor >> 32) & 0x7FF);
+    state.scissor[3] = static_cast<s32>((scissor >> 48) & 0x7FF);
+    state.colour_clamp = colclamp & 1;
+    state.dither = dthe & 1;
+    state.alpha_test = test & 1;
+    state.alpha_method = static_cast<u8>((test >> 1) & 7);
+    state.alpha_ref = static_cast<u8>((test >> 4) & 0xFF);
+    state.alpha_fail = static_cast<u8>((test >> 12) & 3);
+    state.dest_alpha_test = (test >> 14) & 1;
+    state.dest_alpha_method = static_cast<u8>((test >> 15) & 1);
+    state.depth_test = (test >> 16) & 1;
+    state.depth_method = static_cast<u8>((test >> 17) & 3);
+    TargetRecord& fb = g.targets[fb_handle - 1];
+    fb.height = std::max<u32>(fb.height, static_cast<u32>(state.scissor[3] + 1));
+    g.state = state;
+    g.list.set_state(state);
+    // What follows the eight entries is the second context's environment (sceGsSwapDBuff: eight more entries, G-DRAWENV-2) or
+    // a clear packet (G-DRAWENV-CLEAR); any other content is an opaque transfer.
+    if (qwords > 9 && !(qwords == 17 && draw_env_context2(g, env + 0x90)) && !draw_env_clear(g, env + 0x90, qwords - 9))
+        record_transfer(g, kPathGif, env + 0x90, qwords - 9, sender_of(c));
+    set_result(c, 0);
+}
+
+// sceGsSyncPath(mode, timeout) (0x004f99d0): waits until DMA channels 1 and 2, VIF1, VU1 and the GIF are idle (mode 0)
+// or reports which are busy (any other mode). The paths are never busy here: 0.
+void gs_sync_path(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.sync_calls;
+    note_wait(g, 3);
+    set_result(c, 0);
+}
+
+// ---- the game's DMA queue (0x004d4350, 0x004d47f0) ----
+
+// The queue runner (0x004d4350): called from the DMAC's channel 1 and 2 interrupts (a0 the channel) and from software
+// (a0 -1). It takes the entries of the queue at *0x007ce9a0 up to the write pointer, 8 bytes each (a command byte and
+// an argument): 'C' nothing, 'O' a callback (the queue waits for the next completion while it returns 0), 'A' and '@' a
+// pending display flip, 'B' a counter decrement, 0x7f a jump, 1 a VIF1 transfer, 2 a GIF transfer and 0x21 both. The
+// two transfers start the hardware in the original; here each is recorded and completes after kTransferCycles with its
+// channel's interrupt, which is what lowers the queue's busy count again.
+void sky_queue_run(Context& c) {
+    GraphicsState& g = gfx();
+    ++g.queue_runs;
+    const s32 which = static_cast<s32>(arg32(c, 0));
+    const bool from_interrupt = which != -1;
+    if ((which == 1 || which == 2) && rd8(kBusy) != 0) wr8(kBusy, static_cast<u8>(rd8(kBusy) - 1));
+    const auto advance = [] { wr32(kReadPtr, rd32(kReadPtr) + 8); };
+    const u32 sender = 0x004D'4350;
+    while (rd8(kBusy) == 0 && rd32(kReadPtr) != rd32(kWritePtr) && rd8(kFlip) == 0) {
+        const u32 entry = rd32(kReadPtr);
+        const u32 word = rd32(entry), arg = rd32(entry + 4);
+        switch (word & 0xFF) {
+        case 0x4F: { // callback
+            const u64 result = call_guest(c, arg, from_interrupt ? 1 : 0);
+            wr8(kBusy, result == 0 ? 1 : 0);
+            advance();
+            break;
+        }
+        case 0x41:
+            wr8(kFlipSwap, 1), wr8(kFlip, 1), wr32(kFlipEnv, arg),
+                wr8(kCountdown, static_cast<u8>(rd8(kCountdown) - 1));
+            advance();
+            break;
+        case 0x40:
+            wr8(kFlip, 1), wr32(kFlipEnv, arg), wr8(kFlipSwap, 0),
+                wr8(kCountdown, static_cast<u8>(rd8(kCountdown) - 1));
+            advance();
+            break;
+        case 0x42: {
+            const u32 amount = (word & 0x0FFF'F000u) >> 12;
+            wr32(arg, rd32(arg) - (amount ? amount : 1));
+            advance();
+            break;
+        }
+        case 0x7F: wr32(kReadPtr, arg); break;
+        case 0x01:
+        case 0x02: {
+            const bool chain = (word & 0x300) != 0;
+            const u32 path = (word & 0xFF) == 1 ? kPathVif1 : kPathGif;
+            record_transfer(g, path, arg, chain ? 0 : (word & 0x0FFF'F000u) >> 12, sender);
+            ++g.queue_sends;
+            wr8(kBusy, static_cast<u8>(rd8(kBusy) + 1));
+            complete_later(path == kPathVif1 ? 1 : 2);
+            advance();
+            break;
+        }
+        case 0x21: { // a VIF1 chain and, in the next entry, a GIF chain: both start
+            record_transfer(g, kPathGif, rd32(entry + 12), 0, sender);
+            record_transfer(g, kPathVif1, arg, 0, sender);
+            g.queue_sends += 2;
+            wr8(kBusy, static_cast<u8>(rd8(kBusy) + 2));
+            complete_later(2);
+            complete_later(1);
+            advance();
+            advance();
+            break;
+        }
+        default: advance(); break; // 'C' and anything else
+        }
+    }
+    set_result(c, -1);
+}
+
+// The vertical blank start handler (0x004d47f0, INTC cause 2): when the queue left a display flip pending, it puts
+// the display environment of the field (sceGsPutDispEnv, then DISPFB1 and DISPLAY1 from the frame's block), patches the
+// field bit into the draw environment's packets, and starts the GIF chain of the next frame's draw environment, or runs
+// the queue again when there is none. The display writes are the virtual display's: they are what presents a frame.
+void sky_vsync(Context& c) {
+    GraphicsState& g = gfx();
+    const u32 cause = arg32(c, 0);
+    const u8 limit = rd8(kLimit), counter = rd8(kCounter);
+    if (counter < limit) {
+        if (limit < 0xFF) wr8(kCounter, static_cast<u8>(counter + 1));
+        set_result(c, 0);
+        return;
+    }
+    if (cause != 2 || rd8(kFlip) == 0) return set_result(c, 0);
+    wr8(kFlip, 0);
+    wr8(kCounter, 1);
+    ++g.vsync_flips;
+    const u32 field_bit = static_cast<u32>((gs_read(0x1000) >> 12) & 2); // CSR.FIELD as 0 or 2
+    const u32 block = rd32(kFlipEnv);
+    const u8 swap = rd8(kFlipSwap);
+    const u32 disp_env = block + (swap & 1) * 0x28 + (field_bit ? 0x350 : 0);
+    call_guest(c, 0x004F'94E0, disp_env); // sceGsPutDispEnv
+    const u32 dispfb_at = block + (swap ? (field_bit ? 0x3B0 : 0x340) : (field_bit ? 0x3A0 : 0x330));
+    gs_write(0x70, rd64(dispfb_at));
+    gs_write(0x80, rd64(dispfb_at + 8));
+    if (rd8(kCompensate)) {
+        wr8(kFieldFlag, field_bit ? 0 : 1);
+        const u32 patch = (static_cast<u32>(field_bit & 0xFF) ^ 2) << 2;
+        const u32 first = swap ? 0x1F4 : 0x84, second = swap ? 0x274 : 0x104;
+        wr32(block + first, (rd32(block + first) & ~8u) | patch);
+        wr32(block + second, (rd32(block + second) & ~8u) | patch);
+    }
+    const u32 chain = rd32(block + 0x3C0 + 4 * ((swap & 1) | field_bit));
+    if (chain) {
+        record_transfer(g, kPathGif, chain, 0, 0x004D'47F0);
+        wr8(kBusy, static_cast<u8>(rd8(kBusy) + 1));
+        complete_later(2);
+    } else {
+        c.gpr[4].lo = ~0ull;
+        sky_queue_run(c);
+    }
+    set_result(c, 0);
+}
+
+} // namespace natives
+
+// ---------------------------------------------------------------------------------------------------------
+// The report
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+
+std::string hex(u64 v) { return std::format("0x{:x}", v); }
+
+void write_buffer(JsonWriter& out, std::string_view key, const DisplayBuffer& b) {
+    out.key(key).begin_object();
+    out.field("frame_buffer_page", b.fbp).field("width_pixels", b.fbw * 64).field("pixel_format", b.psm);
+    out.field("x", b.dbx).field("y", b.dby).end_object();
+}
+
+void write_summary(JsonWriter& out, const FrameSummary& f) {
+    out.begin_object();
+    out.field("frame", f.frame).field("virtual_ee_cycles", f.cycles);
+    out.field("virtual_seconds", static_cast<double>(f.cycles) / static_cast<double>(kEeHz));
+    out.field("vertical_blanks", f.vblank);
+    out.field("commands", f.commands).field("draws", f.draws).field("vertices", f.vertices);
+    out.field("state_changes", f.state_changes).field("render_targets", f.targets).field("textures", f.textures);
+    out.field("palettes", f.palettes).field("uploads", f.uploads).field("readbacks", f.readbacks);
+    out.field("clears", f.clears).field("waits", f.waits).field("vu1_programs", f.programs);
+    out.field("opaque_transfers", f.opaque_transfers).field("opaque_quadwords", f.opaque_qwords);
+    out.key("packet_builders").begin_array();
+    for (const auto& [builder, count] : f.packet_builders)
+        out.begin_object().field("function", hex(builder)).field("packets", count).end_object();
+    out.end_array();
+    out.key("opaque_senders").begin_array();
+    for (const auto& [sender, count] : f.opaque_senders)
+        out.begin_object().field("function", hex(sender)).field("transfers", count).end_object();
+    out.end_array();
+    out.field("circuit", f.circuit + 1).field("render_target", f.target);
+    write_buffer(out, "display_buffer", f.buffer);
+    out.end_object();
+}
+
+// The renderer's device, totals, the first frames' statistics and the screenshots (nothing here depends on host timing
+// except the GPU times).
+void write_renderer_report(JsonWriter& out, const GraphicsState& g) {
+    out.key("renderer").begin_object();
+    if (!g.renderer) {
+        out.field("enabled", false).end_object();
+        return;
+    }
+    render::Renderer& r = *g.renderer;
+    const render::DeviceInfo& d = r.device();
+    out.field("enabled", true)
+        .field("adapter", d.adapter)
+        .field("warp", d.warp)
+        .field("rasterizer_ordered_views", d.rov);
+    out.field("feature_level", std::format("0x{:x}", d.feature_level)).field("video_memory_bytes", d.video_memory);
+    if (const std::string e = r.last_error(); !e.empty()) out.field("error", e);
+    const auto stats = r.frame_stats();
+    const auto write = [&](const render::FrameStats& f) {
+        out.begin_object().field("frame", f.frame).field("commands", f.commands).field("draws", f.draws);
+        out.field("vertices", f.vertices).field("state_changes", f.state_changes);
+        out.field("texture_uploads", f.texture_uploads).field("texture_cache_hits", f.texture_cache_hits);
+        out.field("palette_uploads", f.palette_uploads).field("render_target_switches", f.target_switches);
+        out.field("clears", f.clears).field("uploads", f.uploads).field("skipped_draws", f.skipped_draws);
+        if (f.gpu_ms >= 0) out.field("gpu_ms", f.gpu_ms);
+        out.end_object();
+    };
+    const render::FrameStats t = r.totals();
+    out.key("totals");
+    write(t);
+    out.key("frames").begin_array();
+    for (size_t i = 0; i < stats.size() && i < 4; ++i) write(stats[i]);
+    out.end_array();
+    if (stats.size() > 4) {
+        out.key("last_frame");
+        write(stats.back());
+    }
+    out.key("screenshots").begin_array();
+    for (const render::ScreenshotRecord& s : r.screenshots()) {
+        out.begin_object()
+            .field("frame", s.frame)
+            .field("path", display(s.path))
+            .field("width", s.width)
+            .field("height", s.height);
+        out.field("ok", s.ok);
+        if (!s.error.empty()) out.field("error", s.error);
+        out.end_object();
+    }
+    if (g.screenshot_last && r.has_presented()) {
+        const fs::path path = g.screenshot_dir / "frame_last.png";
+        std::string why;
+        const bool ok = r.screenshot_last(path, why);
+        out.begin_object().field("frame", "last").field("path", display(path)).field("ok", ok);
+        if (!ok) out.field("error", why);
+        out.end_object();
+    }
+    out.end_array();
+    out.end_object();
+}
+
+} // namespace
+
+void write_graphics_report(JsonWriter& out, const GraphicsState& g) {
+    if (g.renderer) g.renderer->wait_idle();
+    out.begin_object();
+    out.field("presents", g.presents).field("display_buffer_selections", g.display_sets);
+    out.key("frames").begin_array();
+    for (size_t i = 0; i < g.frames.size() && i < 4; ++i) write_summary(out, g.frames[i]);
+    out.end_array();
+    if (g.frames.size() > 4) {
+        out.key("last_frame");
+        write_summary(out, g.frames.back());
+    }
+    out.key("since_the_last_present").begin_object();
+    out.field("commands", g.list.commands.size()).field("draws", g.list.draws);
+    out.field("state_changes", g.list.state_changes).field("opaque_transfers", g.current.opaque_transfers);
+    out.field("render_targets", g.current.targets).field("waits", g.current.waits).end_object();
+
+    // The display mode and buffers the game selected (DESIGN.txt section 4: step 3 records them).
+    const GsRegisters& r = g.gs;
+    out.key("display_mode").begin_object();
+    out.field("pmode", hex(r.pmode)).field("smode1", hex(r.smode1)).field("smode2", hex(r.smode2));
+    out.field("interlaced", (r.smode2 & 1) != 0).field("frame_mode", (r.smode2 & 2) != 0);
+    out.field("circuit1_enabled", (r.pmode & 1) != 0).field("circuit2_enabled", (r.pmode & 2) != 0);
+    for (u32 i = 0; i < 2; ++i) {
+        const u64 d = r.display[i];
+        out.key(i ? "display2" : "display1").begin_object();
+        out.field("raw", hex(d)).field("dx", d & 0xFFF).field("dy", (d >> 12) & 0x7FF);
+        out.field("magnify_h", ((d >> 23) & 0xF) + 1).field("magnify_v", ((d >> 27) & 3) + 1);
+        out.field("width", ((d >> 32) & 0xFFF) + 1).field("height", ((d >> 44) & 0x7FF) + 1).end_object();
+        write_buffer(out, i ? "buffer2" : "buffer1", g.shown[i]);
+    }
+    out.field("bgcolor", hex(r.bgcolor));
+    out.key("driver_variables").begin_object();
+    out.field("flags", hex(g.driver_flags)).field("width", g.driver_width).field("height", g.driver_height);
+    out.field("pixel_depth_bits", g.driver_depth).end_object();
+    out.end_object();
+
+    out.key("registers").begin_object();
+    out.field("gs_writes", r.writes).field("gs_reads", r.reads).field("gs_resets", r.resets);
+    out.field("dmac_reads", g.stat_reads).field("dmac_writes", g.stat_writes).field("bc0_tests", g.bc0_tests);
+    out.key("scratchpad_channels").begin_array();
+    for (u32 i = 0; i < 2; ++i)
+        out.begin_object()
+            .field("channel", 8 + i)
+            .field("transfers", g.spr[i].transfers)
+            .field("bytes", g.spr[i].bytes)
+            .end_object();
+    out.end_array();
+    out.end_object();
+
+    out.key("bound_calls").begin_object();
+    out.field("draw_env_calls", g.draw_env_calls).field("draw_env_nonstandard", g.draw_env_nonstandard);
+    out.field("draw_env_clears", g.draw_env_clears).field("display_setup_packets", g.display_setup_packets);
+    out.field("draw_env_context2", g.draw_env2_calls);
+    out.field("sync_calls", g.sync_calls).field("queue_runs", g.queue_runs).field("queue_sends", g.queue_sends);
+    out.field("display_flips", g.vsync_flips);
+    out.field("gif_transfers", g.transfers_gif).field("vif1_transfers", g.transfers_vif1);
+    out.field("other_transfers", g.transfers_other).end_object();
+    out.key("vu1_programs_uploaded").begin_array();
+    for (const auto& [header, count] : g.programs_seen)
+        out.begin_object().field("header", hex(header)).field("uploads", count).end_object();
+    out.end_array();
+    if (!g.indirect_calls.empty()) {
+        std::vector<std::pair<u32, u64>> ranked(g.indirect_calls.begin(), g.indirect_calls.end());
+        std::ranges::stable_sort(ranked, [](const auto& a, const auto& b) { return a.second > b.second; });
+        out.key("indirect_call_targets").begin_array();
+        for (const auto& [target, count] : ranked)
+            out.begin_object().field("target", hex(target)).field("calls", count).end_object();
+        out.end_array();
+    }
+    out.key("renderware").begin_object();
+    out.field("raster_creates", g.rw_creates).field("raster_destroys", g.rw_destroys).field("locks", g.rw_locks);
+    out.field("unlocks", g.rw_unlocks).field("render_state_sets", g.rw_state_sets);
+    out.field("camera_begin_updates", g.rw_camera_begins).field("camera_end_updates", g.rw_camera_ends);
+    out.field("camera_clears", g.rw_camera_clears).field("im2d_draws", g.im2d_draws);
+    out.field("game_image_uploads", g.game_image_uploads).field("resident_uploads", g.resident_uploads);
+    out.field("reinterpreted_uploads", g.reinterpreted_uploads);
+    out.field("ps2all_draws", g.ps2all_draws).field("ps2all_native_skipped", g.ps2all_native);
+    out.field("ps2all_skipped", g.ps2all_skipped).field("ps2all_triangles", g.ps2all_triangles);
+    out.field("ps2all_cache_hits", g.ps2all_cache_hits).field("ps2all_cache_misses", g.ps2all_cache_misses);
+    out.key("ps2all_geometry_flags").begin_array();
+    for (const auto& [flags, count] : g.ps2all_flags)
+        out.begin_object().field("flags", hex(flags)).field("meshes", count).end_object();
+    out.end_array();
+    out.key("ps2all_skip_reasons").begin_array();
+    for (const u64 n : g.ps2all_skip_reason) out.value(n);
+    out.end_array();
+    out.key("camera_clear_colours").begin_array();
+    for (const auto& [colour, count] : g.clear_colours)
+        out.begin_object().field("colour", hex(colour)).field("clears", count).end_object();
+    out.end_array();
+    out.key("unmapped_render_states").begin_array();
+    for (const auto& [key, count] : g.rw_unmapped_states)
+        out.begin_object().field("state", key >> 32).field("value", key & 0xFFFFFFFF).field("sets", count).end_object();
+    out.end_array();
+    out.field("render_states_unmapped", g.rw_states_unmapped).field("blend_pairs_unmapped", g.rw_blends_unmapped);
+    out.field("live_rasters", g.rasters.size());
+    // The RwDevice at 0x0077f0f0 as the run left it: the Im2D and Im3D function slots the driver's open filled in
+    // (renderware.tsv).
+    out.key("device_words").begin_array();
+    for (u32 i = 0; i < 16; ++i) out.value(hex(rd32(0x0077'F0F0 + 4 * i)));
+    out.end_array();
+    out.key("engine_device_words").begin_array(); // the engine instance's copy of the device (Im2D and Im3D slots)
+    for (u32 i = 0; i < 24; ++i) out.value(hex(rd32(0x0096'0080 + 4 * i)));
+    out.end_array();
+    out.key("first_creates").begin_array();
+    for (const auto& r : g.rw_create_samples)
+        out.begin_object()
+            .field("handle", r.handle)
+            .field("width", r.width)
+            .field("height", r.height)
+            .field("depth", r.depth)
+            .field("type", r.type)
+            .field("flags", hex(r.format))
+            .field("gs_format", r.psm)
+            .end_object();
+    out.end_array();
+    out.end_object();
+    write_renderer_report(out, g);
+    out.key("packet_builders").begin_array();
+    for (const auto& [builder, count] : g.packet_opens_by_builder)
+        out.begin_object()
+            .field("function", hex(builder))
+            .field("packets", count)
+            .field("accounted", accounted_builder(builder))
+            .end_object();
+    out.end_array();
+    out.key("packet_queue_closed_by").begin_array();
+    for (const auto& [caller, count] : g.enqueue_by_caller)
+        out.begin_object().field("function", hex(caller)).field("packets", count).end_object();
+    out.end_array();
+    out.key("opaque_transfer_senders").begin_array();
+    for (const auto& [sender, count] : g.opaque_by_sender)
+        out.begin_object().field("function", hex(sender)).field("transfers", count).end_object();
+    out.end_array();
+    out.key("render_targets").begin_array();
+    for (const TargetRecord& t : g.targets)
+        out.begin_object()
+            .field("handle", t.handle)
+            .field("base_page", t.base)
+            .field("width", t.width)
+            .field("height", t.height)
+            .field("format", t.format)
+            .field("depth", t.depth)
+            .end_object();
+    out.end_array();
+    out.end_object();
+}
+
+} // namespace p3fes::system

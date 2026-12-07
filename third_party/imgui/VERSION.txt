@@ -1,0 +1,25 @@
+Dear ImGui 1.93.0 (core, the SDL3 platform backend and the Direct3D 11 renderer backend)
+
+Provenance: copied unchanged from the local tree D:\burnout2-recompilation\build\windows\_deps\imgui-src (an earlier project's checkout of Dear
+ImGui; its imgui.h says IMGUI_VERSION "1.93.0"), the same files the TTYD recompilation vendors plus the DX11 backend. Nothing was downloaded.
+Upstream: https://github.com/ocornut/imgui. Licence: MIT (LICENSE.txt).
+Not copied: imgui_demo.cpp, docs, examples, misc, the other backends.
+
+SHA-256
+  backends/imgui_impl_dx11.cpp     ee561259e75ca08c4fcb109db05ba2ef98979175ec1bb7688078a9dfabf3e977
+  backends/imgui_impl_dx11.h       393acaa0fd95acb8c2431a17d6e952fc07ba29344074855aea5679ef3dd5d604
+  backends/imgui_impl_sdl3.cpp     306060dffa276b574f0541194e8e079c1685c29c1095602a3972de0bb23171e7
+  backends/imgui_impl_sdl3.h       fa184f17d59d31e986df2e827ef964d7b3c28bcba7789643a4aaaed344cb868e
+  imconfig.h                       fa91f606da783669ffd485f3f9e0cd0d92cddeac459efce4c2b9327cce7a3233
+  imgui_draw.cpp                   fff3bb04ca11e32041144e83a37b89ec92f4d5c62d681eb7ef29ee6cd7663e84
+  imgui_internal.h                 61bc50172d907cc931159cdce48fbff1db616cda33251c9c3469e316056939e6
+  imgui_tables.cpp                 36635c1cf2ad1b7c88cdced456cceba3a1d02266d78a63d77e9cce92f4d48d61
+  imgui_widgets.cpp                d2d388f711688f6a5ce1ae3b30168c1bf4f954ead40235b0b2b9667452850c93
+  imgui.cpp                        9542082a1eaeffcab7b3d8069e707839ce1714d167005e9f273ac9f656b415ed
+  imgui.h                          314462301948fbd5673f5ead6f9a53acf54767cbee57e186e69f8f8b022c7094
+  imstb_rectpack.h                 889b396795202d1457560a797a7242e96f6f132d4b88ca2d69be58bf05e1771f
+  imstb_textedit.h                 a985f5fa0ed97353d493b497961e9eef52082edcd045cf6954b69990ec9d0741
+  imstb_truetype.h                 c51a0f7e7ea760f2366bd3752635ec58e21fccfec4a832501639990ba6ce0528
+  LICENSE.txt                      173506a2d6f7fb67990d257fb2507f188690eca39060c39469ae7bef43aae2a3
+
+Used by p3fes only (the installer and the in-game overlay, DESIGN.txt section 11); p3fes-tool does not link it.

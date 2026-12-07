@@ -393,6 +393,11 @@ u32 cfc2(const Context& c, unsigned reg, u32 pc) {
         case 21: return c.vu_i;
         case 22: return c.vu_q;
         case 27: return c.vu_cmsar0;
+        // FBRST (28) and VPU_STAT (29): no microprogram ever runs on VU0 (macro mode only) or on VU1 (replaced by native
+        // drawing), so neither unit is busy and there is nothing to break or reset; both read 0. UNVERIFIED
+        // (knowledge/kernel_semantics.md K-VU-CONTROL).
+        case 28:
+        case 29: return 0;
         default:
             if (reg < 16) return c.vi[reg];
             stop(StopReason::UnsupportedInstruction, pc, 0, reg, "cfc2");
@@ -408,6 +413,7 @@ void ctc2(Context& c, unsigned reg, u32 value, u32 pc) {
         case 21: c.vu_i = value; break;
         case 22: c.vu_q = value; break;
         case 27: c.vu_cmsar0 = value & 0xFFFF; break;
+        case 28: break;  // FBRST: force break and reset of units that never run a microprogram (K-VU-CONTROL)
         default:
             if (reg == 0) break;  // VI0 reads as zero
             if (reg < 16) {

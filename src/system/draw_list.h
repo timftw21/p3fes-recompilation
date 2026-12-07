@@ -1,0 +1,216 @@
+#pragma once
+// The native draw list (DESIGN.txt section 4, "Commands"): what bound graphics calls record on the EE thread and the
+// renderer (src/render/) submits to Direct3D 11. Nothing here is the GS: there is no local memory, no register file and
+// no packet. A command names a resource handle, a state or a range of the vertex pool, in the units the game's call had
+// before the GS would have converted them: vertex positions in window pixels (XYOFFSET already applied, the sub-pixel
+// part kept), colours and alpha in the GS's own 0-255 units where 0x80 means 1.0 as a factor, depth as the GS's Z.
+//
+// A frame's list is recorded between two presents and handed to the renderer at the present (or dropped when no
+// renderer is attached, as in the step 3 services scenarios). Redundant state is removed at record time: a state is
+// appended only when it differs from the one the previous draw used (`DrawList::set_state`).
+
+#include <cstring>
+#include <vector>
+
+#include "common/bytes.h"
+
+namespace p3fes::graphics {
+
+using Handle = u32; // 0 is none; render targets, textures and palettes are three namespaces, each counting from 1
+
+// Which handle namespace a create, upload or destroy command names (Command::prim of those commands).
+enum class Kind : u8 { Target, Texture, Palette };
+
+// Added to the pixel format of a 256-entry palette upload (Command::reserved) when the entries are in the order the GS
+// stores a CT32 palette in (CSM1: entries 8 to 15 and 16 to 23 swapped in every group of 32, as a TMX file keeps it):
+// the renderer un-swizzles them.
+constexpr u32 kCsm1 = 0x1000;
+
+enum class Cmd : u8 {
+    CreateTarget,  // handle, prim = 1 for a depth buffer, a = width, b = height (0: as large as the first use needs),
+                   // c = GS pixel format (PSMCT32 ...), d = frame buffer base page (kNoBase: none)
+    CreateTexture, // handle, a = width, b = height, c = pixel format (PSMCT32/24/16, PSMT8, PSMT4)
+    CreatePalette, // handle, a = entries (16 or 256), c = pixel format of an entry (PSMCT32 or PSMCT16)
+    Destroy,       // handle, prim = Kind: the render target, texture or palette is gone
+    Upload,        // handle, prim = Kind, a = x, b = y, c = width, d = height of the rectangle, address = the pixels'
+                   // offset in DrawList::pool (rows packed), reserved = the pixel format of the data
+    Readback,      // handle (target): the game read these pixels back (the renderer's service answers; counted here)
+    Clear,    // handle = the frame target (0: none), count = the depth target (0: none), a = RGBA8 colour in the GS's
+              // units, b = flags (1 colour, 2 depth), c = depth, address = x | y << 16 and reserved = w | h << 16
+              // of the rectangle (0: the whole target)
+    SetState, // handle = an index into DrawList::states
+    Draw,     // prim, count vertices from DrawList::vertices[a]
+    Program,  // a = the VU1 microprogram's index in knowledge/vu_code.tsv (the program the following draws run)
+    Wait,     // a = what the game waits for: 1 the end of drawing, 2 a vertical blank, 3 a transfer
+    Present,  // handle = the render target now shown, a = frame number, b = display width, c = display height,
+              // d = x | y << 16 of the display area in the buffer
+    Opaque,   // a transfer of GS packets whose builder is not bound: a = path, b = quadwords (0 unknown), address
+    // step 5 (RenderWare 3D), added at the end:
+    DrawMesh, // triangles of a RenderWare mesh through the VU1 equivalent (src/render/shaders/vu1_ps2all.hlsl): count
+              // vertices from DrawList::vertices[a] in model space (position in x, y, z; s and t in u, v; the vertex colour
+              // in r, g, b, a in the GS's units), drawn as a triangle list under the state of the last SetState, with
+              // DrawList::meshes[b] giving the transform
+};
+
+enum class Prim : u8 { Point, Line, LineStrip, Triangle, TriangleStrip, TriangleFan, Sprite };
+
+// One command: 32 bytes.
+struct Command {
+    Cmd op = Cmd::Wait;
+    u8 prim = 0;
+    u16 count = 0;
+    Handle handle = 0;
+    u32 a = 0, b = 0, c = 0, d = 0;
+    u32 address = 0; // a guest address the command refers to, a pool offset (Upload), or 0 when none
+    u32 reserved = 0;
+};
+static_assert(sizeof(Command) == 32);
+
+// A vertex as the GS would receive it from the game, before fixed-point conversion: position in window pixels with
+// the sub-pixel part kept, depth (the GS's Z), the perspective divisor q, texture coordinates s and t (0 to 1 over the
+// texture, multiplied by q for a perspective texture: the shader divides), colour in 0-255 units (alpha 0x80 = 1.0) and
+// the fog coefficient 0-255. 44 bytes. A sprite is two vertices (opposite corners; the second one's colour, depth and
+// fog hold for the whole sprite).
+struct Vertex {
+    float x = 0, y = 0, z = 0, w = 1;
+    float u = 0, v = 0;
+    float r = 0, g = 0, b = 0, a = 0;
+    float fog = 0;
+};
+static_assert(sizeof(Vertex) == 44);
+
+// The GS state a draw needs (DESIGN.txt section 4, "GS semantics"). Field values are the GS's own codes (ALPHA's A, B,
+// C and D, TEST's methods), so that the renderer's mapping to D3D11 state is the table in knowledge/render_rules.md.
+struct GsState {
+    Handle frame = 0, depth = 0; // render targets; 0 when none is set
+    u32 frame_mask = 0;          // FRAME.FBMSK: bits that keep the old value
+    bool depth_mask = false;     // ZBUF.ZMSK: depth writes off
+    // ALPHA (the blend equation ((A-B)*C>>7)+D with FIX): 0 source colour, 1 destination colour, 2 zero (A to D);
+    // 0 source alpha, 1 destination alpha, 2 FIX (C).
+    bool blend = false;
+    u8 blend_a = 0, blend_b = 1, blend_c = 0, blend_d = 1, blend_fix = 0x80;
+    bool alpha_test = false;          // TEST.ATE
+    u8 alpha_method = 1;              // NEVER 0, ALWAYS 1, LESS 2, LEQUAL 3, EQUAL 4, GEQUAL 5, GREATER 6, NOTEQUAL 7
+    u8 alpha_ref = 0, alpha_fail = 0; // AFAIL: KEEP 0, FB_ONLY 1, ZB_ONLY 2, RGB_ONLY 3
+    bool dest_alpha_test = false;     // TEST.DATE
+    u8 dest_alpha_method = 0;         // DATM
+    bool depth_test = true;           // TEST.ZTE
+    u8 depth_method = 3;              // ZTST: NEVER 0, ALWAYS 1, GEQUAL 2, GREATER 3
+    bool fog = false;
+    u8 fog_colour[3] = {};
+    Handle texture = 0, palette = 0; // a texture handle, or a render target handle when texture_is_target
+    bool texture_is_target = false;  // the texture is a render target read as a texture (a frame or depth buffer)
+    bool textured = false;
+    u8 function = 0;           // TEX0.TFX: MODULATE 0, DECAL 1, HIGHLIGHT 2, HIGHLIGHT2 3
+    bool tcc = true;           // texture colour component: RGBA (1) or RGB (0)
+    u8 wrap_s = 0, wrap_t = 0; // CLAMP.WMS/WMT: REPEAT 0, CLAMP 1, REGION_CLAMP 2, REGION_REPEAT 3
+    u16 region[4] = {};        // MINU, MAXU, MINV, MAXV
+    bool bilinear = false;
+    u8 mip_levels = 1;
+    u8 ta0 = 0x00,
+       ta1 = 0x80;       // TEXA.TA0 and TA1: the alpha of a 24-bit texel, and of a 16-bit texel with the bit clear/set
+                         // (the values the driver's start-up packet sets: knowledge/graphics_bindings.md G-GS-DEFAULTS)
+    bool aem = false;    // TEXA.AEM: a black texel's alpha is 0
+    u8 clut_offset = 0;  // the palette entry a 4-bit texture's index 0 is (CSA * 16)
+    bool gouraud = true; // SHADE: the colour is interpolated (false: the last vertex's colour)
+    s32 scissor[4] = {0, 0, 0, 0};      // x0, x1, y0, y1 in window pixels (inclusive)
+    s32 offset[2] = {0, 0};             // XYOFFSET in 1/16 pixel (informational: vertex positions are in window pixels)
+    bool colour_clamp = true;           // COLCLAMP
+    bool dither = false;                // DTHE
+    bool alpha_blend_per_pixel = false; // PABE
+    bool fba = false;                   // FBA: force the alpha MSB
+    bool operator==(const GsState&) const = default;
+};
+
+// The transform of a DrawMesh (RenderWare's PS2 camera, knowledge/vu1_programs.md V-PS2ALL-TRANSFORM): the model to
+// camera space matrix (the atomic's frame times the camera's view matrix, RenderWare's row-vector convention:
+// p' = p * M, 16 floats in row order), then the camera's projection. The camera's raster is raster_w x raster_h
+// pixels. The layout is the constant buffer of the vertex shader: 30 floats padded to 32 (eight float4).
+struct MeshTransform {
+    float model_view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float recip_view_window[2] = {1, 1}; // RwCamera::recipViewWindow
+    float view_offset[2] = {0, 0};       // RwCamera::viewOffset
+    float z_scale = 0, z_shift = 0;      // RwCamera::zScale and zShift: the GS depth is z_scale / z + z_shift
+    float near_plane = 0, far_plane = 0;
+    float raster_w = 640, raster_h = 448;
+    float pad[2] = {0, 0};
+    float colour_scale[4] = {1, 1, 1, 1}; // the material colour (0 to 1) every vertex colour is multiplied by
+};
+static_assert(sizeof(MeshTransform) == 128);
+
+// A recorded list: commands in the order the game made the calls, the states and vertices they refer to, and the pixel
+// data of its uploads.
+class DrawList {
+public:
+    std::vector<Command> commands;
+    std::vector<GsState> states;
+    std::vector<Vertex> vertices;
+    std::vector<MeshTransform> meshes; // the transforms of the DrawMesh commands
+    std::vector<u8> pool; // upload data, copied when the call was made (the guest may overwrite it afterwards)
+
+    // The state the next draw uses; appended as a SetState command only when it differs from the current one.
+    // Returns true when a command was appended.
+    bool set_state(const GsState& state) {
+        if (!states.empty() && states.back() == state) return false;
+        states.push_back(state);
+        Command c;
+        c.op = Cmd::SetState;
+        c.handle = static_cast<Handle>(states.size() - 1);
+        commands.push_back(c);
+        ++state_changes;
+        return true;
+    }
+    const GsState& current_state() const {
+        static const GsState none;
+        return states.empty() ? none : states.back();
+    }
+
+    void add(const Command& c) { commands.push_back(c); }
+
+    // Copies `bytes` into the pool and returns their offset.
+    u32 add_pixels(const void* data, size_t bytes) {
+        const u32 offset = static_cast<u32>(pool.size());
+        const auto* p = static_cast<const u8*>(data);
+        pool.insert(pool.end(), p, p + bytes);
+        return offset;
+    }
+
+    // A draw of `count` vertices copied into the vertex pool.
+    void draw(Prim prim, const Vertex* v, u16 count) {
+        Command c;
+        c.op = Cmd::Draw;
+        c.prim = static_cast<u8>(prim);
+        c.count = count;
+        c.a = static_cast<u32>(vertices.size());
+        vertices.insert(vertices.end(), v, v + count);
+        commands.push_back(c);
+        ++draws;
+    }
+
+    // A mesh of count model-space vertices (a triangle list) drawn with 	ransform.
+    void draw_mesh(const Vertex* v, u32 count, const MeshTransform& transform) {
+        Command c;
+        c.op = Cmd::DrawMesh;
+        c.prim = static_cast<u8>(Prim::Triangle);
+        c.count = static_cast<u16>(count);
+        c.a = static_cast<u32>(vertices.size());
+        c.b = static_cast<u32>(meshes.size());
+        vertices.insert(vertices.end(), v, v + count);
+        meshes.push_back(transform);
+        commands.push_back(c);
+        ++draws;
+    }
+
+    void clear() {
+        commands.clear();
+        meshes.clear();
+        states.clear();
+        vertices.clear();
+        pool.clear();
+        draws = state_changes = 0;
+    }
+
+    u32 draws = 0, state_changes = 0;
+};
+
+} // namespace p3fes::graphics

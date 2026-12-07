@@ -4,11 +4,15 @@
 // the generator only turns each reached instruction into the C++ that does what it does.
 
 #include "common/file.h"
+#include "recompiler/bindings.h"
 #include "recompiler/ee_analysis.h"
 
 namespace p3fes::ee {
 
 struct EmitOptions {
+    // The guest functions native code stands in for (knowledge/platform-bindings.tsv): each becomes a thunk. Null
+    // translates every function.
+    const Bindings* bindings = nullptr;
     u32 shard_kib = 32;  // guest code per shard, in KiB (a function is never split across shards)
     // Register promotion (emit_state.h): each function keeps the registers it uses in locals. Off, every
     // register access is a load or store of the context, which is what the first generator did.
@@ -17,6 +21,9 @@ struct EmitOptions {
     // flags). Off, only the flags reached code reads are computed (flags.h); FCR31's condition bit is always
     // exact.
     bool exact_flags = false;
+    // Run the safe point's slow path at the start of every basic block (`recompile --safe-points blocks`), to expose
+    // code that depends on the exact point where an interrupt is delivered.
+    bool block_safe_points = false;
 };
 
 // An instruction form counted in reached code, with the first place it occurs.
@@ -58,6 +65,10 @@ struct EmitReport {
     u32 link_register_calls = 0;             // JALR with a link register other than $ra (tail dispatch)
     u32 hardware_sites = 0;                  // loads and stores that stop with HardwareAccess
     u32 back_edges = 0;                      // safe points at loop back-edges
+    u32 bound_functions = 0;                 // functions replaced by a thunk to native code
+    u64 bound_instructions = 0;              // the guest instructions those functions held (not translated)
+    std::vector<Landing> landings_in_bound;  // branches that land inside a bound function's range (kept translated)
+    std::vector<u32> bindings_not_functions;  // rows whose address is not the start of a function (must stay empty)
     u64 context_loads = 0;                   // static estimate: reads of context fields in the generated text
     u64 context_stores = 0;                  // and writes
     u32 most_context_accesses = 0;           // the most loads plus stores any one function has

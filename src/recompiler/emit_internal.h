@@ -27,6 +27,8 @@ struct ProgramInfo {
     ProgramInfo(const Analysis& a, const EmitOptions& options);
 
     const Analysis& analysis;
+    std::map<u32, const BindingRow*> bound;      // guest functions replaced by a thunk, by start
+    std::map<u32, const BindingRow*> observed;   // guest functions that stay translated and call a native first
     EmitContext ctx;                             // register promotion and flags: how the text spells state
     std::map<u32, FunctionSummary> summaries;    // by function start; filled in by summarize_functions
     std::map<u32, RegSet> callee_writes;         // every register a call to the function may change, callees included

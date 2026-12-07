@@ -196,7 +196,8 @@ u64 run_bench(const Paths& paths, const CpuOptions& options, JsonWriter& out) {
     const ee::Analysis analysis(image);
     std::map<std::string, u32> rejected;
     std::set<u32> leaves;
-    for (const LeafCandidate& c : leaf_candidates(analysis, rejected)) leaves.insert(c.start);
+    for (const LeafCandidate& c : leaf_candidates(analysis, rejected, bound_function_addresses(paths)))
+        leaves.insert(c.start);
 
     cpu::Arena arena;
     arena.load_image(image);

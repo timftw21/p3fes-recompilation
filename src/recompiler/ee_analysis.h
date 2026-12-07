@@ -5,6 +5,7 @@
 // linear sweep. The results seed the census (step 1) and the recompiler (step 2).
 
 #include <map>
+#include <set>
 
 #include "recompiler/elf.h"
 #include "recompiler/r5900.h"
@@ -82,6 +83,9 @@ public:
     u64 code_words() const { return code_words_; }
 
     const std::vector<ConstantRef>& constants() const { return constants_; }
+    // Loads and stores of hardware registers whose base the flow of a function proves constant and that `constants()`
+    // does not list (the access after a branch). The census does not use them; the generator and the boot plan do.
+    const std::vector<ConstantRef>& flow_hardware_refs() const { return flow_refs_; }
     const std::vector<JumpTable>& jump_tables() const { return jump_tables_; }
     const std::vector<UnresolvedJump>& unresolved_jumps() const { return unresolved_; }
     const std::vector<u32>& indirect_calls() const { return indirect_calls_; }  // JALR sites
@@ -95,11 +99,15 @@ public:
 
 private:
     void explore(u32 start);
-    bool plausible_function_start(u32 va) const;
+    // `after_branch` also accepts a function that follows an unconditional branch and its delay slot.
+    // `slot_before` also accepts a zero word before `va` as the delay slot of the previous function's return (the rule
+    // for addresses built in code, without the unconditional-branch ending): a word in a table of code pointers.
+    bool plausible_function_start(u32 va, bool after_branch = false, bool slot_before = false) const;
     void resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector<u32>& successors);
     void add_seed(u32 va, Seed seed);
     void scan_pointers();
     void build_functions();
+    void find_flow_refs();
 
     const EeImage& image_;
     std::vector<u8> code_;  // per word of the image: 1 when reached as code
@@ -109,6 +117,9 @@ private:
     std::vector<std::pair<u32, u32>> call_edges_;   // (pc, target)
     std::vector<std::pair<u32, u32>> jump_edges_;   // (pc, target) of J
     std::vector<ConstantRef> constants_;
+    std::vector<ConstantRef> flow_refs_;
+    std::set<u32>
+        table_seeds_; // seeds taken from tables of function pointers (they drop out if another function reaches them)
     std::vector<JumpTable> jump_tables_;
     std::vector<UnresolvedJump> unresolved_;
     std::vector<u32> indirect_calls_;

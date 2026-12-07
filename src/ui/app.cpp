@@ -1,0 +1,683 @@
+#include "ui/app.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <print>
+#include <utility>
+
+#include <SDL3/SDL.h>
+
+#include "common/json.h"
+#include "cpu/runtime.h"
+#include "cpu/stop.h"
+#include "install/disc.h"
+#include "recompiler/recompile.h"
+#include "render/renderer.h"
+#include "system/console_clock.h"
+#include "system/program.h"
+#include "ui/installer.h"
+
+#if P3FES_HAVE_GUEST
+#include "functions.h"
+#endif
+
+namespace p3fes::ui {
+
+namespace {
+
+double seconds_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
+fs::path path_from_utf8(const char* text) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(text))); }
+
+} // namespace
+
+App::App(AppOptions options)
+    : options_(std::move(options)), paths_(default_paths()),
+      user_(options_.user_directory.empty() ? paths_.root / "data" / "user" : options_.user_directory),
+      captures_(paths_.local / "debug", pacer_), overlay_(*this), presenter_(*this) {
+    std::string error;
+    if (!load_settings(settings_file(), settings_, error))
+        std::println(stderr, "settings: {} (the defaults are used)", error);
+    saved_settings_ = settings_;
+    if (options_.smoke_seconds > 0) {
+        // A smoke test never goes fullscreen and never keeps what it did.
+        settings_.display.mode = WindowMode::Windowed;
+        settings_.display.window_width = 960, settings_.display.window_height = 720;
+    }
+    vsync_.store(settings_.display.vsync);
+}
+
+App::~App() {
+    stop_game();
+    overlay_.shutdown();
+    if (window_) SDL_DestroyWindow(window_);
+    audio_.close();
+    input_.shutdown();
+    SDL_Quit();
+}
+
+bool App::create_window() {
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
+        std::println(stderr, "SDL could not start: {}", SDL_GetError());
+        return false;
+    }
+    window_ = SDL_CreateWindow("Persona 3 FES", settings_.display.window_width, settings_.display.window_height,
+                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!window_) {
+        std::println(stderr, "The window could not be created: {}", SDL_GetError());
+        return false;
+    }
+    SDL_SetWindowMinimumSize(window_, 320, 240);
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window_, &w, &h);
+    pixel_w_.store(static_cast<u32>(w)), pixel_h_.store(static_cast<u32>(h));
+    return true;
+}
+
+void App::check_game_files() {
+    status_ = GameStatus{};
+    status_.serial = std::string(supported::kSerial);
+    status_.expected_sha256 = std::string(supported::kIsoSha256);
+    try {
+        const fs::path iso = find_iso(paths_.root);
+        status_.iso_found = true;
+        status_.iso_path = display(iso);
+        std::error_code ec;
+        status_.iso_size = fs::file_size(iso, ec);
+        status_.size_matches = status_.iso_size == supported::kIsoSize;
+        paths_.iso = iso;
+    } catch (const std::exception&) {
+    }
+    std::error_code ec;
+    status_.extracted = fs::exists(paths_.executable(), ec);
+#if P3FES_HAVE_GUEST
+    status_.guest_built = true;
+#endif
+}
+
+void App::refresh_lists() {
+    std::vector<std::string> monitors, devices;
+    int count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&count);
+    for (int i = 0; displays && i < count; ++i) {
+        const char* n = SDL_GetDisplayName(displays[i]);
+        monitors.push_back(std::format("{}: {}", i + 1, n ? n : "display"));
+    }
+    SDL_free(displays);
+    devices = AudioOutput::devices();
+    std::array<std::vector<memcard::SaveInfo>, memcard::kSlots> saves;
+    for (size_t slot = 0; slot < memcard::kSlots; ++slot)
+        saves[slot] = memcard::list_saves(memcards_directory() / std::format("slot{}", slot + 1));
+    std::lock_guard lock(mutex_);
+    monitors_ = std::move(monitors);
+    audio_devices_ = std::move(devices);
+    saves_ = std::move(saves);
+}
+
+void App::post_job(CardJob job) {
+    std::lock_guard lock(jobs_mutex_);
+    jobs_.push_back(std::move(job));
+}
+
+void App::process_jobs() {
+    std::deque<CardJob> jobs;
+    {
+        std::lock_guard lock(jobs_mutex_);
+        jobs.swap(jobs_);
+    }
+    if (jobs.empty() && !refresh_lists_.exchange(false)) return;
+    for (const CardJob& job : jobs) {
+        const fs::path card = memcards_directory() / std::format("slot{}", job.slot + 1);
+        std::string error, message;
+        switch (job.kind) {
+        case CardJob::Kind::Import: {
+            static const SDL_DialogFileFilter filters[] = {{"PS2 save files (.psu)", "psu"}, {"All files", "*"}};
+            const int slot = job.slot;
+            SDL_ShowOpenFileDialog(
+                [](void* user, const char* const* list, int) {
+                    auto* self = static_cast<std::pair<App*, int>*>(user);
+                    if (list && list[0])
+                        self->first->post_job({CardJob::Kind::ImportFile, self->second, {}, path_from_utf8(list[0])});
+                    delete self;
+                },
+                new std::pair<App*, int>(this, slot), window_, filters, 2, nullptr, false);
+            continue;
+        }
+        case CardJob::Kind::Export: {
+            static const SDL_DialogFileFilter filters[] = {{"PS2 save files (.psu)", "psu"}};
+            struct Ctx {
+                App* app;
+                int slot;
+                std::string folder;
+            };
+            const std::string suggested = job.folder + ".psu";
+            SDL_ShowSaveFileDialog(
+                [](void* user, const char* const* list, int) {
+                    auto* c = static_cast<Ctx*>(user);
+                    if (list && list[0])
+                        c->app->post_job({CardJob::Kind::ExportFile, c->slot, c->folder, path_from_utf8(list[0])});
+                    delete c;
+                },
+                new Ctx{this, job.slot, job.folder}, window_, filters, 1, suggested.c_str());
+            continue;
+        }
+        case CardJob::Kind::ImportFile: {
+            std::string folder;
+            if (memcard::import_psu(job.file, card, true, folder, error))
+                message = std::format("Imported {} into slot {}.", folder, job.slot + 1);
+            else
+                message = "The import failed: " + error;
+            if (error.empty()) live_pad_.cards_changed.store(1);
+            break;
+        }
+        case CardJob::Kind::ExportFile: {
+            fs::path file = job.file;
+            if (file.extension() != ".psu") file += ".psu";
+            if (memcard::export_psu(card, job.folder, file, error))
+                message = std::format("Exported {} to {}.", job.folder, display(file));
+            else
+                message = "The export failed: " + error;
+            break;
+        }
+        case CardJob::Kind::Delete:
+            if (memcard::delete_save(card, job.folder, error)) {
+                message = std::format("Deleted {} from slot {}.", job.folder, job.slot + 1);
+                live_pad_.cards_changed.store(1);
+            } else {
+                message = "The delete failed: " + error;
+            }
+            break;
+        case CardJob::Kind::Refresh: break;
+        }
+        std::lock_guard lock(mutex_);
+        card_message_ = message;
+    }
+    refresh_lists();
+}
+
+void App::restore_defaults(int section) {
+    // Called from the overlay, which already holds the lock.
+    Settings defaults;
+    switch (section) {
+    case 0: settings_ = defaults; break;
+    case 1: settings_.display = defaults.display; break;
+    case 2: settings_.system = defaults.system; break;
+    case 3: settings_.enhancements = defaults.enhancements; break;
+    case 4: settings_.audio = defaults.audio; break;
+    case 5: settings_.controls = defaults.controls; break;
+    }
+    settings_changed();
+}
+
+void App::apply_display() {
+    DisplaySettings d;
+    {
+        std::lock_guard lock(mutex_);
+        d = settings_.display;
+    }
+    vsync_.store(d.vsync);
+    // Only a change of the window itself moves or resizes it (a volume slider must not re-centre the window).
+    if (display_applied_ && applied_display_.mode == d.mode && applied_display_.monitor == d.monitor &&
+        applied_display_.window_width == d.window_width && applied_display_.window_height == d.window_height)
+        return;
+    applied_display_ = d;
+    display_applied_ = true;
+    int count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&count);
+    SDL_DisplayID display = count > 0 ? displays[std::clamp(d.monitor, 0, count - 1)] : SDL_GetPrimaryDisplay();
+    SDL_free(displays);
+    const bool fullscreen = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
+    switch (d.mode) {
+    case WindowMode::Windowed:
+        if (fullscreen) SDL_SetWindowFullscreen(window_, false);
+        SDL_SyncWindow(window_);
+        SDL_SetWindowSize(window_, d.window_width, d.window_height);
+        SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED_DISPLAY(display),
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        break;
+    case WindowMode::Borderless:
+    case WindowMode::Fullscreen: {
+        SDL_Rect bounds{};
+        if (SDL_GetDisplayBounds(display, &bounds)) SDL_SetWindowPosition(window_, bounds.x, bounds.y);
+        if (d.mode == WindowMode::Borderless) {
+            SDL_SetWindowFullscreenMode(window_, nullptr); // the desktop mode: no mode change
+        } else if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(display)) {
+            SDL_SetWindowFullscreenMode(window_, mode);
+        }
+        SDL_SetWindowFullscreen(window_, true);
+        break;
+    }
+    }
+    SDL_SyncWindow(window_);
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window_, &w, &h);
+    pixel_w_.store(static_cast<u32>(w)), pixel_h_.store(static_cast<u32>(h));
+    presenter_.request_redraw();
+}
+
+void App::apply_audio() {
+    AudioSettings a;
+    {
+        std::lock_guard lock(mutex_);
+        a = settings_.audio;
+    }
+    audio_.set_volume(options_.mute ? 0.0f : a.volume);
+    if (!audio_.is_open() || (audio_.device_name() != (a.device.empty() ? "system default" : a.device))) {
+        std::string error;
+        const bool paused = overlay_.is_open();
+        audio_ok_ = audio_.open(a.device, error);
+        if (!audio_ok_)
+            std::println(stderr, "audio: {} (the game runs without sound)", error);
+        else
+            audio_.set_paused(paused);
+    }
+}
+
+void App::set_overlay_open(bool open) {
+    if (overlay_.is_open() == open) return;
+    overlay_.set_open(open);
+    if (open) {
+        live_pad_.store_frame({});
+        input_.set_rumble({});
+        refresh_lists_.store(true);
+    }
+    // The EE thread parks at its next blank and the audio device stops; resuming reverses both.
+    if (ee_running_.load()) pacer_.set_paused(open);
+    audio_.set_paused(open);
+    presenter_.request_redraw();
+}
+
+void App::update_input() {
+    if (overlay_.is_open() || rebind_control_.load() >= 0) {
+        live_pad_.store_frame({});
+        input_.set_rumble({});
+        return;
+    }
+    const input::Snapshot snapshot = input_.snapshot();
+    input::PadFrame frame;
+    float rumble_strength;
+    {
+        std::lock_guard lock(mutex_);
+        frame = input::compute_frame(settings_.controls.bindings, snapshot, settings_.controls.dead_zone);
+        rumble_strength = settings_.controls.rumble;
+    }
+    live_pad_.store_frame(frame);
+    const input::Rumble r = live_pad_.load_rumble();
+    input_.set_rumble({static_cast<u16>(static_cast<float>(r.small_motor) * rumble_strength),
+                       static_cast<u16>(static_cast<float>(r.large_motor) * rumble_strength)});
+}
+
+void App::handle_event(const SDL_Event& e, bool& quit) {
+    switch (e.type) {
+    case SDL_EVENT_QUIT:
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit = true; break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_EXPOSED: {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window_, &w, &h);
+        pixel_w_.store(static_cast<u32>(w)), pixel_h_.store(static_cast<u32>(h));
+        if (e.type == SDL_EVENT_WINDOW_RESIZED && !(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) &&
+            !(SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) {
+            std::lock_guard lock(mutex_);
+            if (settings_.display.mode == WindowMode::Windowed && options_.smoke_seconds <= 0) {
+                settings_.display.window_width = e.window.data1, settings_.display.window_height = e.window.data2;
+                applied_display_.window_width = e.window.data1, applied_display_.window_height = e.window.data2;
+                settings_changed();
+            }
+        }
+        presenter_.request_redraw();
+        break;
+    }
+    default: break;
+    }
+
+    // Remapping: the next key or gamepad button goes to the control being rebound.
+    const int rebind = rebind_control_.load();
+    if (rebind >= 0) {
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && rebind_keyboard_.load()) {
+            if (e.key.scancode != SDL_SCANCODE_ESCAPE && e.key.scancode != SDL_SCANCODE_F1) {
+                std::lock_guard lock(mutex_);
+                const input::Control taken = input::assign_key(
+                    settings_.controls.bindings, static_cast<input::Control>(rebind), static_cast<int>(e.key.scancode));
+                settings_changed();
+                if (taken != input::Control::Count)
+                    overlay_.toast(std::format("{} had that key; it is now unbound.",
+                                               input::control_name(taken, settings_.controls.playstation_labels)));
+            }
+            if (e.key.scancode != SDL_SCANCODE_F1) rebind_control_.store(-1);
+            return;
+        }
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && !rebind_keyboard_.load()) {
+            if (e.gbutton.button != SDL_GAMEPAD_BUTTON_GUIDE && rebind < static_cast<int>(input::kButtonCount)) {
+                std::lock_guard lock(mutex_);
+                input::assign_button(settings_.controls.bindings, static_cast<input::Control>(rebind),
+                                     e.gbutton.button);
+                settings_changed();
+            }
+            rebind_control_.store(-1);
+            return;
+        }
+    }
+
+    if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+        switch (e.key.scancode) {
+        case SDL_SCANCODE_F1: set_overlay_open(!overlay_.is_open()); return;
+        case SDL_SCANCODE_F9:
+            captures_.request_frame();
+            overlay_.toast("Capturing the next frame ...");
+            return;
+        case SDL_SCANCODE_F10:
+            captures_.request_performance();
+            overlay_.toast("Capturing 5 seconds of performance ...");
+            return;
+        case SDL_SCANCODE_F11:
+        case SDL_SCANCODE_RETURN:
+            if (e.type == SDL_EVENT_KEY_DOWN && (e.key.scancode == SDL_SCANCODE_F11 || (e.key.mod & SDL_KMOD_ALT))) {
+                std::lock_guard lock(mutex_);
+                settings_.display.mode =
+                    settings_.display.mode == WindowMode::Windowed ? WindowMode::Borderless : WindowMode::Windowed;
+                settings_changed();
+                return;
+            }
+            break;
+        default: break;
+        }
+    }
+    if (overlay_.wants_event()) {
+        std::lock_guard lock(mutex_);
+        overlay_.process_event(e);
+    }
+    input_.handle_event(e);
+}
+
+void App::save_settings_if_changed() {
+    if (options_.smoke_seconds > 0) return;
+    Settings copy;
+    {
+        std::lock_guard lock(mutex_);
+        if (settings_ == saved_settings_) return;
+        copy = settings_;
+    }
+    std::string error;
+    if (save_settings(settings_file(), copy, error))
+        saved_settings_ = copy;
+    else
+        overlay_.toast("The settings could not be saved: " + error);
+}
+
+void App::stop_game() {
+    if (!ee_.joinable()) return;
+    cpu::request_stop();
+    if (system::Kernel* k = system::running_kernel())
+        if (cpu::Context* c = k->running_context()) cpu::request_stop(*c);
+    pacer_.shutdown();
+    ee_.join();
+}
+
+void App::ee_main() {
+    try {
+#if P3FES_HAVE_GUEST
+        const EeImage image = load_executable(paths_);
+        system::ProgramOptions program;
+        program.real_seconds = 0; // no watchdog: the host clock is the player's
+        Settings settings;
+        {
+            std::lock_guard lock(mutex_);
+            settings = settings_;
+        }
+        const int offset = time_zone_minutes(settings.system);
+        program.kernel.timezone_offset_minutes = static_cast<u32>(offset);
+        program.kernel.date_format = static_cast<u32>(settings.system.date_format);
+        program.kernel.clock_24h = settings.system.clock_24h;
+        program.kernel.vblank_hook = &pacer_;
+        program.services.iso = paths_.iso.empty() ? find_iso(paths_.root) : paths_.iso;
+        program.services.knowledge = paths_.knowledge;
+        program.services.render = true;
+        program.services.render_sink = &presenter_;
+        program.services.live_pad = &live_pad_;
+    program.services.live_audio = true;
+        program.services.persistent_cards = true;
+        program.services.card_directory = memcards_directory();
+        program.services.host_clock = true;
+        program.services.clock_offset_minutes = offset;
+        system::ProgramOutcome outcome =
+            system::run_program(image, guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008, program);
+        const system::RunResult& r = outcome.result;
+        stop_.stopped = true;
+        if (r.stop) {
+            stop_.reason = cpu::stop_reason_name(r.stop->reason);
+            stop_.text = std::string(r.stop->text);
+            if (r.stop->reason == cpu::StopReason::TimeLimit ||
+                (r.stop->reason == cpu::StopReason::Exit && r.stop->arg0 == 0))
+                stop_.user_quit = true;
+            if (r.stop->pc) stop_.function = std::format("At guest address 0x{:08x}", r.stop->pc);
+            if (r.stop->caller) stop_.function += std::format(", called from 0x{:08x}", r.stop->caller);
+            try {
+                write_text(paths_.local / "reports" / "p3fes_stop.json",
+                           cpu::stop_report_json(*r.stop, r.context ? &*r.context : nullptr));
+            } catch (const std::exception&) {
+            }
+        } else {
+            stop_.reason = "no_stop";
+        }
+        stop_.exit_code = stop_.user_quit ? 0 : 1;
+#else
+        stop_.stopped = true;
+        stop_.reason = "guest_not_built";
+        stop_.text = "The game's code is not built into this program yet. Run Install.cmd (it translates the game and "
+                     "builds it), then start the game again.";
+        stop_.exit_code = 1;
+#endif
+    } catch (const std::exception& e) {
+        stop_.stopped = true;
+        stop_.reason = "could_not_start";
+        stop_.text = e.what();
+        stop_.exit_code = 1;
+    }
+    ee_running_.store(false);
+    ee_done_.store(true);
+}
+
+void App::start_game() {
+    ee_running_.store(true);
+    ee_ = std::thread([this] { ee_main(); });
+}
+
+void App::write_smoke_report(int code, const std::string& screenshot, double rate, double seconds, bool overlay_parked,
+                             u64 resumed_vblanks) {
+    JsonWriter j;
+    j.begin_object();
+    j.field("ok", code == 0)
+        .field("exit_code", code)
+        .field("requested_seconds", options_.smoke_seconds)
+        .field("host_seconds", seconds);
+    j.key("pacing").begin_object();
+    j.field("vblanks", pacer_.vblanks()).field("vblanks_per_host_second", rate).field("target", 59.94);
+    j.field("hitches", pacer_.hitches()).field("max_late_ms", pacer_.max_late_ms());
+    j.end_object();
+    if (options_.smoke_overlay_tab >= 0)
+        j.key("overlay")
+            .begin_object()
+            .field("ee_thread_parked_while_open", overlay_parked)
+            .field("blanks_in_the_second_after_closing", resumed_vblanks)
+            .field("paused_ms", static_cast<double>(pacer_.paused_ns()) / 1e6)
+            .end_object();
+    j.field("frames_composed", presenter_.frames_composed()).field("render_ms_last", presenter_.last_render_ms());
+    j.field("controller_reads", live_pad_.reads.load());
+    j.field("audio_device", audio_.is_open() ? audio_.device_name() : std::string("none"));
+    j.field("audio_frames_silent", audio_.frames_silent()).field("audio_frames_mixed", audio_.frames_pulled());
+    j.field("screenshot", screenshot);
+    if (!presenter_.error().empty()) j.field("presenter_error", presenter_.error());
+    j.key("stop")
+        .begin_object()
+        .field("stopped", stop_.stopped)
+        .field("reason", stop_.reason)
+        .field("text", stop_.text);
+    j.field("by_player", stop_.user_quit).end_object();
+    j.end_object();
+    try {
+        write_text(paths_.local / "reports" / "p3fes_smoke_test.json", j.text());
+    } catch (const std::exception& e) {
+        std::println(stderr, "the report could not be written: {}", e.what());
+    }
+    std::println("{}", j.text());
+}
+
+int App::run_game_loop() {
+    refresh_lists();
+    input_.init();
+    apply_audio();
+    audio_.set_paused(false);
+    apply_display();
+    applied_generation_ = settings_generation_.load();
+    start_game();
+
+    const auto started = std::chrono::steady_clock::now();
+    auto last_save_check = started;
+    bool quit = false, stop_shown = false, smoke_done = false;
+    std::string screenshot;
+    double rate = 0, smoke_seconds = 0;
+    bool overlay_parked = false, smoke_captured = false;
+    u64 resumed_vblanks = 0;
+    while (!quit) {
+        SDL_Event e;
+        if (SDL_WaitEventTimeout(&e, 4)) {
+            handle_event(e, quit);
+            while (SDL_PollEvent(&e)) handle_event(e, quit);
+        }
+        if (quit_.load()) quit = true;
+        if (input_.overlay_shortcut()) set_overlay_open(!overlay_.is_open());
+        update_input();
+        process_jobs();
+        if (const std::string message = captures_.poll(); !message.empty()) overlay_.toast(message);
+        if (settings_generation_.load() != applied_generation_) {
+            applied_generation_ = settings_generation_.load();
+            apply_display();
+            apply_audio();
+        }
+        if (seconds_since(last_save_check) > 1.0) {
+            last_save_check = std::chrono::steady_clock::now();
+            save_settings_if_changed();
+        }
+        if (!presenter_.renderer_alive()) presenter_.compose_standalone();
+
+        if (ee_done_.load() && !stop_shown) {
+            stop_shown = true;
+            if (ee_.joinable()) ee_.join();
+            presenter_.request_redraw();
+            if (stop_.user_quit) {
+                quit = true;
+            } else if (!presenter_.has_device() && options_.smoke_seconds <= 0) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Persona 3 FES",
+                                         (stop_.reason + ": " + stop_.text).c_str(), window_);
+                quit = true;
+            } else {
+                overlay_.set_stop_visible(true);
+                std::lock_guard lock(mutex_);
+                if (overlay_.is_open()) overlay_.set_open(false);
+            }
+        }
+
+        if (options_.smoke_captures && !smoke_captured && seconds_since(started) >= 1.0) {
+            smoke_captured = true;
+            captures_.request_frame();
+            captures_.request_performance();
+        }
+        if (options_.smoke_overlay_tab >= 0 && !overlay_.is_open() && !smoke_done && seconds_since(started) >= 1.0 &&
+            seconds_since(started) < 1.5) {
+            overlay_.select_tab(options_.smoke_overlay_tab);
+            set_overlay_open(true);
+        }
+        if (options_.smoke_seconds > 0 && !smoke_done && seconds_since(started) >= options_.smoke_seconds) {
+            smoke_done = true;
+            smoke_seconds = seconds_since(started);
+            const auto span = pacer_.span();
+            const double elapsed =
+                span.last_ns > span.first_ns ? static_cast<double>(span.last_ns - span.first_ns) / 1e9 : 0;
+            rate = elapsed > 0 ? static_cast<double>(span.last_field - span.first_field) / elapsed : 0;
+            // The back buffer the window last showed.
+            presenter_.request_capture();
+            std::vector<u8> rgba;
+            u32 w = 0, h = 0;
+            for (int i = 0; i < 300 && !presenter_.take_capture(rgba, w, h); ++i) {
+                if (!presenter_.renderer_alive()) presenter_.compose_standalone();
+                SDL_Delay(10);
+            }
+            if (!rgba.empty()) {
+                const fs::path shot =
+                    paths_.local / "screenshots" /
+                    (options_.smoke_overlay_tab >= 0 ? std::format("play_smoke_tab{}.png", options_.smoke_overlay_tab)
+                                                     : std::string("play_smoke.png"));
+                std::string error;
+                if (render::write_png(shot, w, h, rgba.data(), error))
+                    screenshot = display(shot);
+                else
+                    std::println(stderr, "the screenshot could not be written: {}", error);
+            }
+            if (options_.smoke_overlay_tab >= 0) {
+                // The overlay paused the game: the EE thread is parked and no blank passed. Closing it resumes both.
+                overlay_parked = pacer_.parked();
+                const u64 before = pacer_.vblanks();
+                set_overlay_open(false);
+                SDL_Delay(1000);
+                resumed_vblanks = pacer_.vblanks() - before;
+            }
+            quit = true;
+        }
+    }
+
+    stop_game();
+    const int code = stop_.stopped && !stop_.user_quit ? stop_.exit_code : 0;
+    if (options_.smoke_seconds > 0) {
+        // The game may have stopped on its own in the time (a named stop): that is the exit code.
+        write_smoke_report(code, screenshot, rate, smoke_seconds, overlay_parked, resumed_vblanks);
+    }
+    save_settings_if_changed();
+    return code;
+}
+
+int App::run_installer() {
+    InstallerOptions io;
+    io.root = paths_.root;
+    io.target_folder = options_.install_target.empty() ? paths_.root / supported::kGameFolder : options_.install_target;
+    io.source = options_.install_source;
+    // An image of the supported size already in the game folder is checked and used without asking.
+    if (io.source.empty() && options_.install_target.empty() && status_.iso_found && status_.size_matches)
+        io.source = paths_.iso;
+    io.exit_when_done = options_.install_exit_when_done;
+    io.screenshot = options_.install_screenshot;
+    io.run_steps = options_.install_target.empty();
+    io.copy_only = options_.install_copy_only;
+    if (!options_.install) {
+        io.reason = !status_.iso_found   ? "The game's disc image is not in the game folder yet."
+                    : !status_.extracted ? "The game files have not been unpacked yet."
+                                         : "The game's code has not been translated yet.";
+    }
+    Installer installer(window_, io);
+    return installer.run();
+}
+
+int App::run() {
+    if (!create_window()) return 3;
+    check_game_files();
+    if (options_.install) return run_installer();
+    if (!status_.iso_found || !status_.extracted) return run_installer();
+    if (!status_.guest_built) {
+        SDL_ShowSimpleMessageBox(
+            SDL_MESSAGEBOX_ERROR, "Persona 3 FES",
+            "The game's translated code is not built into this program yet. Run Install.cmd, which translates the "
+            "game and builds it.",
+            window_);
+        return 1;
+    }
+    return run_game_loop();
+}
+
+} // namespace p3fes::ui

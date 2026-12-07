@@ -656,14 +656,17 @@ P3FES_INLINE void copy_vector(u32* P3FES_NOESCAPE dst, const u32* src) { __built
 // A register local of a translated function; it may end up unused when every path to it stops.
 #define P3FES_REG [[maybe_unused]]
 
-// Safe points sit at function entries and loop back-edges (DESIGN.txt section 2): interrupts, timers and
-// preemption are delivered here. Back-edges also keep the compiler from caching loads across iterations.
+// Safe points sit at function entries and loop back-edges (DESIGN.txt section 2). Function entries only look at
+// the asynchronous request flag. A back-edge also counts down the context's budget, which is what makes the
+// virtual clock advance in a loop that waits for something (runtime.h); when the budget runs out the slow path
+// advances the clock, runs due events, delivers interrupts and lets a higher-priority thread run. Back-edges
+// also keep the compiler from caching loads across iterations.
 P3FES_INLINE void poll(Context& c, u32 pc) {
     if (__builtin_expect(c.pending_event != 0, 0)) safe_point(c, pc);
 }
 P3FES_INLINE void poll_loop(Context& c, u32 pc) {
     barrier();
-    poll(c, pc);
+    if (__builtin_expect(--c.budget < 0 || c.pending_event != 0, 0)) safe_point(c, pc);
 }
 
 }  // namespace p3fes::cpu

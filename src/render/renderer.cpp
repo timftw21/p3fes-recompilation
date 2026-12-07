@@ -1,0 +1,1357 @@
+// The Direct3D 11 renderer (see renderer.h). Everything runs on the render thread's immediate context: resources are
+// made from the draw list's create commands, uploads are converted to the storage formats below, draws are expanded to
+// triangle lists and drawn with the pixel shader of src/render/shaders/gs.hlsl on rasterizer-ordered views.
+//
+// Storage formats: a frame buffer or depth buffer is a R32_UINT texture holding the GS's 32-bit words; a texture is
+// R32_UINT (one RGBA8 word per texel, 16- and 24-bit texels expanded, the alpha rule applied by the shader from
+// TEXA) or R8_UINT (a palette index per texel, 4-bit indexes unpacked); a palette is a 256 x 1 R32_UINT texture.
+
+#include "render/renderer.h"
+
+#include <d3d11_3.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <chrono>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <unordered_map>
+
+#include "render/gs.h"
+
+#include "gs_ps_main.h"
+#include "gs_ps_present.h"
+#include "gs_vs_full.h"
+#include "gs_vs_main.h"
+#include "vu1_vs_ps2all.h"
+
+namespace p3fes::render {
+
+using graphics::Cmd;
+using graphics::Command;
+using graphics::DrawList;
+using graphics::GsState;
+using graphics::Handle;
+using graphics::Kind;
+using graphics::Prim;
+using graphics::Vertex;
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+u64 hash_bytes(const void* data, size_t size, u64 seed = 0xCBF29CE484222325ull) {
+    const auto* p = static_cast<const u8*>(data);
+    u64 h = seed;
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        u64 v;
+        std::memcpy(&v, p + i, 8);
+        h = (h ^ v) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    for (; i < size; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h ^ (h >> 32);
+}
+
+// The pixel format a depth buffer's ZBUF.PSM nibble names (0 Z32, 1 Z24, 2 Z16, 0xA Z16S), as a full PSM code.
+u32 depth_psm(u32 raw) { return raw < 0x30 ? 0x30 + raw : raw; }
+
+struct Target {
+    u32 want_w = 0, want_h = 0; // what the create command said (0: size by use)
+    u32 w = 0, h = 0;           // the allocated size
+    u32 psm = 0;
+    bool depth = false;
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+};
+
+struct GpuTexture {
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    u64 bytes = 0;
+};
+
+struct TextureRes {
+    u32 w = 0, h = 0, psm = 0;
+    bool indexed = false, palette4 = false;
+    std::vector<u8> shadow; // the texels in the storage format (4 bytes each, or 1 for an index)
+    std::shared_ptr<GpuTexture> gpu;
+    bool dirty = true;
+};
+
+struct PaletteRes {
+    u32 entries = 256, psm = 0;
+    std::array<u32, 256> words{};
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    bool dirty = true;
+};
+
+// What the vertex shader reads: the draw list's vertex and a flag that all three vertices of the triangle share one
+// depth (then the depth is passed flat: interpolating three equal floats is not exact, and the GS's depth is an
+// integer).
+struct GpuVertex {
+    Vertex v;
+    float zconst = 0;
+};
+static_assert(sizeof(GpuVertex) == 48);
+
+u32 expand16(u32 v) {
+    const u32 r = (v & 31) << 3, g = ((v >> 5) & 31) << 3, b = ((v >> 10) & 31) << 3;
+    return r | g << 8 | b << 16 | ((v & 0x8000) ? 0x80000000u : 0);
+}
+
+} // namespace
+
+struct Renderer::Impl {
+    RendererOptions options;
+    DeviceInfo info;
+    std::string error;
+
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh;
+    ComPtr<ID3D11PixelShader> ps_main, ps_present;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11Buffer> cb_draw, cb_present, cb_mesh, vertex_buffer;
+    size_t vertex_capacity = 0;
+    ComPtr<ID3D11RasterizerState> rasterizer, rasterizer_mesh; // the second clips at the camera's near and far planes
+    ComPtr<ID3D11DepthStencilState> no_depth;
+    ComPtr<ID3D11BlendState> no_blend;
+    ComPtr<ID3D11Texture2D> null_z;
+    ComPtr<ID3D11UnorderedAccessView> null_z_uav;
+    ComPtr<ID3D11Texture2D> dummy_tex;
+    ComPtr<ID3D11ShaderResourceView> dummy_srv;
+
+    std::unordered_map<Handle, Target> targets;
+    std::unordered_map<Handle, TextureRes> textures;
+    std::unordered_map<Handle, PaletteRes> palettes;
+    std::unordered_map<u64, std::shared_ptr<GpuTexture>> cache;
+    u64 cache_bytes = 0;
+    static constexpr u64 kCacheLimit = 512ull << 20;
+
+    // The scratch copy of a target sampled as a texture while it is also the frame being drawn.
+    ComPtr<ID3D11Texture2D> scratch_tex;
+    ComPtr<ID3D11ShaderResourceView> scratch_srv;
+    u32 scratch_w = 0, scratch_h = 0;
+
+    // The render thread.
+    std::thread thread;
+    std::mutex mutex;
+    std::condition_variable wake, idle;
+    std::deque<DrawList> queue;
+    bool busy = false, stopping = false;
+    Renderer* owner = nullptr; // for the frame sink's calls
+
+    // Results.
+    std::vector<FrameStats> stats;
+    std::vector<ScreenshotRecord> shots;
+    std::set<u64> shot_frames;
+    FrameStats cur;
+    struct Presented {
+        bool valid = false;
+        Handle target = 0;
+        u32 x = 0, y = 0, w = 0, h = 0;
+    } presented;
+    bool have_presented = false;
+
+    // GPU timing: a disjoint query and two timestamps per list, resolved when they are ready.
+    struct Timing {
+        ComPtr<ID3D11Query> disjoint, begin, end;
+        size_t stats_index = 0;
+    };
+    std::deque<Timing> timings;
+
+    ~Impl() { shutdown(); }
+
+    void shutdown() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        wake.notify_all();
+        if (thread.joinable()) thread.join();
+        if (options.sink && owner) options.sink->renderer_closed();
+        owner = nullptr;
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Device
+    // ---------------------------------------------------------------------------------------------------------
+
+    bool init(std::string& why) {
+        UINT flags = options.debug_layer ? D3D11_CREATE_DEVICE_DEBUG : 0;
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL got{};
+        ComPtr<IDXGIAdapter1> best;
+        if (!options.force_warp) {
+            ComPtr<IDXGIFactory1> factory;
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+                SIZE_T best_memory = 0;
+                for (UINT i = 0;; ++i) {
+                    ComPtr<IDXGIAdapter1> a;
+                    if (factory->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND) break;
+                    DXGI_ADAPTER_DESC1 d{};
+                    a->GetDesc1(&d);
+                    if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+                    if (!best || d.DedicatedVideoMemory > best_memory) best = a, best_memory = d.DedicatedVideoMemory;
+                }
+            }
+        }
+        HRESULT hr = E_FAIL;
+        if (best) {
+            hr = D3D11CreateDevice(best.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels, 2, D3D11_SDK_VERSION,
+                                   &dev, &got, &ctx);
+            if (FAILED(hr) && (flags & D3D11_CREATE_DEVICE_DEBUG)) {
+                flags &= ~UINT(D3D11_CREATE_DEVICE_DEBUG);
+                hr = D3D11CreateDevice(best.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels, 2,
+                                       D3D11_SDK_VERSION, &dev, &got, &ctx);
+            }
+        }
+        if (FAILED(hr) || !dev) {
+            info.warp = true;
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, 2, D3D11_SDK_VERSION, &dev,
+                                   &got, &ctx);
+            if (FAILED(hr) && (flags & D3D11_CREATE_DEVICE_DEBUG)) {
+                flags &= ~UINT(D3D11_CREATE_DEVICE_DEBUG);
+                hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, 2, D3D11_SDK_VERSION,
+                                       &dev, &got, &ctx);
+            }
+        }
+        if (FAILED(hr) || !dev) {
+            why = std::format("no Direct3D 11 device could be created (HRESULT 0x{:08x})", u32(hr));
+            return false;
+        }
+        info.feature_level = got == D3D_FEATURE_LEVEL_11_1 ? 0x1101 : 0x1100;
+        {
+            ComPtr<IDXGIDevice> dxgi;
+            ComPtr<IDXGIAdapter> adapter;
+            DXGI_ADAPTER_DESC d{};
+            if (SUCCEEDED(dev.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&d))) {
+                char name[256] = {};
+                for (size_t i = 0; i < 255 && d.Description[i]; ++i)
+                    name[i] = char(d.Description[i] < 128 ? d.Description[i] : '?');
+                info.adapter = name;
+                info.video_memory = d.DedicatedVideoMemory;
+                if (info.adapter.find("Basic Render") != std::string::npos ||
+                    info.adapter.find("WARP") != std::string::npos)
+                    info.warp = true;
+            }
+        }
+        D3D11_FEATURE_DATA_D3D11_OPTIONS2 o2{};
+        if (SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &o2, sizeof(o2))))
+            info.rov = o2.ROVsSupported != 0;
+        if (!info.rov) {
+            why = std::format("the device ({}) has no rasterizer-ordered views; the copy-of-the-target fallback of "
+                              "DESIGN.txt section 4 is not built yet",
+                              info.adapter);
+            return false;
+        }
+        return create_pipeline(why);
+    }
+
+    bool create_pipeline(std::string& why) {
+        const auto check = [&](HRESULT hr, const char* what) {
+            if (SUCCEEDED(hr)) return true;
+            why = std::format("{} failed (HRESULT 0x{:08x})", what, u32(hr));
+            return false;
+        };
+        if (!check(dev->CreateVertexShader(g_vs_main, sizeof(g_vs_main), nullptr, &vs_main),
+                   "CreateVertexShader(main)"))
+            return false;
+        if (!check(dev->CreateVertexShader(g_vs_full, sizeof(g_vs_full), nullptr, &vs_full),
+                   "CreateVertexShader(full)"))
+            return false;
+        if (!check(dev->CreateVertexShader(g_vs_mesh, sizeof(g_vs_mesh), nullptr, &vs_mesh), "CreateVertexShader(mesh)"))
+            return false;
+        if (!check(dev->CreatePixelShader(g_ps_main, sizeof(g_ps_main), nullptr, &ps_main), "CreatePixelShader(main)"))
+            return false;
+        if (!check(dev->CreatePixelShader(g_ps_present, sizeof(g_ps_present), nullptr, &ps_present),
+                   "CreatePixelShader(present)"))
+            return false;
+        const D3D11_INPUT_ELEMENT_DESC elements[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 2, DXGI_FORMAT_R32_FLOAT, 0, 44, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        if (!check(dev->CreateInputLayout(elements, 5, g_vs_main, sizeof(g_vs_main), &layout), "CreateInputLayout"))
+            return false;
+        const auto make_cb = [&](u32 bytes, ComPtr<ID3D11Buffer>& out) {
+            D3D11_BUFFER_DESC d{};
+            d.ByteWidth = bytes;
+            d.Usage = D3D11_USAGE_DEFAULT;
+            d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            return check(dev->CreateBuffer(&d, nullptr, &out), "CreateBuffer(constants)");
+        };
+        if (!make_cb(sizeof(DrawConstants), cb_draw) || !make_cb(32, cb_present) || !make_cb(sizeof(graphics::MeshTransform), cb_mesh))
+            return false;
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.ScissorEnable = TRUE;
+        rd.DepthClipEnable = FALSE;
+        if (!check(dev->CreateRasterizerState(&rd, &rasterizer), "CreateRasterizerState")) return false;
+        rd.DepthClipEnable = TRUE; // a DrawMesh's clip-space z is 0 at the near plane and w at the far plane (vu1_ps2all.hlsl)
+        if (!check(dev->CreateRasterizerState(&rd, &rasterizer_mesh), "CreateRasterizerState(mesh)")) return false;
+        D3D11_DEPTH_STENCIL_DESC dd{};
+        if (!check(dev->CreateDepthStencilState(&dd, &no_depth), "CreateDepthStencilState")) return false;
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (!check(dev->CreateBlendState(&bd, &no_blend), "CreateBlendState")) return false;
+        // The 1 x 1 depth buffer a draw without one is bound to (the shader never touches it) and a dummy texture.
+        {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = td.Height = 1;
+            td.MipLevels = td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R32_UINT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            if (!check(dev->CreateTexture2D(&td, nullptr, &null_z), "CreateTexture2D(null depth)")) return false;
+            if (!check(dev->CreateUnorderedAccessView(null_z.Get(), nullptr, &null_z_uav),
+                       "CreateUnorderedAccessView(null)"))
+                return false;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (!check(dev->CreateTexture2D(&td, nullptr, &dummy_tex), "CreateTexture2D(dummy)")) return false;
+            if (!check(dev->CreateShaderResourceView(dummy_tex.Get(), nullptr, &dummy_srv),
+                       "CreateShaderResourceView(dummy)"))
+                return false;
+        }
+        warm();
+        return true;
+    }
+
+    // Every shader and state is used once before the first frame (DESIGN.txt section 4: warmed at start-up).
+    void warm() {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = td.Height = 8;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_UINT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> t;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &t)) ||
+            FAILED(dev->CreateUnorderedAccessView(t.Get(), nullptr, &uav)))
+            return;
+        DrawConstants k;
+        k.targetw = k.targeth = 8;
+        ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
+        bind_common();
+        ID3D11UnorderedAccessView* uavs[2] = {uav.Get(), null_z_uav.Get()};
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 2, uavs, nullptr);
+        D3D11_VIEWPORT vp{0, 0, 8, 8, 0, 1};
+        ctx->RSSetViewports(1, &vp);
+        const D3D11_RECT r{0, 0, 8, 8};
+        ctx->RSSetScissorRects(1, &r);
+        ensure_vertex_buffer(3);
+        const GpuVertex v[3] = {{{0, 0}, 1}, {{8, 0}, 1}, {{0, 8}, 1}};
+        upload_vertices(v, 3);
+        const UINT stride = sizeof(GpuVertex), offset = 0;
+        ID3D11Buffer* vb = vertex_buffer.Get();
+        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        ctx->Draw(3, 0);
+        unbind_uavs();
+        ctx->Flush();
+    }
+
+    void ensure_vertex_buffer(size_t count) {
+        if (vertex_buffer && vertex_capacity >= count) return;
+        size_t cap = std::max<size_t>(count, 4096);
+        cap = std::max(cap, vertex_capacity * 2);
+        D3D11_BUFFER_DESC d{};
+        d.ByteWidth = UINT(cap * sizeof(GpuVertex));
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vertex_buffer.Reset();
+        if (SUCCEEDED(dev->CreateBuffer(&d, nullptr, &vertex_buffer)))
+            vertex_capacity = cap;
+        else
+            vertex_capacity = 0;
+    }
+
+    // A buffer's UpdateSubresource copies the whole box: the box limits it to the vertices given.
+    void upload_vertices(const GpuVertex* v, size_t count) {
+        const D3D11_BOX box{0, 0, 0, UINT(count * sizeof(GpuVertex)), 1, 1};
+        ctx->UpdateSubresource(vertex_buffer.Get(), 0, &box, v, 0, 0);
+    }
+
+    void bind_common() {
+        ctx->IASetInputLayout(layout.Get());
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs_main.Get(), nullptr, 0);
+        ctx->PSSetShader(ps_main.Get(), nullptr, 0);
+        ID3D11Buffer* cb = cb_draw.Get();
+        ctx->VSSetConstantBuffers(0, 1, &cb);
+        ctx->PSSetConstantBuffers(0, 1, &cb);
+        ctx->RSSetState(rasterizer.Get());
+        ctx->OMSetDepthStencilState(no_depth.Get(), 0);
+        ctx->OMSetBlendState(no_blend.Get(), nullptr, 0xFFFFFFFFu);
+    }
+
+    void unbind_uavs() { ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr); }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Resources
+    // ---------------------------------------------------------------------------------------------------------
+
+    bool allocate_target(Target& t, u32 w, u32 h) {
+        w = std::clamp<u32>(w, 1, 8192);
+        h = std::clamp<u32>(h, 1, 8192);
+        if (t.tex && t.w >= w && t.h >= h) return true;
+        w = std::max(w, t.w), h = std::max(h, t.h);
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w, td.Height = h;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_UINT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) return false;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        if (FAILED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv)) ||
+            FAILED(dev->CreateUnorderedAccessView(tex.Get(), nullptr, &uav)))
+            return false;
+        const UINT zero[4] = {};
+        ctx->ClearUnorderedAccessViewUint(uav.Get(), zero);
+        if (t.tex) {
+            const D3D11_BOX box{0, 0, 0, t.w, t.h, 1};
+            ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
+        }
+        t.tex = tex, t.srv = srv, t.uav = uav;
+        t.w = w, t.h = h;
+        ++cur.targets_made;
+        return true;
+    }
+
+    Target* use_target(Handle h, u32 min_w, u32 min_h) {
+        const auto it = targets.find(h);
+        if (it == targets.end()) return nullptr;
+        Target& t = it->second;
+        if (!allocate_target(t, std::max(t.want_w, min_w), std::max(t.want_h, min_h))) return nullptr;
+        return &t;
+    }
+
+    void evict_cache() {
+        if (cache_bytes <= kCacheLimit) return;
+        for (auto it = cache.begin(); it != cache.end() && cache_bytes > kCacheLimit / 2;) {
+            if (it->second.use_count() == 1)
+                cache_bytes -= it->second->bytes, it = cache.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    // Makes the GPU texture of a texture resource current (content hash lookup first: an identical texture is shared).
+    bool sync_texture(TextureRes& t) {
+        if (!t.dirty && t.gpu) return true;
+        if (t.shadow.empty()) t.shadow.assign(size_t(t.w) * t.h * (t.indexed ? 1 : 4), 0);
+        u64 h = hash_bytes(t.shadow.data(), t.shadow.size());
+        h = hash_bytes(&t.w, 4, h), h = hash_bytes(&t.h, 4, h), h = hash_bytes(&t.indexed, 1, h);
+        t.dirty = false;
+        if (const auto it = cache.find(h); it != cache.end()) {
+            t.gpu = it->second;
+            ++cur.texture_cache_hits;
+            return true;
+        }
+        auto g = std::make_shared<GpuTexture>();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = std::max(t.w, 1u), td.Height = std::max(t.h, 1u);
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = t.indexed ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA sd{};
+        sd.pSysMem = t.shadow.data();
+        sd.SysMemPitch = td.Width * (t.indexed ? 1 : 4);
+        if (FAILED(dev->CreateTexture2D(&td, &sd, &g->tex)) ||
+            FAILED(dev->CreateShaderResourceView(g->tex.Get(), nullptr, &g->srv)))
+            return false;
+        g->bytes = t.shadow.size();
+        cache_bytes += g->bytes;
+        cache[h] = g;
+        t.gpu = g;
+        ++cur.texture_uploads;
+        evict_cache();
+        return true;
+    }
+
+    bool sync_palette(PaletteRes& p) {
+        if (!p.tex) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 256, td.Height = 1;
+            td.MipLevels = td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R32_UINT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &p.tex)) ||
+                FAILED(dev->CreateShaderResourceView(p.tex.Get(), nullptr, &p.srv)))
+                return false;
+            p.dirty = true;
+        }
+        if (p.dirty) {
+            ctx->UpdateSubresource(p.tex.Get(), 0, nullptr, p.words.data(), 256 * 4, 0);
+            p.dirty = false;
+            ++cur.palette_uploads;
+        }
+        return true;
+    }
+
+    // Converts `src` (w x h of pixel format `format`, rows packed) into `dst` words or indexes for a texture or target
+    // and writes it at (x, y). `indexed_dst` selects the byte storage.
+    static void convert_into(std::vector<u8>& dst, u32 dst_w, u32 dst_h, bool indexed_dst, u32 x, u32 y, u32 w, u32 h,
+                             u32 format, const u8* src, size_t src_size) {
+        const size_t texel = indexed_dst ? 1 : 4;
+        for (u32 r = 0; r < h; ++r) {
+            if (y + r >= dst_h) break;
+            u8* row = dst.data() + (size_t(y + r) * dst_w + x) * texel;
+            const u32 columns = std::min(w, dst_w > x ? dst_w - x : 0);
+            for (u32 c = 0; c < columns; ++c) {
+                const size_t pixel = size_t(r) * w + c;
+                if (indexed_dst) {
+                    if (format == psm::T4 || format == psm::T4HL || format == psm::T4HH) {
+                        const size_t at = pixel / 2;
+                        const u8 b = at < src_size ? src[at] : 0;
+                        row[c] = (pixel & 1) ? (b >> 4) : (b & 15);
+                    } else {
+                        row[c] = pixel < src_size ? src[pixel] : 0;
+                    }
+                } else {
+                    u32 v = 0;
+                    if (format == psm::CT32 || format == psm::Z32) {
+                        if (pixel * 4 + 4 <= src_size) std::memcpy(&v, src + pixel * 4, 4);
+                    } else if (format == psm::CT24 || format == psm::Z24) {
+                        if (pixel * 3 + 3 <= src_size)
+                            v = src[pixel * 3] | src[pixel * 3 + 1] << 8 | src[pixel * 3 + 2] << 16;
+                    } else if (format == psm::CT16 || format == psm::CT16S || format == psm::Z16 ||
+                               format == psm::Z16S) {
+                        u16 s = 0;
+                        if (pixel * 2 + 2 <= src_size) std::memcpy(&s, src + pixel * 2, 2);
+                        v = format == psm::Z16 || format == psm::Z16S ? s : expand16(s);
+                    }
+                    std::memcpy(row + c * 4, &v, 4);
+                }
+            }
+        }
+    }
+
+    void do_upload(const DrawList& list, const Command& c) {
+        ++cur.uploads;
+        const u8* src = list.pool.data() + c.address;
+        const size_t size = c.address <= list.pool.size() ? list.pool.size() - c.address : 0;
+        const Kind kind = static_cast<Kind>(c.prim);
+        if (kind == Kind::Texture) {
+            const auto it = textures.find(c.handle);
+            if (it == textures.end()) return;
+            TextureRes& t = it->second;
+            if (t.shadow.empty()) t.shadow.assign(size_t(t.w) * t.h * (t.indexed ? 1 : 4), 0);
+            convert_into(t.shadow, t.w, t.h, t.indexed, c.a, c.b, c.c, c.d, c.reserved, src, size);
+            t.dirty = true;
+        } else if (kind == Kind::Palette) {
+            const auto it = palettes.find(c.handle);
+            if (it == palettes.end()) return;
+            PaletteRes& p = it->second;
+            const u32 entries = std::min(c.c * c.d, 256u);
+            const u32 format = c.reserved & 0xFFF;
+            const bool csm1 = (c.reserved & graphics::kCsm1) != 0 && entries == 256 && c.a == 0;
+            std::array<u32, 256> in{};
+            for (u32 i = 0; i < entries; ++i) {
+                u32 v = 0;
+                if (format == psm::CT16 || format == psm::CT16S) {
+                    u16 s = 0;
+                    if (i * 2 + 2 <= size) std::memcpy(&s, src + i * 2, 2);
+                    v = expand16(s);
+                } else if (format == psm::CT24) {
+                    if (i * 3 + 3 <= size) v = src[i * 3] | src[i * 3 + 1] << 8 | src[i * 3 + 2] << 16;
+                } else if (i * 4 + 4 <= size) {
+                    std::memcpy(&v, src + i * 4, 4);
+                }
+                in[i] = v;
+            }
+            for (u32 i = 0; i < entries; ++i) {
+                // CSM1: logical entry i is stored at (i & 0xE7) | (bit 3 and bit 4 exchanged).
+                const u32 from = csm1 ? ((i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1)) : i;
+                if (c.a + i < 256) p.words[c.a + i] = in[from];
+            }
+            p.dirty = true;
+        } else {
+            Target* t = use_target(c.handle, c.a + c.c, c.b + c.d);
+            if (!t) return;
+            std::vector<u8> words(size_t(c.c) * c.d * 4, 0);
+            convert_into(words, c.c, c.d, false, 0, 0, c.c, c.d, c.reserved, src, size);
+            const D3D11_BOX box{c.a, c.b, 0, c.a + c.c, c.b + c.d, 1};
+            ctx->UpdateSubresource(t->tex.Get(), 0, &box, words.data(), c.c * 4, 0);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Primitive expansion: everything is drawn as a triangle list
+    // ---------------------------------------------------------------------------------------------------------
+
+    static void push3(std::vector<GpuVertex>& out, const Vertex& a, const Vertex& b, const Vertex& c) {
+        const float zc = a.z == b.z && b.z == c.z ? 1.0f : 0.0f;
+        out.push_back({a, zc}), out.push_back({b, zc}), out.push_back({c, zc});
+    }
+
+    static void emit_quad(std::vector<GpuVertex>& out, const Vertex& a, const Vertex& b, const Vertex& c,
+                          const Vertex& d) {
+        push3(out, a, b, c);
+        push3(out, b, d, c);
+    }
+
+    static void emit_triangle(std::vector<GpuVertex>& out, Vertex a, Vertex b, Vertex c, bool gouraud) {
+        if (!gouraud) {
+            a.r = b.r = c.r, a.g = b.g = c.g, a.b = b.b = c.b, a.a = b.a = c.a;
+        }
+        push3(out, a, b, c);
+    }
+
+    // `v` is `count` vertices of a primitive type; appends triangles. Returns nothing: the caller measured
+    // `out.size()`.
+    static void expand(std::vector<GpuVertex>& out, Prim prim, const Vertex* v, u32 count, const GsState& s) {
+        switch (prim) {
+        case Prim::Triangle:
+            for (u32 i = 0; i + 3 <= count; i += 3) emit_triangle(out, v[i], v[i + 1], v[i + 2], s.gouraud);
+            break;
+        case Prim::TriangleStrip:
+            for (u32 i = 0; i + 3 <= count; ++i) emit_triangle(out, v[i], v[i + 1], v[i + 2], s.gouraud);
+            break;
+        case Prim::TriangleFan:
+            for (u32 i = 1; i + 2 <= count; ++i) emit_triangle(out, v[0], v[i], v[i + 1], s.gouraud);
+            break;
+        case Prim::Sprite:
+            for (u32 i = 0; i + 2 <= count; i += 2) {
+                const Vertex &p = v[i], &q = v[i + 1];
+                Vertex a = q, b = q, c = q, d = q; // colour, depth and fog of the second vertex hold for the sprite
+                a.x = p.x, a.y = p.y, a.u = p.u, a.v = p.v;
+                b.x = q.x, b.y = p.y, b.u = q.u, b.v = p.v;
+                c.x = p.x, c.y = q.y, c.u = p.u, c.v = q.v;
+                emit_quad(out, a, b, c, d);
+            }
+            break;
+        case Prim::Point:
+            for (u32 i = 0; i < count; ++i) {
+                Vertex a = v[i], b = v[i], c = v[i], d = v[i];
+                const float x = std::floor(v[i].x), y = std::floor(v[i].y);
+                a.x = c.x = x, b.x = d.x = x + 1, a.y = b.y = y, c.y = d.y = y + 1;
+                emit_quad(out, a, b, c, d);
+            }
+            break;
+        case Prim::Line:
+        case Prim::LineStrip: {
+            const u32 step = prim == Prim::Line ? 2 : 1;
+            for (u32 i = 0; i + 2 <= count; i += step) {
+                const Vertex &p = v[i], &q = v[i + 1];
+                float dx = q.x - p.x, dy = q.y - p.y;
+                const float len = std::sqrt(dx * dx + dy * dy);
+                if (len > 0)
+                    dx /= len, dy /= len;
+                else
+                    dx = 1, dy = 0;
+                const float nx = -dy * 0.5f, ny = dx * 0.5f;
+                Vertex a = p, b = p, c = q, d = q;
+                a.x = p.x + nx, a.y = p.y + ny, b.x = p.x - nx, b.y = p.y - ny;
+                c.x = q.x + nx, c.y = q.y + ny, d.x = q.x - nx, d.y = q.y - ny;
+                if (!s.gouraud) a.r = b.r = q.r, a.g = b.g = q.g, a.b = b.b = q.b, a.a = b.a = q.a;
+                emit_quad(out, a, b, c, d);
+            }
+            break;
+        }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Drawing
+    // ---------------------------------------------------------------------------------------------------------
+
+    struct DrawRange {
+        u32 first = 0, count = 0;
+        const graphics::MeshTransform* mesh = nullptr; // a DrawMesh: drawn through the VU1 equivalent vertex shader
+    };
+
+    // Binds what a draw with `s` needs and draws `range` of the expanded vertex buffer. False when it cannot draw.
+    bool draw(const GsState& s, DrawRange range) {
+        if (range.count == 0) return true;
+        // A target made before its size was known (height 0) is as large as the scissor needs.
+        Target* fbt = s.frame ? use_target(s.frame, u32(std::max<s32>(s.scissor[1] + 1, 1)),
+                                           u32(std::max<s32>(s.scissor[3] + 1, 1)))
+                              : nullptr;
+        if (!fbt) return false;
+        Target* zt = s.depth ? use_target(s.depth, fbt->w, fbt->h) : nullptr;
+        if (zt && (zt->w < fbt->w || zt->h < fbt->h)) zt = nullptr;
+
+        // The texture and palette.
+        const TextureInfo* texture_info = nullptr;
+        TextureInfo ti;
+        ID3D11ShaderResourceView* tex_srv = dummy_srv.Get();
+        ID3D11ShaderResourceView* pal_srv = dummy_srv.Get();
+        u32 palette_format = 0;
+        if (s.textured && s.texture) {
+            if (s.texture_is_target) {
+                Target* tt = use_target(s.texture, 0, 0);
+                if (tt) {
+                    ti.width = tt->w, ti.height = tt->h, ti.format = psm::class_of(tt->psm);
+                    texture_info = &ti;
+                    tex_srv = tt->srv.Get();
+                    if (tt == fbt || tt == zt) {
+                        if (!copy_to_scratch(*tt)) return false;
+                        tex_srv = scratch_srv.Get();
+                    }
+                }
+            } else if (const auto it = textures.find(s.texture); it != textures.end()) {
+                TextureRes& t = it->second;
+                if (!sync_texture(t)) return false;
+                ti.width = t.w, ti.height = t.h, ti.format = psm::class_of(t.psm), ti.indexed = t.indexed,
+                ti.palette4 = t.palette4;
+                texture_info = &ti;
+                tex_srv = t.gpu->srv.Get();
+                if (t.indexed) {
+                    if (const auto pit = palettes.find(s.palette); pit != palettes.end()) {
+                        if (!sync_palette(pit->second)) return false;
+                        pal_srv = pit->second.srv.Get();
+                        palette_format = psm::class_of(pit->second.psm);
+                    }
+                }
+            }
+        }
+
+        const DrawConstants k = make_constants(s, texture_info, palette_format, fbt->w, fbt->h, fbt->psm,
+                                               zt ? zt->psm : psm::Z32, zt != nullptr);
+        ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
+        ++cur.state_changes;
+
+        ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 2, none);
+        ID3D11UnorderedAccessView* uavs[2] = {fbt->uav.Get(), zt ? zt->uav.Get() : null_z_uav.Get()};
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 2, uavs, nullptr);
+        ID3D11ShaderResourceView* srvs[2] = {tex_srv, pal_srv};
+        ctx->PSSetShaderResources(0, 2, srvs);
+        if (bound_frame != fbt) ++cur.target_switches;
+        bound_frame = fbt;
+
+        const D3D11_VIEWPORT vp{0, 0, float(fbt->w), float(fbt->h), 0, 1};
+        ctx->RSSetViewports(1, &vp);
+        s32 x0 = 0, y0 = 0, x1 = s32(fbt->w), y1 = s32(fbt->h);
+        if (s.scissor[1] != 0 || s.scissor[3] != 0 || s.scissor[0] != 0 || s.scissor[2] != 0) {
+            x0 = std::clamp(s.scissor[0], 0, s32(fbt->w)), y0 = std::clamp(s.scissor[2], 0, s32(fbt->h));
+            x1 = std::clamp(s.scissor[1] + 1, 0, s32(fbt->w)), y1 = std::clamp(s.scissor[3] + 1, 0, s32(fbt->h));
+        }
+        const D3D11_RECT rect{x0, y0, x1, y1};
+        ctx->RSSetScissorRects(1, &rect);
+        if (range.mesh) {
+            ctx->UpdateSubresource(cb_mesh.Get(), 0, nullptr, range.mesh, 0, 0);
+            ctx->VSSetShader(vs_mesh.Get(), nullptr, 0);
+            ctx->RSSetState(rasterizer_mesh.Get());
+            ID3D11Buffer* mesh_cb = cb_mesh.Get();
+            ctx->VSSetConstantBuffers(1, 1, &mesh_cb);
+            ctx->Draw(range.count, range.first);
+            ctx->VSSetShader(vs_main.Get(), nullptr, 0);
+            ctx->RSSetState(rasterizer.Get());
+            ++cur.mesh_draws;
+        } else {
+            ctx->Draw(range.count, range.first);
+        }
+        ++cur.draws;
+        return true;
+    }
+
+    Target* bound_frame = nullptr;
+
+    bool copy_to_scratch(Target& t) {
+        if (!scratch_tex || scratch_w < t.w || scratch_h < t.h) {
+            scratch_w = std::max(scratch_w, t.w), scratch_h = std::max(scratch_h, t.h);
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = scratch_w, td.Height = scratch_h;
+            td.MipLevels = td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R32_UINT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            scratch_tex.Reset(), scratch_srv.Reset();
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &scratch_tex)) ||
+                FAILED(dev->CreateShaderResourceView(scratch_tex.Get(), nullptr, &scratch_srv)))
+                return false;
+        }
+        const D3D11_BOX box{0, 0, 0, t.w, t.h, 1};
+        ctx->CopySubresourceRegion(scratch_tex.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
+        return true;
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The presentation pass
+    // ---------------------------------------------------------------------------------------------------------
+
+    ComPtr<ID3D11Texture2D> staging;
+    u32 staging_w = 0, staging_h = 0;
+    DXGI_FORMAT staging_format = DXGI_FORMAT_UNKNOWN;
+
+    bool ensure_staging(u32 w, u32 h, DXGI_FORMAT format) {
+        if (staging && staging_w >= w && staging_h >= h && staging_format == format) return true;
+        staging_w = std::max(staging_w, w), staging_h = std::max(staging_h, h);
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = staging_w, td.Height = staging_h;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = format;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        staging.Reset();
+        staging_format = format;
+        return SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &staging));
+    }
+
+    bool read_words(Target& t, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
+        if (x + w > t.w || y + h > t.h) return false;
+        if (!ensure_staging(t.w, t.h, DXGI_FORMAT_R32_UINT)) return false;
+        const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
+        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+        words.resize(size_t(w) * h);
+        for (u32 r = 0; r < h; ++r)
+            std::memcpy(words.data() + size_t(r) * w, static_cast<const u8*>(m.pData) + size_t(r) * m.RowPitch, w * 4);
+        ctx->Unmap(staging.Get(), 0);
+        return true;
+    }
+
+    // Draws the display area (x, y, w, h) of a target, stretched to out_w x out_h, into a render target view (the
+    // presentation pass). Render thread only.
+    bool draw_present(Target& t, u32 x, u32 y, u32 w, u32 h, ID3D11RenderTargetView* rtv, u32 out_w, u32 out_h) {
+        struct PresentConstants {
+            u32 source[4];
+            float output[4];
+        } pc{{x, y, w, h}, {float(out_w), float(out_h), float(t.w), float(t.h)}};
+        ctx->UpdateSubresource(cb_present.Get(), 0, nullptr, &pc, 0, 0);
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr);
+        ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 2, none);
+        ID3D11RenderTargetView* rtvs[1] = {rtv};
+        ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        const D3D11_VIEWPORT vp{0, 0, float(out_w), float(out_h), 0, 1};
+        ctx->RSSetViewports(1, &vp);
+        const D3D11_RECT rect{0, 0, LONG(out_w), LONG(out_h)};
+        ctx->RSSetScissorRects(1, &rect);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs_full.Get(), nullptr, 0);
+        ctx->PSSetShader(ps_present.Get(), nullptr, 0);
+        ID3D11Buffer* cbp = cb_present.Get();
+        ctx->PSSetConstantBuffers(1, 1, &cbp);
+        ID3D11ShaderResourceView* srv = t.srv.Get();
+        ctx->PSSetShaderResources(0, 1, &srv);
+        ctx->Draw(3, 0);
+        ctx->PSSetShaderResources(0, 2, none);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        bind_common();
+        return true;
+    }
+
+    bool present_pass(Target& t, u32 x, u32 y, u32 w, u32 h, u32 out_w, u32 out_h, std::vector<u8>& rgba) {
+        if (w == 0 || h == 0 || out_w == 0 || out_h == 0) return false;
+        w = std::min(w, t.w > x ? t.w - x : 0), h = std::min(h, t.h > y ? t.h - y : 0);
+        if (w == 0 || h == 0) return false;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = out_w, td.Height = out_h;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> out;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &out)) ||
+            FAILED(dev->CreateRenderTargetView(out.Get(), nullptr, &rtv)))
+            return false;
+        if (!draw_present(t, x, y, w, h, rtv.Get(), out_w, out_h)) return false;
+        if (!ensure_staging(out_w, out_h, DXGI_FORMAT_R8G8B8A8_UNORM)) return false;
+        const D3D11_BOX box{0, 0, 0, out_w, out_h, 1};
+        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, out.Get(), 0, &box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+        rgba.resize(size_t(out_w) * out_h * 4);
+        for (u32 r = 0; r < out_h; ++r)
+            std::memcpy(rgba.data() + size_t(r) * out_w * 4, static_cast<const u8*>(m.pData) + size_t(r) * m.RowPitch,
+                        out_w * 4);
+        ctx->Unmap(staging.Get(), 0);
+        return true;
+    }
+
+    // The 4:3 size a display area is presented at: the width stays, the height is 3/4 of it.
+    static void presentation_size(u32 w, u32 h, u32& out_w, u32& out_h) {
+        out_w = w;
+        out_h = std::max<u32>((w * 3 + 2) / 4, 1);
+        (void)h;
+    }
+
+    void take_screenshot(u64 frame, const Presented& p) {
+        ScreenshotRecord rec;
+        rec.frame = frame;
+        const auto it = targets.find(p.target);
+        if (it == targets.end() || !it->second.tex) {
+            rec.error = "the presented render target does not exist";
+            shots.push_back(rec);
+            return;
+        }
+        u32 ow, oh;
+        presentation_size(p.w, p.h, ow, oh);
+        std::vector<u8> rgba;
+        if (!present_pass(it->second, p.x, p.y, p.w, p.h, ow, oh, rgba)) {
+            rec.error = "the presentation pass failed";
+            shots.push_back(rec);
+            return;
+        }
+        rec.path = options.screenshot_dir / std::format("frame_{:06d}.png", frame);
+        rec.width = ow, rec.height = oh;
+        rec.ok = write_png(rec.path, ow, oh, rgba.data(), rec.error);
+        shots.push_back(rec);
+        // The native image too: the display area at 1x, no stretch.
+        std::vector<u8> native;
+        if (present_pass(it->second, p.x, p.y, p.w, p.h, p.w, p.h, native)) {
+            std::string ignored;
+            write_png(options.screenshot_dir / std::format("frame_{:06d}_native.png", frame), p.w, p.h, native.data(),
+                      ignored);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Executing a list
+    // ---------------------------------------------------------------------------------------------------------
+
+    void start_timing(Timing& t) {
+        D3D11_QUERY_DESC q{};
+        q.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+        dev->CreateQuery(&q, &t.disjoint);
+        q.Query = D3D11_QUERY_TIMESTAMP;
+        dev->CreateQuery(&q, &t.begin);
+        dev->CreateQuery(&q, &t.end);
+        if (t.disjoint && t.begin && t.end) {
+            ctx->Begin(t.disjoint.Get());
+            ctx->End(t.begin.Get());
+        }
+    }
+
+    void finish_timing(Timing& t) {
+        if (t.disjoint && t.begin && t.end) {
+            ctx->End(t.end.Get());
+            ctx->End(t.disjoint.Get());
+        }
+    }
+
+    // Resolves the timings that are ready (all of them when `block`).
+    void resolve_timings(bool block) {
+        while (!timings.empty()) {
+            Timing& t = timings.front();
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+            UINT64 b = 0, e = 0;
+            if (t.disjoint && t.begin && t.end) {
+                HRESULT hr = ctx->GetData(t.disjoint.Get(), &dj, sizeof(dj), 0);
+                if (hr != S_OK) {
+                    if (!block) return;
+                    ctx->Flush();
+                    while ((hr = ctx->GetData(t.disjoint.Get(), &dj, sizeof(dj), 0)) == S_FALSE)
+                        std::this_thread::yield();
+                }
+                if (hr == S_OK && !dj.Disjoint && ctx->GetData(t.begin.Get(), &b, 8, 0) == S_OK &&
+                    ctx->GetData(t.end.Get(), &e, 8, 0) == S_OK && dj.Frequency)
+                    stats[t.stats_index].gpu_ms = 1000.0 * double(e - b) / double(dj.Frequency);
+            }
+            timings.pop_front();
+        }
+    }
+
+    void execute(DrawList& list, u64& frame_counter) {
+        cur = FrameStats{};
+        cur.commands = static_cast<u32>(list.commands.size());
+        Timing timing;
+        start_timing(timing);
+
+        // Pass 1: the expanded triangle list of every draw and clear, in command order.
+        std::vector<GpuVertex> expanded;
+        expanded.reserve(list.vertices.size() * 2 + 64);
+        std::vector<DrawRange> ranges(list.commands.size());
+        {
+            u32 state_index = ~0u;
+            for (size_t i = 0; i < list.commands.size(); ++i) {
+                const Command& c = list.commands[i];
+                if (c.op == Cmd::SetState) {
+                    state_index = c.handle;
+                } else if (c.op == Cmd::Draw && state_index < list.states.size()) {
+                    DrawRange r;
+                    r.first = static_cast<u32>(expanded.size());
+                    expand(expanded, static_cast<Prim>(c.prim), list.vertices.data() + c.a, c.count,
+                           list.states[state_index]);
+                    r.count = static_cast<u32>(expanded.size()) - r.first;
+                    ranges[i] = r;
+                } else if (c.op == Cmd::DrawMesh && state_index < list.states.size() && c.b < list.meshes.size()) {
+                    // Model-space triangles: the vertex shader transforms them, so the flat-depth hint is off.
+                    DrawRange r;
+                    r.first = static_cast<u32>(expanded.size());
+                    const Vertex* v = list.vertices.data() + c.a;
+                    for (u32 k = 0; k + 3 <= c.count; k += 3) {
+                        if (list.states[state_index].gouraud) {
+                            for (u32 m = 0; m < 3; ++m) expanded.push_back({v[k + m], 0.0f});
+                        } else {
+                            for (u32 m = 0; m < 3; ++m) {
+                                Vertex flat = v[k + m];
+                                flat.r = v[k + 2].r, flat.g = v[k + 2].g, flat.b = v[k + 2].b, flat.a = v[k + 2].a;
+                                expanded.push_back({flat, 0.0f});
+                            }
+                        }
+                    }
+                    r.count = static_cast<u32>(expanded.size()) - r.first;
+                    r.mesh = &list.meshes[c.b];
+                    ranges[i] = r;
+                } else if (c.op == Cmd::Clear) {
+                    // A clear is a sprite over the rectangle (the whole target when the size is 0).
+                    DrawRange r;
+                    r.first = static_cast<u32>(expanded.size());
+                    float w = float(c.reserved & 0xFFFF), h = float(c.reserved >> 16);
+                    const float x = float(c.address & 0xFFFF), y = float(c.address >> 16);
+                    if (w == 0 || h == 0) w = h = 8192; // the whole target: the scissor clips it
+                    Vertex v[2];
+                    v[0].x = x, v[0].y = y;
+                    v[1].x = x + w, v[1].y = y + h;
+                    v[1].z = float(c.c);
+                    v[1].r = float(c.a & 255), v[1].g = float((c.a >> 8) & 255), v[1].b = float((c.a >> 16) & 255),
+                    v[1].a = float(c.a >> 24);
+                    GsState none;
+                    expand(expanded, Prim::Sprite, v, 2, none);
+                    r.count = static_cast<u32>(expanded.size()) - r.first;
+                    ranges[i] = r;
+                }
+            }
+        }
+        cur.vertices = static_cast<u32>(expanded.size());
+        if (!expanded.empty()) {
+            ensure_vertex_buffer(expanded.size());
+            if (vertex_buffer && vertex_capacity >= expanded.size()) {
+                upload_vertices(expanded.data(), expanded.size());
+            }
+        }
+        bind_common();
+        {
+            const UINT stride = sizeof(GpuVertex), offset = 0;
+            ID3D11Buffer* vb = vertex_buffer.Get();
+            ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        }
+        bound_frame = nullptr;
+
+        // Pass 2: the commands.
+        u32 state_index = ~0u;
+        for (size_t i = 0; i < list.commands.size(); ++i) {
+            const Command& c = list.commands[i];
+            switch (c.op) {
+            case Cmd::CreateTarget: {
+                Target t;
+                t.want_w = c.a, t.want_h = c.b;
+                t.depth = c.prim == 1;
+                t.psm = t.depth ? depth_psm(c.c) : c.c;
+                targets[c.handle] = std::move(t);
+                break;
+            }
+            case Cmd::CreateTexture: {
+                TextureRes t;
+                t.w = std::max(c.a, 1u), t.h = std::max(c.b, 1u), t.psm = c.c;
+                t.indexed = psm::indexed(c.c);
+                t.palette4 = c.c == psm::T4 || c.c == psm::T4HL || c.c == psm::T4HH;
+                textures[c.handle] = std::move(t);
+                break;
+            }
+            case Cmd::CreatePalette: {
+                PaletteRes p;
+                p.entries = c.a, p.psm = c.c;
+                palettes[c.handle] = std::move(p);
+                break;
+            }
+            case Cmd::Destroy:
+                switch (static_cast<Kind>(c.prim)) {
+                case Kind::Target: targets.erase(c.handle); break;
+                case Kind::Texture: textures.erase(c.handle); break;
+                case Kind::Palette: palettes.erase(c.handle); break;
+                }
+                break;
+            case Cmd::Upload: do_upload(list, c); break;
+            case Cmd::Readback: ++cur.readbacks; break;
+            case Cmd::SetState: state_index = c.handle; break;
+            case Cmd::Clear:
+                if (ranges[i].count) {
+                    GsState s;
+                    s.frame = c.handle, s.depth = c.count;
+                    s.depth_test = false;
+                    s.blend = false;
+                    s.colour_clamp = true;
+                    s.frame_mask = (c.b & 1) ? 0 : 0xFFFFFFFFu;
+                    s.depth_mask = !(c.b & 2);
+                    if (!(c.b & 1) && !(c.b & 2)) break;
+                    if (!c.handle || !targets.contains(c.handle)) {
+                        ++cur.skipped_draws;
+                        break;
+                    }
+                    // A clear's rectangle sizes a target nothing sized yet; the whole target is its allocated size.
+                    const u32 rw = c.reserved & 0xFFFF, rh = c.reserved >> 16;
+                    Target* ct =
+                        use_target(c.handle, rw ? (c.address & 0xFFFF) + rw : 0, rh ? (c.address >> 16) + rh : 0);
+                    const u32 tw = ct ? ct->w : 0, th = ct ? ct->h : 0;
+                    if (tw == 0 || th == 0) {
+                        ++cur.skipped_draws;
+                        break;
+                    }
+                    s.scissor[0] = s.scissor[2] = 0;
+                    s.scissor[1] = s32(tw) - 1, s.scissor[3] = s32(th) - 1;
+                    if (!draw(s, ranges[i])) ++cur.skipped_draws;
+                    ++cur.clears;
+                }
+                break;
+            case Cmd::Draw:
+                if (state_index < list.states.size() && ranges[i].count) {
+                    if (!draw(list.states[state_index], ranges[i])) ++cur.skipped_draws;
+                }
+                break;
+            case Cmd::Present: {
+                cur.present = true;
+                frame_counter = c.a;
+                cur.frame = c.a;
+                Presented p;
+                p.valid = true;
+                p.target = c.handle;
+                p.w = c.b, p.h = c.c, p.x = c.d & 0xFFFF, p.y = c.d >> 16;
+                if (Target* t = use_target(p.target, p.x + p.w, p.y + p.h)) {
+                    if (p.w == 0) p.w = t->w;
+                    if (p.h == 0) p.h = t->h;
+                }
+                presented = p;
+                have_presented = true;
+                if (!options.screenshot_dir.empty() &&
+                    (shot_frames.contains(c.a) || (options.screenshot_every && c.a % options.screenshot_every == 0))) {
+                    unbind_uavs();
+                    take_screenshot(c.a, p);
+                }
+                break;
+            }
+            case Cmd::DrawMesh:
+                if (state_index < list.states.size() && ranges[i].count) {
+                    if (!draw(list.states[state_index], ranges[i])) ++cur.skipped_draws;
+                }
+                break;
+            case Cmd::Program:
+            case Cmd::Wait:
+            case Cmd::Opaque: break;
+            }
+        }
+        unbind_uavs();
+        finish_timing(timing);
+        if (!cur.frame) cur.frame = frame_counter;
+        timing.stats_index = stats.size();
+        stats.push_back(cur);
+        timings.push_back(std::move(timing));
+        resolve_timings(false);
+        ctx->Flush();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The render thread
+    // ---------------------------------------------------------------------------------------------------------
+
+    u64 frame_counter = 0;
+
+    void run_list(DrawList& list) {
+        FrameSink* const sink = options.sink;
+        if (sink && owner) sink->before_list(*owner, list);
+        try {
+            execute(list, frame_counter);
+        } catch (const std::exception& e) {
+            std::lock_guard lock(mutex);
+            error = e.what();
+        }
+        if (sink && owner) sink->after_list(*owner, list, !stats.empty() && stats.back().present);
+    }
+
+    void thread_main() {
+        for (;;) {
+            DrawList list;
+            {
+                std::unique_lock lock(mutex);
+                if (options.sink && owner) {
+                    // With a window the thread also looks after it between lists (the overlay, a resize).
+                    while (!stopping && queue.empty()) {
+                        const auto ready = [&] { return stopping || !queue.empty(); };
+                        if (wake.wait_for(lock, std::chrono::milliseconds(8), ready)) break;
+                        lock.unlock();
+                        options.sink->idle(*owner);
+                        lock.lock();
+                    }
+                } else {
+                    wake.wait(lock, [&] { return stopping || !queue.empty(); });
+                }
+                if (queue.empty()) return;
+                list = std::move(queue.front());
+                queue.pop_front();
+                busy = true;
+            }
+            wake.notify_all();
+            run_list(list);
+            {
+                std::lock_guard lock(mutex);
+                busy = false;
+            }
+            idle.notify_all();
+        }
+    }
+};
+
+// -------------------------------------------------------------------------------------------------------------
+// The public interface
+// -------------------------------------------------------------------------------------------------------------
+
+Renderer::Renderer() : impl_(std::make_unique<Impl>()) {}
+Renderer::~Renderer() = default;
+
+std::unique_ptr<Renderer> Renderer::create(const RendererOptions& options, std::string& error) {
+    std::unique_ptr<Renderer> r(new Renderer());
+    r->impl_->options = options;
+    r->impl_->owner = r.get();
+    for (const u64 f : options.screenshot_frames) r->impl_->shot_frames.insert(f);
+    if (!r->impl_->init(error)) return nullptr;
+    if (options.threaded) r->impl_->thread = std::thread([impl = r->impl_.get()] { impl->thread_main(); });
+    return r;
+}
+
+const DeviceInfo& Renderer::device() const { return impl_->info; }
+
+void Renderer::submit(graphics::DrawList&& list) {
+    Impl& m = *impl_;
+    if (!m.options.threaded) {
+        m.run_list(list);
+        return;
+    }
+    std::unique_lock lock(m.mutex);
+    m.wake.wait(lock, [&] { return m.queue.size() < 6; });
+    m.queue.push_back(std::move(list));
+    lock.unlock();
+    m.wake.notify_all();
+}
+
+void Renderer::wait_idle() {
+    Impl& m = *impl_;
+    if (m.options.threaded) {
+        std::unique_lock lock(m.mutex);
+        m.idle.wait(lock, [&] { return m.queue.empty() && !m.busy; });
+    }
+    m.resolve_timings(true);
+}
+
+bool Renderer::read_target(Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
+    wait_idle();
+    Impl& m = *impl_;
+    const auto it = m.targets.find(target);
+    if (it == m.targets.end() || !it->second.tex) return false;
+    return m.read_words(it->second, x, y, w, h, words);
+}
+
+bool Renderer::present_image(Handle target, u32 x, u32 y, u32 w, u32 h, u32 out_w, u32 out_h, std::vector<u8>& rgba) {
+    wait_idle();
+    Impl& m = *impl_;
+    const auto it = m.targets.find(target);
+    if (it == m.targets.end() || !it->second.tex) return false;
+    return m.present_pass(it->second, x, y, w, h, out_w, out_h, rgba);
+}
+
+bool Renderer::screenshot_last(const fs::path& path, std::string& error) {
+    wait_idle();
+    Impl& m = *impl_;
+    if (!m.have_presented) {
+        error = "nothing was presented";
+        return false;
+    }
+    const auto it = m.targets.find(m.presented.target);
+    if (it == m.targets.end() || !it->second.tex) {
+        error = "the presented render target does not exist";
+        return false;
+    }
+    u32 ow, oh;
+    Impl::presentation_size(m.presented.w, m.presented.h, ow, oh);
+    std::vector<u8> rgba;
+    if (!m.present_pass(it->second, m.presented.x, m.presented.y, m.presented.w, m.presented.h, ow, oh, rgba)) {
+        error = "the presentation pass failed";
+        return false;
+    }
+    return write_png(path, ow, oh, rgba.data(), error);
+}
+
+bool Renderer::has_presented() const { return impl_->have_presented; }
+
+// ---- for the frame sink (render thread only) ----
+
+void* Renderer::d3d_device() const { return impl_->dev.Get(); }
+void* Renderer::d3d_context() const { return impl_->ctx.Get(); }
+
+bool Renderer::presented_size(u32& width, u32& height) const {
+    const Impl& m = *impl_;
+    if (!m.have_presented || m.presented.w == 0) return false;
+    Impl::presentation_size(m.presented.w, m.presented.h, width, height);
+    return true;
+}
+
+bool Renderer::draw_presented(void* render_target_view, u32 width, u32 height) {
+    Impl& m = *impl_;
+    if (!m.have_presented) return false;
+    const auto it = m.targets.find(m.presented.target);
+    if (it == m.targets.end() || !it->second.tex) return false;
+    const Impl::Presented& p = m.presented;
+    const u32 w = std::min(p.w, it->second.w > p.x ? it->second.w - p.x : 0);
+    const u32 h = std::min(p.h, it->second.h > p.y ? it->second.h - p.y : 0);
+    if (w == 0 || h == 0 || width == 0 || height == 0) return false;
+    return m.draw_present(it->second, p.x, p.y, w, h, static_cast<ID3D11RenderTargetView*>(render_target_view), width,
+                          height);
+}
+
+bool Renderer::capture_presented(std::vector<u8>& rgba, u32& width, u32& height) {
+    Impl& m = *impl_;
+    if (!m.have_presented) return false;
+    const auto it = m.targets.find(m.presented.target);
+    if (it == m.targets.end() || !it->second.tex) return false;
+    Impl::presentation_size(m.presented.w, m.presented.h, width, height);
+    return m.present_pass(it->second, m.presented.x, m.presented.y, m.presented.w, m.presented.h, width, height, rgba);
+}
+
+FrameStats Renderer::recent_stats(size_t lag) const {
+    const Impl& m = *impl_;
+    return lag < m.stats.size() ? m.stats[m.stats.size() - 1 - lag] : FrameStats{};
+}
+
+std::vector<FrameStats> Renderer::frame_stats() const { return impl_->stats; }
+
+std::vector<ScreenshotRecord> Renderer::screenshots() const { return impl_->shots; }
+
+std::string Renderer::last_error() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->error;
+}
+
+FrameStats Renderer::totals() const {
+    FrameStats t;
+    for (const FrameStats& f : impl_->stats) {
+        t.commands += f.commands, t.draws += f.draws, t.vertices += f.vertices, t.state_changes += f.state_changes;
+        t.texture_uploads += f.texture_uploads, t.texture_cache_hits += f.texture_cache_hits;
+        t.palette_uploads += f.palette_uploads, t.target_switches += f.target_switches, t.clears += f.clears;
+        t.uploads += f.uploads, t.readbacks += f.readbacks, t.targets_made += f.targets_made,
+            t.skipped_draws += f.skipped_draws;
+        if (f.gpu_ms >= 0) t.gpu_ms = std::max(t.gpu_ms, 0.0) + f.gpu_ms;
+    }
+    return t;
+}
+
+} // namespace p3fes::render

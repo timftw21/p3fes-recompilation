@@ -16,6 +16,7 @@ struct RecompileOptions {
     u32 shard_kib = 32;
     bool promote = true;       // --promote on|off: keep registers in locals (emit.h)
     bool exact_flags = false;  // --flags lazy|exact: compute only the flags reached code reads, or all of them
+    bool block_safe_points = false;  // --safe-points back-edges|blocks: the diagnostic build that checks at every block
 };
 
 // Returns the exit code: 0 when every reached instruction has a translation and every target is known.

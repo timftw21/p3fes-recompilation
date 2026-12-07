@@ -1,0 +1,226 @@
+#include "ui/presenter.h"
+
+#include <chrono>
+#include <cstring>
+#include <format>
+
+#include <SDL3/SDL.h>
+
+#include "ui/app.h"
+#include "ui/capture.h"
+#include "ui/overlay.h"
+
+#include "ui_present_ps.h"
+#include "ui_present_vs.h"
+
+namespace p3fes::ui {
+
+namespace {
+
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+} // namespace
+
+Presenter::~Presenter() = default;
+
+std::string Presenter::error() const { return error_; }
+
+bool Presenter::ensure_device(render::Renderer& renderer) {
+    if (device_) return true;
+    auto* dev = static_cast<ID3D11Device*>(renderer.d3d_device());
+    auto* ctx = static_cast<ID3D11DeviceContext*>(renderer.d3d_context());
+    if (!dev || !ctx) return false;
+    device_ = dev;
+    context_ = ctx;
+    return make_resources();
+}
+
+bool Presenter::make_resources() {
+    if (FAILED(device_->CreateVertexShader(g_ui_vs, sizeof(g_ui_vs), nullptr, &vs_)) ||
+        FAILED(device_->CreatePixelShader(g_ui_ps, sizeof(g_ui_ps), nullptr, &ps_))) {
+        error_ = "the window's shaders could not be created";
+        return false;
+    }
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(device_->CreateSamplerState(&sd, &sampler_))) {
+        error_ = "the window's sampler could not be created";
+        return false;
+    }
+    return true;
+}
+
+bool Presenter::ensure_game_texture(u32 w, u32 h) {
+    if (game_ && game_w_ == w && game_h_ == h) return true;
+    game_.Reset();
+    game_rtv_.Reset();
+    game_srv_.Reset();
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w, td.Height = h;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, &game_)) ||
+        FAILED(device_->CreateRenderTargetView(game_.Get(), nullptr, &game_rtv_)) ||
+        FAILED(device_->CreateShaderResourceView(game_.Get(), nullptr, &game_srv_))) {
+        game_.Reset();
+        return false;
+    }
+    game_w_ = w, game_h_ = h;
+    return true;
+}
+
+// The 4:3 image in the largest centred rectangle of the back buffer that holds it.
+void Presenter::letterbox(u32 target_w, u32 target_h) {
+    u32 vw = target_w, vh = target_h;
+    if (static_cast<u64>(target_w) * 3 > static_cast<u64>(target_h) * 4)
+        vw = target_h * 4 / 3;
+    else
+        vh = target_w * 3 / 4;
+    const D3D11_VIEWPORT vp{static_cast<float>((target_w - vw) / 2),
+                            static_cast<float>((target_h - vh) / 2),
+                            static_cast<float>(vw),
+                            static_cast<float>(vh),
+                            0,
+                            1};
+    context_->RSSetViewports(1, &vp);
+    const D3D11_RECT rect{0, 0, static_cast<LONG>(target_w), static_cast<LONG>(target_h)};
+    context_->RSSetScissorRects(1, &rect);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(vs_.Get(), nullptr, 0);
+    context_->PSSetShader(ps_.Get(), nullptr, 0);
+    ID3D11SamplerState* sampler = sampler_.Get();
+    context_->PSSetSamplers(15, 1, &sampler);
+    ID3D11ShaderResourceView* srv = game_srv_.Get();
+    context_->PSSetShaderResources(0, 1, &srv);
+    context_->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    context_->PSSetShaderResources(0, 1, &none);
+}
+
+void Presenter::compose(render::Renderer* renderer, bool new_frame) {
+    (void)new_frame;
+    bool vsync = true;
+    HRESULT hr = S_OK;
+    {
+        std::lock_guard lock(app_.ui_mutex());
+        if (!device_) return;
+        u32 pw = 0, ph = 0;
+        app_.window_pixel_size(pw, ph);
+        if (pw == 0 || ph == 0) return; // minimised
+        if (!chain_.valid()) {
+            void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(app_.window()),
+                                                SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+            std::string why;
+            if (!hwnd || !chain_.create(device_.Get(), hwnd, pw, ph, why)) {
+                error_ = why.empty() ? "the window has no handle" : why;
+                return;
+            }
+        } else if (chain_.width() != pw || chain_.height() != ph) {
+            if (!chain_.resize(pw, ph)) {
+                error_ = "the swap chain could not be resized";
+                return;
+            }
+        }
+        vsync = app_.vsync();
+
+        // The game's image: the present pass of the renderer into a 4:3 texture of its own.
+        u32 gw = 0, gh = 0;
+        if (renderer && renderer->presented_size(gw, gh) && ensure_game_texture(gw, gh)) {
+            if (renderer->draw_presented(game_rtv_.Get(), gw, gh)) have_game_ = true;
+        }
+        ID3D11RenderTargetView* rtv = chain_.rtv();
+        context_->OMSetRenderTargets(1, &rtv, nullptr);
+        const float black[4] = {0, 0, 0, 1};
+        context_->ClearRenderTargetView(rtv, black);
+        if (have_game_) letterbox(chain_.width(), chain_.height());
+        app_.overlay().render(device_.Get(), context_.Get(), rtv, chain_.width(), chain_.height());
+
+        if (capture_wanted_.exchange(false)) {
+            D3D11_TEXTURE2D_DESC td{};
+            chain_.back_buffer()->GetDesc(&td);
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            td.MiscFlags = 0;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+            if (SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &staging))) {
+                context_->CopyResource(staging.Get(), chain_.back_buffer());
+                D3D11_MAPPED_SUBRESOURCE m{};
+                if (SUCCEEDED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                    capture_rgba_.resize(static_cast<size_t>(td.Width) * td.Height * 4);
+                    for (u32 y = 0; y < td.Height; ++y)
+                        std::memcpy(capture_rgba_.data() + static_cast<size_t>(y) * td.Width * 4,
+                                    static_cast<const u8*>(m.pData) + static_cast<size_t>(y) * m.RowPitch,
+                                    static_cast<size_t>(td.Width) * 4);
+                    context_->Unmap(staging.Get(), 0);
+                    capture_w_ = td.Width, capture_h_ = td.Height;
+                    capture_ready_.store(true);
+                }
+            }
+        }
+    }
+    hr = chain_.present(vsync);
+    composed_.fetch_add(1);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) error_ = "the graphics device was lost";
+}
+
+bool Presenter::take_capture(std::vector<u8>& rgba, u32& width, u32& height) {
+    std::lock_guard lock(app_.ui_mutex());
+    if (!capture_ready_.load()) return false;
+    rgba = capture_rgba_;
+    width = capture_w_, height = capture_h_;
+    return true;
+}
+
+void Presenter::before_list(render::Renderer&, const graphics::DrawList& list) {
+    list_start_ms_ = now_ms();
+    app_.captures().before_list(list);
+}
+
+void Presenter::after_list(render::Renderer& renderer, const graphics::DrawList&, bool presented) {
+    const double render_ms = now_ms() - list_start_ms_;
+    last_render_ms_.store(render_ms, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(app_.ui_mutex());
+        alive_.store(true);
+        if (!ensure_device(renderer)) return;
+    }
+    app_.captures().after_list(renderer, presented, render_ms);
+    if (presented) {
+        compose(&renderer, true);
+        dirty_.store(false);
+    }
+}
+
+// Between lists: the overlay and any redraw the window asked for.
+void Presenter::idle(render::Renderer& renderer) {
+    {
+        std::lock_guard lock(app_.ui_mutex());
+        alive_.store(true);
+        if (!ensure_device(renderer)) return;
+    }
+    if (dirty_.exchange(false) || app_.overlay().wants_frames()) compose(&renderer, false);
+}
+
+void Presenter::renderer_closed() {
+    std::lock_guard lock(app_.ui_mutex());
+    alive_.store(false);
+    dirty_.store(true);
+}
+
+bool Presenter::compose_standalone() {
+    if (alive_.load()) return true;
+    if (!device_) return false;
+    if (dirty_.exchange(false) || app_.overlay().wants_frames()) compose(nullptr, false);
+    return true;
+}
+
+} // namespace p3fes::ui

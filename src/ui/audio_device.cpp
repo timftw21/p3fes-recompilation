@@ -1,0 +1,91 @@
+#include "ui/audio_device.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include <SDL3/SDL.h>
+
+#include "system/audio_source.h"
+
+namespace p3fes::ui {
+
+AudioOutput::~AudioOutput() { close(); }
+
+bool AudioOutput::open(const std::string& device, std::string& error) {
+    close();
+    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    name_ = "system default";
+    if (!device.empty()) {
+        int count = 0;
+        SDL_AudioDeviceID* list = SDL_GetAudioPlaybackDevices(&count);
+        for (int i = 0; list && i < count; ++i)
+            if (const char* n = SDL_GetAudioDeviceName(list[i]); n && device == n) {
+                id = list[i];
+                name_ = device;
+            }
+        SDL_free(list);
+    }
+    SDL_AudioSpec spec{};
+    spec.format = SDL_AUDIO_F32;
+    spec.channels = system::kAudioChannels;
+    spec.freq = system::kAudioSampleRate;
+    stream_ = SDL_OpenAudioDeviceStream(id, &spec, &AudioOutput::on_need, this);
+    if (!stream_) {
+        error = SDL_GetError();
+        name_.clear();
+        return false;
+    }
+    SDL_PauseAudioStreamDevice(stream_); // started paused: the first resume starts the game's sound
+    return true;
+}
+
+void AudioOutput::close() {
+    if (stream_) {
+        SDL_DestroyAudioStream(stream_); // also closes the device it opened
+        stream_ = nullptr;
+    }
+}
+
+void AudioOutput::set_paused(bool paused) {
+    if (!stream_) return;
+    if (paused)
+        SDL_PauseAudioStreamDevice(stream_);
+    else
+        SDL_ResumeAudioStreamDevice(stream_);
+}
+
+std::vector<std::string> AudioOutput::devices() {
+    std::vector<std::string> names;
+    int count = 0;
+    SDL_AudioDeviceID* list = SDL_GetAudioPlaybackDevices(&count);
+    for (int i = 0; list && i < count; ++i)
+        if (const char* n = SDL_GetAudioDeviceName(list[i])) names.emplace_back(n);
+    SDL_free(list);
+    return names;
+}
+
+void AudioOutput::on_need(void* self, SDL_AudioStream* stream, int additional, int) {
+    auto* a = static_cast<AudioOutput*>(self);
+    int frames = additional / static_cast<int>(sizeof(float) * 2);
+    while (frames > 0) {
+        const int n = std::min(frames, 1024);
+        a->fill(stream, n);
+        frames -= n;
+    }
+}
+
+void AudioOutput::fill(SDL_AudioStream* stream, int frames) {
+    constexpr int channels = 2;
+    const bool connected = system::audio_source_connected();
+    system::pull_audio(buffer_, frames);
+    if (connected) {
+        const float gain = volume_.load(std::memory_order_relaxed);
+        for (int i = 0; i < frames * channels; ++i) buffer_[i] *= gain;
+        pulled_.fetch_add(static_cast<u64>(frames), std::memory_order_relaxed);
+    } else {
+        silent_.fetch_add(static_cast<u64>(frames), std::memory_order_relaxed);
+    }
+    SDL_PutAudioStreamData(stream, buffer_, frames * static_cast<int>(sizeof(float)) * channels);
+}
+
+} // namespace p3fes::ui

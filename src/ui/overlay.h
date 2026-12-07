@@ -1,0 +1,68 @@
+#pragma once
+// The settings overlay (DESIGN.txt section 11): Dear ImGui over the game, opened with F1 or the controller shortcut
+// (the Guide button, or Back + Start + L1 + R1 together). It draws on the render thread, under App's lock, and also
+// shows a game stop (a named stop of the guest) and short messages (a capture was written).
+
+#include <atomic>
+#include <mutex>
+#include <string>
+
+#include <d3d11.h>
+
+#include "common/bytes.h"
+#include "ui/imgui_host.h"
+
+union SDL_Event;
+
+namespace p3fes::ui {
+
+class App;
+
+class Overlay {
+public:
+    explicit Overlay(App& app) : app_(app) {}
+    ~Overlay() { shutdown(); }
+
+    bool is_open() const { return open_.load(); }
+    void set_open(bool open) { open_.store(open); }
+    void set_stop_visible(bool visible) { stop_visible_.store(visible); }
+    void select_tab(int index) {
+        selected_tab_.store(index);
+    } // the next frame shows this tab (0 display ... 7 advanced)
+    // A short message at the top of the window for a few seconds. Any thread.
+    void toast(const std::string& text);
+    // Something is on screen that needs frames while the game itself draws none (it is paused or stopped).
+    bool wants_frames() const;
+
+    // Under App's lock. render() draws nothing (and starts nothing) while the overlay has nothing to show.
+    void render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, u32 width,
+                u32 height);
+    bool wants_event() const { return is_open() || stop_visible_.load(); }
+    void process_event(const SDL_Event& event);
+    void shutdown();
+
+private:
+    void draw_settings();
+    void draw_stop();
+    void draw_toast();
+    void tab_display();
+    void tab_system();
+    void tab_enhancements();
+    void tab_audio();
+    void tab_controls();
+    void tab_cards();
+    void tab_files();
+    void tab_advanced();
+
+    App& app_;
+    ImGuiHost host_;
+    std::atomic<bool> open_{false}, stop_visible_{false};
+    std::atomic<int> selected_tab_{-1};
+    std::mutex toast_mutex_;
+    std::string toast_;
+    std::atomic<unsigned long long> toast_until_ms_{0};
+    std::string confirm_delete_;
+    int confirm_slot_ = 0;
+};
+
+} // namespace p3fes::ui

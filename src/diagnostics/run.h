@@ -8,8 +8,37 @@
 
 namespace p3fes {
 
-// Options: --headless, --seconds N, --selftest fault. Returns the exit code: 0 for a clean return or a passed
-// self-test, 1 for a named stop or a failed check.
+// Options: --headless, --seconds N (host time), --virtual-seconds N, --selftest fault|threads|all. Returns the exit
+// code: 0 for a clean exit or a passed self-test, 1 for a named stop or a failed check.
 int run_command(const Paths& paths, const std::map<std::string, std::string>& options, JsonWriter& out);
+
+// run --selftest threads: the kernel, scheduler, context switch, interrupts and virtual clock against hand-written
+// stand-ins for generated code (run_selftest.cpp).
+int thread_selftest(JsonWriter& out);
+
+// run --selftest services: the native services against the disc image, through the thunks of the bound library
+// functions (run_selftest_services.cpp).
+int services_selftest(const Paths& paths, JsonWriter& out);
+
+// run --selftest audio: the mixer, PS-ADPCM, the ADSR envelope, the resampler, the sound kit's banks and
+// sequencer against the game's own files, PS2RNA's output and the kit's wrappers through the thunks
+// (run_selftest_audio.cpp).
+int audio_selftest(const Paths& paths, JsonWriter& out);
+
+// run --selftest graphics: the graphics bindings (the virtual display, the DMAC's registers and the scratchpad
+// channels, libgraph, libdma, the game's DMA queue, RenderWare's device functions, the draw list and the presents)
+// through the thunks and the runtime's hooks (run_selftest_graphics.cpp).
+int graphics_selftest(const Paths& paths, JsonWriter& out);
+
+// run --selftest render: the Direct3D 11 renderer draws known draw lists offscreen and the pixels are compared with exact
+// expected values (run_selftest_render.cpp). Needs no guest code and no disc.
+int render_selftest(const Paths& paths, JsonWriter& out);
+
+// run --selftest cards: the memory card folder model, the icon.sys title and .psu export and import
+// (run_selftest_play.cpp); input: the mapping tables and remapping; play: the settings file, the frame pacer against a
+// clock of its own. None needs SDL, the disc or a window.
+int cards_selftest(const Paths& paths, JsonWriter& out);
+int input_selftest(JsonWriter& out);
+int play_selftest(const Paths& paths, JsonWriter& out);
 
 }  // namespace p3fes

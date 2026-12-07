@@ -23,12 +23,32 @@ std::string address(Spell& s, const Insn& in) {
 
 // A load or store: `body` spells the access given the address expression. When the analysis proved the address
 // is a hardware register, the generated code stops with HardwareAccess if it really is that address.
+//
+// An EE timer register (T0-T3: COUNT, MODE, COMP, HOLD) is not a stop when the access is a word load or store
+// (`timer` is given): the runtime reads the guest clock for the counter or records the write, and itself stops with
+// HardwareReached for what it does not model (system/timers.cpp, knowledge/kernel_semantics.md K-TIMER).
+//
+// The registers the native services answer themselves (ps2::hardware_hooked: the DMAC's status and control registers,
+// the scratchpad channels 8 and 9, and the GS's privileged registers) go through the runtime the same way when the
+// access is a word (DMAC) or doubleword (GS) load or store (`hooked` is given): src/system/graphics.cpp decides what
+// each one does and stops with HardwareReached for what it does not model.
 std::string memory_access(Spell& s, const Insn& in, u32 pc, const ConstantRef* ref, bool store, bool& hardware,
-                          const std::function<std::string(const std::string&)>& body) {
-    if (ref && ps2::hardware_register(ref->value)) {
-        hardware = true;
-        return std::format("{{ const u32 a = {}; if (a == {}) hardware_access({}, a, {}, {}); {} }}", address(s, in),
-                           hex32(ref->value), pc_text(pc), access_size(in.op), store ? "true" : "false", body("a"));
+                          const std::function<std::string(const std::string&)>& body,
+                          const std::function<std::string(const std::string&)>& timer = nullptr,
+                          const std::function<std::string(const std::string&)>& hooked = nullptr) {
+    if (ref) {
+        if (const auto reg = ps2::hardware_register(ref->value)) {
+            if (timer && reg->unit == "TIMER" && !reg->name.empty())
+                return std::format("{{ const u32 a = {}; if (a == {}) {{ {} }} else {{ {} }} }}", address(s, in),
+                                   hex32(ref->value), timer("a"), body("a"));
+            if (hooked && ps2::hardware_hooked(*reg, access_size(in.op)))
+                return std::format("{{ const u32 a = {}; if (a == {}) {{ {} }} else {{ {} }} }}", address(s, in),
+                                   hex32(ref->value), hooked("a"), body("a"));
+            hardware = true;
+            return std::format("{{ const u32 a = {}; if (a == {}) hardware_access({}, a, {}, {}); {} }}",
+                               address(s, in), hex32(ref->value), pc_text(pc), access_size(in.op),
+                               store ? "true" : "false", body("a"));
+        }
     }
     return body(address(s, in));
 }
@@ -307,7 +327,7 @@ bool writes_fp_condition(const Insn& in) {
 bool stop_by_design(Op op) {
     switch (op) {
         case Op::SYSCALL: case Op::BREAK: case Op::ERET: case Op::TLBR: case Op::TLBWI: case Op::TLBWR: case Op::TLBP:
-        case Op::MTC0: case Op::MFSA: case Op::MTSA: case Op::BC0F: case Op::BC0T: case Op::BC0FL: case Op::BC0TL:
+        case Op::MFSA: case Op::MTSA: case Op::BC0F: case Op::BC0T: case Op::BC0FL: case Op::BC0TL:
         case Op::BC2F: case Op::BC2T: case Op::BC2FL: case Op::BC2TL: case Op::VCALLMS: case Op::VCALLMSR:
         case Op::VILWR: case Op::VISWR: case Op::VLQI: case Op::VSQI: case Op::VLQD: case Op::VSQD: case Op::VRNEXT:
         case Op::VRGET: case Op::VRINIT: case Op::VRXOR:
@@ -387,17 +407,41 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
     const auto fpr = [&](unsigned r) { return s.scalar(kResFpr + r); };
     const auto put_fpr = [&](unsigned r, const std::string& value) { return s.put_scalar(kResFpr + r, value); };
     const auto load = [&](const char* helper, bool needs_pc) {
-        return memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
-            const std::string call =
-                needs_pc ? std::format("{}({}, {})", helper, a, P) : std::format("{}({})", helper, a);
-            return s.put_gpr(rt, call, true);
-        });
+        return memory_access(
+            s, in, pc, mem_ref, false, result.hardware,
+            [&](const std::string& a) {
+                const std::string call =
+                    needs_pc ? std::format("{}({}, {})", helper, a, P) : std::format("{}({})", helper, a);
+                return s.put_gpr(rt, call, true);
+            },
+            in.op != Op::LW ? std::function<std::string(const std::string&)>() : [&](const std::string& a) {
+                return s.put_gpr(rt, std::format("sx32(timer_load(c, {}, {}))", P, a), true);
+            },
+            in.op == Op::LW ? std::function<std::string(const std::string&)>([&](const std::string& a) {
+                return s.put_gpr(rt, std::format("sx32(hw_load32(c, {}, {}))", P, a), true);
+            })
+            : in.op == Op::LD ? std::function<std::string(const std::string&)>([&](const std::string& a) {
+                return s.put_gpr(rt, std::format("hw_load64(c, {}, {})", P, a), true);
+            })
+            : std::function<std::string(const std::string&)>());
     };
     const auto store = [&](const char* helper, bool needs_pc) {
-        return memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
-            return needs_pc ? std::format("{}({}, {}, {});", helper, a, RT(), P)
-                            : std::format("{}({}, {});", helper, a, RT());
-        });
+        return memory_access(
+            s, in, pc, mem_ref, true, result.hardware,
+            [&](const std::string& a) {
+                return needs_pc ? std::format("{}({}, {}, {});", helper, a, RT(), P)
+                                : std::format("{}({}, {});", helper, a, RT());
+            },
+            in.op != Op::SW ? std::function<std::string(const std::string&)>() : [&](const std::string& a) {
+                return std::format("timer_store(c, {}, {}, static_cast<u32>({}));", P, a, RT());
+            },
+            in.op == Op::SW ? std::function<std::string(const std::string&)>([&](const std::string& a) {
+                return std::format("hw_store32(c, {}, {}, static_cast<u32>({}));", P, a, RT());
+            })
+            : in.op == Op::SD ? std::function<std::string(const std::string&)>([&](const std::string& a) {
+                return std::format("hw_store64(c, {}, {}, {});", P, a, RT());
+            })
+            : std::function<std::string(const std::string&)>());
     };
     const auto lanes = [&](const char* helper) {  // LWL, LWR, LDL, LDR: merge into rt
         return memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
@@ -577,7 +621,7 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
 
         // ---- COP0 ----
         case Op::MFC0: return done(s.put_gpr(rt, std::format("sx32(mfc0(c, {}))", rd), true));
-        case Op::MTC0: return done(std::format("stop_unsupported({}, {}, \"mtc0 ${}\");", P, hex32(in.word), rd));
+        case Op::MTC0: return done(std::format("mtc0_write(c, {}, {}, static_cast<u32>({}));", P, rd, RT()));
         case Op::EI: return done("ei(c);");
         case Op::DI: return done("di(c);");
         case Op::ERET: return done(std::format("stop_unsupported({}, {}, \"eret\");", P, hex32(in.word)));

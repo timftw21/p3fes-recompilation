@@ -14,12 +14,15 @@
 #include "common/sha256.h"
 #include "cpu/selftest.h"
 #include "cpu/stop.h"
+#include "diagnostics/boot_plan.h"
 #include "diagnostics/cpu_command.h"
 #include "diagnostics/run.h"
+#include "diagnostics/movie_command.h"
 #include "install/assets.h"
 #include "install/disc.h"
 #include "install/install.h"
 #include "recompiler/census.h"
+#include "recompiler/bindings.h"
 #include "recompiler/ee_analysis.h"
 #include "recompiler/elf.h"
 #include "recompiler/ps2_tables.h"
@@ -45,6 +48,9 @@ commands:
   inspect    --address <hex> [--count <n>]   disassemble around an address and name its function
              --function <hex>                disassemble a whole function
              --vu <hex> [--count <n>]        disassemble VU microcode
+             --data <hex> [--count <n>]      the image's bytes as rows of four words and text (n rows of 16 bytes)
+             --callers <hex>                 every call, tail jump, address built in code and data word that
+                                             refers to a function, with the constant arguments at each call
              --file <container>:<path>       a file's place, size and first bytes
   recompile  --stage analysis|generate|all|tests   analysis (default): find the code and report what the
              generator would emit; generate (or all): also write the C++ guest library to data/local/generated;
@@ -53,6 +59,11 @@ commands:
                --promote on|off              keep each function's registers in locals (default on) or in the context
                --flags lazy|exact            compute only the arithmetic flags reached code reads (default lazy) or
                                              all of them
+               --safe-points back-edges|blocks   where interrupts are delivered: at loop back-edges and function
+                                             entries (default), or at the start of every basic block (diagnostic)
+  movie      --file <path> [--frames <n,n,...>] [--dir <folder>]
+                                             decode a Sofdec movie of the disc with FFmpeg and write the chosen frames
+                                             as PNGs (data/local/screenshots/movies/); reports the frame and audio counts
   cpu        --unicorn                       run each shared MIPS form and branch group in the translated code and
                                              in Unicorn and compare (--cases <n>, default 100)
              --unicorn-functions             compare whole translated leaf functions with Unicorn running the
@@ -63,8 +74,37 @@ commands:
                                              --repeat <n>, --leaf-only, --detail for every function)
              --signatures                    run every function once from fixed inputs and hash what it leaves
                                              behind, to compare two builds of the generated code
-  run        --headless [--seconds <n>]      run the generated code from the entry point and report how it ended
-             --selftest fault                prove that a host fault in the guest window becomes a stop report
+  boot       --plan [--top <n>]              the static boot path as ranked queues: the kernel calls it makes, the
+                                             library functions that reach the IOP (RPC calls by server id and
+                                             function number) and the hardware frontier by function, each with its
+                                             binding status (knowledge/platform-bindings.tsv); --top is the length
+                                             of the merged queue of next stops
+  run        --headless [--seconds <n>] [--virtual-seconds <n>] [--frames <n>] [--trace-calls]
+                                             run the generated code from the entry point on the native kernel and
+                                             report how it ended (a named stop), with the threads, interrupt
+                                             handlers, kernel calls and virtual time
+                                             --frames ends the run after the Nth present (the game showing a new
+                                             display buffer) with the reason frames and the frame summary;
+                                             --trace-calls counts the targets of indirect calls in the report
+             --screenshots <n,n,...|last>    write PNGs of the presented display buffer at those presents (4:3, and
+                                             the native image next to it) to data/local/screenshots/
+             --screenshot-every <n>          and of every nth present
+             --input <file>                  port 1's DualShock 2 follows a script (system/input_script.h):
+                                             "<frame> press cross start for 3 frames", "<frame> hold up", "<frame> release
+                                             up", "<frame> stick lx 255", "<frame> stick left 128 0"
+             --stop-on-opaque                a transfer of GS packets whose builder is not bound ends the run naming
+                                             its sender (the stop reason opaque_transfer)
+             --no-render, --warp, --d3d-debug   skip the renderer, force WARP, enable the D3D11 debug layer
+             --selftest fault|threads|services|graphics|render|audio|cards|input|play|all
+                                             prove that a host fault in the guest window becomes a stop report, that
+                                             the kernel's scheduler, context switch, interrupts and virtual clock
+                                             behave (including faults and stops on a second guest thread), and that
+                                             the native services (IOP boot, disc, pads, memory cards, sound, ADX
+                                             output, timers) answer as their rules say, through the generated thunks
+             --audio-capture <file.wav>      write what the mixer produced (48 kHz stereo, 16-bit PCM) at the end
+                                             of the run
+             --stop-on-timer-overflow        stop at a timer mode that enables an overflow interrupt (the game's own
+                                             timer 0 does at boot; knowledge/kernel_semantics.md K-TIMER-OVF)
 
 options for every command:
   --iso <file>   the disc image (default: the one .iso in "Shin Megami Tensei - Persona 3 FES/")
@@ -194,6 +234,22 @@ int selftest(JsonWriter& out) {
     all &= check(out, "SYSTEM.CNF boot line",
                  boot_executable("BOOT2 = cdrom0:\\SLUS_216.21;1\r\nVER = 1.00\r\n") == "SLUS_216.21");
 
+    // The hand-written bindings file: it parses, every native it names exists, and its kernel call rows agree with
+    // the kernel (src/system/kernel_calls.cpp) and PS2SDK's names.
+    {
+        const fs::path file = default_paths().knowledge / "platform-bindings.tsv";
+        if (fs::exists(file)) {
+            try {
+                const Bindings bindings = load_bindings(file);
+                all &= check(out, "platform-bindings.tsv loads and agrees with the kernel and the natives",
+                             !bindings.rows.empty(), std::format("{} rows", bindings.rows.size()));
+            } catch (const Failure& e) {
+                all &= check(out, "platform-bindings.tsv loads and agrees with the kernel and the natives", false,
+                             e.what());
+            }
+        }
+    }
+
     // The guest window, memory and integer helpers, MMI, and the exact float model (src/cpu/). With the
     // extracted executable present it also loads it into the window.
     {
@@ -321,10 +377,67 @@ int inspect(const Args& args, JsonWriter& out) {
         out.end_object();
         return 0;
     }
+    if (args.has("data")) {
+        // Bytes of the loaded image as rows of sixteen: words and text (the image's file data; .bss is not in it).
+        const u32 start = parse_hex32(args.get("data")) & ~15u;
+        const u32 count = static_cast<u32>(std::stoul(args.get("count", "16")));
+        out.key("lines").begin_array();
+        for (u32 i = 0; i < count && elf.contains(start + i * 16, 16); ++i) {
+            const u32 at = start + i * 16;
+            std::string text;
+            for (u32 b = 0; b < 16; ++b) {
+                const u8 ch = elf.image()[at + b - elf.base()];
+                text += ch >= 0x20 && ch < 0x7f ? static_cast<char>(ch) : '.';
+            }
+            out.value(std::format("{:08x}: {:08x} {:08x} {:08x} {:08x}  {}", at, elf.word(at), elf.word(at + 4),
+                                  elf.word(at + 8), elf.word(at + 12), text));
+        }
+        out.end_array();
+        out.end_object();
+        return 0;
+    }
     std::println(stderr, "Analysing the executable");
     const ee::Analysis analysis(elf);
     const auto named = identify_functions(analysis);
     u32 from = 0, to = 0;
+    if (args.has("callers")) {
+        // Every reference to a function: calls and tail jumps with the constant arguments at the site, addresses
+        // built in code (callbacks being registered) and words in data.
+        const u32 target = parse_hex32(args.get("callers"));
+        const auto arg_text = [](const std::array<std::optional<u32>, 8>& a) {
+            std::string text;
+            for (size_t i = 0; i < 8; ++i)
+                text += std::format("{}{}", i ? "," : "", a[i] ? std::format("{:#x}", *a[i]) : std::string("?"));
+            return text;
+        };
+        const auto owner = [&](u32 pc) {
+            const ee::Function* f = analysis.function_containing(pc);
+            if (!f) return std::string("?");
+            std::string text = std::format("0x{:08x}", f->start);
+            if (const auto it = named.find(f->start); it != named.end()) text += " " + it->second.name;
+            return text;
+        };
+        out.field("target", std::format("0x{:08x}", target));
+        out.key("references").begin_array();
+        for (const auto& [start, f] : analysis.functions())
+            for (u32 pc = f.start; pc < f.end; pc += 4) {
+                if (!analysis.is_code(pc)) continue;
+                const ee::Insn in = ee::decode(elf.word(pc));
+                const bool call = in.op == ee::Op::JAL || in.op == ee::Op::J;
+                const bool link = ee::is_conditional_branch(in.op) && ee::is_link(in.op);
+                if ((call && ee::jump_target(in, pc) == target) || (link && ee::branch_target(in, pc) == target))
+                    out.value(std::format("{:08x} in {}: {} args {}", pc, owner(pc), call && in.op == ee::Op::J ? "tail jump" : "call",
+                                          arg_text(constant_call_arguments(analysis, pc))));
+            }
+        for (const ee::ConstantRef& c : analysis.constants())
+            if (c.kind == ee::RefKind::Address && c.value == target)
+                out.value(std::format("{:08x} in {}: address built in code", c.pc, owner(c.pc)));
+        for (const auto& [word, value] : analysis.data_pointers())
+            if (value == target) out.value(std::format("{:08x}: data word holds it", word));
+        out.end_array();
+        out.end_object();
+        return 0;
+    }
     if (args.has("function")) {
         const ee::Function* f = analysis.function_containing(parse_hex32(args.get("function")));
         if (!f) fail("no function contains {}", args.get("function"));
@@ -420,9 +533,18 @@ int main(int argc, char** argv) {
             if (flags != "lazy" && flags != "exact") throw UsageError("recompile --flags wants lazy or exact");
             options.promote = promote == "on";
             options.exact_flags = flags == "exact";
+            const std::string points = args.get("safe-points", "back-edges");
+            if (points != "back-edges" && points != "blocks")
+                throw UsageError("recompile --safe-points wants back-edges or blocks");
+            options.block_safe_points = points == "blocks";
             code = recompile_command(paths_for(args), options, out);
+        } else if (args.command == "boot") {
+            if (!args.has("plan")) throw UsageError("boot wants --plan");
+            code = boot_command(paths_for(args), args.options, out);
         } else if (args.command == "run") {
             code = run_command(paths_for(args), args.options, out);
+        } else if (args.command == "movie") {
+            code = movie_command(paths_for(args), args.options, out);
         } else if (args.command == "cpu") {
             code = cpu_command(paths_for(args), args.options, out);
         } else if (args.command == "help" || args.command == "--help") {

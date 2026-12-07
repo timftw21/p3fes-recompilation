@@ -1,0 +1,976 @@
+// run --selftest render: the Direct3D 11 renderer (src/render/) draws known draw lists offscreen and the pixels are
+// compared with exact expected values: some computed by hand from the GS's equations, the rest from the exact model in
+// src/render/gs.h on thousands of random states (the check `p3fes-tool gs --check-state` of DESIGN.txt section 8 makes
+// on the GPU). Nothing here needs the guest code, the disc or a packet.
+
+#include <cmath>
+#include <print>
+
+#include "diagnostics/run.h"
+#include "render/gs.h"
+#include "render/gs_layout.h"
+#include "render/renderer.h"
+#include "render/vu1_model.h"
+
+namespace p3fes {
+
+namespace {
+
+using graphics::Cmd;
+using graphics::Command;
+using graphics::DrawList;
+using graphics::GsState;
+using graphics::Handle;
+using graphics::Kind;
+using graphics::Prim;
+using graphics::Vertex;
+using render::Renderer;
+namespace psm = render::psm;
+namespace model = render::model;
+
+struct Result {
+    std::string name;
+    bool ok = false;
+    std::string detail;
+};
+
+u32 word(int r, int g, int b, int a) {
+    return u32(r & 255) | u32(g & 255) << 8 | u32(b & 255) << 16 | u32(a & 255) << 24;
+}
+
+std::string hex8(u32 v) { return std::format("0x{:08x}", v); }
+
+// A draw list of one scene: a frame target (handle 1), a depth target (handle 2), uploads, states and sprites.
+class Scene {
+public:
+    DrawList list;
+    u32 width, height;
+
+    Scene(u32 w, u32 h, u32 frame_psm = psm::CT32, u32 depth_psm = psm::Z32) : width(w), height(h) {
+        Command c;
+        c.op = Cmd::CreateTarget;
+        c.handle = 1, c.a = w, c.b = h, c.c = frame_psm;
+        list.add(c);
+        c.handle = 2, c.prim = 1, c.c = depth_psm;
+        list.add(c);
+    }
+
+    GsState base() const {
+        GsState s;
+        s.frame = 1, s.depth = 2;
+        s.scissor[0] = 0, s.scissor[1] = s32(width) - 1, s.scissor[2] = 0, s.scissor[3] = s32(height) - 1;
+        s.depth_test = false;
+        s.depth_mask = true; // no depth writes
+        return s;
+    }
+    void set(const GsState& s) { list.set_state(s); }
+
+    void fill(Handle target, u32 value) {
+        std::vector<u32> words(size_t(width) * height, value);
+        upload(Kind::Target, target, 0, 0, width, height, psm::CT32, words.data(), words.size() * 4);
+    }
+    void upload(Kind kind, Handle h, u32 x, u32 y, u32 w, u32 hh, u32 format, const void* data, size_t bytes) {
+        Command c;
+        c.op = Cmd::Upload;
+        c.prim = u8(kind);
+        c.handle = h, c.a = x, c.b = y, c.c = w, c.d = hh, c.reserved = format;
+        c.address = list.add_pixels(data, bytes);
+        list.add(c);
+    }
+    void texture(Handle h, u32 w, u32 hh, u32 format, const void* data, size_t bytes) {
+        Command c;
+        c.op = Cmd::CreateTexture;
+        c.handle = h, c.a = w, c.b = hh, c.c = format;
+        list.add(c);
+        upload(Kind::Texture, h, 0, 0, w, hh, format, data, bytes);
+    }
+    void palette(Handle h, u32 entries, u32 format, const void* data, size_t bytes) {
+        Command c;
+        c.op = Cmd::CreatePalette;
+        c.handle = h, c.a = entries, c.c = format;
+        list.add(c);
+        upload(Kind::Palette, h, 0, 0, entries, 1, format, data, bytes);
+    }
+    // A sprite over [x0, x1) x [y0, y1) with a colour in the GS's units and texture coordinates over 0..1.
+    void sprite(float x0, float y0, float x1, float y1, float r, float g, float b, float a, float z = 0, float u0 = 0,
+                float v0 = 0, float u1 = 1, float v1 = 1) {
+        Vertex v[2];
+        v[0].x = x0, v[0].y = y0, v[0].u = u0, v[0].v = v0;
+        v[1].x = x1, v[1].y = y1, v[1].u = u1, v[1].v = v1;
+        for (Vertex& q : v) q.r = r, q.g = g, q.b = b, q.a = a, q.z = z;
+        list.draw(Prim::Sprite, v, 2);
+    }
+};
+
+std::unique_ptr<Renderer> g_renderer;
+
+// Draws the scene and reads back the frame (and depth) words.
+bool run_scene(Scene& scene, std::vector<u32>& frame, std::vector<u32>* depth = nullptr) {
+    g_renderer->submit(std::move(scene.list));
+    if (!g_renderer->read_target(1, 0, 0, scene.width, scene.height, frame)) return false;
+    return !depth || g_renderer->read_target(2, 0, 0, scene.width, scene.height, *depth);
+}
+
+u32 at(const std::vector<u32>& v, u32 w, u32 x, u32 y) { return v[size_t(y) * w + x]; }
+
+} // namespace
+
+int render_selftest(const Paths& paths, JsonWriter& out) {
+    std::vector<Result> results;
+    const auto expect = [&](bool ok, std::string name, std::string detail = {}) {
+        results.push_back({std::move(name), ok, std::move(detail)});
+    };
+    out.begin_object();
+    bool all = true;
+    const auto flush = [&] {
+        for (const Result& r : results) {
+            out.begin_object().field("check", r.name).field("ok", r.ok);
+            if (!r.detail.empty()) out.field("detail", r.detail);
+            out.end_object();
+            std::println(stderr, "{} {}{}{}", r.ok ? "ok    " : "FAILED", r.name, r.ok || r.detail.empty() ? "" : ": ",
+                         r.ok ? "" : r.detail);
+            all &= r.ok;
+        }
+        results.clear();
+    };
+
+    render::RendererOptions options;
+    options.threaded = false;
+    options.force_warp = std::getenv("P3FES_WARP") != nullptr; // P3FES_WARP=1 checks the same cases on WARP
+    std::string error;
+    g_renderer = Renderer::create(options, error);
+    if (!g_renderer) {
+        out.key("checks").begin_array();
+        expect(false, "a Direct3D 11 device with rasterizer-ordered views is created", error);
+        flush();
+        out.end_array().field("ok", false).end_object();
+        return 1;
+    }
+    const render::DeviceInfo& device = g_renderer->device();
+    out.key("device").begin_object();
+    out.field("adapter", device.adapter).field("warp", device.warp).field("rasterizer_ordered_views", device.rov);
+    out.field("feature_level", std::format("0x{:x}", device.feature_level)).end_object();
+    out.key("checks").begin_array();
+    expect(device.rov, "the device supports rasterizer-ordered views", device.adapter);
+
+    const std::vector<u32> blank16(16 * 16, 0);
+    GsState s;
+
+    // ---- coverage: a flat sprite covers the pixels whose centres are inside, and only those ----
+    {
+        Scene sc(16, 16);
+        s = sc.base();
+        sc.set(s);
+        sc.sprite(2, 3, 6, 5, 10, 20, 30, 0x80);
+        std::vector<u32> f;
+        const bool ok = run_scene(sc, f);
+        expect(ok, "a draw list renders and the target reads back");
+        if (ok) {
+            u32 inside = 0, outside = 0;
+            for (u32 y = 0; y < 16; ++y)
+                for (u32 x = 0; x < 16; ++x) {
+                    const bool in = x >= 2 && x < 6 && y >= 3 && y < 5;
+                    (in ? (at(f, 16, x, y) == word(10, 20, 30, 0x80) ? inside : outside)
+                        : (at(f, 16, x, y) == 0 ? inside : outside))++;
+                }
+            expect(
+                inside == 256 && outside == 0,
+                "a sprite from (2,3) to (6,5) covers exactly pixels 2..5 by 3..4 with its colour and leaves the rest",
+                std::format("{} right, {} wrong", inside, outside));
+        }
+    }
+
+    // ---- the colour of a Gouraud triangle and a flat one ----
+    {
+        Scene sc(16, 16);
+        s = sc.base();
+        sc.set(s);
+        Vertex v[3];
+        v[0].x = 0, v[0].y = 0, v[1].x = 16, v[1].y = 0, v[2].x = 0, v[2].y = 16;
+        for (Vertex& q : v) q.r = 100, q.g = 50, q.b = 25, q.a = 0x80, q.w = 1;
+        v[2].r = 200;
+        sc.list.draw(Prim::Triangle, v, 3);
+        s.gouraud = false; // flat: the last vertex's colour over the whole triangle
+        sc.set(s);
+        Vertex f3[3];
+        f3[0].x = 8, f3[0].y = 0, f3[1].x = 16, f3[1].y = 0, f3[2].x = 16, f3[2].y = 8;
+        for (u32 i = 0; i < 3; ++i) f3[i].r = float(10 + 10 * i), f3[i].g = 1, f3[i].b = 2, f3[i].a = 0x80;
+        sc.list.draw(Prim::Triangle, f3, 3);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        const model::Rgba p = model::unpack(at(f, 16, 1, 12)), q = model::unpack(at(f, 16, 14, 3));
+        expect(p.r > 150 && p.r < 200 && p.g == 50 && p.b == 25 && p.a == 0x80,
+               "a triangle interpolates colour linearly across its face (screen space)",
+               std::format("{} {} {}", p.r, p.g, p.b));
+        expect(q.r == 30 && q.g == 1 && q.b == 2, "a flat-shaded triangle takes the colour of its last vertex",
+               std::format("{} {} {}", q.r, q.g, q.b));
+    }
+
+    // ---- blending: ((A - B) * C >> 7) + D, hand-computed ----
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        sc.fill(1, word(100, 100, 100, 0x80));
+        s.blend = true; // source alpha over: (Cs - Cd) * As >> 7 + Cd
+        sc.set(s);
+        sc.sprite(0, 0, 1, 1, 200, 100, 50, 0x40);
+        sc.sprite(1, 0, 2, 1, 200, 100, 50, 0x80);
+        sc.sprite(2, 0, 3, 1, 200, 100, 50, 0x00);
+        s.blend_a = 0, s.blend_b = 2, s.blend_c = 0, s.blend_d = 1; // additive: Cs * As >> 7 + Cd
+        sc.set(s);
+        sc.sprite(0, 1, 1, 2, 200, 100, 50, 0x80); // 300 clamps to 255
+        sc.sprite(1, 1, 2, 2, 20, 40, 60, 0x40);   // 100 + 10, 100 + 20, 100 + 30
+        s.colour_clamp = false;                    // wrap
+        sc.set(s);
+        sc.sprite(2, 1, 3, 2, 200, 100, 50, 0x80); // 300 & 255 = 44
+        s = sc.base();
+        s.blend = true;
+        s.blend_a = 1, s.blend_b = 0, s.blend_c = 2, s.blend_d = 2; // (Cd - Cs) * FIX >> 7 (D = 0)
+        s.blend_fix = 0x40;
+        sc.set(s);
+        sc.sprite(0, 2, 1, 3, 40, 40, 40, 0x80);    // (100 - 40) * 64 >> 7 = 30
+        sc.sprite(1, 2, 2, 3, 160, 160, 160, 0x80); // (100 - 160) * 64 >> 7 = -30, clamped to 0
+        s = sc.base();
+        s.blend = true;
+        s.blend_a = 0, s.blend_b = 1, s.blend_c = 1, s.blend_d = 1; // (Cs - Cd) * Ad >> 7 + Cd, Ad of the buffer = 0x80
+        sc.set(s);
+        sc.sprite(0, 3, 1, 4, 200, 100, 50, 0x10); // Ad is 0x80: the result is Cs
+        std::vector<u32> f;
+        run_scene(sc, f);
+        const auto px = [&](u32 x, u32 y) { return model::unpack(at(f, 8, x, y)); };
+        expect(px(0, 0) == model::Rgba{150, 100, 75, 0x40}, "blend: source alpha 0x40 over 100 gives (150, 100, 75)",
+               std::format("{} {} {}", px(0, 0).r, px(0, 0).g, px(0, 0).b));
+        expect(px(1, 0) == model::Rgba{200, 100, 50, 0x80} && px(2, 0) == model::Rgba{100, 100, 100, 0},
+               "blend: alpha 0x80 is the source, alpha 0 the destination (the written alpha is the source's)");
+        expect(px(0, 1).r == 255 && px(0, 1).g == 200 && px(0, 1).b == 150 && px(1, 1).r == 110 && px(1, 1).g == 120 &&
+                   px(1, 1).b == 130,
+               "blend: additive by alpha clamps at 255 and adds a quarter of the colour at alpha 0x40");
+        expect(px(2, 1).r == 44 && px(2, 1).g == 200 && px(2, 1).b == 150,
+               "blend: with COLCLAMP off the result wraps (300 & 255 = 44)", std::format("{}", px(2, 1).r));
+        expect(px(0, 2).r == 30 && px(1, 2).r == 0,
+               "blend: (Cd - Cs) * FIX >> 7 with a negative result clamps to 0 and arithmetic-shifts as the GS does",
+               std::format("{} {}", px(0, 2).r, px(1, 2).r));
+        expect(px(0, 3).r == 200 && px(0, 3).g == 100 && px(0, 3).b == 50,
+               "blend: the destination alpha factor reads 0x80 from the buffer");
+    }
+
+    // ---- alpha test and its fail modes ----
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        s.depth_test = true, s.depth_method = 1, s.depth_mask = false; // ZTST ALWAYS with depth writes
+        sc.fill(1, word(1, 2, 3, 0x7F));
+        std::vector<u32> z(64, 5);
+        sc.upload(Kind::Target, 2, 0, 0, 8, 8, psm::Z32, z.data(), z.size() * 4);
+        s.alpha_test = true, s.alpha_method = 5, s.alpha_ref = 0x40; // GEQUAL 0x40
+        for (u32 mode = 0; mode < 4; ++mode) {
+            s.alpha_fail = u8(mode);
+            sc.set(s);
+            sc.sprite(float(mode), 0, float(mode + 1), 1, 200, 100, 50, 0x30, 99); // fails the test
+            sc.sprite(float(mode), 1, float(mode + 1), 2, 200, 100, 50, 0x50, 99); // passes
+        }
+        std::vector<u32> f, d;
+        run_scene(sc, f, &d);
+        const u32 old = word(1, 2, 3, 0x7F), written = word(200, 100, 50, 0x30);
+        expect(at(f, 8, 0, 0) == old && at(d, 8, 0, 0) == 5,
+               "AFAIL KEEP: a failed alpha test writes neither colour nor depth");
+        expect(at(f, 8, 1, 0) == written && at(d, 8, 1, 0) == 5, "AFAIL FB_ONLY: colour and alpha written, depth kept",
+               hex8(at(f, 8, 1, 0)));
+        expect(at(f, 8, 2, 0) == old && at(d, 8, 2, 0) == 99, "AFAIL ZB_ONLY: depth written, colour kept");
+        expect(at(f, 8, 3, 0) == word(200, 100, 50, 0x7F) && at(d, 8, 3, 0) == 5,
+               "AFAIL RGB_ONLY: colour written, alpha and depth kept", hex8(at(f, 8, 3, 0)));
+        expect(at(f, 8, 0, 1) == word(200, 100, 50, 0x50) && at(d, 8, 0, 1) == 99,
+               "a passing alpha test writes colour and depth");
+    }
+
+    // ---- depth test, depth mask, frame mask ----
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        s.depth_test = true, s.depth_method = 3, s.depth_mask = false; // GREATER, depth writes on
+        sc.set(s);
+        sc.sprite(0, 0, 8, 1, 10, 10, 10, 0x80, 100); // against 0: passes, writes z = 100
+        sc.sprite(0, 0, 4, 1, 20, 20, 20, 0x80, 50);  // 50 > 100 fails: the colour stays
+        sc.sprite(4, 0, 8, 1, 30, 30, 30, 0x80, 200); // 200 > 100 passes
+        s.depth_method = 2;                           // GEQUAL
+        sc.set(s);
+        sc.sprite(0, 1, 8, 2, 10, 10, 10, 0x80, 100);
+        sc.sprite(0, 1, 2, 2, 40, 40, 40, 0x80, 100); // equal passes under GEQUAL
+        s.depth_method = 0;                           // NEVER
+        sc.set(s);
+        sc.sprite(0, 2, 8, 3, 50, 50, 50, 0x80, 100);
+        s.depth_method = 1, s.depth_mask = true; // ALWAYS, no writes
+        sc.set(s);
+        sc.sprite(0, 3, 8, 4, 60, 60, 60, 0x80, 7);
+        s.frame_mask = 0x00FF00FF; // red and blue kept
+        sc.set(s);
+        sc.sprite(0, 4, 8, 5, 255, 255, 255, 0x80, 0);
+        std::vector<u32> f, d;
+        run_scene(sc, f, &d);
+        expect(at(f, 8, 0, 0) == word(10, 10, 10, 0x80) && at(f, 8, 5, 0) == word(30, 30, 30, 0x80) &&
+                   at(d, 8, 0, 0) == 100 && at(d, 8, 5, 0) == 200,
+               "depth GREATER passes a nearer fragment, fails a farther one, and a pass writes the depth",
+               std::format("{} {} {} {}", hex8(at(f, 8, 0, 0)), hex8(at(f, 8, 5, 0)), at(d, 8, 0, 0), at(d, 8, 5, 0)));
+        expect(at(f, 8, 0, 1) == word(40, 40, 40, 0x80) && at(f, 8, 4, 1) == word(10, 10, 10, 0x80),
+               "depth GEQUAL passes an equal depth");
+        expect(at(f, 8, 3, 2) == 0 && at(d, 8, 3, 2) == 0, "depth NEVER writes nothing");
+        expect(at(f, 8, 2, 3) == word(60, 60, 60, 0x80) && at(d, 8, 2, 3) == 0,
+               "depth ALWAYS with the depth mask draws without touching the depth buffer");
+        expect(at(f, 8, 2, 4) == word(0, 255, 0, 0x80),
+               "the frame mask keeps the masked bits of the old colour (red and blue stay 0)", hex8(at(f, 8, 2, 4)));
+    }
+
+    // ---- scissor ----
+    {
+        Scene sc(16, 16);
+        s = sc.base();
+        s.scissor[0] = 4, s.scissor[1] = 9, s.scissor[2] = 2, s.scissor[3] = 6;
+        sc.set(s);
+        sc.sprite(0, 0, 16, 16, 90, 91, 92, 0x80);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        u32 inside = 0, wrong = 0;
+        for (u32 y = 0; y < 16; ++y)
+            for (u32 x = 0; x < 16; ++x) {
+                const bool in = x >= 4 && x <= 9 && y >= 2 && y <= 6;
+                const u32 v = at(f, 16, x, y);
+                if (in && v == word(90, 91, 92, 0x80))
+                    ++inside;
+                else if (in || (!in && v != 0))
+                    ++wrong;
+            }
+        expect(inside == 30 && wrong == 0, "the scissor rectangle (x 4..9, y 2..6, inclusive) limits the draw",
+               std::format("{} inside, {} wrong", inside, wrong));
+    }
+
+    // ---- textures: texel centres, functions, TCC ----
+    {
+        Scene sc(16, 16);
+        std::vector<u32> texels(16);
+        for (u32 i = 0; i < 16; ++i) texels[i] = word(i * 16, 255 - i * 16, i, 0x80);
+        sc.texture(1, 4, 4, psm::CT32, texels.data(), texels.size() * 4);
+        s = sc.base();
+        s.textured = true, s.texture = 1, s.function = 1; // DECAL, point sampling
+        sc.set(s);
+        sc.sprite(0, 0, 4, 4, 0x80, 0x80, 0x80, 0x80);  // 1:1: texel (i, j) lands on pixel (i, j)
+        sc.sprite(4, 0, 12, 8, 0x80, 0x80, 0x80, 0x80); // 2x magnification: pixel p reads texel floor(p / 2)
+        std::vector<u32> f;
+        run_scene(sc, f);
+        bool one = true, two = true;
+        for (u32 y = 0; y < 4; ++y)
+            for (u32 x = 0; x < 4; ++x) one &= at(f, 16, x, y) == texels[y * 4 + x];
+        for (u32 y = 0; y < 8; ++y)
+            for (u32 x = 0; x < 8; ++x) two &= at(f, 16, 4 + x, y) == texels[(y / 2) * 4 + (x / 2)];
+        expect(one,
+               "texel centres: a 4x4 texture on a 4x4 sprite at integer coordinates maps texel (i, j) to pixel (i, j)");
+        expect(two, "texel centres: a 2x magnification samples texel floor(p / 2) with point filtering");
+    }
+    {
+        Scene sc(8, 8);
+        const u32 texel = word(200, 100, 50, 0x80);
+        sc.texture(1, 1, 1, psm::CT32, &texel, 4);
+        s = sc.base();
+        s.textured = true, s.texture = 1;
+        struct Case {
+            u8 function;
+            bool tcc;
+            float r, g, b, a;
+            model::Rgba expect;
+        };
+        const Case cases[] = {
+            {0, true, 0x80, 0x40, 0xFF, 0x80, {200, 50, 99, 0x80}},   // MODULATE: Ct * Cf >> 7
+            {0, true, 0xFF, 0xFF, 0xFF, 0x40, {255, 199, 99, 0x40}},  // 200 * 255 >> 7 = 398 clamps; alpha 0x80 * 0x40
+                                                                      // >> 7
+            {0, false, 0x80, 0x80, 0x80, 0x33, {200, 100, 50, 0x33}}, // TCC off: the vertex alpha
+            {1, true, 0x10, 0x10, 0x10, 0x33, {200, 100, 50, 0x80}},  // DECAL
+            {1, false, 0x10, 0x10, 0x10, 0x33, {200, 100, 50, 0x33}}, // DECAL without TCC
+            {2, true, 0x80, 0x80, 0x80, 0x20, {232, 132, 82, 0xA0}},  // HIGHLIGHT: Ct * Cf >> 7 + Af, Av = At + Af
+            {3, true, 0x80, 0x80, 0x80, 0x20, {232, 132, 82, 0x80}},  // HIGHLIGHT2: Av = At
+        };
+        for (u32 i = 0; i < std::size(cases); ++i) {
+            s.function = cases[i].function, s.tcc = cases[i].tcc;
+            sc.set(s);
+            sc.sprite(float(i), 0, float(i + 1), 1, cases[i].r, cases[i].g, cases[i].b, cases[i].a);
+        }
+        std::vector<u32> f;
+        run_scene(sc, f);
+        const char* const names[] = {"MODULATE", "DECAL", "HIGHLIGHT", "HIGHLIGHT2"};
+        for (u32 i = 0; i < std::size(cases); ++i) {
+            const model::Rgba p = model::unpack(at(f, 8, i, 0));
+            expect(p == cases[i].expect,
+                   std::format("texture function {} with TCC {} gives ({}, {}, {}, {})", names[cases[i].function],
+                               cases[i].tcc ? "on" : "off", cases[i].expect.r, cases[i].expect.g, cases[i].expect.b,
+                               cases[i].expect.a),
+                   std::format("got ({}, {}, {}, {})", p.r, p.g, p.b, p.a));
+        }
+    }
+
+    // ---- CLUT textures: PSMT8 and PSMT4, palette entries, TEXA alpha rules ----
+    {
+        Scene sc(16, 4);
+        const u8 indexes8[4] = {0, 1, 2, 255};
+        sc.texture(1, 4, 1, psm::T8, indexes8, 4);
+        std::vector<u32> palette(256);
+        for (u32 i = 0; i < 256; ++i) palette[i] = word(i, 255 - i, i / 2, 0x80);
+        palette[255] = word(7, 8, 9, 0x70);
+        sc.palette(1, 256, psm::CT32, palette.data(), palette.size() * 4);
+        const u8 nibbles[2] = {0x10, 0x32}; // indexes 0, 1, 2, 3
+        sc.texture(2, 4, 1, psm::T4, nibbles, 2);
+        std::vector<u32> palette16(16);
+        for (u32 i = 0; i < 16; ++i) palette16[i] = word(i * 10, i * 5, i, 0x80);
+        sc.palette(2, 16, psm::CT32, palette16.data(), palette16.size() * 4);
+        const u16 colours16[2] = {u16(0x7C00 | 0x8000), u16(0x001F)}; // blue with the alpha bit, red without
+        sc.palette(3, 2, psm::CT16, colours16, 4);
+        const u8 index2[2] = {0, 1};
+        sc.texture(3, 2, 1, psm::T8, index2, 2);
+        s = sc.base();
+        s.textured = true, s.function = 1, s.ta0 = 0x10, s.ta1 = 0x60;
+        s.texture = 1, s.palette = 1;
+        sc.set(s);
+        sc.sprite(0, 0, 4, 1, 0x80, 0x80, 0x80, 0x80);
+        s.texture = 2, s.palette = 2;
+        sc.set(s);
+        sc.sprite(0, 1, 4, 2, 0x80, 0x80, 0x80, 0x80);
+        s.texture = 3, s.palette = 3;
+        sc.set(s);
+        sc.sprite(0, 2, 2, 3, 0x80, 0x80, 0x80, 0x80);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        expect(at(f, 16, 0, 0) == palette[0] && at(f, 16, 1, 0) == palette[1] && at(f, 16, 2, 0) == palette[2] &&
+                   at(f, 16, 3, 0) == palette[255],
+               "a PSMT8 texture looks its indexes up in the 256-entry palette", hex8(at(f, 16, 3, 0)));
+        expect(at(f, 16, 0, 1) == palette16[0] && at(f, 16, 1, 1) == palette16[1] && at(f, 16, 2, 1) == palette16[2] &&
+                   at(f, 16, 3, 1) == palette16[3],
+               "a PSMT4 texture unpacks its nibbles (low nibble first) and looks them up in a 16-entry palette");
+        expect(at(f, 16, 0, 2) == word(0, 0, 248, 0x60) && at(f, 16, 1, 2) == word(248, 0, 0, 0x10),
+               "a PSMCT16 palette entry's alpha bit chooses TEXA's TA1 or TA0 and the 5-bit colours expand by 3 bits",
+               std::format("{} {}", hex8(at(f, 16, 0, 2)), hex8(at(f, 16, 1, 2))));
+    }
+
+    // ---- a 256-entry palette in CSM1 order (entries 8..15 and 16..23 swapped in each group of 32) ----
+    {
+        Scene sc(8, 1);
+        std::vector<u32> logical(256), stored(256);
+        for (u32 i = 0; i < 256; ++i) logical[i] = word(i, 255 - i, (i * 3) & 255, 0x80);
+        for (u32 k = 0; k < 256; ++k) stored[k] = logical[(k & 0xE7u) | ((k & 0x08u) << 1) | ((k & 0x10u) >> 1)];
+        const u8 indexes[8] = {0, 7, 8, 15, 16, 23, 24, 255};
+        sc.texture(1, 8, 1, psm::T8, indexes, 8);
+        {
+            Command c;
+            c.op = Cmd::CreatePalette;
+            c.handle = 1, c.a = 256, c.c = psm::CT32;
+            sc.list.add(c);
+        }
+        sc.upload(Kind::Palette, 1, 0, 0, 256, 1, psm::CT32 | graphics::kCsm1, stored.data(), stored.size() * 4);
+        s = sc.base();
+        s.textured = true, s.function = 1, s.texture = 1, s.palette = 1;
+        sc.set(s);
+        sc.sprite(0, 0, 8, 1, 0x80, 0x80, 0x80, 0x80);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        bool ok = true;
+        for (u32 x = 0; x < 8; ++x) ok &= at(f, 8, x, 0) == logical[indexes[x]];
+        expect(
+            ok,
+            "a 256-entry palette uploaded in CSM1 order is un-swizzled: logical entries 8 and 16 are stored swapped");
+    }
+
+    // ---- texture addressing and the bilinear filter ----
+    {
+        Scene sc(16, 4);
+        const u32 t[4] = {word(10, 0, 0, 0x80), word(20, 0, 0, 0x80), word(30, 0, 0, 0x80), word(40, 0, 0, 0x80)};
+        sc.texture(1, 4, 1, psm::CT32, t, 16);
+        s = sc.base();
+        s.textured = true, s.texture = 1, s.function = 1;
+        s.wrap_s = 0; // REPEAT
+        sc.set(s);
+        sc.sprite(0, 0, 8, 1, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 2, 1); // two repeats of the 4 texels over 8 pixels
+        s.wrap_s = 1;                                                 // CLAMP
+        sc.set(s);
+        sc.sprite(0, 1, 8, 2, 0x80, 0x80, 0x80, 0x80, 0, -0.5f, 0, 1.5f,
+                  1);                                   // from before the left edge to past the right
+        s.wrap_s = 2, s.region[0] = 1, s.region[1] = 2; // REGION_CLAMP to texels 1..2
+        sc.set(s);
+        sc.sprite(0, 2, 4, 3, 0x80, 0x80, 0x80, 0x80);
+        s.wrap_s = 0, s.bilinear = true; // REPEAT, bilinear
+        sc.set(s);
+        sc.sprite(0, 3, 8, 4, 0x80, 0x80, 0x80, 0x80);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        bool repeat = true;
+        for (u32 x = 0; x < 8; ++x) repeat &= model::unpack(at(f, 16, x, 0)).r == int(10 * (1 + (x % 4)));
+        expect(repeat, "REPEAT addressing wraps the texel coordinate");
+        expect(model::unpack(at(f, 16, 0, 1)).r == 10 && model::unpack(at(f, 16, 1, 1)).r == 10 &&
+                   model::unpack(at(f, 16, 7, 1)).r == 40,
+               "CLAMP addressing holds the edge texel outside the texture");
+        expect(model::unpack(at(f, 16, 0, 2)).r == 20 && model::unpack(at(f, 16, 3, 2)).r == 30,
+               "REGION_CLAMP addressing clamps to MINU..MAXU",
+               std::format("{} {}", model::unpack(at(f, 16, 0, 2)).r, model::unpack(at(f, 16, 3, 2)).r));
+        expect(model::unpack(at(f, 16, 2, 3)).r > 10 && model::unpack(at(f, 16, 2, 3)).r < 40,
+               "the bilinear filter blends neighbouring texels");
+    }
+
+    // ---- fog ----
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        s.fog = true, s.fog_colour[0] = 200, s.fog_colour[1] = 100, s.fog_colour[2] = 0;
+        sc.set(s);
+        Vertex v[2];
+        v[0].x = 0, v[0].y = 0, v[1].x = 1, v[1].y = 1;
+        for (Vertex& q : v) q.r = 100, q.g = 100, q.b = 100, q.a = 0x80, q.fog = 0x40;
+        sc.list.draw(Prim::Sprite, v, 2);
+        for (Vertex& q : v) q.x += 1, q.fog = 0;
+        sc.list.draw(Prim::Sprite, v, 2);
+        for (Vertex& q : v) q.x += 1, q.fog = 255;
+        sc.list.draw(Prim::Sprite, v, 2);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        const model::Rgba a = model::unpack(at(f, 8, 0, 0)), b = model::unpack(at(f, 8, 1, 0)),
+                          c = model::unpack(at(f, 8, 2, 0));
+        // F = 0x40: (0x40 * 100 + 0xC0 * 200) >> 8 = 175, (0x40 * 100 + 0xC0 * 100) >> 8 = 100, (0x40 * 100) >> 8 = 25
+        expect(a.r == 175 && a.g == 100 && a.b == 25, "fog: C = (F * Cv + (0x100 - F) * FOGCOL) >> 8 at F = 0x40",
+               std::format("{} {} {}", a.r, a.g, a.b));
+        expect(b.r == 200 && b.g == 100 && b.b == 0, "fog: F = 0 is the fog colour",
+               std::format("{} {} {}", b.r, b.g, b.b));
+        // F = 255: (255 * 100 + 1 * FOGCOL) >> 8 = 100 (25700), 100 (25600) and 99 (25500)
+        expect(c.r == 100 && c.g == 100 && c.b == 99,
+               "fog: F = 255 keeps 255/256 of the colour plus 1/256 of the fog colour",
+               std::format("{} {} {}", c.r, c.g, c.b));
+    }
+
+    // ---- 16-bit and 24-bit frame buffers, FBA, PABE ----
+    {
+        Scene sc(8, 8, psm::CT16);
+        s = sc.base();
+        sc.set(s);
+        sc.sprite(0, 0, 1, 1, 255, 130, 7, 0xFF);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        expect(at(f, 8, 0, 0) == word(0xF8, 0x80, 0x00, 0x80),
+               "a PSMCT16 frame buffer keeps the high 5 bits of each colour and one bit of alpha",
+               hex8(at(f, 8, 0, 0)));
+    }
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        sc.fill(1, word(10, 10, 10, 0x10));
+        s.fba = true;
+        sc.set(s);
+        sc.sprite(0, 0, 1, 1, 50, 60, 70, 0x20);
+        s.fba = false, s.blend = true, s.alpha_blend_per_pixel = true; // PABE: only fragments with alpha bit 7 blend
+        sc.set(s);
+        sc.sprite(1, 0, 2, 1, 200, 200, 200, 0x7F); // alpha below 0x80: replaces
+        sc.sprite(2, 0, 3, 1, 200, 200, 200, 0x80); // blends: alpha 0x80 is the source
+        std::vector<u32> f;
+        run_scene(sc, f);
+        expect(at(f, 8, 0, 0) == word(50, 60, 70, 0xA0), "FBA forces the alpha MSB of the written pixel",
+               hex8(at(f, 8, 0, 0)));
+        expect(at(f, 8, 1, 0) == word(200, 200, 200, 0x7F),
+               "PABE: a fragment whose alpha MSB is clear is written unblended", hex8(at(f, 8, 1, 0)));
+    }
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        sc.fill(1, word(0, 0, 0, 0x00));
+        s.dest_alpha_test = true, s.dest_alpha_method = 1; // DATM: pass where the destination alpha MSB is 1
+        sc.set(s);
+        const u32 ones = word(0, 0, 0, 0x80);
+        sc.upload(Kind::Target, 1, 4, 0, 1, 1, psm::CT32, &ones, 4);
+        sc.sprite(3, 0, 5, 1, 9, 9, 9, 0x10);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        expect(at(f, 8, 3, 0) == 0 && at(f, 8, 4, 0) == word(9, 9, 9, 0x10),
+               "the destination alpha test (DATM 1) draws only where the buffer's alpha MSB is set");
+    }
+
+    // ---- a sweep of random states against the exact model (the GPU against src/render/gs.h) ----
+    for (const u32 format : {psm::CT32, psm::CT24, psm::CT16}) {
+        Scene sc(64, 64, format, format == psm::CT16 ? psm::Z16 : format == psm::CT24 ? psm::Z24 : psm::Z32);
+        sc.list.pool.reserve(64 * 64 * 8);
+        u64 rng = 0x9E3779B97F4A7C15ull ^ format;
+        const auto next = [&] {
+            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+            return u32(rng >> 33);
+        };
+        const u32 cases = 64 * 64;
+        std::vector<u32> old_fb(cases), old_z(cases);
+        const u32 zpsm = format == psm::CT16 ? psm::Z16 : format == psm::CT24 ? psm::Z24 : psm::Z32;
+        const u32 zmask = format == psm::CT16 ? 0xFFFF : 0xFFFFFF; // the vertex depth is a float: 24 bits are exact
+        for (u32 i = 0; i < cases; ++i) {
+            old_fb[i] = next() ^ (next() << 16);
+            if (format == psm::CT16) old_fb[i] = (old_fb[i] & 0xF8F8F8F8u) & ~0x7F000000u;
+            old_z[i] = (next() ^ (next() << 16)) & zmask;
+        }
+        sc.upload(Kind::Target, 1, 0, 0, 64, 64, psm::CT32, old_fb.data(), old_fb.size() * 4);
+        sc.upload(Kind::Target, 2, 0, 0, 64, 64, psm::CT32, old_z.data(), old_z.size() * 4);
+        std::vector<model::Result> expected(cases);
+        for (u32 i = 0; i < cases; ++i) {
+            GsState st = sc.base();
+            st.blend = next() & 1;
+            st.blend_a = u8(next() % 3), st.blend_b = u8(next() % 3), st.blend_c = u8(next() % 3),
+            st.blend_d = u8(next() % 3);
+            st.blend_fix = u8(next());
+            st.alpha_test = next() % 3 == 0;
+            st.alpha_method = u8(next() % 8), st.alpha_ref = u8(next()), st.alpha_fail = u8(next() % 4);
+            st.dest_alpha_test = next() % 4 == 0;
+            st.dest_alpha_method = u8(next() & 1);
+            st.depth_test = next() % 4 != 0;
+            st.depth_method = u8(next() % 4);
+            st.depth_mask = next() % 4 == 0;
+            st.colour_clamp = next() % 5 != 0;
+            st.alpha_blend_per_pixel = next() % 4 == 0;
+            st.fba = next() % 4 == 0;
+            st.fog = next() % 4 == 0;
+            for (u8& c : st.fog_colour) c = u8(next());
+            const u32 masks[] = {0, 0, 0, 0xFF000000u, 0x00FFFFFFu, 0x00FF00FFu, 0xF0F0F0F0u};
+            st.frame_mask = masks[next() % 7];
+            Vertex v[2];
+            const u32 x = i % 64, y = i / 64;
+            v[0].x = float(x), v[0].y = float(y), v[1].x = float(x + 1), v[1].y = float(y + 1);
+            const u32 cr = next() & 255, cg = next() & 255, cb = next() & 255, ca = next() & 255, cz = next() & zmask,
+                      fg = next() & 255;
+            for (Vertex& q : v)
+                q.r = float(cr), q.g = float(cg), q.b = float(cb), q.a = float(ca), q.z = float(cz), q.fog = float(fg);
+            sc.set(st);
+            sc.list.draw(Prim::Sprite, v, 2);
+            // The model's side.
+            const render::DrawConstants k = render::make_constants(st, nullptr, 0, 64, 64, format, zpsm, true);
+            model::Rgba c{int(cr), int(cg), int(cb), int(ca)};
+            if (st.fog) c = model::fog(c, int(fg), k.fogcol);
+            expected[i] = model::pixel(k, c, cz, old_fb[i], old_z[i]);
+        }
+        std::vector<u32> f, d;
+        const bool ok = run_scene(sc, f, &d);
+        u32 bad = 0, first_bad = ~0u;
+        for (u32 i = 0; ok && i < cases; ++i)
+            if (f[i] != expected[i].fb || d[i] != expected[i].z) {
+                if (first_bad == ~0u) first_bad = i;
+                ++bad;
+            }
+        expect(ok && bad == 0,
+               std::format("the GPU matches the exact model on {} random states and fragments ({} frame buffer)", cases,
+                           format == psm::CT32   ? "PSMCT32"
+                           : format == psm::CT24 ? "PSMCT24"
+                                                 : "PSMCT16"),
+               ok ? std::format("{} differ; first: case {} got fb {} z {} want fb {} z {}", bad, first_bad,
+                                first_bad == ~0u ? "" : hex8(f[first_bad]), first_bad == ~0u ? 0 : d[first_bad],
+                                first_bad == ~0u ? "" : hex8(expected[first_bad].fb),
+                                first_bad == ~0u ? 0 : expected[first_bad].z)
+                  : "the scene did not read back");
+    }
+
+    // ---- reinterpretation: a render target sampled as a texture ----
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        sc.fill(1, word(0, 0, 0, 0x80));
+        sc.set(s);
+        sc.sprite(0, 0, 4, 4, 11, 22, 33, 0x80);
+        Command c;
+        c.op = Cmd::CreateTarget;
+        c.handle = 3, c.a = 8, c.b = 8, c.c = psm::CT32;
+        sc.list.add(c);
+        s.frame = 3, s.depth = 0, s.textured = true, s.texture = 1, s.texture_is_target = true, s.function = 1;
+        sc.set(s);
+        sc.sprite(0, 0, 8, 8, 0x80, 0x80, 0x80,
+                  0x80); // copies target 1 into target 3 (a frame buffer read as a texture)
+        std::vector<u32> f, g;
+        const bool ok = run_scene(sc, f) && g_renderer->read_target(3, 0, 0, 8, 8, g);
+        expect(ok && at(g, 8, 1, 1) == word(11, 22, 33, 0x80) && at(g, 8, 6, 6) == word(0, 0, 0, 0x80),
+               "a render target can be sampled as a texture by a draw into another target");
+        // The same target as the draw's own destination goes through a copy.
+        Scene sd(8, 8);
+        s = sd.base();
+        sd.fill(1, word(5, 6, 7, 0x80));
+        s.textured = true, s.texture = 1, s.texture_is_target = true, s.function = 1;
+        sd.set(s);
+        sd.sprite(0, 0, 8, 8, 0x80, 0x80, 0x80, 0x80);
+        std::vector<u32> h;
+        run_scene(sd, h);
+        expect(at(h, 8, 3, 3) == word(5, 6, 7, 0x80), "a draw that samples its own destination reads a copy of it");
+    }
+
+    // ---- the presentation pass and the PNG writer ----
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        sc.fill(1, word(0, 0, 0, 0x80));
+        sc.set(s);
+        sc.sprite(0, 0, 4, 8, 255, 128, 64, 0x80);
+        std::vector<u32> f;
+        run_scene(sc, f);
+        std::vector<u8> rgba;
+        const bool ok = g_renderer->present_image(1, 0, 0, 8, 8, 8, 8, rgba);
+        expect(ok && rgba.size() == 8 * 8 * 4 && rgba[0] == 255 && rgba[1] == 128 && rgba[2] == 64 && rgba[3] == 255 &&
+                   rgba[7 * 4] == 0 && rgba[7 * 4 + 3] == 255,
+               "the presentation pass at 1:1 gives the buffer's colours with the alpha dropped");
+        std::vector<u8> tall;
+        const bool stretched = g_renderer->present_image(1, 0, 0, 8, 8, 8, 6, tall); // 4:3 of the width
+        expect(stretched && tall.size() == 8 * 6 * 4 && tall[0] == 255 && tall[7 * 4] == 0,
+               "the presentation pass stretches the display area to the output size (bilinear, 4:3)");
+        const fs::path png = paths.local / "scratch_render_selftest.png";
+        std::string why;
+        const bool wrote = ok && render::write_png(png, 8, 8, rgba.data(), why);
+        bool png_ok = false;
+        if (wrote) {
+            const auto bytes = read_file(png);
+            png_ok = bytes.size() > 40 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G';
+            std::error_code ec;
+            fs::remove(png, ec);
+        }
+        expect(png_ok, "write_png writes a PNG file (stb_image_write)", why);
+    }
+
+    // ---- the GS's memory layouts: the 4-bit and 8-bit rasters (R-REINTERPRET-T4, R-REINTERPRET-T8) ----
+    {
+        // The game's own font code (0x003b3f90) writes a 32 x 32 glyph through the table at 0x006a28f0: the nibble of
+        // texel (x, y) is T[y >> 2 & 1][y & 3][x & 15] + (x >> 4) * 32 + (y >> 2) * 128. It is the PSMT4 layout seen
+        // through a 16 x 16 PSMCT16 upload, so unswizzling a buffer written that way must give the glyph back.
+        static const u32 kTable[64] = {0x00040000, 0x000c0008, 0x00140010, 0x001c0018, 0x00060002, 0x000e000a, 0x00160012, 0x001e001a, 0x00440040, 0x004c0048, 0x00540050, 0x005c0058, 0x00460042, 0x004e004a, 0x00560052, 0x005e005a, 0x00150011, 0x001d0019, 0x00050001, 0x000d0009, 0x00170013, 0x001f001b, 0x00070003, 0x000f000b, 0x00550051, 0x005d0059, 0x00450041, 0x004d0049, 0x00570053, 0x005f005b, 0x00470043, 0x004f004b, 0x00140010, 0x001c0018, 0x00040000, 0x000c0008, 0x00160012, 0x001e001a, 0x00060002, 0x000e000a, 0x00540050, 0x005c0058, 0x00440040, 0x004c0048, 0x00560052, 0x005e005a, 0x00460042, 0x004e004a, 0x00050001, 0x000d0009, 0x00150011, 0x001d0019, 0x00070003, 0x000f000b, 0x00170013, 0x001f001b, 0x00450041, 0x004d0049, 0x00550051, 0x005d0059, 0x00470043, 0x004f004b, 0x00570053, 0x005f005b};
+        std::vector<u8> glyph(32 * 32), swizzled(512, 0);
+        for (u32 y = 0; y < 32; ++y)
+            for (u32 x = 0; x < 32; ++x) {
+                const u8 v = static_cast<u8>((x * 7 + y * 3 + (x >> 3) * 5 + (y >> 2)) & 15);
+                glyph[y * 32 + x] = v;
+                const u32 half = ((y >> 2) & 1) * 64 + (y & 3) * 16 + (x & 15);
+                const u32 nibble = (kTable[half / 2] >> (half & 1) * 16 & 0xFFFF) + (x >> 4) * 32 + (y >> 2) * 128;
+                swizzled[nibble / 2] = static_cast<u8>(swizzled[nibble / 2] | v << (nibble & 1) * 4);
+            }
+        std::vector<u8> linear;
+        render::gs_layout::unswizzle(psm::T4, 32, 32, swizzled.data(), swizzled.size(), linear);
+        bool same = linear.size() == 512;
+        for (u32 i = 0; same && i < 1024; ++i) same = ((linear[i / 2] >> (i & 1) * 4) & 15) == glyph[i];
+        expect(same, "a 32 x 32 PSMT4 raster written through the game's font table is unswizzled to the glyph (1,024 texels)");
+
+        // Every texel of an image has its own byte of the upload, across pages: a bijection for both formats.
+        const auto bijection = [](bool t4, u32 w, u32 h) {
+            namespace gl = render::gs_layout;
+            std::vector<u8> seen(size_t{w} * h, 0);
+            for (u32 y = 0; y < h; ++y)
+                for (u32 x = 0; x < w; ++x) {
+                    const u32 nibble = t4 ? gl::t4_nibble(x, y, (w + 127) / 128) : 0;
+                    const size_t key = t4 ? gl::ct16_offset(nibble >> 1, w / 2) * 2 + (nibble & 1)
+                                          : gl::ct32_offset(gl::t8_byte(x, y, (w + 127) / 128), w / 2);
+                    if (key >= seen.size() || seen[key]) return false;
+                    seen[key] = 1;
+                }
+            return true;
+        };
+        expect(bijection(true, 256, 128) && bijection(true, 64, 64) && bijection(true, 512, 256),
+               "PSMT4 texels map one to one onto the nibbles of the half-size PSMCT16 upload (64 x 64, 256 x 128, 512 x 256)");
+        expect(bijection(false, 256, 128) && bijection(false, 64, 64) && bijection(false, 512, 512),
+               "PSMT8 texels map one to one onto the bytes of the half-size PSMCT32 upload (64 x 64, 256 x 128, 512 x 512)");
+        // ps2tek's PSMT8 block, rows 0 to 2 of the first column (recalled; UNVERIFIED beyond the layout being a
+        // bijection of the upload).
+        static const u8 kRows[3][16] = {{0, 4, 16, 20, 32, 36, 48, 52, 2, 6, 18, 22, 34, 38, 50, 54},
+                                        {8, 12, 24, 28, 40, 44, 56, 60, 10, 14, 26, 30, 42, 46, 58, 62},
+                                        {33, 37, 49, 53, 1, 5, 17, 21, 35, 39, 51, 55, 3, 7, 19, 23}};
+        bool rows = true;
+        for (u32 y = 0; y < 3; ++y)
+            for (u32 x = 0; x < 16; ++x) rows &= render::gs_layout::t8_byte(x, y, 1) == kRows[y][x];
+        expect(rows, "the PSMT8 column layout matches ps2tek's first three rows (recalled)");
+    }
+
+    // ---- a test card, written as a screenshot for the eye (data/local/screenshots/render_testcard.png) ----
+    {
+        Scene sc(640, 448);
+        s = sc.base();
+        sc.set(s);
+        Vertex bg[4];
+        const float tops[3] = {20, 20, 60}, bottoms[3] = {90, 60, 140};
+        for (u32 i = 0; i < 4; ++i) {
+            bg[i].x = (i & 1) ? 640.0f : 0.0f, bg[i].y = (i & 2) ? 448.0f : 0.0f;
+            bg[i].r = (i & 2) ? bottoms[0] : tops[0], bg[i].g = (i & 2) ? bottoms[1] : tops[1],
+            bg[i].b = (i & 2) ? bottoms[2] : tops[2];
+            bg[i].a = 0x80;
+        }
+        sc.list.draw(Prim::TriangleStrip, bg, 4);
+        std::vector<u32> checker(64);
+        for (u32 i = 0; i < 64; ++i)
+            checker[i] = ((i % 8 + i / 8) & 1) ? word(230, 230, 230, 0x80) : word(60, 60, 60, 0x80);
+        sc.texture(1, 8, 8, psm::CT32, checker.data(), checker.size() * 4);
+        std::vector<u8> indexes(256);
+        std::vector<u32> rainbow(256);
+        for (u32 i = 0; i < 256; ++i) {
+            indexes[i] = u8(i);
+            const float h = float(i) / 256.0f * 6.0f;
+            const int k = int(h);
+            const int up = int((h - float(k)) * 255.0f), down = 255 - up;
+            const int rgb[6][3] = {{255, up, 0},   {down, 255, 0}, {0, 255, up},
+                                   {0, down, 255}, {up, 0, 255},   {255, 0, down}};
+            rainbow[i] = word(rgb[k % 6][0], rgb[k % 6][1], rgb[k % 6][2], 0x80);
+        }
+        sc.texture(2, 16, 16, psm::T8, indexes.data(), indexes.size());
+        sc.palette(1, 256, psm::CT32, rainbow.data(), rainbow.size() * 4);
+        s.textured = true, s.function = 1, s.texture = 1;
+        sc.set(s);
+        sc.sprite(32, 32, 160, 160, 0x80, 0x80, 0x80, 0x80);
+        s.bilinear = true;
+        sc.set(s);
+        sc.sprite(192, 32, 320, 160, 0x80, 0x80, 0x80, 0x80);
+        s.bilinear = false, s.texture = 2, s.palette = 1;
+        sc.set(s);
+        sc.sprite(352, 32, 480, 160, 0x80, 0x80, 0x80, 0x80);
+        s.texture = 1, s.palette = 0, s.function = 0, s.wrap_s = s.wrap_t = 0; // MODULATE with a tint, repeated twice
+        sc.set(s);
+        sc.sprite(512, 32, 608, 160, 0xFF, 0x80, 0x40, 0x80, 0, 0, 0, 2, 2);
+        // Alpha blending over the checkerboard: three overlapping discs.
+        s = sc.base();
+        s.textured = true, s.function = 1, s.texture = 1;
+        sc.set(s);
+        sc.sprite(32, 200, 288, 328, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 4, 2);
+        s = sc.base();
+        s.blend = true;
+        sc.set(s);
+        const float centres[3][2] = {{110, 250}, {170, 250}, {140, 290}};
+        const float colours[3][3] = {{255, 40, 40}, {40, 255, 40}, {60, 60, 255}};
+        for (u32 d = 0; d < 3; ++d) {
+            Vertex fan[26];
+            fan[0].x = centres[d][0], fan[0].y = centres[d][1];
+            for (u32 i = 0; i <= 24; ++i) {
+                const float a = float(i) * 6.2831853f / 24.0f;
+                fan[i + 1].x = centres[d][0] + 54 * std::cos(a), fan[i + 1].y = centres[d][1] + 54 * std::sin(a);
+            }
+            for (Vertex& q : fan) q.r = colours[d][0], q.g = colours[d][1], q.b = colours[d][2], q.a = 0x50;
+            sc.list.draw(Prim::TriangleFan, fan, 26);
+        }
+        // Additive glow and a Gouraud triangle.
+        s = sc.base();
+        s.blend = true, s.blend_a = 0, s.blend_b = 2, s.blend_c = 0, s.blend_d = 1;
+        sc.set(s);
+        for (u32 d = 0; d < 3; ++d) {
+            Vertex tri[3];
+            tri[0].x = 360.0f + 30 * d, tri[0].y = 210, tri[1].x = 440.0f + 30 * d, tri[1].y = 210,
+            tri[2].x = 400.0f + 30 * d, tri[2].y = 320;
+            for (u32 i = 0; i < 3; ++i)
+                tri[i].a = 0x80, tri[i].r = tri[i].g = tri[i].b = 0, tri[i].r = (i == d % 3 ? 200.0f : 0.0f),
+                tri[i].g = (i == (d + 1) % 3 ? 200.0f : 0.0f), tri[i].b = (i == (d + 2) % 3 ? 200.0f : 0.0f);
+            sc.list.draw(Prim::Triangle, tri, 3);
+        }
+        // Fog: eight strips from no fog to full fog colour.
+        s = sc.base();
+        s.fog = true, s.fog_colour[0] = 255, s.fog_colour[1] = 230, s.fog_colour[2] = 120;
+        sc.set(s);
+        for (u32 i = 0; i < 8; ++i) {
+            Vertex v[2];
+            v[0].x = 32.0f + 72 * i, v[0].y = 360, v[1].x = 32.0f + 72 * i + 70, v[1].y = 410;
+            for (Vertex& q : v) q.r = 40, q.g = 90, q.b = 200, q.a = 0x80, q.fog = float(255 - i * 36);
+            sc.list.draw(Prim::Sprite, v, 2);
+        }
+        // Depth: two triangles that cross, the nearer one wins by the depth test.
+        s = sc.base();
+        s.depth_test = true, s.depth_method = 3, s.depth_mask = false;
+        sc.set(s);
+        Vertex t1[3], t2[3];
+        for (Vertex& q : t1) q.r = 255, q.g = 200, q.b = 0, q.a = 0x80;
+        for (Vertex& q : t2) q.r = 0, q.g = 220, q.b = 255, q.a = 0x80;
+        t1[0].x = 500, t1[0].y = 210, t1[1].x = 620, t1[1].y = 230, t1[2].x = 520, t1[2].y = 330;
+        t1[0].z = 1000, t1[1].z = 1000, t1[2].z = 9000;
+        t2[0].x = 600, t2[0].y = 205, t2[1].x = 510, t2[1].y = 250, t2[2].x = 625, t2[2].y = 335;
+        t2[0].z = 9000, t2[1].z = 9000, t2[2].z = 1000;
+        sc.list.draw(Prim::Triangle, t1, 3);
+        sc.list.draw(Prim::Triangle, t2, 3);
+        std::vector<u32> f;
+        const bool ok = run_scene(sc, f);
+        expect(ok && at(f, 640, 5, 5) != at(f, 640, 5, 440) && model::unpack(at(f, 640, 36, 36)).r == 60,
+               "the test card: a gradient, textures, blends, fog and depth render (checked at three pixels)");
+        std::vector<u8> rgba;
+        if (ok && g_renderer->present_image(1, 0, 0, 640, 448, 640, 480, rgba)) {
+            std::error_code ec;
+            fs::create_directories(paths.local / "screenshots", ec);
+            std::string why;
+            const bool wrote =
+                render::write_png(paths.local / "screenshots" / "render_testcard.png", 640, 480, rgba.data(), why);
+            expect(wrote, "the test card is written as data/local/screenshots/render_testcard.png", why);
+        }
+    }
+
+    // ---- step 5: the VU1 equivalent of the PS2All transform (vu1_ps2all.hlsl) against its C++ model (vu1_model.h) ----
+    {
+        Scene sc(16, 16);
+        GsState st = sc.base();
+        st.depth_mask = false; // depth writes on (the test stays off)
+        sc.set(st);
+        graphics::MeshTransform t;
+        t.raster_w = 16, t.raster_h = 16;
+        t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
+        t.colour_scale[0] = 0.5f, t.colour_scale[1] = 1.0f, t.colour_scale[2] = 0.25f;
+        Vertex v[3];
+        v[0].x = -5, v[0].y = -5, v[0].z = 10;
+        v[1].x = 5, v[1].y = -5, v[1].z = 10;
+        v[2].x = 0, v[2].y = 5, v[2].z = 10;
+        for (Vertex& q : v) q.r = q.g = q.b = q.a = 128;
+        sc.list.draw_mesh(v, 3, t);
+        // A second mesh with a translation and a different z (camera space z 20): the model's depth and position.
+        graphics::MeshTransform t2 = t;
+        t2.model_view[12] = 4.0f, t2.model_view[13] = 0.0f, t2.model_view[14] = 10.0f; // translate by (4, 0, 10)
+        sc.list.draw_mesh(v, 3, t2);
+        std::vector<u32> f, d;
+        const bool ok = run_scene(sc, f, &d);
+        expect(ok, "a DrawMesh renders through the VU1 equivalent vertex shader");
+        if (ok) {
+            const auto a = render::vu1::ps2all_transform(t, v[0].x, v[0].y, v[0].z);
+            const auto b = render::vu1::ps2all_transform(t, v[1].x, v[1].y, v[1].z);
+            const auto c2 = render::vu1::ps2all_transform(t, v[2].x, v[2].y, v[2].z);
+            const bool model_ok = std::abs(a.x - 4) < 1e-4f && std::abs(a.y - 4) < 1e-4f && std::abs(b.x - 12) < 1e-4f &&
+                                  std::abs(c2.x - 8) < 1e-4f && std::abs(c2.y - 12) < 1e-4f && std::abs(a.z - 50) < 1e-3f;
+            expect(model_ok, "the model puts (-5,-5,10), (5,-5,10) and (0,5,10) at window (4,4), (12,4) and (8,12), depth 50",
+                   std::format("({}, {}) ({}, {}) ({}, {}) z {}", a.x, a.y, b.x, b.y, c2.x, c2.y, a.z));
+            u32 covered = 0;
+            for (u32 y = 0; y < 16; ++y)
+                for (u32 x = 0; x < 16; ++x) covered += at(f, 16, x, y) != 0;
+            // The first mesh covers (4,4)-(12,4)-(8,12): 32 pixels; the second, moved by (4/20, 0) ndc on a camera z of 20,
+            // is smaller and nearer the right edge. The first mesh's centre pixel is its colour (the second misses it).
+            expect(at(f, 16, 8, 10) == word(64, 128, 32, 128) && at(f, 16, 1, 1) == 0 && covered > 28,
+                   "the vertex shader's triangle covers its pixels with the vertex colour times the material colour",
+                   std::format("centre {}, corner {}, {} pixels", hex8(at(f, 16, 8, 10)), hex8(at(f, 16, 1, 1)), covered));
+            expect(at(d, 16, 8, 10) == 50,
+                   "the GS depth is z_scale / z + z_shift of the camera-space z (1000 / 10 - 50 = 50)",
+                   std::format("{}", at(d, 16, 8, 10)));
+            const auto n = render::vu1::ps2all_transform(t2, 0, 0, 0);
+            expect(std::abs(n.camera_z - 10) < 1e-4f && std::abs(n.x - (0.5f + 0.5f * 4.0f / 10.0f) * 16.0f) < 1e-3f,
+                   "the model_view translation moves the vertex in camera space before the perspective divide",
+                   std::format("z {} x {}", n.camera_z, n.x));
+        }
+    }
+    // ---- the threaded renderer gives the same pixels and the statistics count what was drawn ----
+    {
+        render::RendererOptions threaded_options;
+        threaded_options.threaded = true;
+        std::string why;
+        auto threaded = Renderer::create(threaded_options, why);
+        bool same = false;
+        if (threaded) {
+            const auto build = [] {
+                Scene sc(16, 16);
+                GsState st = sc.base();
+                st.blend = true;
+                sc.fill(1, word(30, 60, 90, 0x80));
+                sc.set(st);
+                sc.sprite(2, 2, 14, 14, 200, 100, 50, 0x60);
+                return sc;
+            };
+            Scene a = build(), b = build();
+            g_renderer->submit(std::move(a.list));
+            threaded->submit(std::move(b.list));
+            std::vector<u32> fa, fb;
+            threaded->wait_idle();
+            same =
+                g_renderer->read_target(1, 0, 0, 16, 16, fa) && threaded->read_target(1, 0, 0, 16, 16, fb) && fa == fb;
+            const render::FrameStats t = threaded->totals();
+            expect(t.draws >= 1 && t.uploads >= 1 && t.targets_made >= 1 && t.vertices == 6,
+                   "the renderer's statistics count the draws, uploads, targets and expanded vertices",
+                   std::format("{} draws, {} uploads, {} targets, {} vertices", t.draws, t.uploads, t.targets_made,
+                               t.vertices));
+        }
+        expect(same, "a render thread draws the same pixels as the caller's thread");
+    }
+
+    flush();
+    g_renderer.reset();
+    out.end_array().field("ok", all).end_object();
+    return all ? 0 : 1;
+}
+
+} // namespace p3fes

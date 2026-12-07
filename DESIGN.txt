@@ -44,18 +44,19 @@ and three CRI CVM archives:
   2.4.1.01. One LOAD segment maps 0x00100000-0x009ACC80 (rwx) and the heap
   begins at its end; the entry point is 0x00100008 and gp is 0x007D2CF0. It
   has one section, "main", and no symbols: code, read-only data and data
-  share it. Reached code spans 0x00100008-0x005A1CEC: 561,407 instructions
-  in 7,725 functions, with 176 jump tables and no undecodable word. It
-  statically links Sony's EE libraries from SDK 3.1.0 (libkernl, libcdvd,
-  libdbc, libdma, libgraph, libipu, libmc2, libpad, libsdr, spu2mem; all
-  stamped 3100), RenderWare Graphics 3.7.0.2 with its PS2 driver and the
-  PS2All, PS2AllMat and Im3D pipelines, CRI middleware: ADX (ADXT 9.44, ADXF
-  7.30, AHX, AIXP, PS2RNA, the Pro Logic II encoder), Sofdec (MWSFD 3.50,
-  SFD/MPV/M2V 1.958) and the CVM file system (ROFS 1.77, CVFS 2.39), and
-  Atlus's engine ("kwln"). VU0 runs only in macro mode: there is no vcallms.
-  The image also carries 118 VU1 microprogram uploads (DMA packets whose VIF
-  streams hold MPG commands) between 0x005A1D80 and 0x0077DA00: 123,879
-  instructions, all distinct, most of them the game's own microcode.
+  share it. Reached code spans 0x00100008-0x005A1CEC: 1,002,000
+  instructions in 12,154 functions, with 463 jump tables and no undecodable
+  word. It statically links Sony's EE libraries from SDK 3.1.0 (libkernl,
+  libcdvd, libdbc, libdma, libgraph, libipu, libmc2, libpad, libsdr,
+  spu2mem; all stamped 3100), RenderWare Graphics 3.7.0.2 with its PS2
+  driver and the PS2All, PS2AllMat and Im3D pipelines, CRI middleware: ADX
+  (ADXT 9.44, ADXF 7.30, AHX, AIXP, PS2RNA, the Pro Logic II encoder),
+  Sofdec (MWSFD 3.50, SFD/MPV/M2V 1.958) and the CVM file system (ROFS 1.77,
+  CVFS 2.39), and Atlus's engine ("kwln"). VU0 runs only in macro mode:
+  there is no vcallms. The image also carries 118 VU1 microprogram uploads
+  (DMA packets whose VIF streams hold MPG commands) between 0x005A1D80 and
+  0x0077DA00: 123,879 instructions, all distinct, most of them the game's
+  own microcode.
 - LIB31/ holds 18 IRX modules and IOPRP310.IMG, the SDK 3.1 IOP replacement
   image. The game reboots the IOP with that image and loads 14 modules from
   cdrom0:\LIB31\: input (SIO2MAN, SIO2D, PADMAN, DBCMAN), memory cards
@@ -206,10 +207,26 @@ Preserve guest addresses, memory layouts and CPU behaviour:
   CACHE instructions become compiler barriers (the native bindings read
   guest memory coherently, so no writeback is ever needed). Loop back-edges
   carry compiler barriers so polling loops keep their loads.
-- System registers: COP0 Count runs at 294.912 MHz from the guest clock;
-  timer counters read 147.456 MHz bus clocks (or HBLANKs) as configured.
-  Other COP0 reads return the console's values; COP0 writes outside the
-  kernel binding stop the run.
+- System registers: COP0 Count runs at 294.912 MHz from the guest clock.
+  A load of an EE timer's counter reads the guest clock in the units its
+  mode selects (the 147.456 MHz bus clock, 1/16, 1/256 or HBLANKs); the
+  generator turns each such load into that read. Mode writes are recorded;
+  one that enables a compare interrupt stops the run, because the timers
+  themselves are never emulated, and so does one that enables an overflow
+  interrupt on any timer but timer 0, whose overflow the game's start-up
+  code uses as a software time base: the guest clock raises it at each wrap
+  (knowledge/kernel_semantics.md K-TIMER-OVF). Other COP0 reads return the
+  console's values; COP0 writes outside the kernel binding stop the run,
+  except a Status write that only sets the coprocessor-usable bits.
+- Registers the services answer: a word or doubleword load or store the
+  analysis proves is at a constant address (found across branches, not only
+  within a block) of INTC's status and mask (the kernel's interrupt state),
+  the DMAC's status, control and enable registers, the scratchpad channels 8
+  and 9, the VIF error masks, or a GS privileged register (the virtual
+  display, section 4) becomes a call into the runtime, as the timers' do.
+  BC0F and BC0T answer that no DMA channel is busy. Everything else (a
+  transfer on another channel, the VIF, GIF and IPU registers) stops the run
+  with HardwareReached naming the register (knowledge/graphics_bindings.md).
 - Calls: JAL leaves ra holding the return address, so code that stores or
   compares ra still sees the guest value. setjmp/longjmp are bound natively.
 
@@ -255,6 +272,23 @@ binding coverage separately from translated code.
   return. Diagnostics get a mode that delivers at every basic block to
   expose code that depends on the exact point. LoadExecPS2 and Exit end the
   run with a named reason.
+  The kernel's rules and their sources are in knowledge/kernel_semantics.md.
+  Headless runs and benchmark mode keep virtual, reproducible time: each
+  loop back-edge and kernel call counts a fixed number of EE cycles; the
+  slow path of a safe point advances the clock, runs due events, delivers
+  interrupts and preempts; when every thread waits, the clock jumps to the
+  next event. In play the same events follow the host clock (below). Each
+  guest thread has its own host stack with a guard page, and each handler
+  its own guest context and stack; a stop or host fault on a guest stack is
+  caught at the thread's entry and handed to the scheduler, because C++
+  exceptions never cross stacks. A row of platform-bindings.tsv is native,
+  empty (the evidence says why), iop (a SIF layer function that stops with
+  IopReached until it is bound), unbound (identified; it stops naming
+  itself) or observe (the function stays translated, and a native runs first
+  and records the call: RenderWare's device functions). libkernl's start-up
+  installers that patch the console kernel (with Copy, SetSyscall,
+  GetEntryAddress and FindAddress) are bound empty: the native kernel has no
+  kernel memory and none of the defects they fix.
 - SIF: sceSifLoadModule accepts the LIB31 modules whose services are fully
   bound and records each load; any other module stops the run. RPC clients
   are bound at the library functions above sceSifBindRpc and
@@ -268,7 +302,7 @@ binding coverage separately from translated code.
   --disc-timing models the drive's seek and transfer times to expose
   timing-dependent bugs. The clock reads the host's local time, as a
   console configured for the player's time zone would report it.
-- mc: libmc2's calls serve two memory-card slots from data/user/memcard/,
+- mc: libmc2's calls serve two memory-card slots from data/user/memcards/,
   one folder per card with the PS2 directory layout (icon.sys, icon.ico and
   the save files), presented as an 8 MB card with its real cluster
   accounting so free-space checks match. Calls stay asynchronous as the
@@ -283,8 +317,10 @@ binding coverage separately from translated code.
   buffer, CSR's vsync and field bits) are answered by the virtual display.
 - scratchpad transfers: the game's most frequent direct hardware use (DMA
   channels 8 and 9, knowledge/hardware_sites.tsv) moves data between main
-  RAM and the scratchpad. The functions that start those transfers are bound
-  as native copies, completed as the code that waits for them expects.
+  RAM and the scratchpad. They are native copies, completed as the code that
+  waits for them expects: the runtime performs a transfer when the store that
+  starts it is answered (section 2), and the library functions that start one
+  through a channel pointer are bound as native copies.
 - sound: libsdr and the sound kit's EE calls (section 5).
 - CRI: ADX's output layer (PS2RNA and its transfer to the IOP, section 5) and
   Sofdec's player API (mwPly and MWSFD) are bound. Movies decode natively
@@ -377,12 +413,13 @@ rasterizer-ordered views where the device has them).
   modes, destination-alpha test, fog, the texture functions (MODULATE,
   DECAL, HIGHLIGHT, HIGHLIGHT2) and TCC, mipmapping with its L/K LOD,
   CLAMP/REPEAT/REGION addressing, scissor, depth test and mask, dithering,
-  texel centres and sprite primitives. Each draw's state maps to D3D11
-  fixed-function state where that gives the GS's result (render targets are
-  16-bit float, so alpha factors up to 2.0 work); otherwise the pixel shader
-  blends through a rasterizer-ordered view, or through a copy of the target
-  where the device lacks them. p3fes-tool gs --check-state proves each
-  mapping on the GPU against the exact model.
+  texel centres and sprite primitives. Frame and depth buffers are R32_UINT
+  textures holding the GS's own pixel words, and the pixel shader tests and
+  blends in the GS's integer arithmetic through rasterizer-ordered views (or
+  through a copy of the target where the device lacks them). A draw's state
+  moves to D3D11 fixed-function state only where that is proven bit for bit
+  against this path: p3fes-tool gs --check-state proves each such mapping on
+  the GPU against the exact model (knowledge/render_rules.md).
 - Shaders: every HLSL permutation the draw census needs is compiled by the
   build and embedded in the executable; all are created at startup and
   warmed before the first frame. Nothing is compiled at runtime. A draw that
@@ -397,8 +434,10 @@ rasterizer-ordered views where the device has them).
   at 4:3 with the NTSC pixel aspect, pillarboxed. The reference is 1x native
   resolution. RenderWare's PS2 driver sets the display mode (function
   0x004E1060, through sceGsResetGraph) from the video mode the game selects;
-  step 3 records which mode and buffer sizes that is. Higher scales are
-  optional. Output is progressive; no field combing is reproduced.
+  step 3 records which mode and buffer sizes that is. A present is the point
+  where the game shows a new display buffer: a change of the frame buffer an
+  enabled display circuit shows. Higher scales are optional. Output is
+  progressive; no field combing is reproduced.
 - Capture: each present writes a frame summary; run --capture full adds the
   bound calls and the memory they reference, for offline replay.
 
@@ -625,7 +664,8 @@ and converts assets. Play.cmd starts the game. README.md explains both.
   src/cpu/          guest context, memory window, call tables, FPU and VU
                     arithmetic
   src/system/       EE kernel, Sony and CRI library bindings, process start
-  src/graphics/     RenderWare driver and the game's drawing on D3D11, HLSL
+  src/render/       the D3D11 renderer of the draw lists the graphics
+                    bindings in src/system/ record, HLSL, screenshots
   src/audio/        mixer, sound-kit synthesizer, ADX output
   src/media/        Sofdec movies on FFmpeg
   src/ui/           SDL3 window, input and ImGui settings
@@ -674,10 +714,13 @@ macOS is not planned.
 
 11. User-friendly settings
 
-Use Dear ImGui with its SDL3 and Direct3D 11 backends. The installer
-(p3fes-tool install, opened by Install.cmd) has a file picker for the ISO.
-It shows verification and progress, and explains every failure in plain
-words (wrong region, wrong game, a bad dump).
+Use Dear ImGui with its SDL3 and Direct3D 11 backends. The installer is
+the window of `p3fes --install` (p3fes-tool stays headless, so it has no
+window of its own); Install.cmd opens it after building, and p3fes shows it
+whenever the game files are missing. It has a file picker for the ISO, copies
+the image into the game folder, runs p3fes-tool's selftest, extract, census
+and recompile steps as child processes, shows verification and progress, and
+explains every failure in plain words (wrong region, wrong game, a bad dump).
 
 In game, a settings overlay (F1 or a controller shortcut) provides:
 - display: window, borderless or fullscreen, monitor, resolution scale (1x is

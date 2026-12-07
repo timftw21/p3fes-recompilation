@@ -356,6 +356,10 @@ std::array<std::optional<u32>, 8> call_arguments(const Analysis& a, u32 call_pc)
 
 }  // namespace
 
+std::array<std::optional<u32>, 8> constant_call_arguments(const Analysis& a, u32 call_pc) {
+    return call_arguments(a, call_pc);
+}
+
 void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter& out) {
     const EeImage& img = a.image();
     const std::map<u32, NamedFunction> named = identify_functions(a);

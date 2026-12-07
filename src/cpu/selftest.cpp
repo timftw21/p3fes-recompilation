@@ -518,11 +518,13 @@ void test_vu0(Cases& t) {
     vu0::ctc2(c, 0, 9, 0);
     t("vu0: ctc2 writes I and a 16-bit VI, ignores VI0",
       vu0::cfc2(c, 21, 0) == 0x3F80'0000 && vu0::cfc2(c, 5, 0) == 0x2345 && vu0::cfc2(c, 0, 0) == 0);
-    // FBRST (28) and VPU_STAT (29) belong to the system bindings (step 3): until then they stop.
-    const auto vpu_stat = stopped([&] { vu0::cfc2(c, 29, 0x0010'0040); });
-    t("vu0: cfc2 of VPU_STAT stops at the instruction",
-      vpu_stat && vpu_stat->reason == StopReason::UnsupportedInstruction && vpu_stat->pc == 0x0010'0040);
-    t("vu0: ctc2 of FBRST stops", stopped([&] { vu0::ctc2(c, 28, 1, 0); }).has_value());
+    // FBRST (28) and VPU_STAT (29): no microprogram runs on VU0 or VU1, so reads give 0 and a write has nothing to
+    // break or reset (K-VU-CONTROL). The registers that start a microprogram (TPC 26, CMSAR1 31) still stop.
+    t("vu0: cfc2 of VPU_STAT and FBRST reads 0, ctc2 of FBRST is accepted",
+      vu0::cfc2(c, 29, 0x0010'0040) == 0 && vu0::cfc2(c, 28, 0x0010'0040) == 0 && !stopped([&] { vu0::ctc2(c, 28, 1, 0); }));
+    const auto cmsar1 = stopped([&] { vu0::ctc2(c, 31, 1, 0x0010'0044); });
+    t("vu0: ctc2 of CMSAR1 (which would start a VU1 microprogram) stops at the instruction",
+      cmsar1 && cmsar1->reason == StopReason::UnsupportedInstruction && cmsar1->pc == 0x0010'0044);
     // A destination of VF0 (nullptr) discards the result but still sets the flags.
     context_reset(c);
     vu0::fmac(c, vu0::Fmac::Add, nullptr, ones, neg1, vu0::kX);
@@ -567,11 +569,11 @@ void test_runtime(Cases& t) {
     c.gpr[3].lo = 2;  // the kernel call number is in $v1; PS2SDK names number 2 SetGsCrt
     const auto call = stopped([&] { syscall(c, 0x0010'0030); });
     t("runtime: an unbound syscall stops naming the number and the call",
-      call && call->reason == StopReason::UnboundSyscall && call->arg0 == 2 &&
+      call && call->reason == StopReason::UnboundKernelCall && call->arg0 == 2 &&
           std::string_view(call->text) == "SetGsCrt");
     const auto hardware = stopped([] { hardware_access(0x0010'0040, 0x1000'F000, 4, false); });
     t("runtime: a hardware access stops naming the register",
-      hardware && hardware->reason == StopReason::HardwareAccess && hardware->arg0 == 0x1000'F000 &&
+      hardware && hardware->reason == StopReason::HardwareReached && hardware->arg0 == 0x1000'F000 &&
           hardware->text[0] != 0);
     const u32 first = mfc0(c, cop0reg::Count);
     t("runtime: COP0 Count advances between reads", mfc0(c, cop0reg::Count) != first);

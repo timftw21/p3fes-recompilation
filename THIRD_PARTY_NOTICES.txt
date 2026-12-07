@@ -14,6 +14,41 @@ Unicorn 2.1.4 (MIPS only; built locally, not in the repository and not redistrib
             Never linked into or shipped with p3fes or p3fes-tool: each developer builds and loads their own
             copy, so it is never combined with or distributed alongside the project's GPL-3.0 code.
 
+stb_image 2.34 and stb_image_write 1.19 (used: stb_image_write, for PNG screenshots)
+  Pin:      third_party/stb/VERSION.txt (source URL, commit 6b5799bae8a1, sizes, SHA-256)
+  Licence:  MIT or public domain, at the user's choice (used under MIT; the notice is at the end of each header)
+  Used by:  src/render/png.cpp (p3fes-tool run --screenshots; p3fes's captures
+            and smoke-test screenshot). stb_image is vendored for the texture and icon
+            loading of later steps and not compiled yet.
+
+FFmpeg 8.1.3 (libavformat, libavcodec, libavutil, libswresample; a minimal static LGPL build)
+  Pin:      third_party/ffmpeg/VERSION.txt (source URL, size, SHA-256, configure line, library hashes)
+  Licence:  LGPL 2.1 or later (third_party/ffmpeg/COPYING.LGPLv2.1); configured without --enable-gpl, --enable-version3
+            or --enable-nonfree. Linked statically; the build keeps the libraries replaceable (rebuild with
+            third_party/ffmpeg/build.cmd and relink).
+  Used by:  src/media/ (Sofdec movies: the MPEG program stream demuxer, the MPEG-1 and MPEG-2 video decoders, the ADX
+            decoder, their parsers). System libraries it imports: bcrypt, ole32, user32.
+
+SDL3 3.4.14 (window, events, gamepads, audio device, file dialogs)
+  Pin:      third_party/sdl3/VERSION.txt (headers, SDL3.lib and SDL3.dll,
+            with their SHA-256)
+  Licence:  zlib (third_party/sdl3/LICENSE.txt)
+  Used by:  p3fes only (src/ui/). SDL3.dll is copied next to p3fes.exe at
+            build time; p3fes-tool does not link SDL3.
+
+Dear ImGui 1.93.0 (core, the SDL3 backend and the Direct3D 11 backend)
+  Pin:      third_party/imgui/VERSION.txt (files with their SHA-256)
+  Licence:  MIT (third_party/imgui/LICENSE.txt)
+  Used by:  p3fes only (the settings overlay and the installer, src/ui/).
+            The Direct3D 11 backend is unchanged; its two shaders are
+            compiled by FXC at build time (src/ui/shaders/imgui_*.hlsl) and
+            handed to it by src/ui/imgui_shaders.cpp, so nothing is compiled
+            at run time.
+
+Direct3D 11, DXGI and FXC (the Windows SDK's HLSL compiler) come from the Windows SDK and are not redistributed:
+  the renderer's HLSL (src/render/shaders/gs.hlsl) and the window's
+  (src/ui/shaders/) are compiled by CMake at build time and embedded.
+
 Facts used by the code, with their sources:
 
 - EE kernel system call numbers: PS2SDK, ee/kernel/include/syscallnr.h

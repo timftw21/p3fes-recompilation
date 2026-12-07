@@ -1,27 +1,27 @@
 category	address	text	referenced_by
 iop_path	0x005ce4d8	\FTP_IRX\	
 iop_path	0x005ce4e8	\IRX_NEW\	
-save_name	0x005e4840	/BASLUS-21569Save%d/BASLUS-21569Save%d	0x00191260
-save_name	0x005e4870	/BASLUS-21621SaveG%d/BASLUS-21621SaveG%d	0x00191260
-save_name	0x005e48a0	/BASLUS-21621Save%d/BASLUS-21621Save%d	0x00191260
-save_name	0x005e48e0	/BASLUS-21569Save%d	
-save_name	0x005e4900	/BASLUS-21621SaveG%d	
-save_name	0x005e4920	/BASLUS-99999Save%d	
-save_name	0x005e4940	/BASLUS-21621Save%d	
-save_name	0x005e4960	/BASLUS-99998Save%d	
-save_name	0x005e49a0	/BASLUS-99999Save%d/BASLUS-99999Save%d	
-save_name	0x005e49d0	/BASLUS-99998Save%d/BASLUS-99998Save%d	
-save_name	0x005e4a00	/BASLUS-21569Save%d/icon.ico	
-save_name	0x005e4a20	/BASLUS-21621SaveG%d/icon.ico	
-save_name	0x005e4a40	/BASLUS-99999Save%d/icon.ico	
-save_name	0x005e4a60	/BASLUS-21621Save%d/icon.ico	
-save_name	0x005e4a80	/BASLUS-99998Save%d/icon.ico	
-save_name	0x005e4aa0	/BASLUS-21569Save%d/icon.sys	
-save_name	0x005e4ac0	/BASLUS-21621SaveG%d/icon.sys	
-save_name	0x005e4ae0	/BASLUS-99999Save%d/icon.sys	
-save_name	0x005e4b00	/BASLUS-21621Save%d/icon.sys	
-save_name	0x005e4b20	/BASLUS-99998Save%d/icon.sys	
-disc_path	0x005e4e38	cdrom0:\	
+save_name	0x005e4840	/BASLUS-21569Save%d/BASLUS-21569Save%d	0x0018f2c0, 0x00190720, 0x00190cd0, 0x00191260, 0x00191660
+save_name	0x005e4870	/BASLUS-21621SaveG%d/BASLUS-21621SaveG%d	0x0018f2c0, 0x00190720, 0x00190cd0, 0x00191260, 0x00191660
+save_name	0x005e48a0	/BASLUS-21621Save%d/BASLUS-21621Save%d	0x0018f2c0, 0x00190720, 0x00190cd0, 0x00191260, 0x00191660
+save_name	0x005e48e0	/BASLUS-21569Save%d	0x0018f2c0
+save_name	0x005e4900	/BASLUS-21621SaveG%d	0x0018f2c0
+save_name	0x005e4920	/BASLUS-99999Save%d	0x0018f2c0
+save_name	0x005e4940	/BASLUS-21621Save%d	0x0018f2c0
+save_name	0x005e4960	/BASLUS-99998Save%d	0x0018f2c0
+save_name	0x005e49a0	/BASLUS-99999Save%d/BASLUS-99999Save%d	0x0018f2c0, 0x00190720, 0x00190cd0
+save_name	0x005e49d0	/BASLUS-99998Save%d/BASLUS-99998Save%d	0x0018f2c0, 0x00190720, 0x00190cd0
+save_name	0x005e4a00	/BASLUS-21569Save%d/icon.ico	0x0018f2c0
+save_name	0x005e4a20	/BASLUS-21621SaveG%d/icon.ico	0x0018f2c0
+save_name	0x005e4a40	/BASLUS-99999Save%d/icon.ico	0x0018f2c0
+save_name	0x005e4a60	/BASLUS-21621Save%d/icon.ico	0x0018f2c0
+save_name	0x005e4a80	/BASLUS-99998Save%d/icon.ico	0x0018f2c0
+save_name	0x005e4aa0	/BASLUS-21569Save%d/icon.sys	0x0018f2c0
+save_name	0x005e4ac0	/BASLUS-21621SaveG%d/icon.sys	0x0018f2c0
+save_name	0x005e4ae0	/BASLUS-99999Save%d/icon.sys	0x0018f2c0
+save_name	0x005e4b00	/BASLUS-21621Save%d/icon.sys	0x0018f2c0
+save_name	0x005e4b20	/BASLUS-99998Save%d/icon.sys	0x0018f2c0
+disc_path	0x005e4e38	cdrom0:\	0x001934f0
 iop_path	0x005e5386	FTP_IRX	
 iop_path	0x005e5416	IRX_NEW	
 iop_module	0x00635e76	ATAD.IRX	

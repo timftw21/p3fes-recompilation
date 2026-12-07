@@ -13,8 +13,18 @@ const FunctionEntry* g_table = nullptr;
 size_t g_table_size = 0;
 std::atomic<bool> g_stop_requested{false};
 SyscallHandler g_syscall_handler = nullptr;
+SafePointHandler g_safe_point_handler = nullptr;
+CountHandler g_count_handler = nullptr;
+TimerLoadHandler g_timer_load = nullptr;
+TimerStoreHandler g_timer_store = nullptr;
+HardwareLoadHandler g_hardware_load = nullptr;
+HardwareStoreHandler g_hardware_store = nullptr;
+Cop0ConditionHandler g_cop0_condition = nullptr;
 
 }  // namespace
+
+CallTraceHandler g_call_trace = nullptr;
+void set_call_trace(CallTraceHandler handler) { g_call_trace = handler; }
 
 void set_function_table(const FunctionEntry* entries, size_t count) {
     g_table = entries;
@@ -33,16 +43,28 @@ GuestFn lookup_function(u32 address) {
     return it != end && it->address == address ? it->function : nullptr;
 }
 
+u32 function_containing(u32 pc) {
+    const FunctionEntry* end = g_table + g_table_size;
+    const FunctionEntry* it = std::upper_bound(g_table, end, pc,
+                                               [](u32 a, const FunctionEntry& e) { return a < e.address; });
+    return it == g_table ? 0 : (it - 1)->address;
+}
+
 void stop_return_mismatch(u32 pc, u32 expected, u32 actual) {
     stop(StopReason::ReturnMismatch, pc, expected, actual);
 }
 
+void set_safe_point_handler(SafePointHandler handler) { g_safe_point_handler = handler; }
+
 void safe_point(Context& c, u32 pc) {
-    if (g_stop_requested.load(std::memory_order_relaxed)) {
-        c.pending_event = 0;
-        stop(StopReason::TimeLimit, pc);
+    if (g_safe_point_handler) {
+        g_safe_point_handler(c, pc);
+        return;
     }
+    // No kernel: only a requested stop matters, and nothing else needs the budget.
     c.pending_event = 0;
+    c.budget = kUnlimitedBudget;
+    if (g_stop_requested.load(std::memory_order_relaxed)) stop(StopReason::TimeLimit, pc);
 }
 
 void request_stop(Context& c) {
@@ -50,28 +72,108 @@ void request_stop(Context& c) {
     __atomic_store_n(&c.pending_event, u8{1}, __ATOMIC_RELAXED);
 }
 
+void request_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
+
+bool stop_requested() { return g_stop_requested.load(std::memory_order_relaxed); }
+void clear_stop_request() { g_stop_requested.store(false, std::memory_order_relaxed); }
+
 void set_syscall_handler(SyscallHandler handler) { g_syscall_handler = handler; }
 
 void syscall(Context& c, u32 pc) {
     const s32 number = static_cast<s32>(c.gpr[3].lo);
     if (g_syscall_handler && g_syscall_handler(c, number, pc)) return;
-    stop(StopReason::UnboundSyscall, pc, static_cast<u64>(static_cast<s64>(number)), 0, ps2::syscall_name(number));
+    GuestStop s(StopReason::UnboundKernelCall, pc, static_cast<u64>(static_cast<s64>(number)), 0,
+                ps2::syscall_name(number));
+    s.function = function_containing(pc);
+    s.caller = static_cast<u32>(c.gpr[31].lo);
+    throw s;
 }
 
 void hardware_access(u32 pc, u32 address, u32 size, bool store) {
     const auto reg = ps2::hardware_register(address);
     const std::string name = reg ? (reg->name.empty() ? reg->unit : reg->name) : std::string();
-    stop(StopReason::HardwareAccess, pc, address, size | (store ? 0x100u : 0u), name);
+    GuestStop s(StopReason::HardwareReached, pc, address, size | (store ? 0x100u : 0u), name);
+    s.function = function_containing(pc);
+    throw s;
 }
 
+void set_timer_handlers(TimerLoadHandler load, TimerStoreHandler store) {
+    g_timer_load = load;
+    g_timer_store = store;
+}
+
+u32 timer_load(Context& c, u32 pc, u32 address) {
+    if (g_timer_load) return g_timer_load(c, pc, address);
+    hardware_access(pc, address, 4, false);
+}
+
+void timer_store(Context& c, u32 pc, u32 address, u32 value) {
+    if (g_timer_store) return g_timer_store(c, pc, address, value);
+    hardware_access(pc, address, 4, true);
+}
+
+void set_hardware_handlers(HardwareLoadHandler load, HardwareStoreHandler store) {
+    g_hardware_load = load;
+    g_hardware_store = store;
+}
+
+u32 hw_load32(Context& c, u32 pc, u32 address) {
+    if (g_hardware_load) return static_cast<u32>(g_hardware_load(c, pc, address, 4));
+    hardware_access(pc, address, 4, false);
+}
+
+u64 hw_load64(Context& c, u32 pc, u32 address) {
+    if (g_hardware_load) return g_hardware_load(c, pc, address, 8);
+    hardware_access(pc, address, 8, false);
+}
+
+void hw_store32(Context& c, u32 pc, u32 address, u32 value) {
+    if (g_hardware_store) return g_hardware_store(c, pc, address, 4, value);
+    hardware_access(pc, address, 4, true);
+}
+
+void hw_store64(Context& c, u32 pc, u32 address, u64 value) {
+    if (g_hardware_store) return g_hardware_store(c, pc, address, 8, value);
+    hardware_access(pc, address, 8, true);
+}
+
+void unbound_function(Context& c, u32 address, const char* name) {
+    GuestStop s(StopReason::UnboundFunction, address, address, 0, name);
+    s.function = address;
+    s.caller = static_cast<u32>(c.gpr[31].lo);
+    throw s;
+}
+
+void set_count_handler(CountHandler handler) { g_count_handler = handler; }
+
 u32 mfc0(Context& c, unsigned reg) {
-    // Count runs from the guest clock, which does not exist yet: it counts up on every read so that code
-    // waiting for it to advance finishes.
-    if (reg == cop0reg::Count) c.cop0[reg] += 0x100;
+    if (reg == cop0reg::Count) {
+        if (g_count_handler) return g_count_handler(c);
+        // No guest clock: count up on every read so that code waiting for it to advance finishes.
+        c.cop0[reg] += 0x100;
+    }
     return c.cop0[reg & 31];
 }
 
-bool cop0_condition(Context&, u32 pc) { stop(StopReason::UnsupportedInstruction, pc, 0, 0, "bc0 (CPCOND0)"); }
+void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value) {
+    constexpr u32 kCoprocessorUsable = 0xF000'0000u;
+    if (reg == cop0reg::Status) {
+        const u32 old = c.cop0[cop0reg::Status];
+        if (((old ^ value) & ~kCoprocessorUsable) == 0) {
+            c.cop0[cop0reg::Status] = value;
+            return;
+        }
+        stop(StopReason::UnsupportedInstruction, pc, value, old, "mtc0 Status changes more than CU0-CU3");
+    }
+    stop(StopReason::UnsupportedInstruction, pc, value, reg, "mtc0 outside the kernel binding");
+}
+
+void set_cop0_condition_handler(Cop0ConditionHandler handler) { g_cop0_condition = handler; }
+
+bool cop0_condition(Context& c, u32 pc) {
+    if (g_cop0_condition) return g_cop0_condition(c, pc);
+    stop(StopReason::UnsupportedInstruction, pc, 0, 0, "bc0 (CPCOND0)");
+}
 bool vu0_condition(Context&, u32 pc) { stop(StopReason::UnsupportedInstruction, pc, 0, 0, "bc2 (VU0 busy)"); }
 
 void stop_unsupported(u32 pc, u32 word, const char* name) {

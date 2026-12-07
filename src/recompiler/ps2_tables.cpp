@@ -155,4 +155,16 @@ std::optional<HardwareRegister> hardware_register(u32 address) {
     return std::nullopt;
 }
 
+bool hardware_hooked(const HardwareRegister& reg, u32 size) {
+    if (reg.name.empty()) return false;
+    if (reg.unit == "GS") return size == 8 || size == 4; // a word store writes the low half of the register
+    if (reg.unit == "INTC") return size == 4 && (reg.name == "I_STAT" || reg.name == "I_MASK");
+    if (reg.unit == "VIF0" || reg.unit == "VIF1") return size == 4 && reg.name.ends_with("_ERR");
+    if (reg.unit != "DMAC" || size != 4) return false;
+    if (reg.name.starts_with("D_")) return true;
+    if (reg.name.starts_with("D8_") || reg.name.starts_with("D9_"))
+        return !reg.name.ends_with("ASR0") && !reg.name.ends_with("ASR1");
+    return false;
+}
+
 }  // namespace p3fes::ps2

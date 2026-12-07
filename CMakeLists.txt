@@ -24,6 +24,9 @@ endif()
 
 # Shared core: everything both executables use.
 add_library(p3fes_core STATIC
+    src/audio/mixer.cpp
+    src/audio/sound_kit.cpp
+    src/audio/spu.cpp
     src/common/bytes.cpp
     src/common/cpu.cpp
     src/common/file.cpp
@@ -42,6 +45,7 @@ add_library(p3fes_core STATIC
     src/install/install.cpp
     src/install/iop.cpp
     src/install/iso9660.cpp
+    src/recompiler/bindings.cpp
     src/recompiler/census.cpp
     src/recompiler/ee_analysis.cpp
     src/recompiler/elf.cpp
@@ -55,12 +59,86 @@ add_library(p3fes_core STATIC
     src/recompiler/r5900.cpp
     src/recompiler/recompile.cpp
     src/recompiler/vu.cpp
+    src/render/png.cpp
+    src/media/movie.cpp
+    src/render/renderer.cpp
+    src/system/fiber.cpp
+    src/system/graphics.cpp
+    src/system/rw_pipelines.cpp
+    src/system/cdvd.cpp
+    src/system/cri.cpp
+    src/system/iop_sif.cpp
+    src/system/input_script.cpp
+    src/system/kernel.cpp
+    src/system/kernel_calls.cpp
+    src/system/audio_source.cpp
+    src/system/console_clock.cpp
+    src/system/mc2.cpp
+    src/system/movie.cpp
+    src/system/memcard.cpp
+    src/system/pacer.cpp
+    src/system/natives.cpp
+    src/system/pad.cpp
+    src/system/program.cpp
+    src/system/sound.cpp
+    src/system/timers.cpp
+    src/ui/input_map.cpp
+    src/ui/settings.cpp
 )
 target_include_directories(p3fes_core PUBLIC src)
 target_compile_options(p3fes_core PRIVATE ${P3FES_WARNINGS})
 
+# FFmpeg 8.1.3 (LGPL, static, third_party/ffmpeg): the movies' demuxer and decoders (src/media/).
+set(P3FES_FFMPEG ${CMAKE_SOURCE_DIR}/third_party/ffmpeg)
+target_include_directories(p3fes_core PUBLIC ${P3FES_FFMPEG}/include)
+target_link_libraries(p3fes_core PUBLIC ${P3FES_FFMPEG}/lib/avformat.lib ${P3FES_FFMPEG}/lib/avcodec.lib
+    ${P3FES_FFMPEG}/lib/avutil.lib ${P3FES_FFMPEG}/lib/swresample.lib bcrypt ole32 user32)
+
+# The renderer (src/render/): Direct3D 11 and DXGI from the Windows SDK, stb_image_write for PNG screenshots
+# (third_party/stb), and its HLSL, compiled with the SDK's FXC at build time and embedded as byte arrays
+# (DESIGN.txt section 2: nothing is compiled at run time).
+if(WIN32)
+    file(GLOB P3FES_FXC_CANDIDATES "C:/Program Files (x86)/Windows Kits/10/bin/*/x64/fxc.exe")
+    list(SORT P3FES_FXC_CANDIDATES)
+    list(REVERSE P3FES_FXC_CANDIDATES)
+    find_program(P3FES_FXC fxc HINTS "$ENV{WindowsSdkVerBinPath}x64" ${P3FES_FXC_CANDIDATES})
+    if(NOT P3FES_FXC)
+        message(FATAL_ERROR "fxc.exe (the Windows SDK's HLSL compiler) was not found.")
+    endif()
+    set(P3FES_SHADER_SOURCE ${CMAKE_SOURCE_DIR}/src/render/shaders/gs.hlsl)
+    set(P3FES_SHADER_DIR ${CMAKE_BINARY_DIR}/shaders)
+    file(MAKE_DIRECTORY ${P3FES_SHADER_DIR})
+    set(P3FES_SHADER_HEADERS "")
+    # p3fes_add_shader(<header name> <variable> <profile> <entry point>)
+    function(p3fes_add_shader name variable profile entry)
+        set(shader_source ${P3FES_SHADER_SOURCE})
+        if(ARGC GREATER 4)
+            set(shader_source ${ARGV4})
+        endif()
+        add_custom_command(OUTPUT ${P3FES_SHADER_DIR}/${name}.h
+            COMMAND ${P3FES_FXC} /nologo /T ${profile} /E ${entry} /O3 /Fh ${P3FES_SHADER_DIR}/${name}.h /Vn ${variable}
+                    ${shader_source}
+            DEPENDS ${shader_source}
+            COMMENT "FXC ${profile} ${entry}"
+            VERBATIM)
+        set(P3FES_SHADER_HEADERS ${P3FES_SHADER_HEADERS} ${P3FES_SHADER_DIR}/${name}.h PARENT_SCOPE)
+    endfunction()
+    p3fes_add_shader(gs_vs_main g_vs_main vs_5_0 VSMain)
+    p3fes_add_shader(gs_ps_main g_ps_main ps_5_0 PSMain)
+    p3fes_add_shader(gs_vs_full g_vs_full vs_5_0 VSFull)
+    p3fes_add_shader(gs_ps_present g_ps_present ps_5_0 PSPresent)
+    # Step 5 (RenderWare 3D): the VU1 equivalents (vertex shaders that feed gs.hlsl's pixel shader).
+    p3fes_add_shader(vu1_vs_ps2all g_vs_mesh vs_5_0 VSMesh ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
+    add_custom_target(p3fes_shaders DEPENDS ${P3FES_SHADER_HEADERS})
+    add_dependencies(p3fes_core p3fes_shaders)
+    target_include_directories(p3fes_core PRIVATE ${P3FES_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/stb)
+    target_link_libraries(p3fes_core PUBLIC d3d11 dxgi)
+endif()
+
 add_executable(p3fes-tool
     src/tool.cpp
+    src/diagnostics/boot_plan.cpp
+    src/diagnostics/movie_command.cpp
     src/diagnostics/cpu_bench.cpp
     src/diagnostics/cpu_command.cpp
     src/diagnostics/cpu_model.cpp
@@ -68,6 +146,12 @@ add_executable(p3fes-tool
     src/diagnostics/cpu_unicorn.cpp
     src/diagnostics/mmi_reference.cpp
     src/diagnostics/run.cpp
+    src/diagnostics/run_selftest.cpp
+    src/diagnostics/run_selftest_audio.cpp
+    src/diagnostics/run_selftest_graphics.cpp
+    src/diagnostics/run_selftest_play.cpp
+    src/diagnostics/run_selftest_render.cpp
+    src/diagnostics/run_selftest_services.cpp
     src/diagnostics/unicorn_oracle.cpp
 )
 target_link_libraries(p3fes-tool PRIVATE p3fes_core)
@@ -117,4 +201,67 @@ if(EXISTS ${P3FES_TESTS_DIR}/sources.cmake)
     endif()
     target_link_libraries(p3fes-tool PRIVATE p3fes_tests)
     target_compile_definitions(p3fes-tool PRIVATE P3FES_HAVE_TESTS=1)
+endif()
+
+# ---- p3fes: the game (src/play.cpp, src/ui/): SDL3 window, input, audio, Dear ImGui settings, the installer ----
+if(WIN32)
+    set(P3FES_UI_SHADER_DIR ${CMAKE_BINARY_DIR}/shaders)
+    # p3fes_add_ui_shader(<header> <variable> <profile> <entry> <source file>)
+    function(p3fes_add_ui_shader header variable profile entry source)
+        add_custom_command(OUTPUT ${P3FES_UI_SHADER_DIR}/${header}.h
+            COMMAND ${P3FES_FXC} /nologo /T ${profile} /E ${entry} /O3 /Fh ${P3FES_UI_SHADER_DIR}/${header}.h /Vn ${variable} ${source}
+            DEPENDS ${source}
+            COMMENT "FXC ${profile} ${header}"
+            VERBATIM)
+        set(P3FES_UI_SHADER_HEADERS ${P3FES_UI_SHADER_HEADERS} ${P3FES_UI_SHADER_DIR}/${header}.h PARENT_SCOPE)
+    endfunction()
+    set(P3FES_UI_SHADER_HEADERS "")
+    p3fes_add_ui_shader(ui_present_vs g_ui_vs vs_5_0 VSMain ${CMAKE_SOURCE_DIR}/src/ui/shaders/ui_present.hlsl)
+    p3fes_add_ui_shader(ui_present_ps g_ui_ps ps_5_0 PSMain ${CMAKE_SOURCE_DIR}/src/ui/shaders/ui_present.hlsl)
+    p3fes_add_ui_shader(imgui_vs g_imgui_vs vs_4_0 main ${CMAKE_SOURCE_DIR}/src/ui/shaders/imgui_vs.hlsl)
+    p3fes_add_ui_shader(imgui_ps g_imgui_ps ps_4_0 main ${CMAKE_SOURCE_DIR}/src/ui/shaders/imgui_ps.hlsl)
+    add_custom_target(p3fes_ui_shaders DEPENDS ${P3FES_UI_SHADER_HEADERS})
+
+    set(P3FES_IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
+    add_library(p3fes_imgui STATIC
+        ${P3FES_IMGUI_DIR}/imgui.cpp
+        ${P3FES_IMGUI_DIR}/imgui_draw.cpp
+        ${P3FES_IMGUI_DIR}/imgui_tables.cpp
+        ${P3FES_IMGUI_DIR}/imgui_widgets.cpp
+        ${P3FES_IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
+        ${P3FES_IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+        src/ui/imgui_shaders.cpp)
+    add_dependencies(p3fes_imgui p3fes_ui_shaders)
+    target_include_directories(p3fes_imgui PUBLIC ${P3FES_IMGUI_DIR} ${CMAKE_SOURCE_DIR}/third_party/sdl3/include)
+    target_include_directories(p3fes_imgui PRIVATE ${P3FES_UI_SHADER_DIR})
+    # The backend's two shaders come from FXC at build time (src/ui/imgui_shaders.cpp), not from D3DCompile at run time.
+    set_source_files_properties(${P3FES_IMGUI_DIR}/backends/imgui_impl_dx11.cpp PROPERTIES COMPILE_DEFINITIONS D3DCompile=p3fes_precompiled_imgui_shader)
+    target_link_libraries(p3fes_imgui PUBLIC d3d11 dxgi)
+
+    add_executable(p3fes
+        src/play.cpp
+        src/ui/app.cpp
+        src/ui/audio_device.cpp
+        src/ui/capture.cpp
+        src/ui/imgui_host.cpp
+        src/ui/input_device.cpp
+        src/ui/installer.cpp
+        src/ui/overlay.cpp
+        src/ui/presenter.cpp
+        src/ui/swapchain.cpp)
+    add_dependencies(p3fes p3fes_ui_shaders)
+    target_include_directories(p3fes PRIVATE ${P3FES_UI_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/sdl3/include ${CMAKE_SOURCE_DIR}/third_party/stb)
+    target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui ${CMAKE_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib)
+    target_compile_options(p3fes PRIVATE ${P3FES_WARNINGS})
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_link_options(p3fes PRIVATE /HIGHENTROPYVA:NO /STACK:67108864)
+    endif()
+    if(TARGET p3fes_guest)
+        target_link_libraries(p3fes PRIVATE p3fes_guest)
+        target_compile_definitions(p3fes PRIVATE P3FES_HAVE_GUEST=1)
+    endif()
+    # SDL3.dll next to p3fes.exe
+    add_custom_command(TARGET p3fes POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/third_party/sdl3/bin/SDL3.dll $<TARGET_FILE_DIR:p3fes>/SDL3.dll
+        VERBATIM)
 endif()

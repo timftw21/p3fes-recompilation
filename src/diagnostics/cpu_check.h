@@ -3,6 +3,7 @@
 // mismatches every check reports (form, inputs, translated result, oracle result).
 
 #include <map>
+#include <set>
 
 #include "common/json.h"
 #include "install/install.h"
@@ -78,7 +79,11 @@ struct LeafCandidate {
     u32 start;
     bool r2;
 };
-std::vector<LeafCandidate> leaf_candidates(const ee::Analysis& analysis, std::map<std::string, u32>& rejected);
+// Functions that native code stands in for (knowledge/platform-bindings.tsv) are not candidates: their translated
+// form is a thunk, not the original's code.
+std::vector<LeafCandidate> leaf_candidates(const ee::Analysis& analysis, std::map<std::string, u32>& rejected,
+                                           const std::set<u32>& bound = {});
+std::set<u32> bound_function_addresses(const Paths& paths);
 
 // The checks; each writes its JSON object into `out` (an open object's body) and returns the number of
 // mismatches.

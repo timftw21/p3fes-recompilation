@@ -7,21 +7,29 @@ namespace p3fes::ee {
 ProgramInfo::ProgramInfo(const Analysis& a, const EmitOptions& options) : analysis(a) {
     ctx.promoted = options.promote;
     ctx.exact_flags = options.exact_flags;
+    ctx.block_safe_points = options.block_safe_points;
     ctx.plan = plan_flags(find_flag_consumers(a));
     for (const ConstantRef& c : a.constants())
         if (c.kind == RefKind::Load || c.kind == RefKind::Store) mem_refs.emplace(c.pc, &c);
+    for (const ConstantRef& c : a.flow_hardware_refs()) mem_refs.emplace(c.pc, &c);
     for (const JumpTable& t : a.jump_tables()) tables.emplace(t.jr_pc, &t);
     for (const PointerJump& p : a.pointer_jumps()) pointer_jumps.insert(p.pc);
     for (const auto& [start, f] : a.functions()) starts.insert(start);
+    if (options.bindings)
+        for (const auto& [address, row] : options.bindings->by_address)
+            if (starts.contains(address)) (row->kind == "observe" ? observed : bound).emplace(address, row);
 }
 
 RegSet ProgramInfo::writes_of_call(u32 target) const {
     if (const auto it = callee_writes.find(target); it != callee_writes.end()) return it->second;
     // An address inside a function's body (an extra entry) runs that function's code.
-    if (const Function* owner = analysis.function_containing(target))
-        if (const auto it = callee_writes.find(owner->start); it != callee_writes.end()) return it->second;
+    // (Not for an address inside a bound function: the thunk's declared writes belong to the function's start.)
     RegSet all;
     all.set();
+    if (const Function* owner = analysis.function_containing(target))
+        if (const auto it = callee_writes.find(owner->start);
+            it != callee_writes.end() && !bound.contains(owner->start))
+            return it->second;
     return all;
 }
 
@@ -30,6 +38,9 @@ Program emit_program(const Analysis& analysis, const EmitOptions& options) {
     if (info.ctx.promoted) summarize_functions(info);
     ProgramState state;
     Program program;
+    if (options.bindings)
+        for (const auto& [address, row] : options.bindings->by_address)
+            if (!info.starts.contains(address)) state.report.bindings_not_functions.push_back(address);
     for (const auto& [start, f] : analysis.functions())
         program.functions.push_back(emit_function(info, state, f, start));
 
@@ -120,10 +131,12 @@ WriteStats write_program(const Program& program, const fs::path& dir, const Emit
     std::ranges::sort(addresses);
 
     std::string header(kBanner);
-    header += "#pragma once\n#include \"cpu/context.h\"\n#include \"cpu/runtime.h\"\n\nnamespace guest {\n";
+    header += "#pragma once\n#include \"cpu/context.h\"\n#include \"cpu/runtime.h\"\n#include \"system/natives.h\"\n"
+              "\nnamespace guest {\n";
     // How this library was generated, for the checks (they compare only what the generated flags computed).
-    header += std::format("inline constexpr bool kPromoted = {};\ninline constexpr bool kExactFlags = {};\n\n",
-                          options.promote, options.exact_flags);
+    header += std::format("inline constexpr bool kPromoted = {};\ninline constexpr bool kExactFlags = {};\n"
+                          "inline constexpr bool kBlockSafePoints = {};\n\n",
+                          options.promote, options.exact_flags, options.block_safe_points);
     for (const u32 a : addresses) header += std::format("void {}(p3fes::cpu::Context& c);\n", function_name(a));
     header += "\nextern const p3fes::cpu::FunctionEntry kFunctionTable[];\nextern const unsigned long long "
               "kFunctionTableSize;\n"

@@ -81,6 +81,10 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     emit_options.shard_kib = options.shard_kib;
     emit_options.promote = options.promote;
     emit_options.exact_flags = options.exact_flags;
+    emit_options.block_safe_points = options.block_safe_points;
+    // The functions native code stands in for (hand-written; extract and census never touch it).
+    const Bindings bindings = load_bindings(paths.knowledge / "platform-bindings.tsv");
+    emit_options.bindings = &bindings;
     const EeImage elf = load_executable(paths);
     std::println(stderr, "Analysing the executable");
     const ee::Analysis analysis(elf);
@@ -110,10 +114,40 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     }
 
     const bool ok = r.unsupported.empty() && r.unknown_targets.empty() && analysis.undecodable().empty() &&
-                    analysis.unresolved_jumps().empty() && analysis.bad_targets().empty();
+                    analysis.unresolved_jumps().empty() && analysis.bad_targets().empty() &&
+                    r.bindings_not_functions.empty();
     out.begin_object();
     out.field("ok", ok).field("stage", options.generate ? "all" : "analysis");
     out.field("executable_sha256", supported::kElfSha256);
+
+    // Binding coverage is reported apart from the translated code: how much of the executable native code
+    // replaces, and what stops are left.
+    {
+        std::map<std::string, u32> by_kind;
+        u32 functions = 0, kernel_calls = 0;
+        for (const BindingRow& row : bindings.rows) {
+            ++by_kind[row.kind];
+            (row.is_kernel_call ? kernel_calls : functions) += 1;
+        }
+        out.key("bindings").begin_object();
+        out.field("file", "knowledge/platform-bindings.tsv").field("rows", bindings.rows.size());
+        out.field("guest_functions", functions).field("kernel_calls", kernel_calls);
+        out.key("rows_by_kind").begin_object();
+        for (const auto& [kind, n] : by_kind) out.field(kind, n);
+        out.end_object();
+        out.field("functions_replaced_by_thunks", r.bound_functions);
+        out.field("guest_instructions_not_translated", r.bound_instructions);
+        out.field("guest_instructions_translated", instructions - r.bound_instructions);
+        out.key("addresses_that_are_not_function_starts").begin_array();
+        for (const u32 a : r.bindings_not_functions) out.value(address(a));
+        out.end_array();
+        // Addresses inside a bound function's range that other code reaches: they keep the translated original.
+        out.key("branches_into_the_range_of_bound_functions").begin_array();
+        for (const ee::Landing& l : r.landings_in_bound)
+            out.begin_object().field("pc", address(l.pc)).field("target", address(l.target)).end_object();
+        out.end_array();
+        out.end_object();
+    }
     out.key("analysis").begin_object();
     out.field("functions", analysis.functions().size()).field("instructions", instructions);
     out.field("code_start", address(analysis.code_start())).field("code_end", address(analysis.code_end()));

@@ -1,9 +1,8 @@
 #pragma once
 // The runtime pieces translated code calls out to (DESIGN.txt sections 2 and 3): the table of verified call
 // targets, the safe point, and the hooks for everything the generated code does not decide itself (system
-// calls, hardware registers, COP0). Each hook that has no binding yet stops the run with a named reason;
-// step 3 replaces those stops with native implementations. Nothing here decodes or interprets guest
-// instructions.
+// calls, hardware registers, COP0). The kernel binding (src/system/kernel.cpp) installs the handlers; a hook
+// with none stops the run with a named reason. Nothing here decodes or interprets guest instructions.
 
 #include "cpu/context.h"
 #include "cpu/stop.h"
@@ -23,31 +22,55 @@ void set_function_table(const FunctionEntry* entries, size_t count);
 const FunctionEntry* function_table(size_t& count);
 // Binary search for a call target; null when the address is not a verified target.
 GuestFn lookup_function(u32 address);
+// The start of the function or extra entry at or below `pc` (0 when the table is empty or `pc` is below it): the
+// guest function whose code contains `pc`, for stop reports.
+u32 function_containing(u32 pc);
+
+// Called with every indirect call or jump's target when a run asks for the census of them (run --trace-calls): the
+// functions the game reaches through pointers (RenderWare's device and pipeline callbacks, the engine's tables).
+using CallTraceHandler = void (*)(u32 target, u32 pc);
+extern CallTraceHandler g_call_trace;
+void set_call_trace(CallTraceHandler handler);
 
 // The function an indirect call or jump goes to; stops with UnknownIndirectTarget at `pc` for an address that
 // is not a verified target.
 inline GuestFn resolve_function(u32 target, u32 pc) {
     GuestFn function = lookup_function(target);
     if (__builtin_expect(function == nullptr, 0)) stop(StopReason::UnknownIndirectTarget, pc, target);
+    if (__builtin_expect(g_call_trace != nullptr, 0)) g_call_trace(target, pc);
     return function;
 }
 
 [[noreturn]] __attribute__((cold, noinline)) void stop_return_mismatch(u32 pc, u32 expected, u32 actual);
 
-// Called at function entries and loop back-edges when Context::pending_event is set. Interrupts, timers and
-// preemption will run here; for now it only ends the run when a time limit was requested.
+// Virtual time: one loop back-edge stands for this many EE cycles (294.912 MHz). Back-edges are the only way
+// guest code can wait without a kernel call, so counting them makes time advance in busy-wait loops, and does so
+// identically on every run.
+inline constexpr u32 kCyclesPerBackEdge = 16;
+
+// Called at function entries when Context::pending_event is set and at loop back-edges when the budget runs out
+// or pending_event is set. The kernel's handler advances the virtual clock, runs due events, delivers
+// interrupts and preempts the thread. Without one it only ends the run when a stop was requested.
 //
 // Translated functions keep their registers in locals (emit_state.h). A safe point reached in the middle of a
 // function writes back the registers it changed before the call and does not load any after it, so whatever
 // runs here (an interrupt handler, another thread) must leave this thread's context as it found it when it
 // returns, as a thread switch or an interrupt return does on the real machine.
+using SafePointHandler = void (*)(Context& c, u32 pc);
+void set_safe_point_handler(SafePointHandler handler);
 __attribute__((cold, noinline)) void safe_point(Context& c, u32 pc);
 // Asks the running thread to stop at its next safe point (from another thread: a watchdog).
 void request_stop(Context& c);
+// The request alone, for when there is no context to flag: the kernel looks at it at every safe point's slow
+// path (which every loop reaches within one budget) and each time its scheduler runs.
+void request_stop();
+bool stop_requested();
+// Clears a request (a watchdog that is disarmed).
+void clear_stop_request();
 
-// SYSCALL: the call number is in $v1 (negative for the interrupt-context forms). The kernel binding (step 3)
-// installs a handler that implements the calls it knows; without one, or for a call the handler does not
-// know, the run stops with UnboundSyscall naming the number and its PS2SDK name.
+// SYSCALL: the call number is in $v1 (negative for the interrupt-context forms). The kernel binding installs a
+// handler that implements the calls it knows; without one, or for a call the handler does not know, the run
+// stops with UnboundKernelCall naming the number, its PS2SDK name, the caller and the thread.
 using SyscallHandler = bool (*)(Context& c, s32 number, u32 pc);  // false: not bound
 void set_syscall_handler(SyscallHandler handler);
 void syscall(Context& c, u32 pc);
@@ -55,11 +78,48 @@ void syscall(Context& c, u32 pc);
 // A load or store whose address the analysis proved is a hardware register.
 [[noreturn]] __attribute__((cold, noinline)) void hardware_access(u32 pc, u32 address, u32 size, bool store);
 
-// MFC0 reads the COP0 registers the game can see; Count comes from the guest clock (a stub that counts up on
-// every read for now). MTC0 is stop_unsupported: COP0 writes belong to the kernel binding.
-u32 mfc0(Context& c, unsigned reg);
+// A word load or store the analysis proved is an EE timer register (T0-T3 at 0x10000000 + 0x800 * n: COUNT +0,
+// MODE +0x10, COMP +0x20, HOLD +0x30; the kseg mirrors too). The kernel binding reads the guest clock for a
+// counter and records the writes (system/timers.cpp); without one, or for what it does not model, the access is a
+// HardwareReached stop naming the register.
+using TimerLoadHandler = u32 (*)(Context& c, u32 pc, u32 address);
+using TimerStoreHandler = void (*)(Context& c, u32 pc, u32 address, u32 value);
+void set_timer_handlers(TimerLoadHandler load, TimerStoreHandler store);
+u32 timer_load(Context& c, u32 pc, u32 address);
+void timer_store(Context& c, u32 pc, u32 address, u32 value);
 
-// BC0F/BC0T test CPCOND0 and BC2F/BC2T VU0's busy state; both belong to the system bindings. They stop.
+// A word or doubleword load or store the analysis proved is one of the hardware registers the native services answer
+// themselves (ps2::hardware_hooked: the DMAC's status and control registers and the scratchpad channels 8 and 9, and
+// the GS's privileged registers, which the virtual display answers; src/system/graphics.cpp,
+// knowledge/graphics_bindings.md). The handlers get the width in bytes; they stop the run with HardwareReached for a
+// register or a use they do not model, and so does the default when no service is attached.
+using HardwareLoadHandler = u64 (*)(Context& c, u32 pc, u32 address, u32 size);
+using HardwareStoreHandler = void (*)(Context& c, u32 pc, u32 address, u32 size, u64 value);
+void set_hardware_handlers(HardwareLoadHandler load, HardwareStoreHandler store);
+u32 hw_load32(Context& c, u32 pc, u32 address);
+u64 hw_load64(Context& c, u32 pc, u32 address);
+void hw_store32(Context& c, u32 pc, u32 address, u32 value);
+void hw_store64(Context& c, u32 pc, u32 address, u64 value);
+
+// What the generated thunk of an identified but unbound library function does: stop naming it, its caller and
+// the thread (UnboundFunction).
+[[noreturn]] __attribute__((cold, noinline)) void unbound_function(Context& c, u32 address, const char* name);
+
+// MFC0 reads the COP0 registers the game can see; Count comes from the guest clock when the kernel provides
+// one (otherwise it counts up on every read). MTC0 is stop_unsupported: COP0 writes belong to the kernel binding.
+using CountHandler = u32 (*)(Context& c);
+void set_count_handler(CountHandler handler);
+u32 mfc0(Context& c, unsigned reg);
+// MTC0: a write that only changes the coprocessor-usable bits of Status (CU0-CU3, bits 28-31: the game enables VU0's
+// macro mode that way) is stored; any other change to Status, and every other COP0 register, is the kernel's and stops
+// the run (UnsupportedInstruction naming the register). knowledge/kernel_semantics.md K-COP0-STATUS.
+void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value);
+
+// BC0F/BC0T test CPCOND0 (every DMA channel D_PCR selects is idle) and BC2F/BC2T VU0's busy state; both belong to the
+// system bindings. The graphics service answers CPCOND0 (no transfer is ever in flight, so true); without it, and for
+// VU0, they stop.
+using Cop0ConditionHandler = bool (*)(Context& c, u32 pc);
+void set_cop0_condition_handler(Cop0ConditionHandler handler);
 bool cop0_condition(Context& c, u32 pc);
 bool vu0_condition(Context& c, u32 pc);
 

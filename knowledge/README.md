@@ -23,10 +23,18 @@ changed. Findings go in this README.
 | `library_stamps.tsv` | Sony SDK stamps and CRI version strings in the executable, with the functions that reference them |
 | `strings_of_interest.tsv` | save names, IOP module paths, archive names, host paths and display strings, with the functions that reference them |
 | `call_arguments.tsv` | constant arguments at calls to the display set-up (`SetGsCrt` and `sceGsResetGraph`) |
+| `platform-bindings.tsv` | **hand-written, never generated:** every guest function and kernel call native code stands in for (native, intentionally empty, IOP frontier or unbound), the registers it writes and the evidence that identifies it |
+| `kernel_semantics.md` | **hand-written:** the native kernel's, interrupt controller's, clock's, timers' and alarms' rules, each with its source and, where no documentation settles it, UNVERIFIED |
+| `iop_services.md` | **hand-written:** the native services that stand in for the IOP (SIF, heap, module loads, fileio, cdvd, pad, memory cards, the sound kit, PS2RNA): each rule with its source and, where nothing settles it, UNVERIFIED |
 | `asset_extensions.tsv`, `asset_directories.tsv`, `asset_magics.tsv` | CVM files by extension, top directory and first bytes |
 | `texture_formats.tsv` | TMX textures, standalone and embedded in other files: pixel and palette formats, counts, sizes |
 | `renderware_chunks.tsv` | RenderWare chunks in the assets (validated: a container chunk that opens with a struct of the same stamp), by type and library version |
+| `graphics_bindings.md` | **hand-written:** what each graphics binding means (the virtual display and its presents, the registers the services answer, libgraph, libdma, the RenderWare driver's DMA queue and raster functions, the draw list), each rule with its source and, where nothing settles it, UNVERIFIED |
+| `renderware.tsv` | **hand-written:** RenderWare 3.7.0.2's PS2 driver as the game links it: the device, its 28 standard functions, the driver's queue functions, the pipelines and the plugins, each with its evidence, its status (observed, bound, translated) and its calls before the first present |
+| `render_rules.md` | **hand-written:** the renderer's rules (src/render/): how the draw list becomes pixels (the formats, the GS's pixel pipeline in the pixel shader, texture sampling, the frame mask and clamps, presentation) and the reinterpretations, each rule with its source and, where nothing settles it, UNVERIFIED |
+| `vu1_programs.md` | **hand-written:** the 118 VU1 microprograms by shape, the pipelines they probably serve, which have an HLSL equivalent (none yet) and what their HLSL is fed |
 | `audio_streams.tsv` | ADX streams (files and AFS entries) by version, encoding, channels and rate, with total length |
+| `audio_rules.md` | **hand-written:** the mixer, the sound kit's banks and sequences, the voices and PS2RNA's output (step 5): each rule with its source and, where nothing settles it, UNVERIFIED |
 | `movies.tsv` | every Sofdec movie: MPEG version, frame size, frame rate, audio streams, last GOP time code |
 
 ## Findings from step 1 (2026-12-06)
@@ -197,3 +205,362 @@ changed. Findings go in this README.
     registers 28 and 29, COP0 Status writes, the display mode and its
     update rate, and confirming at run time that the development leftovers
     above are never reached.
+
+## Findings from step 3, phase A (2026-12-06)
+
+- **What is in:** the native EE kernel (`src/system/kernel.cpp`,
+  `kernel_calls.cpp`): threads on host stacks of their own with an in-tree
+  context switch (`fiber.cpp`), strict-priority scheduling, semaphores,
+  sleep and wakeup, INTC and DMAC handlers delivered at safe points, a
+  deterministic virtual clock with the NTSC display's VBLANK start and end
+  (59.94 Hz), and a host-clock watchdog that dumps every thread. The
+  binding framework: `platform-bindings.tsv` is read by `recompile`, which
+  turns each bound function into a thunk (13 functions, 902 guest
+  instructions not translated, 560,741 are; 7,804 C++ functions in 68
+  shards) and by `boot --plan`.
+  `kernel_semantics.md` gives the 35 rules, 21 of them UNVERIFIED.
+- **A gap in the analysis, fixed:** the first run stopped in `printf`'s
+  flush: the stdio write function 0x00523cc0 was never found. Its address is
+  built in code, but the function before it ends in a branch (`b`) and not
+  in `jr ra` or `j`, and `plausible_function_start` required one of those.
+  An address built in code now also qualifies after an unconditional branch
+  and its delay slot; the same rule for words in data took 258 switch case
+  labels for functions, so it is not applied there. Ten functions were
+  added (7,735 in all): 0x0051f9e0, 0x00523cc0 and 0x00523da8 by their
+  addresses and seven that only they call, among them the C library's TTY
+  and DECI2 code (0x00503728, 0x005048b8). Nothing else in the census
+  changed except counts.
+- **The boot sequence seen from the kernel:** the entry function clears
+  `.bss`, calls SetupThread (stack 0x01F60000, size 0xA0000, so sp
+  0x02000000) and SetupHeap (the end of `.bss`, size -1), then libkernl's
+  start-up function 0x0050d658:
+  - four **kernel patch installers** (0x0050cc78, 0x0050d548, 0x0050d780,
+    0x0050db38) copy the SDK's own MIPS code into kernel memory
+    (0x80074000, 0x80075000, 0x80076000, 0x00082000) with `Copy`, replace
+    kernel entries with `SetSyscall`, and scan kernel memory with
+    `FindAddress`: they repair defects of the console's kernel. The native
+    kernel has none and no kernel memory, so all four are bound empty
+    (`platform-bindings.tsv` gives each one's evidence); `Copy`,
+    `GetEntryAddress`, `SetSyscall` and `FindAddress` are therefore not
+    implemented and nothing on the boot path calls them;
+  - two semaphores, then an **alarm service** on EE timer 2 (a 64-bit
+    free-running count with overflow interrupts, `SetAlarm` at 0x0050f1c0).
+    The kernel's own alarm calls are never made. The three functions the
+    boot path uses (init, start, SetAlarm) are bound natively onto the
+    virtual clock, so no timer is programmed;
+  - a **helper thread** (priority 0, a 1 KB stack at 0x00965D00, function
+    0x00503E60) that waits on a semaphore and does WakeupThread,
+    RotateThreadReadyQueue or SuspendThread for others: SCE's workaround for
+    the console kernel's iWakeupThread defect (ps2sdk's kernel.h mentions
+    it). Then `ChangeThreadPriority(self, 1)`: the main thread runs at
+    priority 1 from here on, which the scheduler must keep true;
+  - back in the entry function: FlushCache(0), EI, then `main` prints the
+    banner `jpx235` with `printf`. The C library's stdout goes to a DECI2
+    TTY (protocol 0x210, `Deci2Call`); with no debugging tool the open
+    returns -1 and the game goes on without a connection. `main` then runs
+    its loop function 0x001984C0, whose first call is the IOP boot function
+    0x00197030, which calls `sceSifInitRpc` first.
+- **First stop that is not phase A's:** `iop_reached` at `sceSifInitRpc`
+  (0x005068A8), called from 0x00197044. Before it the run made 16 kernel
+  calls (CreateThread, StartThread, ChangeThreadPriority, GetThreadId,
+  ReferThreadStatus, SetupThread, SetupHeap, EndOfHeap 2, CreateSema 3,
+  WaitSema, FlushCache 2, Deci2Call), switched threads 3 times and used
+  6.7 ms of virtual time: no VBLANK yet, no handler registered, two threads
+  (main READY at priority 1, the helper WAIT on semaphore 3). No hardware
+  was touched and nothing was unbound.
+- **`boot --plan`** (static, 0.2 s): 3,959 of the 7,735 functions are on the
+  boot path (240,848 instructions translated); 44 kernel calls (38 bound,
+  6 IOP frontier); 13 RPC servers with their bind sites, 32 call or bind
+  sites whose client or number is not a constant; the hardware frontier is
+  23 functions with 112 sites (DMAC 85, TIMER 18, GIF 3, GS 2, VIF1 2,
+  MISC 2), and 79 functions with 1,087 sites are off the path. Four
+  functions with 11 sites leave the frontier because they are bound. The
+  ranks are first visits of a depth-first walk in code order, so they say
+  roughly when the boot path reaches something; `next_stops` merges the
+  three queues.
+- **Checks** (all pass; the generated library was rebuilt with the new
+  back-edge budget):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `selftest` | 252 | 0 (one new: the bindings file loads and agrees with the kernel) |
+  | `run --selftest fault` | 6 | 0 |
+  | `run --selftest threads` | 19 | 0 |
+  | `cpu --unicorn`: 350 forms and 52 branch groups | 35,013 and 3,402 | 0 |
+  | `cpu --unicorn-functions --sample 2000`: all 1,469 leaf functions | 5,830 | 0 (5 explained by F-INT-EA) |
+  | `cpu --model` | 4,745,494 | 0 |
+  | `cpu --mmi` | 17,800 | 0 |
+
+  The 19 thread cases cover scheduling order, preemption, rotation,
+  semaphores, a hardware fault, a stop and a stack overflow on a second
+  guest thread, 20,000 frames of recursion and a stop 3,000 frames deep on a
+  guest stack, a busy-wait loop reaching VBLANK, a handler that wakes a
+  higher-priority thread, the interrupted thread's registers, an exactly
+  reproducible clock, an idle clock jump, DMAC delivery gated by DI and EI,
+  COP0 Count, SetVSyncFlag and the field parity, a wait in a handler, and
+  both watchdogs (virtual and host).
+- **Cost of the budget:** a loop back-edge now also counts down
+  `Context::budget` (the clock advances when it runs out). `cpu --bench`
+  against the step 2 build: leaf functions' median 1.07 to 1.10 ns, the
+  median of the per-function ratios for functions that loop 1.05 (90th
+  percentile 1.31).
+- **Open for the next phases:**
+  - EE timer 0 is used by the game itself: 0x00197030 and 0x001983A0 set
+    T0_COUNT and T0_MODE, 0x00199140 stores T0_COUNT and 0x004241D0 and the
+    main loop 0x001984C0 read it (the loop reads it inline, twice per
+    iteration, to seed the random number generator). The functions cannot
+    all be bound (the loop is `main`). DESIGN.txt section 2 says timer
+    counters read bus clocks as configured; section 3 says never to emulate
+    the timers. The generated code stops at these loads today
+    (`hardware_reached`, register T0_COUNT). Decided: a counter load reads
+    the guest clock in the units the mode selects, mode writes are
+    recorded, and a mode that enables a compare or overflow interrupt stops
+    the run (DESIGN.txt section 2, system registers).
+  - The first hardware frontier by rank (0x00504BC0, MISC) is on the DECI2
+    TTY path, which the failed open skips.
+  - The scratchpad transfers (D8, D9) and the IPU channels are 85 of the
+    112 sites; the 201 `bc0f` wait loops are inside them.
+  - `iSignalSema`'s result -2, `SuspendThread`'s missing reschedule and the
+    interrupt handler convention come from ps2tek and recalled code, not
+    from a console; `kernel_semantics.md` marks which.
+  - The handler convention for the game's own INTC and DMAC handlers is
+    checked the first time one runs (no handler was registered before the
+    IOP boot).
+
+## Findings from step 3, phase B (2026-12-06)
+
+- **A gap in the analysis, fixed (again):** the first run that got past the IOP boot stopped on the timer 0 interrupt handler: the address 0x00196fe0 is built in code (`lui`, `addiu`, then `AddIntcHandler(9, ...)` at 0x001970f0) but the function was never found. `plausible_function_start` skips zero words before a function as padding, and the `nop` in the delay slot of the previous function's `jr ra` counts as one when that function was itself never reached, so the check looked at the wrong word. An address built in code now also qualifies when the zero word is that delay slot (the same rule for words in data took float tables for code and doubled the code, so it is not applied there). The census moves from 7,735 to 10,565 functions (5,897 reached from the entry point through calls, tail jumps and code pointers), 561,407 to 862,623 instructions, 176 to 337 jump tables, 3,610 to 4,290 `jalr` sites; there is still no undecodable word, no unresolved jump and no new unsupported form (the by-design forms are `syscall` 68, `bc0f` 201, `break` 165, `eret` 1). The functions were previously reachable only through registered callbacks (handlers, RenderWare and CRI tables, thread entries); a function the generator did not have would have stopped the run with UnknownIndirectTarget when it was first called. `p3fes-tool inspect` gained `--callers <hex>` (every reference to a function with the constant arguments at each call) and `--data <hex>` (the image's bytes).
+- **Fixes from the phase A review:** (1) libkernl's timer and alarm module is bound at its five public functions (InitTimer 0x0050dcb0, StartTimerSystemTime 0x0050def0, the microseconds to bus clocks conversion 0x0050eee0, SetAlarm 0x0050f090 for threads and 0x0050f1c0 for interrupt context); alarm times are bus clocks, not the timer's ticks (the phase A native took them for 256 bus clocks: the SIF retry alarms ask for 0x800 bus clocks, 13.9 microseconds), a handler result of 0 releases the alarm, and one id format serves every alarm. Nothing translated touches the SDK's alarm pool or timer 2 or 3, and the handler 0x0050e250 is off the boot path. (2) EE timer counters: the generator turns each word load or store of T0-T3 COUNT, MODE, COMP and HOLD into a runtime call (`timer_load`, `timer_store`; `src/system/timers.cpp`): a load reads the guest clock in the units MODE selects, honouring the count enable, with a 16-bit wrap and a stored base; MODE stores are recorded with the overflow flag cleared by writing 1; gating, zero return and a compare interrupt stop with HardwareReached naming the register. These sites left the boot plan's hardware frontier. (3) `SleepThread`'s result has a rule (K-SLEEP-RESULT, UNVERIFIED). (4) Deadlock fires when every thread waits or is dormant, no alarm or native event is pending, nothing is in flight and no enabled interrupt cause has a handler; the report's thread list is the dump. (5) `recompile --safe-points blocks` puts the safe point's slow path at the start of every basic block; `run --selftest threads` runs its interrupt scenarios with the check at every stand-in block, and a whole build in that mode passes the same checks and stops in the same place.
+- **A conflict with DESIGN.txt section 2, resolved by an exception (approved by the project owner on 2026-12-06):** the boot function 0x00197030 stores MODE 0x281 into timer 0 (bus clock / 16, count enable, **overflow interrupt enable**) at 0x0019711c and enables INTC cause 9 with the handler at 0x00196fe0: it tests MODE bit 11, writes it back to clear it and adds 0x10000 to a 64-bit counter at gp-0x4c58. The main loop 0x001984c0 and 0x004241d0 read COUNT. The game's software time base is timer 0's overflow interrupt, 140.6 a second. The rule that a mode enabling an overflow interrupt stops the run would end the run at the first line of the timer set-up, so timer 0's overflow interrupt is raised from the guest clock at each wrap (K-TIMER-OVF); any other timer, and a compare interrupt, still stop. `run --stop-on-timer-overflow` restores the stop. DESIGN.txt section 2 was reworded to say so.
+- **The IOP boot as the game runs it** (0x00197030, called first by `main`): `sceSifInitRpc`, `sceSifInitIopHeap`, `sceCdInit(0)`, `sceCdMmode(2)`, `sceSifRebootIop("cdrom0:\LIB31\IOPRP310.IMG;1")` retried until it returns nonzero, `sceSifSyncIop` spun until nonzero, the same four calls again, timer 0 set-up, then fifteen `sceSifLoadModule` calls each retried while negative (SKHSYNTH twice), then pad initialisation (0x00103000) and the memory-card library's (0x0018f100: `sceDbcInit`, `sceMc2Init`, `sceMc2CreateSocket`). The two later users of the IOP before the first frame are the main initialisation 0x00198010 (`PS2RNA_SetupVoice(5, 5)`, ADXT and CVFS initialisation, the three CVM mounts with `sceCdLayerSearchFile`, the sound initialisation 0x0010cac0) and the boot tasks.
+- **What is bound** (142 rows of `platform-bindings.tsv`: 72 functions bound natively in phase B on top of the kernel calls): libkernl 24 (the SIF layer 11: `sceSifInitRpc`, `sceSifInitCmd`, `sceSifRebootIop`, `sceSifSyncIop`, `sceSifLoadModule`, the IOP heap's four calls and `sceSifSetDma`; fileio 8: `sceOpen`, `sceClose`, `sceRead`, `sceLseek`, `sceIoctl`, `sceDopen`, `sceDclose`, `sceDread`; the timer module 5), libcdvd 9, libpad 9, libdbc 1, libmc2 10, libsdr 3, the Standard Kit's wrappers 8, CRI's PS2RNA 8. `sceWrite`, `sceSync` and `sceLseek64` are `unbound` (development devices); `sceSifSendCmd`, `sceSifBindRpc` and `sceSifCallRpc` stay `iop`. `boot --plan` finds no RPC server and no unresolved site any more.
+- **What the research found about the libraries** (details with addresses in `iop_services.md`): libcdvd is small: nine functions, no streaming (`sceCdSt*`), no clock, no callbacks; the game reads the disc with one `sceCdRead` under CRI's SRD and mounts the three CVM archives with `sceCdLayerSearchFile`. libmc2 is not an RPC client: it is a whole memory-card file system on the EE over raw page I/O through libdbc, so it is bound at the ten functions the game calls. libdbc has nothing to do with pads (the only client is libmc2's IOP module). The sound kit has no RPC server of its own: every kit command is a 0x40-byte packet through `sceSdRemote`'s user command 0x90f0, behind eight wrapper functions. The game polls nothing from the sound hardware. PS2RNA's whole IOP side (DTR, DTX, SJX) is replaced by one consumption counter driven by the virtual clock, which is what ADXT's start decision, playback position and end of play are computed from.
+- **Determinism:** the disc is read by an I/O thread (positional, read-only); a read completes a fixed 1 ms of virtual time after the request, at which the EE thread collects the sectors (it waits for the thread if it is not done) and only then do they appear in guest memory. Two `run --headless` reports are identical apart from `host_seconds`.
+- **`run --headless` now:** the first stop is `hardware_reached`, a store to VIF1_FBRST (0x10003c10) at 0x004d6b28, in the function 0x004d6b10 that resets VU0, VIF0, VIF1 and the GIF (stores to 0x10003810, 0x10003c10 and 0x10003000); thread 1, virtual time 2,002,584 EE cycles (6.8 ms), no vertical blank yet. It is the start of graphics hardware initialisation, which phase C binds. The stop before it, `cfc2 $vi28` (VU0's FBRST), was not graphics: VU0 control registers 28 and 29 now read 0 and a write to 28 is accepted (K-VU-CONTROL, UNVERIFIED) because no microprogram runs on VU0 or VU1; `mtc0 Status` that only changes the coprocessor-usable bits (the game sets CU2 at 0x004e01d0) is stored, any other COP0 write stops (K-COP0-STATUS). `boot --plan` has no IOP frontier and no RPC server left; its hardware frontier is 14 functions with 94 sites on the path (DMAC 85, GIF 3, GS 2, VIF1 2, MISC 2), all graphics but the two MISC sites (0x00504bc0, the C library's last-resort serial write, which the failed DECI2 open skips).
+- **Checks** (all pass in the default build, with `recompile --promote off --flags exact`, and with `recompile --safe-points blocks`; the three builds stop at the same place, the block build at 2,026,360 cycles because its slices end earlier):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `selftest` | 252 | 0 |
+  | `run --selftest fault` | 6 | 0 |
+  | `run --selftest threads` | 24 (phase A had 19; new: the Deadlock stop, a pending alarm, I/O in flight, the interrupt scenarios with the check at every block; the two cases that waited for ever now have a handler that could end the wait) | 0 |
+  | `run --selftest services` | 71: the IOP boot and module loads, the heap and SIF DMA, fileio, cdvd (512 sectors of DATA.CVM against an independent read of the image, the busy rules, an abort, two runs identical), pad, the scratch memory card, the sound kit, PS2RNA, the timers | 0 |
+  | `cpu --unicorn`: 355 forms and 52 branch groups | 35,519 and 3,402 | 0 (96 explained by F-INT-LWR) |
+  | `cpu --unicorn-functions --sample 2000`: all 1,978 leaf functions | 7,858 | 0 (5 explained by F-INT-EA) |
+  | `cpu --model` | 4,745,494 | 0 |
+  | `cpu --mmi`: 179 forms | 17,900 | 0 |
+
+  `recompile --stage all` twice writes nothing the second time (106 files unchanged: 103 shards of 64.1 MB of source for 10,634 functions), `extract` and `census` leave `knowledge/` unchanged, and two `run --headless` reports are identical apart from `host_seconds`. The Unicorn check's division-by-zero oracle now reads a `$zero` operand as 0 (a form `divu zero, zero, a0` is in the newly found code; the translated code was right).
+- **What the real boot has not exercised yet**, because it stops at graphics first: everything after the graphics initialisation, that is the main initialisation 0x00198010 (`PS2RNA_SetupVoice`, `ADXT_Init` and PS2RNA, CRI's file system initialisation and the three CVM mounts with their `sceCdLayerSearchFile` and reads, the sound initialisation 0x0010cac0 and its bank loads through the IOP heap, SIF DMA and `VoiceTrans`), the boot tasks (the memory-card check, the pad state machine and reads, the DVD check task's directory listing), `rom0:ROMVER` in the display set-up (0x004f90b8), the first overflow of timer 0 (due at 7.1 ms, after the stop) and the alarm service's retry paths. These are covered by `run --selftest services` through the generated thunks and by nothing else: the native services' rules are as UNVERIFIED as `iop_services.md` marks them, and the first full boot will test the pad timeline, the kit's ids and PS2RNA's start decision against the game's own code.
+- **UNVERIFIED rules added** (the list is in `kernel_semantics.md` and `iop_services.md`): K-SLEEP-RESULT, K-TIMER-COUNT (HBLANK period), K-TIMER-MODE (the compare flag), K-TIMER-STOPS, K-TIMER-OVF, K-ALARM-ID, K-DEADLOCK, K-COP0-STATUS, K-VU-CONTROL; S-SIF-MODULES (the second SKHSYNTH load), S-IOP-MEMORY, S-FIO-ROMVER, S-FIO-DIR, S-CDVD-TIME, S-CDVD-BREAK, S-CDVD-SEARCH, S-PAD-TIME, S-PAD-DATA, S-MC2-ACCOUNTING (8,135 clusters), S-SOUND-PARAMS, S-KIT-OBJECTS, S-RNA-EXEC.
+- **Open for the next phase:** the graphics hardware from VIF1_FBRST on (libdma 0x004d4350-0x004d6250, libgraph, the scratchpad transfers on D8 and D9 and their 201 `bc0f` loops); the sound kit's sequences (their end, the voices, the mixer) and PS2RNA's samples, which reach a mixer only in step 5.
+
+## Findings from step 3, phase C (2026-12-07)
+
+- **Done:** `run --headless --frames 1` ends with the first frame presented (reason `frames`, exit 0) after 919,648,402 EE cycles (3.118 s of virtual time, vertical blank 187) and reports that frame's summary and the display mode. `boot --plan` has no kernel call, IOP call or hardware access left on the boot path (frontier 0 functions and 0 sites; 34 kernel calls bound; no RPC server). The run needs 0.44 s of host time; two runs give identical reports apart from `host_seconds`.
+- **What is bound** (164 rows of `platform-bindings.tsv`, 22 new): the RenderWare PS2 driver's DMA queue (runner 0x004d4350, vertical blank handler 0x004d47f0, and the VU, VIF and GIF reset 0x004d6b10) 3; the game's scratchpad copy wrappers 3 (0x00580f10, 0x00580fe8, 0x00581070); libdma 5 (`sceDmaReset`, `sceDmaSend`, `sceDmaSendN`, `sceDmaRecvN`, `sceDmaSync`); libgraph 4 (`sceGsPutDrawEnv`, `sceGsSyncPath` native, `sceGsResetPath` empty, `sceGsExecStoreImage` unbound); the IPU reset 0x00500a20 empty; the C library's serial write 0x00504bc0 native; and five RenderWare device functions **observed** (a new row kind: the function stays translated and a native runs first and records the call): `RasterCreate`, `RasterDestroy`, `RasterLock`, `RasterUnlock` and `RwDevice.fpRenderStateSet`. The libgraph functions that only write privileged registers (`sceGsResetGraph`, `sceGsPutDispEnv`, `sceGsSyncV`) and the DMAC helpers that only touch constant addresses (`sceDmaPutEnv`, `sceDmaPause`) stay translated: the registers are answered.
+- **Registers the services answer** (`graphics_bindings.md` G-FLOW, G-INTC, G-DMAC, G-SPR, G-GS-REGISTERS): a load or store the generator proves is at a constant address of INTC's `I_STAT` and `I_MASK`, the DMAC's global registers, the scratchpad channels 8 and 9 (a CHCR store copies at once), the VIF error masks or a GS privileged register becomes a runtime call, as the timers do; `bc0f` and `bc0t` answer "idle". The generator found those addresses only within a basic block; a forward flow over each function (`Analysis::flow_hardware_refs`) now finds the accesses after a branch, which the census does not list (`hardware_sites.tsv` is unchanged). 280 of the census's 1,253 sites in 50 functions stay stops: the IPU and its channels (movies, step 5), the GS paths of the bound functions above, and the two SIO sites of the bound serial write.
+- **A gap in the analysis, fixed (a third time):** the run stopped at indirect calls to 0x0055e320 and 0x0058c308, functions that only tables of function pointers name (CRI's object method tables, the engine's callback tables) and that follow a function's delay slot. Words in data now qualify when they lie in a run of four or more candidate pointers (up to three zero words between them) and every one is a known function or a plausible start by the delay-slot rule: a jump table's case labels are runs of code pointers too, and the all-entries check, dropping a label another function's flow reaches, exploring the lowest pending address first and a jump table resolution that no longer stops at the root of the exploration that reached it keep them out. The census moves from 10,565 to 12,154 functions (5,896 reached from the entry point; 1,002,000 instructions; 463 jump tables with 5,492 entries; 2,047 functions from data words; no undecodable word, no unresolved jump, no unsupported form; the by-design forms are `syscall` 68, `bc0f` 201, `break` 166, `eret` 1, and `bc0f` no longer stops).
+- **The boot to the first present:** after the IOP boot, SetGsCrt (interlace 1, NTSC mode 2, frame), the RenderWare driver's display set-up 0x004e1060 (the register packet at 0x00965770, the VIF1 chain at 0x007b5080, the DMA queue's initialisation, the double buffer), 350 `RasterCreate` calls (344 textures, 6 camera and depth rasters), 86 locks and unlocks (44 uploads), 686 render state sets, 30 camera begin and end updates, 14 camera clears, 3 `RasterShowRaster` and two display flips through the vertical blank handler. The timer 0 overflow handler, the sound and memory card state machines and the disc reads run as before; 23,704 `ChangeThreadPriority` and 43,939 `ReferThreadStatus` calls come from the game's own waiting loops.
+- **The first present:** frame 1, 409 commands: 344 textures, 9 render targets, 44 uploads, 1 state change (the draw environment: frame buffer page 140, depth buffer page 280, 640 x 448, scissor, tests), 3 waits, 6 opaque transfers of 21 quadwords (3 from the DMA queue, 2 from the display set-up, 1 from the double buffer swap), 0 draws, 0 vertices, no VU1 program. The display mode: PMODE 0x8067 (both circuits, alpha 0x80), interlaced field mode (SMODE2 1), DISPLAY 2,560 x 448 (MAGH 4) at (636, 50), frame buffers at pages 0 and 140, 640 pixels wide, PSMCT32, circuit 2 one line down; the driver's variables say 640 x 448 at 32 bits (flags 0x203). The scratchpad channels moved 276,240 bytes from and 235,648 bytes to the scratchpad in 94 and 85 transfers before it.
+- **What the run found about RenderWare** (`renderware.tsv`): the device is at 0x0077f0f0 (gamma 1.0, `fpSystem` 0x004e2b70, `fpRenderStateSet` 0x004d6b90, `fpRenderStateGet` 0x004d78b0, the Im2D and Im3D slots filled at run time) and its 28 standard functions are the table at 0x0077f010, in RenderWare 3's id order. The queue and the packet buffer (0x004d4000 to 0x004d6b60) are the driver's, not Atlus's: the display set-up initialises them and `RasterShowRaster` queues the flip. The raster structure's width, height and depth are at +0xc, +0x10 and +0x14 (the camera rasters read 640 x 448 x 32). Before the first present the game calls `RasterShowRaster` 3 times and no Im2D, Im3D or pipeline render callback; the packets in the queue come from builders nothing is bound for yet (`opaque_transfer_senders`).
+- **Checks** (all pass in the default build; the `--promote off --flags exact` and the `--safe-points blocks` builds pass the same and reach the same first present with the same frame summary and the same virtual time; the blocks build needs `--seconds 1200`, 116 s of host time):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `selftest` | 252 | 0 |
+  | `run --selftest fault` | 6 | 0 |
+  | `run --selftest threads` | 24 | 0 |
+  | `run --selftest services` | 71 | 0 |
+  | `run --selftest graphics` (new: the virtual display, presents and display mode, CSR, the DMAC's registers and the scratchpad copies, the library wrappers, `sceGsPutDrawEnv`, the libdma calls, the queue with its completion interrupts, the observed RenderWare functions and render states, `--frames`, the stops for a chain mode copy, a GIF channel store, a VIF1 register, an unknown DMA channel and an unbound function) | 49 | 0 |
+  | `cpu --unicorn`: 355 forms and 52 branch groups | 35,519 and 3,402 | 0 (89 explained by F-INT-LWR) |
+  | `cpu --unicorn-functions --sample 2000`: 2,000 of 2,156 leaf functions | 7,949 | 0 (5 explained by F-INT-EA) |
+  | `cpu --model` | 4,745,494 | 0 |
+  | `cpu --mmi`: 179 forms | 17,900 | 0 |
+
+  `recompile --stage all` twice writes nothing the second time (123 files unchanged: 120 shards of 74.3 MB of source for 12,226 functions), and `extract` plus `census` leave `knowledge/` unchanged.
+- **UNVERIFIED rules added** (`graphics_bindings.md`): G-INTC (the mask toggles), G-DMAC (D_STAT's toggles, the enable register's reset value), G-SPR (the status bit set), G-CSR (the revision 0x1B, FINISH always set, VSINT), G-PRESENT (which circuit counts, a first selection is the set-up, a flip to the same page never presents), G-TRANSFER-TIME (512 cycles), G-QUEUE's command names, G-RW-RASTER (the pixel format mapping, the lock argument order), G-RW-STATE (RenderWare 3's state numbers and the blend pairs).
+- **Left off the path and unbound:** the IPU and its two channels (libipu and CRI's decoder, 41 functions; the first movie starts about 8.4 s in and stops at 0x004ffdb8 on `IPU_CTRL`); `sceGsExecStoreImage` (the read lock's GS readback), `sceWrite`, `sceSync` and `sceLseek64` (unbound rows); Im2D, Im3D and the PS2All, PS2AllMat, skin and material-effects pipelines' instance and render callbacks, which draw after the first present; every packet builder (the opaque transfers); the camera functions of the device, observed in step 4.
+
+## Findings from step 4 (2026-12-07)
+
+- **What is built** (`src/render/`, `knowledge/render_rules.md`): a Direct3D 11 renderer that consumes the native draw lists on a render thread with the immediate context. Frame and depth buffers are `R32_UINT` textures holding the GS's own words and the whole GS pixel pipeline (texture function and TCC, fog, alpha test with its four fail modes, destination alpha test, depth test, blend with FIX and PABE, colour clamp or wrap, frame mask, FBA, 16- and 24-bit frame buffers) is one pixel shader on rasterizer-ordered views, so every operation is the GS's integer arithmetic; textures are `R32_UINT` or, for PSMT8 and PSMT4, `R8_UINT` indexes looked up in a 256-entry palette texture in the shader (CSM1 order un-swizzled at upload), cached by content hash. HLSL is compiled by FXC at build time (CMake, `build/release/shaders/`) and embedded; every shader and state is created and warmed in `Renderer::create`; nothing compiles at run time. This changes DESIGN.txt section 4's "render targets are 16-bit float": the exact path came first and a fixed-function mapping is added only where it is proven bit-exact against it (DESIGN.txt now says so, and its section 9 names `src/render/`). The device must have rasterizer-ordered views (the RTX 5060 Ti and WARP both do); the copy-of-the-target fallback is not built.
+- **`run` gained** `--screenshots <n,n,...|last>` and `--screenshot-every <n>` (PNGs of the presented display buffer in `data/local/screenshots/`: `frame_NNNNNN.png` at 4:3, 640 x 480 for the boot's 640 x 448, and `frame_NNNNNN_native.png` at 1x), `--input <file>` (port 1's DualShock 2 follows a script, `src/system/input_script.h`: `<frame> press cross start for 3 frames`, `<frame> hold up`, `<frame> release all`, `<frame> stick lx 255`; frame N is the frame the Nth present shows; the pad binding answers with it, in digital and analog mode), `--stop-on-opaque` (a new stop reason `opaque_transfer` names the function that builds a GS packet nothing accounts for, or sends a transfer nothing is bound for), `--no-render`, `--warp` and `--d3d-debug`. The report's graphics section gained a `renderer` block (the device, the totals and the first four and last frames' statistics: draws, expanded vertices, state changes, texture uploads and cache hits, palette uploads, render-target switches, clears, uploads, skipped draws and the GPU time of the list from timestamp queries, the screenshots written), the packet builders (in total and per frame, each flagged accounted or not), the opaque senders per frame, the camera calls and clear colours, and the RwDevice's words. Two runs with the same `--frames` and `--screenshots` write byte-identical PNGs on one device.
+- **What the boot to the first movie draws:** 314 presents to 8.411 s of virtual time (the stop at `IPU_CTRL`, 0x004ffdb8, is step 5's, as before), 1.2 s of host time with rendering on. Every frame is black. The game calls the device's camera functions through the camera's pointers: about ten `CameraBeginUpdate` and `CameraEndUpdate` pairs and four `CameraClear` calls a frame (3,170 and 1,270 in all, 319 of them clearing colour: 251 to 0x80000000 and 68 to 0, both black). Nothing else draws: no raster render, no Im2D (the RwDevice's Im2D and Im3D slots are still zero at the stop), no pipeline callback, no texture is sampled, no VU1 microprogram is uploaded (`vu1_programs_uploaded` is empty), no readback. The 344 textures and 44 uploads before the first present are never drawn. So the frames before the movie need exactly the three camera functions, now bound (`graphics_bindings.md` G-RW-CAMERA): `CameraClear` is a Clear of the camera's frame and depth targets (a camera texture raster has its page in the driver's extension; the display camera draws into the back buffer its double buffer's flip parity selects), `CameraBeginUpdate` records the camera's targets.
+- **Who builds the packets** (new, `graphics_bindings.md` G-PACKET-OPEN): the driver's three packet open functions are observed and their callers ranked. Before the movie they are the render state setter (50,612 packets: its GS register writes are what `rw_render_state_set` records as state), the camera begin update and clear, 0x004d7f60 (5,898), the flip queue, the raster unlock's upload (once) and two builders outside the driver, 0x004ec100 (3,696) and 0x004f1020 (3,101), that run once or twice per camera begin update. All are accounted, so `run --headless --stop-on-opaque` runs the whole boot to the movie stop without stopping. The other callers of the open function are the builders it will name after the movie: twenty functions at 0x0046b8e0 to 0x0047a710, four at 0x003294d0, three at 0x004a0e00 to 0x004a2790 and three at 0x004f0c70 to 0x004f1b30 (the Atlus 2D drawing is the likeliest).
+- **The opaque transfers:** 320 in 314 frames, all sent by 0x004d4350, the queue runner, which hands over what the accounted builders enqueued: the packet buffer closes once a frame, in 0x004d53f0 (the wait for the queue that the camera begin update and clear call). The packets are never read (DESIGN.txt section 4), so "nothing else is in them" rests on the call counts and the black screenshots: UNVERIFIED in the strict sense. The display set-up's two packets are accounted and the double buffer swap's second draw environment is decoded into `state2` (G-GS-DEFAULTS, G-DRAWENV-2); their raw words were read once by hand: a start-up clear of the first 1,024 x 1,024 pixels and the driver's default GS state (TEXA TA0 0, TA1 0x80, AEM off; ALPHA_1 source alpha over; TEST_1 alpha test GEQUAL 0x40 failing to FB_ONLY and depth GEQUAL), which `GsState`'s defaults now follow.
+- **What cannot be shown before the movie work is merged:** everything the game draws after 8.4 s: the logos, the opening, the title. So no texture, blend, text or sprite of the game was rendered from a real call; those semantics are proved by `run --selftest render` instead (below) and the test card (`data/local/screenshots/render_testcard.png`, written by the selftest: gradient, nearest and bilinear textures, a palette texture, a modulated repeat, three alpha-blended discs over a checkerboard, additive triangles, fog, two crossing triangles under the depth test). An experiment that skipped the game's movie start function (0x001023f0, bound empty for one run and removed) still stopped at the same IPU read, so the decoder initialises the IPU before the game starts the movie (when the player is created): the movie cannot be skipped by binding that wrapper, only by binding Sofdec's player (step 5).
+- **Bindings added** (`platform-bindings.tsv`, 9 rows, all `observe`): `CameraBeginUpdate`, `CameraEndUpdate`, `CameraClear`, `RasterLockPalette`, `RasterUnlockPalette`, the driver's packet close (0x004d4df0) and its three packet opens (0x004d59d0, 0x004d54e0, 0x004d5fe0). A write unlock now copies the raster's pixels into the draw list (they were a guest address before) and a palette unlock records a CreatePalette and an Upload. Not bound, because no call reaches them yet and a binding written blind would be a guess: RasterRender, RasterRenderScaled and RasterRenderFast (0x004e53e0, 0x004e6d60, 0x004e8610: (raster, position pointer) with the destination offset of the current camera raster at gp-0x4200 added), Im2D and Im3D, the pipelines' instance and render callbacks, every Atlus packet builder, and `sceGsExecStoreImage` (a read lock).
+- **VU1 programs:** none implemented (`vu1_programs.md`): no draw in the reached frames runs one. The 118 uploads are grouped by shape there.
+- **Checks** (all pass; `render` is new and the camera, palette, scripted input and clear cases are added to `graphics`):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `selftest` | 252 | 0 |
+  | `run --selftest fault` | 6 | 0 |
+  | `run --selftest threads` | 24 | 0 |
+  | `run --selftest services` | 71 | 0 |
+  | `run --selftest graphics` (new: the camera functions, a camera texture and the display camera's targets, the palette unlock, scripted input) | 59 | 0 |
+  | `run --selftest render` (new: coverage, Gouraud and flat triangles, six blend equations, the four alpha fail modes, depth tests, frame mask, scissor, texel centres, the four texture functions with TCC, PSMT8, PSMT4 and PSMCT16 palettes, CSM1 order, addressing modes, bilinear, fog, 16-bit and 24-bit frame buffers, FBA, PABE, destination alpha, 3 x 4,096 random states against the exact model, a target sampled as a texture, the presentation pass, PNG, the test card, the render thread; also on WARP with `P3FES_WARP=1`) | 58 | 0 |
+  | `cpu --unicorn`: 355 forms and 52 branch groups | 35,519 and 3,402 | 0 |
+  | `cpu --unicorn-functions --sample 2000` | 7,949 | 0 |
+  | `cpu --model` | 4,745,494 | 0 |
+  | `cpu --mmi` | 17,900 | 0 |
+
+  `recompile --stage all` twice writes nothing the second time (123 files unchanged), `extract` plus `census` leave `knowledge/` unchanged, and two runs with the same `--frames` and `--screenshots` write identical PNGs.
+- **UNVERIFIED rules added** (`render_rules.md`, `graphics_bindings.md`): R-COVERAGE (pixel centres, D3D11's snapping), R-COLOUR-ROUND (interpolants round, the GS probably truncates), R-TFX (the clamp), R-TEXA (the TEXA values are the driver's start-up ones; the game's packets may set others), R-SAMPLING (bilinear weights, the 1/512 bias), R-FOG (0x100 - F), R-ATEST (what AFAIL's writes still go through), R-DATE and R-BLEND (a 24-bit buffer reads alpha 0x80), R-ZTEST (ZTE = 0), R-FB16, R-PRESENT (no circuit blend, 4:3 by height 3/4), R-POINT-LINE, G-RW-CAMERA, G-RW-LOCK (linear pixels), G-RW-PALETTE (alpha halved), G-PACKET-OPEN (two builders accounted by rate), G-GS-DEFAULTS (the VU1 set-up codes unread).
+- **Open for the next phase:** the first movie (step 5), then `run --headless --stop-on-opaque` names the first unaccounted packet builder: bind it at its meaning (read its code and arguments, record Draw and SetState commands), with a `run --selftest graphics` case that calls the native on prepared guest memory and a `run --selftest render` case for any pixel rule it needs, then run again for the next one, and give each VU1 program a pipeline's draw uploads its HLSL equivalent (`vu1_programs.md`). The fixed-function mapping, the copy-of-the-target fallback, mipmaps, dithering, the high-bit indexed formats, the second context's draws and the DXGI swap chain are listed in `render_rules.md`.
+## Findings from step 5 (movies and drawing) (2026-12-07)
+
+- **Done, Part 1 (movies):** the boot gets past Sofdec. The game's player API is bound (`movies.md`): ten of CRI's mwPly functions the game calls (`mwply_*` natives in `src/system/movie.cpp`, rows in `platform-bindings.tsv`), and CRI's decoder, the IPU and DMA channels 3 and 4 are never reached. The movies decode with FFmpeg 8.1.3 (`src/media/movie.cpp`: the mpeg demuxer over an AVIOContext on the disc image through the CVM volume, the MPEG video parser and the mpeg2video decoder, adpcm_adx, a worker thread six frames ahead), frames reach the game as RGBA8 in the work area it gave the player at the movie's rate on the virtual clock, and the game's own draw (the upload 0x00191d70 and an Im2D strip) shows them: `run --screenshots` frames of the opening (`VOL:P3CTOP2.SFD`, 2,670 frames) and title (`VOL:P3CTOP.SFD`) movies are the movie. `p3fes-tool movie --file <path> --frames a,b` writes frames straight from FFmpeg to `data/local/screenshots/movies/` and counts frames and audio (P3CTOP2: 2,670 frames, 4,276,288 audio sample frames, 640 x 448, 29.97 fps). Movie audio is decoded and handed to `media::AudioSink`, which drops it until the mixer is merged.
+- **What the audio work found, adopted:** FFmpeg's demuxer leaves Sofdec's video stream without a codec id (the parser and mpeg2video decoder are used); the game's first movie is `VOL:P3CTOP2.SFD`, found by file name in the CVM archives; the frame object's +0x14 and +0x18 are sizes in macroblocks.
+- **Done, Part 2 (the 2D drawing):** Im2D's four functions (RenderPrimitive, Line, Triangle, Indexed; the device's slots in the engine instance at 0x00960098 are what the driver's open fills, now in the report as `engine_device_words`), the raster upload 0x004efa00, the render states SHADEMODE and VERTEXALPHAENABLE, the texture raster size at the next powers of two, and the pixel format flags of indexed rasters (PAL8 0x2000 and PAL4 0x4000: step 4 had them swapped and every indexed texture was noise). With `run --input` the game now shows, headless: the opening and title movies, the campaign select (The Journey, The Answer), the title menu (LOAD GAME, NEW GAME, CONFIG, RETURN TO TITLE), the Load Data screen (NO DATA slots, text, icons, blends), the Config screen and the Press Any Button screen. No VU1 microprogram, PS2All pipeline callback or frame buffer reinterpretation ran in any of them (`vu1_programs.md`).
+- **Two builders step 4 had accounted by rate were not what it thought:** 0x004ec100 and 0x004f1020 are packet helpers run by the driver's camera functions and also by the engine's Im2D handlers and drawing functions, told apart by their caller (`rw_helper_enter`, `graphics_bindings.md` G-HELPERS). `--stop-on-opaque` now names the caller.
+- **Analysis gaps found:** the engine's state tables hold {enter, update, leave} triples with a name beside them (0x005e4d00): a rule for three code pointers in a row finds 124 more functions (this tree); the script-command tables (stride-8 {function, argument count} entries at 0x007b92b0 and 0x007b9660) and an address built in code right after `jr ra` and zero padding (0x00100230) are two more rules (written by the 3D work, `ee_analysis.cpp`): 12,154 functions became 12,426. With them NEW GAME runs on.
+- **Where it stops now:** after NEW GAME is confirmed the first stop of `--stop-on-opaque` is the packet helper 0x004ec2b0, run by 0x0047a710, a RenderWare pipeline render callback (`vu1_programs.md`): the 3D path, which another agent does. Without the flag a run goes on through the opening events with 2D only (a dialogue window over black).
+- **Unresolved, text:** the glyph rasters of the dialogue window (32 x 32, PAL4 with depth 4, flags 0x4504, written by the font code and uploaded at write unlocks) look like a GS PSMT4 swizzle (the pixels of a stroke are spread 4 apart over two alternate rows; a column-table decode of the dump turns strokes into three-pixel edges but not a legible glyph), so the dialogue text is noise. Other 4-bit textures (the time-of-day labels, 256 x 128) are linear and legible. Not understood: which layout the font code writes. `P3FES_DUMP_UPLOADS` writes the raw glyph bytes (`up_NNN.bin`) for whoever continues.
+- **How to reach a scene:** the scripts in the report's list (`run --input`); the menus take one press per `press ... for 1 frames`, and the title menu appears about 1,450 presents in after Start (skip the opening), Start, cross at the campaign select. The Press Any Button screen ignored cross and Start in every timing tried, and a run of other buttons (circle, square, triangle, select) got past it; not understood.
+- **Checks** (all pass in the default build; `run --selftest graphics` gained the 2D drawing scenario (the Im2D functions, the image upload, the raster upload, the packet helpers) and the Sofdec scenario on a real movie of the disc (state, frame clock, the frame object, the audio sink, the error states)):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `selftest` | 253 | 0 |
+  | `run --selftest fault` | 7 | 0 |
+  | `run --selftest threads` | 25 | 0 |
+  | `run --selftest services` | 72 | 0 |
+  | `run --selftest graphics` | 80 | 0 |
+  | `run --selftest render` | 59 | 0 (no new pixel rule: the render rules are unchanged) |
+  | `cpu --unicorn` | 35,619 and 3,402 | 0 |
+  | `cpu --unicorn-functions --sample 2000` | 7,949 | 0 |
+  | `cpu --model` | as before | 0 |
+  | `cpu --mmi` | as before | 0 |
+
+  `recompile --stage all` twice writes nothing the second time (127 files unchanged), `extract` plus `census` leave `knowledge/` unchanged, and two runs with the same `--frames`, `--input` and `--screenshots` write identical PNGs (`run --seconds 60` no longer stops at the movie: it ends on the time limit in the opening and title loop).
+- **UNVERIFIED rules added** (`movies.md`, `graphics_bindings.md`): M-CLOCK (the 100 ms preparation, skipping late frames), M-PIXELS (the IPU colour conversion's rounding, chroma placement and alpha 0x80), M-STATUS beyond what the game reads, G-IM2D-COLOUR (the 128 / 255 scale of Im2D colour), G-BLEND-UNMAPPED (source blend 5 with destination 9 drawn as source alpha over), G-RW-POW2, G-RW-RESIDENT (no direct store bypasses the residency call), G-RW-VERTEXALPHA (blending only with VERTEXALPHAENABLE; SHADEMODE flat is 1; render states 16 and 20 (fog type and cull mode) are counted and ignored: `unmapped_render_states` in the report).
+## Findings from step 5, audio (2026-12-07)
+
+- **What sounds:** one native mixer (`src/audio/mixer.cpp`: 48 kHz, stereo,
+  float, a windowed-sinc resampler) and the sound kit as a synthesizer
+  (`src/audio/sound_kit.cpp`, `spu.cpp`). ADX through PS2RNA: the PCM the
+  translated decoder leaves in the SJRBF rings reaches the mixer as the
+  consumption counter advances, at the stream's rate (24 or 48 kHz), with the
+  handle's volume and each channel's pan; the counter stays the game's source
+  of truth. The kit: the HD, BD and SQ files the game loads (COMSE, BSE and
+  the MIDI bank) are parsed when the game creates its banks and sequence data;
+  `sesq_ctl` starts a sequence, the sequencer turns it into timed voice
+  commands on the virtual clock, and the voices (PS-ADPCM, ADSR, a cubic
+  interpolator, 48 of them with stealing, a small reverb) play them. Status
+  queries answer from the sequencer. The rules and their sources are in
+  `audio_rules.md`.
+- **What does not sound yet:** nothing reaches a sound device (the interface
+  below is for the p3fes executable's SDL3 stream); the movies' audio and
+  video are not bound in this tree (see below); the reverb, the voice
+  allocation, the gain structure and the pan laws are approximations
+  (UNVERIFIED); the SE sequences' `B0` and `C0` events are skipped; MIDI
+  loops and live pitch bends are not played; the game's boot does not start a
+  sound-kit sequence before the first movie, so the kit is exercised by the
+  self-test with the game's own files and not yet by the game.
+- **The mixer's interface** (`src/audio/mixer.h`): `Mixer::pull(float* out,
+  u32 frames)` returns the next `frames` stereo frames, interleaved float at
+  48 kHz, and never allocates, blocks or logs (the audio device's callback
+  calls it; `MixerThread` calls it for a device that wants pushes, handing
+  each block to an `AudioSink`); `Mixer::set_position` lines its clock up
+  with the EE's virtual time. `Mixer::queue_pcm(slot, channels, rate,
+  samples, frames)` appends interleaved 16-bit PCM of one or two channels at
+  `rate` Hz to a stream slot (the movie player's is `kMovieSlot`; four slots
+  from it are free) and `close_pcm(slot)` ends it. Headless runs drive the
+  mixer from the virtual clock (`Mixer::advance_to`), so
+  `run --audio-capture <file.wav>` is reproducible.
+- **Where the boot stops:** the audio copy still stops at the first movie
+  (virtual 8.41 s, `IPU_CTRL` at 0x004ffdb8) with nothing played, so the
+  captures come from the self-test, which drives the kit and PS2RNA with the
+  game's own bank, sequence and ADX files.
+- **Formats found** (details and offsets in `audio_rules.md`): the sound
+  kit's HD, BD and SQ files are chunked ("SCEI" chunks stored byte-reversed,
+  so `IECSsreV` is Vers). Sound-effect tones are 50-byte records, 128 in a
+  set, ADSR words at +18 and +20; a sequence event `90 hi lo velocity`
+  triggers tone hi * 128 + lo and `A0` releases it; delta times are in
+  1/1000 s. All 372 sequences of the three SE banks parse to their ends.
+  The MIDI bank has one program of 29 splits.
+- **Movie work set aside** (the movie player was written and checked in this
+  copy, then left out of the build when the movie binding moved to the main
+  tree): `src/media/movie.{h,cpp}`, `src/media/png.{h,cpp}`,
+  `src/system/sofdec.{h,cpp}`, `src/media/sofdec_hooks.txt` (the edits to
+  shared files and what was learned) and
+  `src/media/run_selftest_sofdec.fragment.txt` (its self-test cases). Facts
+  the other binding needs: the game plays `VOL:P3CTOP2.SFD` first (found by
+  file name in DATA.CVM's `SFD/`); mwPlyGetCurFrm's frame object holds the
+  picture's address, width and height in pixels at +0, +0xc and +0x10 and
+  its size in 16 x 16 macroblocks at +0x14 and +0x18 (the game's upload
+  function multiplies them by 16, and pixel sizes there overran the heap);
+  FFmpeg's mpegps demuxer leaves the SFD video stream without a codec id, so
+  the video needs `av_parser_init(AV_CODEC_ID_MPEG2VIDEO)` and the mpeg2video
+  decoder (which also decodes MPEG-1).
+- **Checks** (all pass in the audio copy):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `selftest` | 252 | 0 |
+  | `run --selftest fault` | 6 | 0 |
+  | `run --selftest threads` | 24 | 0 |
+  | `run --selftest services` | 71 | 0 |
+  | `run --selftest graphics` | 49 | 0 |
+  | `run --selftest audio` (new: PS-ADPCM blocks, ADSR shapes, the resampler, the mixer's gain, pan and command timing, `queue_pcm`, sequence timing, voices and pitch, the game's three SE banks and MIDI bank, real ADX through PS2RNA, the kit's wrappers with COMSE) | 52 | 0 |
+  | `cpu --model` | 4,745,494 | 0 |
+  | `cpu --mmi` | 17,900 | 0 |
+
+- **UNVERIFIED rules added** (`audio_rules.md`): A-RESAMPLE (against the
+  console's filter), A-PAN, A-RNA-VOLUME (the unit), A-ADSR (for the PS2's
+  chip), A-INTERP (a cubic instead of the chip's Gaussian table), A-VOICES,
+  A-VOLUME, A-REVERB, F-SETB (the unused fields; the pitch fields by their
+  values), F-PROG-SMPL-SSET, F-SE-EVENTS (`B0` and `C0`), F-MIDI, A-KIT-START
+  (the meaning of the set and sequence numbers), A-KIT-STOP (the query
+  selectors), A-KIT-MISSING, A-KIT-END.
+
+## Findings from step 5 (window, input, settings) (2026-12-07)
+
+- **What is built** (`src/play.cpp`, `src/ui/`, `src/system/pacer.*`, `memcard.*`, `console_clock.*`, `audio_source.*`, `live_pad.h`): `p3fes.exe` shares `p3fes_core` and the generated guest library with `p3fes-tool` (which still links no SDL3). The main thread owns the SDL3 window and its events; the EE thread runs the guest (`system::run_program`, no watchdog); the render thread draws the lists and, as the renderer's `FrameSink` (`render/renderer.h`, the presenter in `ui/presenter.cpp`), composes the window: the renderer's presentation pass into a 4:3 texture, a pillarbox pass into a DXGI flip-model swap chain (3 buffers, tearing when VSync is off), Dear ImGui over it, then Present. The renderer's own change is small: a sink with four calls (before and after each list, idle every 8 ms, closed), `d3d_device`, `d3d_context`, `presented_size`, `draw_presented`, `capture_presented`, `recent_stats`, and the presentation pass split so its drawing half can target a caller's view. The swap chain, the window and the overlay are in new files. After the game stops and its services are torn down the presenter keeps its own copy of the last image and the main thread composes from it, so a stop is shown in the window with the last frame behind it.
+- **Frame pacing** (`knowledge/kernel_semantics.md` K-PACE, K-PAUSE): measured by `p3fes --smoke-test`: 59.940 blanks per host second over 4 s (228 blanks) and over 11 s (504 blanks, the run that reaches the movie stop), 0 hitches, the latest blank never late (the boot to the first movie costs the host about 0.16 ms of guest time per blank, so there is slack). Opening the overlay parks the EE thread at the next blank (checked: `ee_thread_parked_while_open: true`, 2.0 s of pause, and 60 blanks in the second after closing it) and pauses the audio stream.
+- **Input** (`ui/input_map.*` is pure and checked by `run --selftest input`; `ui/input_device.*` is the SDL side): the keyboard and the first gamepad become port 1's frame (16 buttons, both sticks with a radial dead zone, keys that move a stick all the way, triggers as L2 and R2 past half travel) stored in one atomic word that `scePadRead` answers from (`iop_services.md` S-PAD-LIVE). Pressure values are computed (0xFF when pressed) but the game never enters pressure mode, so none is read. Rumble follows `scePadSetActDirect` through the alignment bytes to SDL's two motors with a strength setting (S-PAD-RUMBLE-LIVE, UNVERIFIED). Bindings are remappable for both devices with PlayStation labels or positions; a key or button taken from another control unbinds it there.
+- **Settings** (`ui/settings.*`, `data/user/settings.json`, checked by `run --selftest play`): display (mode, monitor, scale 1, VSync, window size), system (time zone from the host or an offset, date format, 12 or 24 hours), enhancements (the Original switch), audio (volume, device), controls (labels, rumble, dead zone, the 24 bindings as SDL scancodes and gamepad button numbers). A missing file is the defaults; values are clamped; unknown keys are ignored; saving writes a temporary file and renames it. A changed setting is applied by the main loop and saved a second later.
+- **System configuration**: the executable asks the console for neither the clock nor the date notation: it calls no `sceCdReadClock` (no `sceCdRead*` clock call at all, `iop_services.md` S-CDVD-API) and none of syscalls 110 and 111 (`GetOsdConfigParam2`). The settings are answered where the code asks: `GetOsdConfigParam`'s time zone word (K-OSD-LAYOUT, from the settings; language English and 4:3 stay fixed), the date and time notation into `Kernel::osd_config2` (nothing reads it), and the time on memory card entries (host local time in play, 2007-01-01 headless). Not wired to anything the game reads, so a player cannot see an effect of the date format yet.
+- **Memory cards** (`knowledge/memory_cards.md`, checked by `run --selftest cards`): in play both slots are formatted cards in `data/user/memcards/slot1` and `slot2`; the overlay lists each save with its icon.sys title (Shift-JIS through code page 932), imports and exports .psu files and deletes saves. libmc2's free-space counting and the overlay's share `memcard::free_clusters`. Raw card images (.ps2) are not done. The .psu layout is recalled from the public tools' descriptions (no copy was available; nothing is downloaded) and is UNVERIFIED against a real file; the round trip and the refusals are checked.
+- **Audio device** (`ui/audio_device.*`, `system/audio_source.*`): an SDL3 stream at 48 kHz, stereo, float, pulled from `system::pull_audio`; the mixer connects with `system::set_audio_source(fn, user)` and disconnects with a null function before it is destroyed (the call returns when no pull of the old source is still running). Until then it plays silence. Volume and device are settings; the stream pauses with the overlay. Checked for torn buffers while the source is replaced from another thread (`run --selftest play`).
+- **Installer** (`ui/installer.*`): `p3fes --install`, shown when the files are missing and by `Install.cmd` after its first build. It copies the image while hashing it (the original is never written; an image already in the game folder is only read), explains a file that is not a disc image, a different game or region (from the boot file: SLES is the European release, SLPM and SLPS Japanese, SLUS another American game), a wrong size, a hash that differs and a full disk, and runs `selftest`, `extract`, `census` and `recompile --stage all` as child processes with their last line as status. Tested against a 6 MiB dummy file with `--target` into a scratch folder: `--copy-only` copied it and showed the SHA-256; the checked run refused it with "not a usable PS2 disc image" and copied nothing. The wrong-region and wrong-game messages are written but not exercised (no such disc image is at hand).
+- **Captures** (`ui/capture.*`): F9 copies the next list on the render thread (its commands, states and vertices go to `draw_list.json` and `vertices.bin`, with `frame.png`, written by a thread of its own), F10 records five seconds of per-present EE, render and GPU time (the GPU time of the list three back, which is when the queries resolve), lateness and hitches into a fixed buffer, written as `performance_<time>.json` with the median and 99th percentile. Until a key is pressed the cost is two relaxed atomic loads a frame. Measured on the black boot frames: EE 0.16 ms, render 0.10 ms, GPU 0.08 ms (medians), 160 frames in 5 s.
+- **Checks** (all pass in this copy; `cards`, `input` and `play` are new):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `selftest` | 252 | 0 |
+  | `run --selftest fault`, `threads`, `services`, `graphics`, `render` | as before | 0 |
+  | `run --selftest cards` (the folder model, icon.sys, .psu export and import byte-identical, refusals, the clock helpers) | 26 | 0 |
+  | `run --selftest input` (the tables, mapping, remapping, packing, rumble, names) | 21 | 0 |
+  | `run --selftest play` (the pacer on a clock of its own, pause and shutdown, the audio pull interface, settings) | 20 | 0 |
+  | `cpu --model` | 4,745,494 | 0 |
+  | `cpu --mmi` | 17,900 | 0 |
+
+  `recompile --stage all` twice writes nothing the second time (123 files unchanged), and `run --headless --frames 1` twice gives the same report apart from `host_seconds` and the GPU time (`gpu_ms`, a host timing); it also matches the report from before this step. `p3fes --smoke-test` exits 0 with the pacing above; with 11 seconds it reaches the movie stop (`hardware_reached`, `IPU_CTRL` at 0x004ffdb8) and shows it in the window instead of crashing (exit code 1).
+- **Open for the owner:** the controller shortcut and F-keys are chosen here (F1, F9, F10 are DESIGN.txt's; F11 and Alt+Enter and the Guide button or Back + Start + L1 + R1 are mine). VSync on a monitor below 59.94 Hz holds the render thread to the monitor and, through the submit queue, slows the game: turn VSync off there. The real-hardware date format, 12-hour clock and daylight saving have no consumer in the executable (above).
+
+## Findings from step 5 (text and the opening events) (2026-12-07)
+
+- **The dialogue text is legible** (`data/local/screenshots/step5_text/`). Cause and fix (`render_rules.md` R-REINTERPRET-T4 and -T8): the font code 0x003b3f90 locks each 32 x 32 glyph raster with mode 9 (write plus rwRASTERLOCKRAW) and writes the 4-bit pixels through a 128-halfword table at 0x006a28f0 that is exactly the GS's PSMT4 layout seen through a half-size (16 x 16) PSMCT16 upload, the way RenderWare's PS2 driver uploads every 4-bit raster (0x004efa00: extension flags at +0x36, bit 2 with a PSMT4 TEX0; the prebuilt packet chain of a file raster says the same, DPSM 2 and TRXREG w/2 x h/2; PSMT8 is the same with PSMCT32). `render/gs_layout.h` is the pure conversion, applied once at the unlock (raw locks only: a plain write lock gives linear pixels that the driver converts itself afterwards, which is why every other texture was always right) and at the residency upload. The table matches the layout for all 1,024 texels (`run --selftest render`). The PSMT8 layout is recalled from ps2tek and only checked as a one-to-one mapping: UNVERIFIED, and no raw 8-bit lock has happened yet.
+- **Palette alpha is verbatim** (`graphics_bindings.md` G-RW-PALETTE): the driver copies the entries (0x004f0c70) and the game's palettes already hold the GS's 0 to 0x80 alpha; step 5's halving dimmed every blended indexed texture (the campaign select now shows its silhouette and the blue swirl, the dialogue window is solid). Only 0xFF is still read as 0x80 (UNVERIFIED).
+- **"Press Any Button" is not stuck.** In scripted runs (opening skipped at frame 400) cross, circle, start and square leave it at the same frame whatever the press length (1 or 3 frames); a press before about frame 620 lands during the logos and restarts them. The game's pad reader (0x00103110) reads the 4-byte digital frame (or 8 bytes in modes 0x73 and 0x79) and the buttons from bytes 2 and 3, active low: nothing the binding gives differs. The pad binding is unchanged. (The name entry ignores start until a first-name letter exists: its "End" is enabled then.)
+- **How far `data/local/step5_text_input.txt` gets** (headless, 30 s of host time for 29,600 presents): NEW GAME of The Journey, the new-features text, Load Data (circle), "Continue the game without transferring any data?", the butterfly and city movies, the contract's name entry (eight letters in the last name move on to the first name; start is End), the "Proceed?" Yes/No, a movie, then the dorm scene with the calendar (date, "Late Night", moon) and Yukari's dialogue and choices. It stops at present 29,611 with `unknown_indirect_target` 0x0032b990 from 0x00332350 (the 3D work's record-table analysis rule). With `--stop-on-opaque` the first stop is 0x004ec2b0 (the 3D pipelines', not bound here); no Atlus 2D builder was named: every 2D screen in the run is Im2D plus the bound upload. The 3D areas are blank grey where the field would be.
+- **K-HEAP** (from the 3D work): EndOfHeap answers the program's heap end, not the calling thread's (`Kernel::heap_end_global`), so a worker thread's malloc grows the heap.
+- **UNVERIFIED rules added:** R-REINTERPRET-T8 (the PSMT8 column layout), G-RW-PALETTE (0xFF alpha read as 0x80, entries otherwise verbatim).
+- **The Answer** (`data/local/step5_answer_input.txt`): the campaign select's second entry opens a title menu whose NEW GAME is drawn dimmed (the real game wants a cleared Journey save) but still starts; the script (down at the select, down and cross at the menu, then cross every 90 frames) plays the intro movies, Junpei's and Aigis's dialogue and the calendar (3/31 W, Evening) and stops at present 27,933 with `unknown_indirect_target` 0x004a4060 from 0x0049f69c (the PS2All setup callback, the 3D work's). `--stop-on-opaque` names only 0x004ec2b0 (3D). No 2D builder is unbound.
+- **Audio on the Journey script** (`run --audio-capture`, 34,988 presents, 587.6 s of virtual time): the first sound starts at 8.66 s (the opening movie's audio; RMS 0.060 in its first second, 0.089 in the next), RMS over the sounding part 0.137, whole run 0.125, peak 0.985, 217 stream underruns (the decode keeps pace only on the virtual clock). The sound kit plays in the dorm scene: between present 26,500 (445.7 s) and 34,900 (586.1 s) the report's `sequences_started` goes 24 to 160 and `voice_triggers` 89 to 243; `tones_missing` and `events_unknown` stay 0.
+
+## Findings from step 5 (RenderWare 3D) (2026-12-07)
+
+- **What renders:** the game's 3D, from the PS2All pipeline's bridge callback. In the scripted run (title, The Journey, New Game, the opening text, the name entry, the contract movie, 28,000 presents in) the dormitory renders in 3D: the second-floor hallway at 4/7 Late Night (doors, sconces, stained-glass windows, carpet), the first-floor main lobby at 4/7 Early Morning (stairs, pillars, plants, curtains, the protagonist and another student, with the 2D text on top) and the lobby from the bulletin board's camera. Screenshots: `data/local/screenshots/step5_3d/`. Not drawn: geometry that has only its PS2 clusters (native), skinned characters' deformation, PS2AllMat, Im3D and the particle tank (none of them is called in what the run reaches), lights (see below).
+- **How the 3D reaches the screen** (`graphics_bindings.md` G-PS2ALL-BRIDGE, `vu1_programs.md` V-PS2ALL-TRANSFORM, `render_rules.md` R-MESH): every pipeline that draws in the run ends in the stock bridge 0x004a0e00 (`renderware.tsv` has the node definitions, the callback set and the pipe data's layout). `rw_probe_4a0e00` records each mesh as a `DrawMesh` command from the RpGeometry's standard arrays (decoded once and cached by a hash of their sources: 806 decodes for 937,515 draws), and `src/render/shaders/vu1_ps2all.hlsl` (FXC at build time) transforms them with the atomic's frame, the camera's view matrix, its projection constants and the GS depth `zScale / z + zShift`. D3D11 clips against the camera plane. The pixel shader is the step 4 one, unchanged. No VIF code or packet is read; the bridge's own packet is still built and ignored.
+- **Four stops on the way, three of them gaps in the analysis** (the code the static analysis could not reach): (1) the script command table at 0x007b92b0 ({function, argument count} records, 8 bytes) hid 0x001c2160 and 300 more functions; (2) 0x00100230, a function after a non-returning syscall stub, named only by an address built in code; (3) record tables of two to eight words ({function, function, size, size} at 0x0069c520 and the pipelines' {0x131, kind, function, 0 ...} records, one at a time: 0x004a2560); (4) 0x001c8620, a function of 1,500 instructions whose first return is further than the 4,096-instruction limit of `plausible_function_start` (now 32,768). The census moves from 12,154 to 12,883 functions (729 new, none removed or moved; the ones checked start with `addiu sp` in 79% of the cases and are short leaf callbacks in the rest). A rule that filled every gap in the code was tried and dropped (24,927 functions, 90% of them dead basic blocks).
+- **One bug in the kernel** (`kernel_semantics.md` K-HEAP): `EndOfHeap` answered per thread. The loader's worker thread (entry 0x0010c7d0) grows the C heap through `sbrk`, which asks it, got 0 and failed: the first RenderWare clump of the field F007_002 got a null geometry, the game printed `malloc ERROR` and dereferenced it (a memory fault at 0x0048ee80, 28,074 presents in). Found with the game's own messages (its printf was traced), the RenderWare stream reads (RpGeometryCreate at 0x00493710) and the allocation counter. The heap end is now the kernel's.
+- **UNVERIFIED rules added:** V-PS2ALL-TRANSFORM (the projection and the y sign: the game's view matrix already flips y, found from a picture that came out upside down; the depth formula; source alpha over; MODULATE; no fog), K-HEAP, the PS2All callback names by their order in the set (`renderware.tsv`), the rule that unlit meshes are white and prelit meshes use their prelit colours: no RpLight exists in the lobby (a scan of memory for RpLight objects found none), so whatever lights the real game applies are Atlus's own in its microcode and are not modelled; the lobby may be darker than the console's.
+- **Skin and custom bridges** (`vu1_programs.md`): the five skin stubs (0x00472130 to 0x00472230) upload a bone palette with 0x0046b8e0 and then call the stock bridge, so skinned characters are drawn in their bind pose (bones not applied); six Atlus bridges (0x00472970, 0x00472270, 0x0046e170, 0x0046c5b0, 0x0046cd90, 0x0046d6f0) are bound like the stock one as an EXPERIMENT (UNVERIFIED: they add curtains, windows and walls to the lobby). Some lobby views (presents 41,500 and 51,000, from the reception desk) have a black area on the left with a slanted edge: it persists for thousands of presents, so it is not a transition; with every mesh drawn red nothing covers it, so a draw path that is not bound yet (or an object the bridges skip) is missing there (UNVERIFIED which). Two similar black halves at 35,500 are the 2D scene wipe. A mesh's clip planes are the camera's near and far planes (depth clip on for a `DrawMesh`).
+- **Pending:** reading the VU1 microprograms (the 118 are individually unidentified; `vu --model` and `vu --check` do not exist yet), native (VIF-only) geometry in its unpack formats, skinning, material effects, PS2AllMat, Im3D, the particle tank, lighting, back-face culling, renderer-side immutable mesh buffers (the draw list still carries the vertices each frame, from the cache).
+- **Diagnostics left in, all off unless their environment variable is set:** `P3FES_PIPE_DUMP` and `P3FES_PIPE_DEEP` (the bridge's pipe data), `P3FES_PS2ALL_DEBUG` (meshes drawn as red), `P3FES_DUMP_ON_STOP`, `P3FES_HEAP_TRACE`, `P3FES_TRACE_THREADS`, `P3FES_TRACE_CD`, `P3FES_DISC_LATENCY_US`, `P3FES_TTY` (see `kernel_semantics.md` K-TRACE). The probes on the other pipeline callbacks were removed.

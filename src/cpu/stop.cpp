@@ -11,13 +11,22 @@ const char* stop_reason_name(StopReason reason) {
         case StopReason::IntegerOverflow: return "integer_overflow";
         case StopReason::Trap: return "trap";
         case StopReason::Break: return "break";
-        case StopReason::UnboundSyscall: return "unbound_syscall";
+        case StopReason::UnboundKernelCall: return "unbound_kernel_call";
+        case StopReason::UnboundFunction: return "unbound_function";
         case StopReason::UnsupportedInstruction: return "unsupported_instruction";
         case StopReason::UnknownIndirectTarget: return "unknown_indirect_target";
-        case StopReason::HardwareAccess: return "hardware_access";
+        case StopReason::HardwareReached: return "hardware_reached";
+        case StopReason::IopReached: return "iop_reached";
         case StopReason::ReturnMismatch: return "return_mismatch";
         case StopReason::MemoryFault: return "memory_fault";
+        case StopReason::StackOverflow: return "stack_overflow";
         case StopReason::TimeLimit: return "time_limit";
+        case StopReason::Exit: return "exit";
+        case StopReason::LoadExecPS2: return "load_exec_ps2";
+        case StopReason::Deadlock: return "deadlock";
+        case StopReason::KernelError: return "kernel_error";
+        case StopReason::Frames: return "frames";
+        case StopReason::OpaqueTransfer: return "opaque_transfer";
     }
     return "unknown";
 }
@@ -29,22 +38,43 @@ const char* stop_reason_text(StopReason reason) {
             return "a signed add or subtract overflowed, which raises an exception on the EE";
         case StopReason::Trap: return "a conditional trap instruction fired";
         case StopReason::Break: return "the guest executed BREAK";
-        case StopReason::UnboundSyscall: return "the guest made a system call that no native kernel call is bound to";
+        case StopReason::UnboundKernelCall:
+            return "the guest made a kernel call that no native kernel call is bound to";
+        case StopReason::UnboundFunction:
+            return "the guest called a library function that reaches the hardware or the IOP and has no binding yet";
         case StopReason::UnsupportedInstruction:
             return "the guest used an instruction or register the runtime does not implement";
         case StopReason::UnknownIndirectTarget:
             return "an indirect jump or call went to an address that is not a verified target";
-        case StopReason::HardwareAccess: return "the guest accessed a hardware register that no binding covers";
+        case StopReason::HardwareReached:
+            return "the guest accessed a hardware register outside every bound function";
+        case StopReason::IopReached:
+            return "the guest reached the IOP (a SIF RPC or SIF kernel call) with nothing bound above it";
         case StopReason::ReturnMismatch:
             return "a function returned to an address other than the one its caller expects";
         case StopReason::MemoryFault: return "the guest accessed an address that is not mapped";
+        case StopReason::StackOverflow: return "a guest thread used up its host stack";
         case StopReason::TimeLimit: return "the run reached its time limit";
+        case StopReason::Exit: return "the program exited";
+        case StopReason::LoadExecPS2: return "the program asked the kernel to load and run another executable";
+        case StopReason::Deadlock: return "every thread waits and nothing is left that could wake one";
+        case StopReason::KernelError: return "the guest made a kernel call the real kernel would not survive";
+        case StopReason::Frames: return "the run presented the number of frames it was asked for";
+        case StopReason::OpaqueTransfer: return "a transfer of GS packets whose builder is not bound";
     }
     return "";
 }
 
+namespace {
+ExecutionPoint g_point;
+}  // namespace
+
+void set_execution_point(const ExecutionPoint& point) { g_point = point; }
+const ExecutionPoint& execution_point() { return g_point; }
+
 GuestStop::GuestStop(StopReason r, u32 p, u64 a0, u64 a1, std::string_view t)
-    : reason(r), pc(p), arg0(a0), arg1(a1), text{} {
+    : reason(r), pc(p), arg0(a0), arg1(a1), text{}, thread(g_point.thread), where(g_point.where),
+      detail(g_point.detail) {
     const size_t n = std::min(t.size(), sizeof(text) - 1);
     std::memcpy(text, t.data(), n);
 }
@@ -70,6 +100,16 @@ void access_fields(JsonWriter& j, const GuestStop& s) {
     j.field("access", (s.arg1 & 0x100) ? "store" : "load");
 }
 
+const char* where_name(StopWhere w) {
+    switch (w) {
+        case StopWhere::None: return "none";
+        case StopWhere::Thread: return "thread";
+        case StopWhere::InterruptHandler: return "interrupt_handler";
+        case StopWhere::Scheduler: return "scheduler";
+    }
+    return "none";
+}
+
 }  // namespace
 
 std::string stop_report_json(const GuestStop& s, const Context* context) {
@@ -83,17 +123,45 @@ std::string stop_report_json(const GuestStop& s, const Context* context) {
         case StopReason::IntegerOverflow:
         case StopReason::Trap: j.field("first_operand", hex64(s.arg0)).field("second_operand", hex64(s.arg1)); break;
         case StopReason::Break: j.field("code", static_cast<u32>(s.arg0)); break;
-        case StopReason::UnboundSyscall: j.field("number", static_cast<s32>(s.arg0)); break;
+        case StopReason::UnboundKernelCall: j.field("number", static_cast<s32>(s.arg0)); break;
+        case StopReason::UnboundFunction: j.field("function_address", hex32(s.arg0)); break;
         case StopReason::UnsupportedInstruction:
             if (s.arg0) j.field("word", hex32(s.arg0));
             if (s.arg1) j.field("detail", s.arg1);
             break;
         case StopReason::UnknownIndirectTarget: j.field("target", hex32(s.arg0)); break;
-        case StopReason::HardwareAccess: access_fields(j, s); break;
+        case StopReason::HardwareReached: access_fields(j, s); break;
+        case StopReason::IopReached:
+            j.field("server_id", hex32(s.arg0));
+            if (static_cast<u32>(s.arg1) == 0xFFFF'FFFFu) j.field("function_number", "none (a bind or a kernel call)");
+            else j.field("function_number", static_cast<u32>(s.arg1));
+            break;
         case StopReason::ReturnMismatch: j.field("expected", hex32(s.arg0)).field("actual", hex32(s.arg1)); break;
-        case StopReason::TimeLimit: break;
+        case StopReason::StackOverflow:
+            j.field("host_address", hex64(s.arg0)).field("host_stack_bytes", s.arg1);
+            break;
+        case StopReason::Exit: j.field("status", static_cast<s32>(s.arg0)); break;
+        case StopReason::LoadExecPS2: j.field("argument_count", s.arg0); break;
+        case StopReason::TimeLimit:
+        case StopReason::Deadlock:
+        case StopReason::KernelError:
+        case StopReason::Frames: break;
+        case StopReason::OpaqueTransfer:
+            j.field("packets_address", hex32(static_cast<u32>(s.arg0))).field("quadwords", static_cast<u32>(s.arg1));
+            j.field("path", (s.arg1 >> 32) & 1 ? "GIF" : "VIF1");
+            j.field("stopped_at", (s.arg1 >> 33) & 1 ? "a packet builder (nothing is sent yet)" : "a transfer");
+            break;
     }
-    if (s.text[0]) j.field("name", std::string_view(s.text));
+    if (s.text[0]) {
+        const bool names_register = s.reason == StopReason::HardwareReached;
+        j.field(names_register ? "register" : "name", std::string_view(s.text));
+    }
+    if (s.function) j.field("function", hex32(s.function));
+    if (s.caller) j.field("caller", hex32(s.caller));
+    if (s.where != StopWhere::None) {
+        j.field("thread", s.thread).field("running_in", where_name(s.where));
+        if (s.where == StopWhere::InterruptHandler) j.field("handler_cause", s.detail);
+    }
     if (context) {
         j.key("registers").begin_object();
         j.field("note", "as of the last point where the stopping function wrote its registers back");
