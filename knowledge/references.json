@@ -1,0 +1,67 @@
+{
+  "about": "Visual references (DESIGN.txt section 6): frames of YouTube videos of the game on a real PlayStation 2. The images are kept locally in screenshots/references/ (not in the repository). Frames were taken at 1280 x 720 playback and saved at 542 x 305 (the last at 504 x 285); the uploads stretch the 4:3 picture to 16:9, so compare after scaling the width by 3/4.",
+  "videos": [
+    {
+      "id": "ewa",
+      "url": "https://www.youtube.com/watch?v=FrR6FCJ_ZLk",
+      "title": "(Gameplay) Persona 3 FES (PS2/PlayStation 2)",
+      "channel": "EWA Gamesroom",
+      "uploaded": "2026-01-12",
+      "uploaded_resolution": "1280x720 (720p is the highest stream)",
+      "capture_path": "original hardware through an Elgato Game Capture HD, as the description states (that device takes component or HDMI; which one is not stated)",
+      "length": "51:36",
+      "covers": "The Journey from 4/6 at night to 4/7 after school: the dormitory's second floor, the walk to school, the school entrance, the bulletin board, the main lobby, the classroom, the faculty office"
+    }
+  ],
+  "second_video": "Not yet found: the other no-commentary longplays checked (for example https://www.youtube.com/watch?v=fDojHTL19XU) do not say how they were captured, so they may be emulator footage and are not used.",
+  "frames": [
+    {
+      "image": "screenshots/references/ewa_0958_dorm_2f_hallway_late_night_yukari.png",
+      "video": "ewa",
+      "timestamp": "9:58",
+      "scene": "4/7 Late Night, dormitory second floor hallway: Yukari asks whether he has questions, with a choice; her portrait on the right over the 3D scene",
+      "shows": "stained-glass windows, the door, the carpet's green and yellow tiles, the portrait over the scene (nothing grey or black behind the dialogue)",
+      "reach": "data/local/input/journey_to_lobby.txt, present 30,000: the same hallway and carpet from another camera (the dialogue is later)"
+    },
+    {
+      "image": "screenshots/references/ewa_1303_school_entrance_tour_ends_yukari.png",
+      "video": "ewa",
+      "timestamp": "13:03",
+      "scene": "4/7 Early Morning, school entrance: Yukari ends the tour and offers a two-way choice",
+      "shows": "the shoe lockers on the left, the glass doors, the floor, Yukari's portrait on the right; our yukari_tour_choice frame is the same moment",
+      "reach": "data/local/input/journey_to_lobby.txt, present 35,500: the same moment and camera"
+    },
+    {
+      "image": "screenshots/references/ewa_1349_school_bulletin_board_class_rosters.png",
+      "video": "ewa",
+      "timestamp": "13:49",
+      "scene": "4/7 Early Morning, school lobby: the narration at the bulletin board where the class rosters hang",
+      "shows": "the pillar, the blue-framed boards, the stairs, the plant, the white floor with black dots",
+      "reach": "data/local/input/lobby_walk_in20.txt, present 38,000: the bulletin board from a nearby camera, a later line of the same scene"
+    },
+    {
+      "image": "screenshots/references/ewa_1440_school_lobby_vendor_trophies.png",
+      "video": "ewa",
+      "timestamp": "14:40",
+      "scene": "4/7 Early Morning, school main lobby: the vendor's counter",
+      "shows": "the red and blue cone trophies on white pedestals, the tall windows, the plant, the stairs on the right, the tiled floor; the trophies, pedestals and windows are what the Atlus custom bridges draw (graphics_bindings.md), which this frame confirms",
+      "reach": "data/local/input/lobby_walk_in20.txt, present 41,500: the lobby from the stairs side (another camera)"
+    },
+    {
+      "image": "screenshots/references/ewa_1505_school_lobby_emblem_floor.png",
+      "video": "ewa",
+      "timestamp": "15:05",
+      "scene": "4/7 Early Morning, school main lobby, entrance side, with the location label",
+      "shows": "the emblem on the floor, the green carpets, the archway, students",
+      "reach": "data/local/input/lobby_walk_in20.txt, present 41,500 (another camera)"
+    },
+    {
+      "image": "screenshots/references/ewa_1522_school_1f_hallway_exit.png",
+      "video": "ewa",
+      "timestamp": "15:22",
+      "scene": "4/7 Early Morning, school first-floor hallway, the end with the exit doors",
+      "shows": "the tiled floor (white with black diamonds), the exit doors, the fire extinguisher, the nurse's office door on the left, a wall and a blue door on the right",
+      "reach": "data/local/input/lobby_walk_in21.txt, present 45,600: the same end of the hallway from a camera further right, whose right third nothing draws (vu1_programs.md)"
+    }
+  ]
+}

@@ -232,21 +232,26 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
     }
     add_command(g, cmd);
     f.commands = g.list.commands.size();
-    // A diagnostic: P3FES_DUMP_DRAWS_AT=<present> prints that frame's draws (texture handle, palette, blend, bounding box).
+    // A diagnostic: P3FES_DUMP_DRAWS_AT=<present> prints that frame's clears, meshes (vertex count, texture, depth state) and
+    // draws (texture handle, palette, blend, bounding box, the first vertex's texture coordinates and colour, the target).
     if (static const char* at = std::getenv("P3FES_DUMP_DRAWS_AT"); at && g.presents == std::strtoull(at, nullptr, 10)) {
         const graphics::GsState* st = nullptr;
         for (const Command& c : g.list.commands) {
             if (c.op == Cmd::SetState) st = &g.list.states[c.handle];
+            if (c.op == Cmd::Clear) std::fputs(std::format("clear frame {} depth {} colour {:08x} flags {} z {} rect {:08x} {:08x}\n", c.handle, c.count, c.a, c.b, c.c, c.address, c.reserved).c_str(), stderr);
+            if (c.op == Cmd::DrawMesh && st) std::fputs(std::format("mesh n {} tex {} ztest {} zmethod {} zmask {} frame {} depth {}\n", c.d, st->texture, st->depth_test, st->depth_method, st->depth_mask, st->frame, st->depth).c_str(), stderr);
             if (c.op != Cmd::Draw || !st) continue;
             float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
             for (u32 i = 0; i < c.count; ++i) {
                 const graphics::Vertex& v = g.list.vertices[c.a + i];
                 x0 = std::min(x0, v.x), y0 = std::min(y0, v.y), x1 = std::max(x1, v.x), y1 = std::max(y1, v.y);
             }
-            std::fputs(std::format("draw prim {} n {} tex {} pal {} blend {} ztest {} box {:.0f},{:.0f} {:.0f},{:.0f} uv0 {:.3f},{:.3f} col {:.0f},{:.0f},{:.0f},{:.0f}\n",
+            std::fputs(std::format("draw prim {} n {} tex {} pal {} blend {} ztest {} box {:.0f},{:.0f} {:.0f},{:.0f} uv0 {:.3f},{:.3f} col {:.0f},{:.0f},{:.0f},{:.0f} target {} textured {} abcd {}{}{}{} fix {} uvlast {:.3f},{:.3f} frame {} bil {}\n",
                                    c.prim, c.count, st->texture, st->palette, st->blend, st->depth_test, x0, y0, x1, y1,
                                    g.list.vertices[c.a].u, g.list.vertices[c.a].v, g.list.vertices[c.a].r,
-                                   g.list.vertices[c.a].g, g.list.vertices[c.a].b, g.list.vertices[c.a].a).c_str(), stderr);
+                                   g.list.vertices[c.a].g, g.list.vertices[c.a].b, g.list.vertices[c.a].a, st->texture_is_target, st->textured,
+                                   st->blend_a, st->blend_b, st->blend_c, st->blend_d, st->blend_fix, g.list.vertices[c.a + c.count - 1].u,
+                                   g.list.vertices[c.a + c.count - 1].v, st->frame, st->bilinear).c_str(), stderr);
         }
     }
 
@@ -785,6 +790,33 @@ GraphicsState::RasterRecord* raster_among(GraphicsState& g, const Context& c) {
     return nullptr;
 }
 
+// A texture raster the game built without RasterCreate (G-RW-ADOPT). The Atlus sprite code keeps arrays of 0x90-byte
+// RwRasters: the first comes from RwRasterCreate, the others it fills in itself (parent = the raster, pixels, palette,
+// width, height, depth, stride, type 4 and the format byte), and the driver draws and uploads them like any other. The
+// binding therefore takes what RasterCreate would have been told from the raster's own header. Only a texture raster
+// that is its own parent, with a size the GS can hold and a depth its format agrees with, is adopted.
+GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster) {
+    if (raster < 0x0010'0000 || raster >= 0x0200'0000 || (raster & 3) || rd32(raster) != raster) return nullptr;
+    const u32 w = rd32(raster + kRasterWidth), h = rd32(raster + kRasterHeight), d = rd32(raster + kRasterDepth);
+    const u32 type = rd8(raster + 0x20) & 7, flags = u32{rd8(raster + 0x23)} << 8 | type;
+    const u32 psm = psm_of(flags);
+    const bool depth_ok = psm == 0x14 ? d == 4 : psm == 0x13 ? d == 8 : psm == 2 ? d == 16 : d == 24 || d == 32;
+    if (type != 4 || w < 1 || w > 1024 || h < 1 || h > 1024 || !depth_ok) return nullptr;
+    GraphicsState::RasterRecord r;
+    r.address = raster;
+    r.width = w, r.height = h, r.depth = d, r.type = type, r.format = flags, r.psm = psm;
+    r.handle = static_cast<Handle>(++g.texture_count);
+    Command cmd;
+    cmd.op = Cmd::CreateTexture;
+    cmd.handle = r.handle;
+    cmd.a = std::bit_ceil(w), cmd.b = std::bit_ceil(h), cmd.c = psm, cmd.d = flags;
+    cmd.address = raster;
+    add_command(g, cmd);
+    ++g.current.textures;
+    ++g.adopted_rasters;
+    return &(g.rasters[raster] = r);
+}
+
 } // namespace
 
 // RasterCreate(raster, 0, flags) (0x004db350, standard 4): the core has filled the raster's width, height, depth and
@@ -909,11 +941,16 @@ void dump_upload(const char* label, u32 handle, u32 w, u32 h, u32 psm, const u8*
 // (render/gs_layout.h). Only raw pixels are in that order: a raster locked with rwRASTERLOCKRAW (mode & 8, the font code) or
 // uploaded without a write unlock; a plain write lock gives linear pixels that the driver itself converts afterwards.
 namespace {
+// True when the driver's extension says the raster's pixels are in the GS's own order (see above).
+bool gs_ordered(const GraphicsState::RasterRecord& r) {
+    if (r.psm != 0x13 && r.psm != 0x14) return false;
+    const u32 ext = r.address + rd32(kGp - 0x4248); // the driver's extension (G-RW-CAMERA)
+    const u32 flags = rd8(ext + 0x36), format = (rd32(ext + 8) >> 20) & 0x3F;
+    return format == r.psm && (flags & (r.psm == 0x14 ? 4u : 2u));
+}
 u32 add_raster_pixels(GraphicsState& g, const GraphicsState::RasterRecord& r, u32 pixels, size_t bytes, bool native) {
     if (native && (r.psm == 0x13 || r.psm == 0x14)) {
-        const u32 ext = r.address + rd32(kGp - 0x4248); // the driver's extension (G-RW-CAMERA)
-        const u32 flags = rd8(ext + 0x36), format = (rd32(ext + 8) >> 20) & 0x3F;
-        if (format == r.psm && (flags & (r.psm == 0x14 ? 4u : 2u))) {
+        if (gs_ordered(r)) {
             // The driver uploads the whole GS block: 32 x 16 texels of PSMT4 and 16 x 16 of PSMT8 at least.
             const u32 w = std::max(r.width, r.psm == 0x14 ? 32u : 16u), h = std::max(r.height, 16u);
             const size_t source = size_t{w / 2} * (h / 2) * (r.psm == 0x14 ? 2 : 4);
@@ -966,7 +1003,10 @@ void rw_raster_unlock(Context& c) {
 void rw_raster_lock_palette(Context&) {}
 
 namespace {
-void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r) {
+// at_residency: the palette is read where the driver uploads it (0x004efa00). A 256-entry palette of a raster whose pixels
+// are in the GS's order is then in the GS's order too, CSM1 (entries 8 to 15 and 16 to 23 swapped in each 32), as the
+// school's and the dormitory's textures show (G-RW-PAL-CSM1); the renderer un-swizzles it.
+void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_residency = false) {
     if (!r) return;
     const u32 entries = r->psm == 0x14 ? 16 : 256;
     const u32 palette = rd32(r->address + 8);
@@ -979,6 +1019,9 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r) {
         make.a = entries, make.c = 0;
         add_command(g, make);
         ++g.current.palettes;
+        // The raster may already be the current texture (its palette is made at its first upload, which can follow the
+        // render state set): the draws from now on use the palette.
+        if (g.rw_state.texture == r->handle && !g.rw_state.texture_is_target) g.rw_state.palette = r->palette;
     }
     std::vector<u32> words(entries);
     for (u32 i = 0; i < entries; ++i) {
@@ -997,7 +1040,7 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r) {
     up.handle = r->palette;
     up.prim = static_cast<u8>(graphics::Kind::Palette);
     up.c = entries, up.d = 1;
-    up.reserved = 0;
+    up.reserved = at_residency && entries == 256 && gs_ordered(*r) ? graphics::kCsm1 : 0;
     up.address = g.list.add_pixels(words.data(), words.size() * 4);
     add_command(g, up);
     ++g.current.uploads;
@@ -1030,8 +1073,11 @@ size_t raster_bytes(const GraphicsState::RasterRecord& r) {
 void rw_raster_resident(Context& c) {
     GraphicsState& g = gfx();
     set_result(c, 1);
-    const auto it = g.rasters.find(arg32(c, 0));
-    if (it == g.rasters.end()) return;
+    auto it = g.rasters.find(arg32(c, 0));
+    if (it == g.rasters.end()) {
+        if (!adopt_raster(g, arg32(c, 0))) return;
+        it = g.rasters.find(arg32(c, 0));
+    }
     GraphicsState::RasterRecord& r = it->second;
     if (r.is_target) return;
     const u32 pixels = rd32(r.address + kRasterPixels);
@@ -1053,7 +1099,7 @@ void rw_raster_resident(Context& c) {
             dump_upload("resident", r.handle, r.width, r.height, r.psm, guest_ptr(pixels), bytes);
         }
     }
-    if (r.psm == 0x13 || r.psm == 0x14) record_palette(g, &r);
+    if (r.psm == 0x13 || r.psm == 0x14) record_palette(g, &r, true);
 }
 
 
@@ -1219,10 +1265,17 @@ void rw_render_state_set(Context& c) {
         s.textured = value != 0;
         s.texture = 0;
         s.palette = 0;
-        if (const auto it = g.rasters.find(value); it != g.rasters.end()) {
+        if (auto it = g.rasters.find(value); it != g.rasters.end() || adopt_raster(g, value)) {
+            if (it == g.rasters.end()) it = g.rasters.find(value);
             s.texture = it->second.handle;
             s.palette = it->second.palette;
             s.texture_is_target = it->second.is_target;
+        } else if (value) {
+            auto& u = g.unknown_texture_rasters[value];
+            if (u.sets++ == 0) {
+                u.caller = sender_of(c);
+                for (u32 k = 0; k < 10; ++k) u.header[k] = rd32(value + 4 * k);
+            }
         }
         break;
     case 2: s.wrap_s = s.wrap_t = wrap(value); break; // TEXTUREADDRESS
@@ -1746,6 +1799,7 @@ void write_graphics_report(JsonWriter& out, const GraphicsState& g) {
     out.field("ps2all_draws", g.ps2all_draws).field("ps2all_native_skipped", g.ps2all_native);
     out.field("ps2all_skipped", g.ps2all_skipped).field("ps2all_triangles", g.ps2all_triangles);
     out.field("ps2all_cache_hits", g.ps2all_cache_hits).field("ps2all_cache_misses", g.ps2all_cache_misses);
+    out.field("ps2all_lit", g.ps2all_lit).field("ps2all_local_lights_not_applied", g.ps2all_local_lights);
     out.key("ps2all_geometry_flags").begin_array();
     for (const auto& [flags, count] : g.ps2all_flags)
         out.begin_object().field("flags", hex(flags)).field("meshes", count).end_object();
@@ -1762,7 +1816,17 @@ void write_graphics_report(JsonWriter& out, const GraphicsState& g) {
         out.begin_object().field("state", key >> 32).field("value", key & 0xFFFFFFFF).field("sets", count).end_object();
     out.end_array();
     out.field("render_states_unmapped", g.rw_states_unmapped).field("blend_pairs_unmapped", g.rw_blends_unmapped);
-    out.field("live_rasters", g.rasters.size());
+    out.field("live_rasters", g.rasters.size()).field("adopted_rasters", g.adopted_rasters);
+    // Rasters drawn as textures that no RasterCreate made (their draws have no texture): the setter's caller and the
+    // raster's first ten words at the first set (parent, pixels, palette, width, height, depth, stride, -, type/flags/format).
+    out.key("unknown_texture_rasters").begin_array();
+    for (const auto& [raster, u] : g.unknown_texture_rasters) {
+        out.begin_object().field("raster", hex(raster)).field("sets", u.sets).field("caller", hex(u.caller));
+        out.key("header").begin_array();
+        for (const u32 w : u.header) out.value(hex(w));
+        out.end_array().end_object();
+    }
+    out.end_array();
     // The RwDevice at 0x0077f0f0 as the run left it: the Im2D and Im3D function slots the driver's open filled in
     // (renderware.tsv).
     out.key("device_words").begin_array();

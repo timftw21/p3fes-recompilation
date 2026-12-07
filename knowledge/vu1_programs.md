@@ -141,8 +141,23 @@ material colour. `src/render/shaders/vu1_ps2all.hlsl` is the vertex shader
 
 - `p' = (position, 1) * model_view`, with `model_view = LTM * view` (RenderWare's
   row-vector matrices);
-- `ndc = (p'.xy / p'.z + view_offset) * recip_view_window`,
-  `x = (ndc.x * 0.5 + 0.5) * raster_w`, `y = (0.5 - ndc.y * 0.5) * raster_h`;
+- RenderWare's view matrix (`RwCamera` +0x20) already holds the projection: it
+  maps the view window, with its size and offset, to `p'.x / p'.z` and
+  `p'.y / p'.z` from 0 to 1, top left to bottom right. So
+  `x = p'.x / p'.z * raster_w`, `y = p'.y / p'.z * raster_h`; recipViewWindow
+  and viewOffset are not applied again. The camera 0x00c36880 shows it: its
+  frame's LTM is orthonormal, and the view matrix's columns are
+  `-0.5 * recipViewWindow.x * right + 0.5 * at`,
+  `-0.5 * recipViewWindow.y * up + 0.5 * at` and `at`. The first rule applied
+  the view window a second time, which magnified the picture about 2.4 x 3.2
+  times around the view's top left corner. That left the left part of many
+  views empty and pushed 116 of one frame's 209 meshes, which RenderWare's
+  culling had kept, off the right edge. With the rule, 6 of 77 meshes fall
+  outside, small ones at the edges, as a bounding-sphere cull allows. The
+  framing matches the reference frames of 4/7 (`references.json`);
+- a parallel camera (`projectionType` +0x14 = 2: the 128 x 128 shadow camera of
+  the fields) has no divide: `x = p'.x * raster_w`, `y = p'.y * raster_h`,
+  `z_gs = z_scale * p'.z + z_shift`, `q = 1`;
 - depth `z_gs = z_scale / p'.z + z_shift`, clamped to 0..65535 (for the camera
   0x00c36880: near 100 gives 62,500 and far 13,000 gives 0, which is the
   device's `zBufferNear 65535, zBufferFar 0`);
@@ -159,10 +174,55 @@ the model; `run --selftest graphics` checks the binding on prepared guest
 memory (a tristrip with a degenerate triangle, the transform, the colours, a
 native geometry skipped).
 
-**UNVERIFIED**, all of it: (1) the projection formula and the sign of y
-(RenderWare's own, recalled; the camera's view matrix in the dump is not
-orthonormal, so the formula was not confirmed by a picture: every mesh the run
-draws has material alpha 0, drawn into an off-screen target); (2) that the
+### V-PS2ALL-LIGHTING (RenderWare's lights, in the same vertex shader)
+
+RenderWare's lighting set-up 0x004a06c0 (called by the object set-up for a
+geometry flagged `rpGEOMETRYLIGHT` 0x20) hands the microprogram the lights of
+the current world: the world is the word at 0x00960074, its global lights the
+list at +0x3c (a light's link at +0x34), walked by 0x00499c20 with the
+callback 0x004a0430, which takes a light only when its flags (byte +2) have
+`rpLIGHTLIGHTATOMICS`; then the point and spot lights of the world sectors the
+atomic is in (atomic +0x64, a sector's lights at +0x40), each within range of
+the atomic's bounding sphere. 0x0049ff10 writes each light for the program: its
+colour (+0x18), its type (`subType`, byte +1: 1 directional, 2 ambient, 0x80
+point, 0x81 and 0x82 spot) and its frame's direction or position.
+`ps2all_record` reads the same lights at the moment of the draw (the game
+changes the set between its passes: the shadow pass has its own) and the shader
+computes, per vertex:
+
+- `colour = min(255, (prelit + ambient * surface.ambient + sum over
+  directional lights of colour * surface.diffuse * max(0, -N . at)) *
+  material colour * unit)`, alpha not lit, where `unit` is the GS colour of
+  1.0: 128 when the draw is textured, 255 when it is not. The bridge 0x004a0e00
+  shows the unit: it scales the material colour by 128 / 255 / 255 (0x3b011b50)
+  when PRIM's TME is set in the draw's primitive word (gp - 0x4f30, bit 0x10)
+  and by 1 / 255 (0x3b808081) when it is not, and the alpha always by
+  128 / 255 / 255. Before this rule every untextured mesh (the school's plain
+  walls, geometry flags 0x7b) was drawn at half brightness. Only the GS's 8 bits
+  clamp: a lit colour above 1 brightens the texture up to twice. `N` is
+  the vertex's normal (morph target 0, +0x18) through the atomic's LTM,
+  renormalised; `at` the light frame's LTM `at` axis; the surface properties are
+  the material's +0xc (ambient) and +0x14 (diffuse). A lit geometry without
+  prelit colours starts from 0, not white.
+- The school's main pass has an ambient light (0.7, 0.8, 1.0) and one
+  directional light (0.9, 1.0, 1.0) along (0, -0.707, -0.707), and its
+  materials ambient 0.65 and diffuse 0.5. No sector lights were met in the 4/7
+  scenes (`ps2all_local_lights_not_applied` stays 0); they are counted, not
+  applied.
+
+Measured against the reference frames: the capture is about 1.27 times
+brighter than the console's output (the 2D date banner and dialogue box, drawn
+from the game's own palettes, measure 1.24 to 1.35 times ours). Allowing for
+that, the first-floor hallway (15:22) is about 20% darker here on its floor and
+10% on its wall. A rule that doubles every colour (prelit bytes as GS colours)
+was tried and gave walls 40% too bright, and it contradicts the bridge's 128 /
+255 / 255. UNVERIFIED: the remaining difference; where the clamp falls in the
+microprogram; the specular coefficient (unused here); point and spot lights;
+that the microprograms light exactly this way.
+
+**UNVERIFIED**: (1) the projection is confirmed by the framing of real-hardware
+frames (`references.json`), not pixel for pixel, and the parallel camera's depth
+formula only by its range (near 65,528, far 7); (2) that the
 microprogram does the same (no VU code was read: the clip test and the guard
 band, back-face culling if any, lighting, fog and the skin and effects
 variants are all unmodelled; the vertex colour of an unlit mesh is white, not
@@ -202,15 +262,25 @@ material's texture, with MODULATE.
   4/7 Early Morning is lighter and more complete). That their meshes are standard
   geometry, that a0 is the pipe data, and that their microprograms shade like the
   generic path (they may add, blend or light differently: their draws are drawn
-  here as source alpha over with white or prelit colours) is UNVERIFIED. A
-  black area at the left of some lobby views (presents 41,500 and 51,000) is covered
-  by no mesh drawn here, even with every mesh drawn red: another draw path is missing
-  (UNVERIFIED which).
+  here as source alpha over with white or prelit colours) is UNVERIFIED. The
+  reference frame of the school lobby (`references.json`, 14:40) shows the
+  trophies, pedestals, windows and walls they draw, so they stay bound. The
+  black area at the left of some lobby views was the projection (above), not a
+  missing draw path. 0x0046ea80, the bridge of the callback sets at 0x006b5570
+  and 0x006b5600, only dispatches to the table at 0x006b4ee4 by a material
+  plugin's index, so its meshes reach these bindings.
 - **Pipelines the bridge binding does not draw.** The pipeline whose callback set
   is {0x004a26d0, 0x004a2780, 0x004a2790, 0x004a2ba0} (the table at 0x006b50f4: two
   packet builders that run per mesh, 14,902 times in the lobby run) gets pipe data
   whose object is the engine's own (0x00960548) and whose mesh header is a fixed one in
-  the image (0x0077dec0): not an atomic, so `ps2all_record` skips it (counted:
-  `ps2all_skip_reasons[1]`). What it draws is not known (a quad of the 2D-like
-  effects, or the architecture): PENDING. `run --headless` reports the unbound
+  the image (0x0077dec0, 12 indices): not an atomic. Its bridge 0x004a2790 is now
+  observed (`rw_bridge_4a2790`: `P3FES_PIPE_DUMP` prints its pipe data) and draws
+  nothing yet; it runs twice a frame in the school, so it is small (a quad of the
+  2D-like effects, PENDING). The callback sets of the 2D stroke, font and fill
+  nodes (0x006b5710, 0x006b5860, 0x006b59b0) share its allocator 0x004a26d0.
+- **A region nothing submits.** In the school's first-floor hallway
+  (`data/local/input/lobby_walk_in21.txt`, present 45,600) the right third of
+  the view stays the clear colour: no mesh is submitted there, the renderer
+  culls nothing, and the reference (15:22) shows a wall. The game may hide map
+  parts by zone: PENDING. `run --headless` reports the unbound
   builders (`packet_builders` with `accounted` false) as the queue of what to bind next.

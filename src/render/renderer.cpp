@@ -95,12 +95,14 @@ struct PaletteRes {
 
 // What the vertex shader reads: the draw list's vertex and a flag that all three vertices of the triangle share one
 // depth (then the depth is passed flat: interpolating three equal floats is not exact, and the GS's depth is an
-// integer).
+// integer). A DrawMesh vertex also carries its model-space normal (the lighting of vu1_ps2all.hlsl); other draws leave it 0.
 struct GpuVertex {
     Vertex v;
     float zconst = 0;
+    float normal[3] = {0, 0, 0};
+    float pad = 0;
 };
-static_assert(sizeof(GpuVertex) == 48);
+static_assert(sizeof(GpuVertex) == 64);
 
 u32 expand16(u32 v) {
     const u32 r = (v & 31) << 3, g = ((v >> 5) & 31) << 3, b = ((v >> 10) & 31) << 3;
@@ -281,8 +283,10 @@ struct Renderer::Impl {
             {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 2, DXGI_FORMAT_R32_FLOAT, 0, 44, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
-        if (!check(dev->CreateInputLayout(elements, 5, g_vs_main, sizeof(g_vs_main), &layout), "CreateInputLayout"))
+        // Made against the mesh shader, whose inputs are the widest (the 2D shader ignores the normal).
+        if (!check(dev->CreateInputLayout(elements, 6, g_vs_mesh, sizeof(g_vs_mesh), &layout), "CreateInputLayout"))
             return false;
         const auto make_cb = [&](u32 bytes, ComPtr<ID3D11Buffer>& out) {
             D3D11_BUFFER_DESC d{};
@@ -1000,15 +1004,16 @@ struct Renderer::Impl {
                     DrawRange r;
                     r.first = static_cast<u32>(expanded.size());
                     const Vertex* v = list.vertices.data() + c.a;
-                    for (u32 k = 0; k + 3 <= c.count; k += 3) {
-                        if (list.states[state_index].gouraud) {
-                            for (u32 m = 0; m < 3; ++m) expanded.push_back({v[k + m], 0.0f});
-                        } else {
-                            for (u32 m = 0; m < 3; ++m) {
-                                Vertex flat = v[k + m];
-                                flat.r = v[k + 2].r, flat.g = v[k + 2].g, flat.b = v[k + 2].b, flat.a = v[k + 2].a;
-                                expanded.push_back({flat, 0.0f});
-                            }
+                    const bool has_normals = c.c != graphics::DrawList::kNoNormals &&
+                                             (size_t{c.c} + c.d) * 3 <= list.normals.size();
+                    const float* n = has_normals ? list.normals.data() + size_t{c.c} * 3 : nullptr;
+                    for (u32 k = 0; k + 3 <= c.d; k += 3) { // d: the 32-bit vertex count of a DrawMesh
+                        for (u32 m = 0; m < 3; ++m) {
+                            GpuVertex g{v[k + m], 0.0f};
+                            if (!list.states[state_index].gouraud) // flat: the last vertex's colour
+                                g.v.r = v[k + 2].r, g.v.g = v[k + 2].g, g.v.b = v[k + 2].b, g.v.a = v[k + 2].a;
+                            if (n) g.normal[0] = n[3 * (k + m)], g.normal[1] = n[3 * (k + m) + 1], g.normal[2] = n[3 * (k + m) + 2];
+                            expanded.push_back(g);
                         }
                     }
                     r.count = static_cast<u32>(expanded.size()) - r.first;

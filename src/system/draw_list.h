@@ -9,6 +9,7 @@
 // renderer is attached, as in the step 3 services scenarios). Redundant state is removed at record time: a state is
 // appended only when it differs from the one the previous draw used (`DrawList::set_state`).
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -46,10 +47,10 @@ enum class Cmd : u8 {
               // d = x | y << 16 of the display area in the buffer
     Opaque,   // a transfer of GS packets whose builder is not bound: a = path, b = quadwords (0 unknown), address
     // step 5 (RenderWare 3D), added at the end:
-    DrawMesh, // triangles of a RenderWare mesh through the VU1 equivalent (src/render/shaders/vu1_ps2all.hlsl): count
-              // vertices from DrawList::vertices[a] in model space (position in x, y, z; s and t in u, v; the vertex colour
+    DrawMesh, // triangles of a RenderWare mesh through the VU1 equivalent (src/render/shaders/vu1_ps2all.hlsl): d (not count,
+              // which is 16 bits: an expanded strip can pass 65,535) vertices from DrawList::vertices[a] in model space (position in x, y, z; s and t in u, v; the vertex colour
               // in r, g, b, a in the GS's units), drawn as a triangle list under the state of the last SetState, with
-              // DrawList::meshes[b] giving the transform
+              // DrawList::meshes[b] giving the transform and c the first of its normals in DrawList::normals
 };
 
 enum class Prim : u8 { Point, Line, LineStrip, Triangle, TriangleStrip, TriangleFan, Sprite };
@@ -124,8 +125,13 @@ struct GsState {
 
 // The transform of a DrawMesh (RenderWare's PS2 camera, knowledge/vu1_programs.md V-PS2ALL-TRANSFORM): the model to
 // camera space matrix (the atomic's frame times the camera's view matrix, RenderWare's row-vector convention:
-// p' = p * M, 16 floats in row order), then the camera's projection. The camera's raster is raster_w x raster_h
-// pixels. The layout is the constant buffer of the vertex shader: 30 floats padded to 32 (eight float4).
+// p' = p * M, 16 floats in row order). RenderWare's view matrix already holds the projection: it maps the view window to
+// x / z and y / z from 0 to 1 (a parallel camera: x and y from 0 to 1), so the window position is x / z * raster_w and
+// y / z * raster_h; recip_view_window and view_offset are kept for the record only. Lighting (rpGEOMETRYLIGHT,
+// V-PS2ALL-LIGHTING): the atomic's LTM rows turn a model-space normal into world space; the ambient lights times the
+// material's ambient coefficient, and up to four directional lights (the world direction the light travels, its colour
+// times the material's diffuse coefficient) are added to the vertex colour. The layout is the constant buffer of the
+// vertex shader (twenty float4).
 struct MeshTransform {
     float model_view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float recip_view_window[2] = {1, 1}; // RwCamera::recipViewWindow
@@ -133,10 +139,18 @@ struct MeshTransform {
     float z_scale = 0, z_shift = 0;      // RwCamera::zScale and zShift: the GS depth is z_scale / z + z_shift
     float near_plane = 0, far_plane = 0;
     float raster_w = 640, raster_h = 448;
-    float pad[2] = {0, 0};
+    float projection = 1; // RwCamera::projectionType: 1 perspective, 2 parallel
+    float lit = 0;        // 1: the lights below are applied (the geometry is lit and has normals)
     float colour_scale[4] = {1, 1, 1, 1}; // the material colour (0 to 1) every vertex colour is multiplied by
+    float normal_matrix[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // the LTM's right, up and at rows (w unused)
+    float ambient[4] = {0, 0, 0, 0};       // rgb: the ambient lights times the surface's ambient; w: directional lights
+    float light_direction[4][4] = {};      // xyz: the world direction each directional light travels
+    float light_colour[4][4] = {};         // rgb: its colour times the surface's diffuse coefficient
+    // x: the GS colour of 1.0 for this mesh, 128 when it is textured (the texture is modulated: 0x80 is 1.0) and 255 when it
+    // is not (the bridge scales the material colour by 128 / 255 / 255 or by 1 / 255: V-PS2ALL-LIGHTING); y, z, w unused.
+    float colour_unit[4] = {128, 0, 0, 0};
 };
-static_assert(sizeof(MeshTransform) == 128);
+static_assert(sizeof(MeshTransform) == 336);
 
 // A recorded list: commands in the order the game made the calls, the states and vertices they refer to, and the pixel
 // data of its uploads.
@@ -146,6 +160,7 @@ public:
     std::vector<GsState> states;
     std::vector<Vertex> vertices;
     std::vector<MeshTransform> meshes; // the transforms of the DrawMesh commands
+    std::vector<float> normals;        // model-space normals of DrawMesh vertices, three floats each (Command::c)
     std::vector<u8> pool; // upload data, copied when the call was made (the guest may overwrite it afterwards)
 
     // The state the next draw uses; appended as a SetState command only when it differs from the current one.
@@ -187,14 +202,22 @@ public:
         ++draws;
     }
 
-    // A mesh of count model-space vertices (a triangle list) drawn with 	ransform.
-    void draw_mesh(const Vertex* v, u32 count, const MeshTransform& transform) {
+    // A mesh of count model-space vertices (a triangle list) drawn with transform; normal (three floats a vertex, or null)
+    // goes to the normal pool, whose first vertex is c (kNoNormals: none).
+    static constexpr u32 kNoNormals = 0xFFFF'FFFF;
+    void draw_mesh(const Vertex* v, u32 count, const MeshTransform& transform, const float* normal = nullptr) {
         Command c;
         c.op = Cmd::DrawMesh;
         c.prim = static_cast<u8>(Prim::Triangle);
-        c.count = static_cast<u16>(count);
+        c.count = static_cast<u16>(std::min<u32>(count, 0xFFFF)); // informational; the renderer reads d
         c.a = static_cast<u32>(vertices.size());
         c.b = static_cast<u32>(meshes.size());
+        c.d = count;
+        c.c = kNoNormals;
+        if (normal) {
+            c.c = static_cast<u32>(normals.size() / 3);
+            normals.insert(normals.end(), normal, normal + size_t{count} * 3);
+        }
         vertices.insert(vertices.end(), v, v + count);
         meshes.push_back(transform);
         commands.push_back(c);
@@ -204,6 +227,7 @@ public:
     void clear() {
         commands.clear();
         meshes.clear();
+        normals.clear();
         states.clear();
         vertices.clear();
         pool.clear();

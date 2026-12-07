@@ -207,6 +207,7 @@ syscall:118	sceSifDmaStat	Sony libkernl	native	kernel	all	stub 0x00503500 (sysca
 0x004eeb50	RwIm2DRenderIndexedPrimitive	RenderWare	native	rw_im2d_render_indexed	v0	Im2D slot 9: (primitive type, vertices, vertex count, 16-bit indices, index count); dispatches through the table at 0x0077f1d0 as the non indexed one does. Returns 1.
 # RenderWare's PS2All pipeline (step 5, system/rw_pipelines.cpp; knowledge/renderware.tsv): the node body and its callbacks, observed to identify them. The functions stay translated.
 0x004a0e00	PS2All callback 0x4a0e00	RenderWare	observe	rw_probe_4a0e00	none	Called 2,633 times through a pointer; a packet builder; data words at 0x006b4ee4, 0x006b4f9c and 0x006b541c
+0x004a2790	PS2All bridge of the second callback set	RenderWare	observe	rw_bridge_4a2790	none	Callback 3 of the callback sets at 0x006b5060 and 0x006b50f0 (data words 0x006b506c and 0x006b50fc; object set-up 0x004a2560): opens a packet of 13 quadwords (0x004d59d0) like the stock bridge 0x004a0e00. Observed to identify the object its pipe data names
 0x00472970	Atlus custom bridge 0x472970	Atlus engine	observe	rw_bridge_472970	none	Callback 3 of a custom pipeline (data word 0x006b4efc; 627 instructions, builds its own VU1 packet): bound like the stock bridge (EXPERIMENT)
 0x00472270	Atlus custom bridge 0x472270	Atlus engine	observe	rw_bridge_472270	none	Data word 0x006b4ef8 (448 instructions)
 0x0046e170	Atlus custom bridge 0x46e170	Atlus engine	observe	rw_bridge_46e170	none	Data word 0x006b4ef0 (578 instructions)

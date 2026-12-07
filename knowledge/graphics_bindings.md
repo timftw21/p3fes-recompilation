@@ -417,6 +417,32 @@ rules); this section is what the bindings record for it.
   `--stop-on-opaque` names that caller. Step 4 had accounted both by rate only.
 - **G-DUMP** `P3FES_DUMP_UPLOADS=<dir>` writes the first 80 raster uploads as
   PNGs (a diagnostic for whoever binds a texture path).
+- **G-RW-ADOPT** The Atlus sprite code keeps arrays of 0x90-byte RwRasters (one
+  at 0x0157f428 + n * 0x90 in the 4/7 run). The first comes from RwRasterCreate
+  (0x004ce0f0, flags 0x4504); the others it fills in itself: parent = the raster,
+  pixels, palette, width, height, depth, stride, type 4 and the format byte, with
+  no RasterCreate. The character portraits behind the dialogue are such rasters
+  (512 x 512 PAL8, format byte 0x25, set as the texture by 0x001059b0). Their
+  draws had no texture, a grey 512 x 512 quad at x = 256, where the real-hardware
+  frames (`references.json`) show the portrait. `rw_render_state_set` (texture
+  raster) and `rw_raster_resident` now take an unknown raster from its own header
+  when it is a type 4 raster that is its own parent, with a size the GS holds and
+  a depth its format agrees with. Its pixels and palette then upload like any
+  other's. A palette made at the first upload is given to the current render
+  state when the raster is its texture. The report counts `adopted_rasters` (20 by
+  4/7) and lists `unknown_texture_rasters` (sets, setter, first header words) for
+  any raster still refused.
+- **G-RW-PAL-CSM1** A 256-entry palette of a raster whose pixels are in the
+  GS's order (the driver's extension, G-RW-REINTERPRET) is in the GS's order
+  too: CSM1, entries 8 to 15 and 16 to 23 swapped in every group of 32. Read at
+  the residency upload, it is sent with `kCsm1` and the renderer un-swizzles it.
+  Evidence: the dormitory's and the school's 256 x 256 textures, written out
+  through their palettes, are clean only with the swap; without it every
+  palettised map and character texture carried speckles (the uniforms looked
+  like camouflage). Palettes uploaded at a palette unlock, and the portraits
+  (G-RW-ADOPT), are linear.
+- **G-DUMP-DRAWS** `P3FES_DUMP_DRAWS_AT=<present>` prints that frame's clears,
+  meshes and draws in order, with the target, texture, blend and box of each.
 
 ## Step 5 (RenderWare 3D): the pipelines' bridge and the loader's allocator
 

@@ -895,6 +895,9 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         graphics::MeshTransform t;
         t.raster_w = 16, t.raster_h = 16;
         t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
+        // A view matrix in RenderWare's form: the view window (here x / z and y / z from -1 to 1) mapped to 0 to 1, so
+        // x' = 0.5 x + 0.5 z, y' = 0.5 y + 0.5 z, z' = z.
+        t.model_view[0] = 0.5f, t.model_view[8] = 0.5f, t.model_view[5] = 0.5f, t.model_view[9] = 0.5f;
         t.colour_scale[0] = 0.5f, t.colour_scale[1] = 1.0f, t.colour_scale[2] = 0.25f;
         Vertex v[3];
         v[0].x = -5, v[0].y = -5, v[0].z = 10;
@@ -920,8 +923,8 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             u32 covered = 0;
             for (u32 y = 0; y < 16; ++y)
                 for (u32 x = 0; x < 16; ++x) covered += at(f, 16, x, y) != 0;
-            // The first mesh covers (4,4)-(12,4)-(8,12): 32 pixels; the second, moved by (4/20, 0) ndc on a camera z of 20,
-            // is smaller and nearer the right edge. The first mesh's centre pixel is its colour (the second misses it).
+            // The first mesh covers (4,4)-(12,4)-(8,12): 32 pixels; the second, moved by (4, 0, 10) in camera space, is smaller
+            // and higher (rows 2 to 6). The first mesh's centre pixel is its colour (the second misses it).
             expect(at(f, 16, 8, 10) == word(64, 128, 32, 128) && at(f, 16, 1, 1) == 0 && covered > 28,
                    "the vertex shader's triangle covers its pixels with the vertex colour times the material colour",
                    std::format("centre {}, corner {}, {} pixels", hex8(at(f, 16, 8, 10)), hex8(at(f, 16, 1, 1)), covered));
@@ -929,9 +932,49 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
                    "the GS depth is z_scale / z + z_shift of the camera-space z (1000 / 10 - 50 = 50)",
                    std::format("{}", at(d, 16, 8, 10)));
             const auto n = render::vu1::ps2all_transform(t2, 0, 0, 0);
-            expect(std::abs(n.camera_z - 10) < 1e-4f && std::abs(n.x - (0.5f + 0.5f * 4.0f / 10.0f) * 16.0f) < 1e-3f,
+            expect(std::abs(n.camera_z - 10) < 1e-4f && std::abs(n.x - 4.0f / 10.0f * 16.0f) < 1e-3f,
                    "the model_view translation moves the vertex in camera space before the perspective divide",
                    std::format("z {} x {}", n.camera_z, n.x));
+        }
+    }
+    // ---- step 5: RenderWare's lighting in the same shader (V-PS2ALL-LIGHTING) against the model ----
+    {
+        Scene sc(16, 16);
+        GsState st = sc.base();
+        sc.set(st);
+        graphics::MeshTransform t;
+        t.raster_w = 16, t.raster_h = 16;
+        t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
+        t.model_view[0] = 0.5f, t.model_view[8] = 0.5f, t.model_view[5] = 0.5f, t.model_view[9] = 0.5f;
+        t.lit = 1.0f;
+        t.ambient[0] = t.ambient[1] = t.ambient[2] = 0.25f, t.ambient[3] = 1.0f; // one directional light
+        t.light_direction[0][2] = 1.0f;                                           // travelling along +z, away from the camera
+        t.light_colour[0][0] = 0.5f, t.light_colour[0][1] = 0.75f, t.light_colour[0][2] = 1.0f;
+        t.colour_scale[0] = 1.0f, t.colour_scale[1] = 0.5f, t.colour_scale[2] = 1.0f;
+        t.colour_unit[0] = 255.0f; // untextured: 1.0 is the GS's 255
+        Vertex v[3];
+        v[0].x = -5, v[0].y = -5, v[0].z = 10;
+        v[1].x = 5, v[1].y = -5, v[1].z = 10;
+        v[2].x = 0, v[2].y = 5, v[2].z = 10;
+        for (Vertex& q : v) q.r = q.g = q.b = 0, q.a = 128; // a lit mesh without prelit colours
+        const float normals[9] = {0, 0, -1, 0, 0, -1, 0, 0, -1}; // facing the camera, so facing the light's source
+        sc.list.draw_mesh(v, 3, t, normals);
+        std::vector<u32> f;
+        const bool ok = run_scene(sc, f, nullptr);
+        expect(ok, "a lit DrawMesh renders");
+        if (ok) {
+            const float in[4] = {0, 0, 0, 128};
+            float out[4];
+            render::vu1::ps2all_colour(t, 0, 0, -1, in, out);
+            // (0.25 + 0.5, 0.25 + 0.75, 0.25 + 1.0) times (1, 0.5, 1) times 255, clamped at 255: 191.25, 127.5, 255.
+            const bool model_ok = std::abs(out[0] - 191.25f) < 1e-3f && std::abs(out[1] - 127.5f) < 1e-3f && out[2] == 255.0f;
+            expect(model_ok, "the model lights (0.25 ambient, a directional light head on) to 191.25, 127.5 and 255 (clamped)",
+                   std::format("{} {} {}", out[0], out[1], out[2]));
+            const u32 px = at(f, 16, 8, 10);
+            const auto near = [](u32 a, float b) { return std::abs(float(a) - b) <= 1.0f; };
+            expect(near(px & 255, out[0]) && near((px >> 8) & 255, out[1]) && near((px >> 16) & 255, out[2]),
+                   "the shader's lit colour is the model's (within one step of the conversion)",
+                   std::format("pixel {}, model {} {} {}", hex8(px), out[0], out[1], out[2]));
         }
     }
     // ---- the threaded renderer gives the same pixels and the statistics count what was drawn ----

@@ -140,6 +140,10 @@ struct GraphicsState {
     } camera;
     std::map<u32, u64> packet_opens_by_builder; // the functions that opened a packet in the driver's buffer, by count
     std::map<u64, u64> rw_unmapped_states; // (state << 32 | value) of the render states nothing maps, by count
+    // Rasters set as the texture that RasterCreate never made: sets, the setter's caller and the header's first 10 words at the first set.
+    struct UnknownRaster { u64 sets = 0; u32 caller = 0; u32 header[10] = {}; };
+    std::map<u32, UnknownRaster> unknown_texture_rasters;
+    u64 adopted_rasters = 0; // rasters the game built without RasterCreate, taken from their own header (G-RW-ADOPT)
     u32 helper_caller = 0; // the caller of the last run of 0x004ec100 or 0x004f1020 (rw_helper_enter)
     std::map<u32, u64> enqueue_by_caller; // the functions that closed a packet into the driver's queue (0x004d4df0)
     std::map<u32, u64> clear_colours;     // the colours camera clears used (GS units, R in the low byte), by count
@@ -151,7 +155,12 @@ struct GraphicsState {
     // geometry is native (no vertex arrays), or because a pointer was not in guest memory; the triangles drawn.
     u64 ps2all_draws = 0, ps2all_native = 0, ps2all_skipped = 0, ps2all_triangles = 0;
     // The decoded triangle lists of the meshes drawn, by a hash of their sources (system/rw_pipelines.cpp).
-    std::unordered_map<u64, std::shared_ptr<const std::vector<graphics::Vertex>>> ps2all_cache;
+    struct Ps2AllMesh {
+        std::vector<graphics::Vertex> vertices; // a triangle list
+        std::vector<float> normals;             // three floats a vertex, or empty
+    };
+    std::unordered_map<u64, std::shared_ptr<const Ps2AllMesh>> ps2all_cache;
+    u64 ps2all_lit = 0, ps2all_local_lights = 0; // meshes lit (V-PS2ALL-LIGHTING); sector lights met and not applied
     u64 ps2all_cache_hits = 0, ps2all_cache_misses = 0;
     std::map<u32, u64> ps2all_flags; // the geometry flags of the meshes drawn, by count
     u64 ps2all_skip_reason[4] = {}; // atomic, mesh or header; geometry, frame or camera; native; vertices or indices or material

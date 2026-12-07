@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <vector>
 #include <map>
@@ -129,6 +130,10 @@ P3FES_BRIDGE(rw_bridge_46cd90)
 P3FES_BRIDGE(rw_bridge_46d6f0)
 #undef P3FES_BRIDGE
 
+// The bridge of the second PS2All callback set (0x006b5060 and 0x006b50f0: no instance test, 0x004a26d0 allocates the
+// instance, 0x004a2780 instances, this bridges, 0x004a2ba0 after the mesh; object set-up 0x004a2560).
+void rw_bridge_4a2790(Context& c) { probe("0x4a2790", c); }
+
 } // namespace natives
 
 namespace natives {
@@ -169,7 +174,7 @@ void ps2all_record(Context& c) {
     u32 geometry = rd32(atomic + 0x18), frame = rd32(atomic + 4);
     const u32 camera = g.camera.address;
     if (!guest_ok(camera)) return void(++g.ps2all_skip_reason[1]), void(++g.ps2all_skipped);
-    u32 flags = 0, vertex_count = 0, positions = 0, texcoords = 0, prelit = 0;
+    u32 flags = 0, vertex_count = 0, positions = 0, texcoords = 0, prelit = 0, normals = 0;
     if (guest_ok(geometry) && guest_ok(frame)) {
         // An atomic: its RpGeometry's morph target 0.
         flags = rd32(geometry + 8), vertex_count = rd32(geometry + 0x14);
@@ -177,6 +182,7 @@ void ps2all_record(Context& c) {
         if ((flags & 0x0100'0000) != 0 || vertex_count == 0 || vertex_count > 0xFFFF || morph_targets == 0 || !guest_ok(targets))
             return void(++g.ps2all_native), void(++g.ps2all_skip_reason[2]);
         positions = rd32(targets + 0x14), texcoords = rd32(geometry + 0x34), prelit = rd32(geometry + 0x30);
+        if (flags & 0x10) normals = rd32(targets + 0x18); // rpGEOMETRYNORMALS: RpMorphTarget::normals
     } else {
         // Not an atomic: the pipe data of a pipeline whose object is the engine's own (a fixed mesh in the image, 0x0077dec0;
         // the 2D-like quads), or a world sector. Not drawn here.
@@ -194,7 +200,9 @@ void ps2all_record(Context& c) {
     // made again at the same place differs in its sample (UNVERIFIED for a geometry edited in place).
     constexpr float kScale = 128.0f / 255.0f;
     const bool textured = (flags & 4) != 0 && guest_ok(texcoords);
-    const bool lit = (flags & 8) != 0 && guest_ok(prelit);
+    const bool prelit_ok = (flags & 8) != 0 && guest_ok(prelit);
+    const bool has_normals = (flags & 0x10) != 0 && guest_ok(normals);
+    const bool lights = (flags & 0x20) != 0 && has_normals; // rpGEOMETRYLIGHT (V-PS2ALL-LIGHTING)
     const bool strip = (rd32(header) & 1) != 0;
     u64 key = 0xCBF29CE484222325ull;
     const auto mix = [&](u64 v) { key = (key ^ v) * 0x100000001B3ull, key ^= key >> 29; };
@@ -202,55 +210,68 @@ void ps2all_record(Context& c) {
         if (address < 0x0010'0000 || address + bytes > 0x0200'0000) return;
         for (u32 k = 0; k + 8 <= bytes; k += 8) mix(rd64(address + k));
     };
-    mix(geometry), mix(mesh), mix(positions), mix(texcoords), mix(prelit), mix(indices), mix(flags), mix(rd32(header)),
-        mix(rd32(header + 4)), mix(vertex_count), mix(index_count), mix(strip);
+    mix(geometry), mix(mesh), mix(positions), mix(texcoords), mix(prelit), mix(normals), mix(indices), mix(flags),
+        mix(rd32(header)), mix(rd32(header + 4)), mix(vertex_count), mix(index_count), mix(strip);
     sample(positions, std::min<u32>(vertex_count * 12, 96)), sample(positions + vertex_count * 12 - 32 * (vertex_count > 3), 32);
     sample(indices, std::min<u32>(index_count * 2 & ~7u, 64)), sample(texcoords, textured ? std::min<u32>(vertex_count * 8, 32) : 0);
-    sample(prelit, lit ? std::min<u32>(vertex_count * 4 & ~7u, 32) : 0);
-    std::shared_ptr<const std::vector<graphics::Vertex>> cached;
+    sample(prelit, prelit_ok ? std::min<u32>(vertex_count * 4 & ~7u, 32) : 0);
+    sample(normals, has_normals ? std::min<u32>(vertex_count * 12, 48) : 0);
+    std::shared_ptr<const GraphicsState::Ps2AllMesh> cached;
     if (const auto it = g.ps2all_cache.find(key); it != g.ps2all_cache.end()) {
         cached = it->second;
         ++g.ps2all_cache_hits;
     } else {
+        // The vertex colour: the prelit colour; without one, white for a geometry that is not lit and 0 for one that is
+        // (its lights give it its colour). Alpha is the prelit alpha or 1.
         const auto vertex = [&](u32 index) {
             graphics::Vertex v;
             index = std::min(index, vertex_count - 1);
             v.x = rdf(positions + 12 * index), v.y = rdf(positions + 12 * index + 4), v.z = rdf(positions + 12 * index + 8);
             if (textured) v.u = rdf(texcoords + 8 * index), v.v = rdf(texcoords + 8 * index + 4);
-            if (lit) {
+            if (prelit_ok) {
                 const u32 rgba = rd32(prelit + 4 * index);
                 v.r = float(rgba & 255) * kScale, v.g = float((rgba >> 8) & 255) * kScale, v.b = float((rgba >> 16) & 255) * kScale;
                 v.a = float(rgba >> 24) * kScale;
             } else {
-                v.r = v.g = v.b = v.a = 128.0f; // unlit: white (the lights of the world are not applied yet: UNVERIFIED)
+                v.r = v.g = v.b = lights ? 0.0f : 128.0f;
+                v.a = 128.0f;
             }
             v.fog = 255.0f;
             return v;
         };
-        auto built = std::make_shared<std::vector<graphics::Vertex>>();
-        std::vector<graphics::Vertex>& out = *built;
+        auto built = std::make_shared<GraphicsState::Ps2AllMesh>();
+        std::vector<graphics::Vertex>& out = built->vertices;
+        std::vector<float>& out_normals = built->normals;
+        const auto emit = [&](u32 index) {
+            out.push_back(vertex(index));
+            if (has_normals) {
+                index = std::min(index, vertex_count - 1);
+                out_normals.push_back(rdf(normals + 12 * index)), out_normals.push_back(rdf(normals + 12 * index + 4));
+                out_normals.push_back(rdf(normals + 12 * index + 8));
+            }
+        };
         const auto index_at = [&](u32 i) { return u32{guest_read<u16>(indices + 2 * i)}; };
         if (strip) {
             for (u32 i = 0; i + 3 <= index_count; ++i) {
                 u32 a = index_at(i), b = index_at(i + 1), d = index_at(i + 2);
                 if (a == b || b == d || a == d) continue; // a degenerate triangle joins strips
                 if (i & 1) std::swap(b, d);
-                out.push_back(vertex(a)), out.push_back(vertex(b)), out.push_back(vertex(d));
+                emit(a), emit(b), emit(d);
             }
         } else {
-            for (u32 i = 0; i + 3 <= index_count; i += 3)
-                out.push_back(vertex(index_at(i))), out.push_back(vertex(index_at(i + 1))), out.push_back(vertex(index_at(i + 2)));
+            for (u32 i = 0; i + 3 <= index_count; i += 3) emit(index_at(i)), emit(index_at(i + 1)), emit(index_at(i + 2));
         }
         if (g.ps2all_cache.size() > 20000) g.ps2all_cache.clear(); // a bound, not a policy
         cached = g.ps2all_cache.emplace(key, std::move(built)).first->second;
         ++g.ps2all_cache_misses;
     }
     std::vector<graphics::Vertex> debug_copy;
-    const std::vector<graphics::Vertex>* triangles = cached.get();
+    const std::vector<graphics::Vertex>* triangles = &cached->vertices;
     if (triangles->empty()) return;
-    // The transform: the atomic's frame (its LTM, at +0x50) then the camera's view matrix (+0x20), and the camera's
-    // projection constants (RwCamera: recipViewWindow +0x70, viewOffset +0x78, near +0x80, far +0x84, zScale +0x8c, zShift
-    // +0x90, the frame buffer raster +0x60).
+    // The transform: the atomic's frame (its LTM, at +0x50) then the camera's view matrix (+0x20, which already maps the
+    // view window to 0 to 1: V-PS2ALL-TRANSFORM), and the camera's constants (RwCamera: projectionType +0x14,
+    // recipViewWindow +0x70 and viewOffset +0x78 for the record, near +0x80, far +0x84, zScale +0x8c, zShift +0x90, the
+    // frame buffer raster +0x60).
     graphics::MeshTransform t;
     float world[16], view[16];
     matrix_from_rw(frame + 0x50, world);
@@ -260,6 +281,7 @@ void ps2all_record(Context& c) {
     t.view_offset[0] = rdf(camera + 0x78), t.view_offset[1] = rdf(camera + 0x7C);
     t.near_plane = rdf(camera + 0x80), t.far_plane = rdf(camera + 0x84);
     t.z_scale = rdf(camera + 0x8C), t.z_shift = rdf(camera + 0x90);
+    t.projection = rd32(camera + 0x14) == 2 ? 2.0f : 1.0f; // RwCamera::projectionType (rwPARALLEL 2)
     if (const u32 raster = rd32(camera + 0x60); guest_ok(raster))
         t.raster_w = static_cast<float>(rd32(raster + 0xC)), t.raster_h = static_cast<float>(rd32(raster + 0x10));
     // The material: its colour modulates the vertex colour (rpGEOMETRYMODULATEMATERIALCOLOR), its texture is the raster
@@ -267,6 +289,49 @@ void ps2all_record(Context& c) {
     const u32 colour = rd32(material + 4);
     if (flags & 0x40)
         for (u32 k = 0; k < 4; ++k) t.colour_scale[k] = float((colour >> (8 * k)) & 255) / 255.0f;
+    // The lights (V-PS2ALL-LIGHTING), read where RenderWare's lighting set-up 0x004a06c0 reads them for the microprogram,
+    // at the moment of the draw (the game changes the set between its passes): the current world (the word at 0x00960074)
+    // and its global light list (+0x3c; a light's link is at +0x34). Each light that lights atomics (flags bit 0) adds:
+    // an ambient light (subType 2) its colour times the material's ambient coefficient (+0xc), a directional one (1) its
+    // colour times the diffuse coefficient (+0x14) along the `at` axis of its frame's LTM. The point and spot lights of
+    // the world sectors the atomic is in (atomic +0x64, a sector's lights at +0x40) are counted, not applied.
+    if (lights) {
+        t.lit = 1.0f;
+        for (u32 r = 0; r < 3; ++r)
+            for (u32 k = 0; k < 3; ++k) t.normal_matrix[r * 4 + k] = rdf(frame + 0x50 + 16 * r + 4 * k);
+        const float surface_ambient = rdf(material + 0xC), surface_diffuse = rdf(material + 0x14);
+        u32 directional = 0;
+        if (const u32 w = rd32(0x0096'0074); guest_ok(w)) {
+            for (u32 link = rd32(w + 0x3C), k = 0; link != w + 0x3C && guest_ok(link) && k < 64; link = rd32(link), ++k) {
+                const u32 light = link - 0x34, word = rd32(light);
+                if (!((word >> 16) & 1)) continue; // rpLIGHTLIGHTATOMICS
+                const u32 kind = (word >> 8) & 255;
+                const float rgb[3] = {rdf(light + 0x18), rdf(light + 0x1C), rdf(light + 0x20)};
+                if (kind == 2) {
+                    for (u32 c3 = 0; c3 < 3; ++c3) t.ambient[c3] += rgb[c3] * surface_ambient;
+                } else if (kind == 1 && directional < 4) {
+                    const u32 lf = rd32(light + 4);
+                    if (!guest_ok(lf)) continue;
+                    float d[3] = {rdf(lf + 0x70), rdf(lf + 0x74), rdf(lf + 0x78)};
+                    const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    if (len <= 0.0f) continue;
+                    for (u32 c3 = 0; c3 < 3; ++c3) {
+                        t.light_direction[directional][c3] = d[c3] / len;
+                        t.light_colour[directional][c3] = rgb[c3] * surface_diffuse;
+                    }
+                    ++directional;
+                }
+            }
+        }
+        t.ambient[3] = static_cast<float>(directional);
+        for (u32 tie = rd32(atomic + 0x64), k = 0; tie != atomic + 0x64 && guest_ok(tie) && k < 32; tie = rd32(tie), ++k) {
+            const u32 sector = rd32(tie + 8);
+            if (!guest_ok(sector)) continue;
+            for (u32 lt = rd32(sector + 0x40), m = 0; lt != sector + 0x40 && guest_ok(lt) && m < 32; lt = rd32(lt), ++m)
+                if (guest_ok(rd32(lt + 8))) ++g.ps2all_local_lights;
+        }
+        ++g.ps2all_lit;
+    }
     graphics::GsState s = natives::rw_draw_state(g);
     s.textured = false, s.texture = 0, s.palette = 0, s.texture_is_target = false;
     if (const u32 texture = rd32(material); textured && guest_ok(texture)) {
@@ -275,6 +340,9 @@ void ps2all_record(Context& c) {
             s.texture_is_target = it->second.is_target;
         }
     }
+    // The GS colour of 1.0: the bridge scales the material colour by 128 / 255 / 255 when the draw is textured (PRIM's TME,
+    // the word at gp - 0x4f30) and by 1 / 255 when it is not (0x004a1038; V-PS2ALL-LIGHTING).
+    t.colour_unit[0] = textured && guest_ok(rd32(material)) ? 128.0f : 255.0f;
     s.blend = true, s.blend_a = 0, s.blend_b = 1, s.blend_c = 0, s.blend_d = 1; // source alpha over (UNVERIFIED)
     // A diagnostic: P3FES_PS2ALL_DEBUG=1 draws every mesh as opaque red, to see where the transform puts it.
     if (static const bool debug = std::getenv("P3FES_PS2ALL_DEBUG") != nullptr; debug) {
@@ -282,12 +350,14 @@ void ps2all_record(Context& c) {
         for (graphics::Vertex& v : debug_copy) v.r = 128, v.g = 0, v.b = 0, v.a = 128;
         triangles = &debug_copy;
         for (float& k : t.colour_scale) k = 1.0f;
+        t.lit = 0.0f;
+        t.colour_unit[0] = 128.0f;
         s.textured = false;
     }
     ++g.ps2all_flags[flags];
     g.list.set_state(s);
-    g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), t);
+    g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), t,
+                     cached->normals.size() == triangles->size() * 3 ? cached->normals.data() : nullptr);
     ++g.ps2all_draws;
     g.ps2all_triangles += triangles->size() / 3;
-}
-} // namespace p3fes::system
+}} // namespace p3fes::system

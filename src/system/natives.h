@@ -139,6 +139,7 @@
     X(rw_bridge_46c5b0)                                                                                                \
     X(rw_bridge_46cd90)                                                                                                \
     X(rw_bridge_46d6f0)                                                                                                \
+    X(rw_bridge_4a2790) /* the bridge of the second PS2All callback set (0x006b5060, 0x006b50f0) */                \
 
 namespace p3fes::system {
 
