@@ -14,7 +14,7 @@ through the renderer. Hand-written; the generators never touch it.
   strings) and the call sites into them. Marked **observed**.
 - **FFmpeg 8.1.3's API documentation** for the demuxer and decoder calls, and
   its header files in `third_party/ffmpeg/include`.
-- **ps2tek** for the IPU's colour conversion (recalled, UNVERIFIED).
+- [EE User's Manual, section 8.6.1](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) for the RAW8 to RGB32 conversion.
 - No emulator source was read.
 
 ## The player API
@@ -86,10 +86,10 @@ its table.
   [4] the frame number. Other fields are zero. The game copies width x height x 4
   bytes from [0] into its own buffer.
 - **M-PIXELS** RGBA, byte order R G B A, alpha 0x80, converted from FFmpeg's
-  4:2:0 with the IPU's colour conversion as ps2tek gives it (BT.601 limited
-  range, 8.8 fixed point, chroma replicated). UNVERIFIED: the coefficients'
-  rounding, the chroma placement and the alpha value (the GS reads 0x80 as 1.0,
-  and the game's quad uses source alpha).
+  4:2:0 with shared 2-by-2 chroma. The EE User's Manual specifies the
+  coefficients, six-bit truncation of each product, a final one-bit rounding
+  step and clipping. The game uses opaque GS alpha. Physical picture parity
+  remains unverified. [EE User's Manual, section 8.6.1](https://studylib.net/doc/25813272/emotion-engine-user-s-manual)
 - **M-DEMUX** FFmpeg's `mpeg` demuxer gives Sofdec's video stream no codec id:
   the stream is parsed with the MPEG video parser and decoded with the
   mpeg2video decoder, which also decodes MPEG-1. Audio is the first ADX stream
@@ -100,14 +100,19 @@ its table.
   looking for the missing codec id, took 0.58 s on the EE thread at every movie
   start in play); every movie on the disc gives the same streams, sizes, frame
   counts, audio counts and pictures as with the default.
-- **M-AUDIO** The sink is a queue in `src/system/movie.cpp`. When GetCurFrm
+- **M-AUDIO** Each player owns its decoder, sample queue and mixer slot. The queue is in `src/system/movie.cpp`. When GetCurFrm
   gives frame k, the blocks that start before `k / fps + 0.25 s` move into the
   mixer's movie slot, but never further than the point the decoder reaches by
   itself: the audio reaching that time, the movie's end, or the worker waiting
   with twelve pictures queued. Each of those is fixed by the file and the frames
   taken, never by thread timing, so two runs feed the mixer the same samples at
   the same virtual times (a drain to wherever the worker happened to be made the
-  capture of the opening differ by 12 ms between runs).
+  capture of the opening differ by 12 ms between runs). A late picture skips
+  audio that has already elapsed. The ADX header sets the exact sample count
+  including the partial final block. The first audio and video presentation
+  timestamps agree in all 41 movies with audio. The other movie is silent.
+  The inventory follows MPEG packet lengths to count audio stream IDs.
+  [FFmpeg decoder API](https://ffmpeg.org/doxygen/trunk/group__lavc__decoding.html)
 
 ## The game's movie draw
 
@@ -136,12 +141,11 @@ frame is given at the right time, once, with the macroblock sizes and alpha
 0x80; the error states). `p3fes-tool movie --file SFD/P3CTOP2.SFD --frames
 0,100` decodes straight from FFmpeg and writes PNGs to
 `data/local/screenshots/movies/`, with the frame and audio counts (P3CTOP2:
-2,670 frames, 4,276,288 audio sample frames), to compare with what the game
+2,670 frames, 4,276,272 audio sample frames), to compare with what the game
 presents (`run --screenshots`).
 
 ## Not done
 
-- Movie audio selection (the first stream is played; the files hold up to nine).
 - mwPlyGetTime and the volume, pause and seamless calls: the game calls none of
   them.
 - Seeking and the PAL/other-aspect cases.

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <cmath>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -24,7 +25,7 @@ void MovieAudioQueue::submit(const s16* pcm, u32 frames, u32 rate, u32 channels,
     blocks_.push_back(std::move(block));
 }
 
-void MovieAudioQueue::drain(audio::Mixer& mixer, u32 slot, double until) {
+void MovieAudioQueue::drain(audio::Mixer& mixer, u32 slot, double from, double until) {
     for (;;) {
         Block block;
         {
@@ -33,10 +34,25 @@ void MovieAudioQueue::drain(audio::Mixer& mixer, u32 slot, double until) {
             block = std::move(blocks_.front());
             blocks_.pop_front();
         }
-        mixer.queue_pcm(slot, block.channels, block.rate, block.samples.data(),
-                        static_cast<u32>(block.samples.size() / block.channels));
+        const u32 frames = static_cast<u32>(block.samples.size() / block.channels);
+        const double late = std::clamp((from - block.time) * block.rate, 0.0, static_cast<double>(frames));
+        const u32 skip = static_cast<u32>(std::llround(late));
+        if (skip < frames)
+            mixer.queue_pcm(slot, block.channels, block.rate, block.samples.data() + size_t{skip} * block.channels,
+                            frames - skip);
     }
 }
+
+namespace {
+void record_progress(MovieRecord& r, const MoviePlayer& p) {
+    r.frames_delivered = p.frames_delivered;
+    r.frames_skipped = p.frames_skipped;
+    if (p.decoder) {
+        r.frames_total = p.previous_frames + p.decoder->frames_decoded();
+        r.audio_samples = p.previous_samples + p.decoder->audio_samples();
+    }
+}
+} // namespace
 
 namespace natives {
 
@@ -175,13 +191,7 @@ bool open_decoder(Services& s, MoviePlayer& p, MovieRecord& record) {
 void finish_record(MoviePlayer& p) {
     MovieState& m = movies();
     if (p.record >= m.played.size()) return;
-    MovieRecord& r = m.played[p.record];
-    r.frames_delivered = p.frames_delivered;
-    r.frames_skipped = p.frames_skipped;
-    if (p.decoder) {
-        r.frames_total = p.decoder->finished() ? p.decoder->frames_total() : p.decoder->frames_decoded();
-        r.audio_samples = p.decoder->audio_samples();
-    }
+    record_progress(m.played[p.record], p);
 }
 
 // The state the library would report at `now`: the preparation ends, and the movie ends when its last frame's time has
@@ -205,8 +215,11 @@ void update(Services& s, MoviePlayer& p) {
         const u64 length = p.decoder->frames_total() * cycles_per_frame_num(info) / info.fps_num;
         finish_record(p);
         MovieRecord record = movies().played[p.record];
+        p.previous_frames = record.frames_total;
+        p.previous_samples = record.audio_samples;
         p.decoder.reset();
-        if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, std::numeric_limits<double>::infinity());
+        if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
+                                    std::numeric_limits<double>::infinity());
         if (!open_decoder(s, p, record)) {
             p.state = kError;
             movies().played[p.record].error = record.error;
@@ -216,7 +229,8 @@ void update(Services& s, MoviePlayer& p) {
         p.last_index = -1;
         return;
     }
-    if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, std::numeric_limits<double>::infinity());
+    if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
+                                    std::numeric_limits<double>::infinity());
     finish_record(p);
     p.state = kPlayEnd;
 }
@@ -277,6 +291,7 @@ void start_movie(Context& c, bool loop) {
     p->loop = loop;
     finish_record(*p);
     stop_audio(s, *p);
+    p->previous_frames = p->previous_samples = p->frames_delivered = p->frames_skipped = 0;
     MovieRecord record;
     record.path = p->path;
     if (upper_base(s.movie.requested_path) == upper_base(p->path)) record.requested = s.movie.requested_path;
@@ -289,7 +304,6 @@ void start_movie(Context& c, bool loop) {
         p->state = kPreparing;
         p->play_cycle = s.kernel.now() + kPrepareCycles;
         p->last_index = -1;
-        p->frames_delivered = p->frames_skipped = 0;
         p->holding = false;
         p->misfit_reported = false;
         p->slot = 0;
@@ -362,7 +376,8 @@ void mwply_get_cur_frm(Context& c) {
         // Never "whatever the decoder thread has reached by now", which depends on thread timing and would make the
         // mixer's input differ between runs: audio_reached() stops at a point fixed by the file and the frames taken.
         const double until = shown + kAudioLead;
-        p->audio->drain(s.audio->mixer, p->audio_slot, std::min(until, p->decoder->audio_reached(until)));
+        p->audio->drain(s.audio->mixer, p->audio_slot, static_cast<double>(s.kernel.now() - p->play_cycle) / kEeHz,
+                        std::min(until, p->decoder->audio_reached(until)));
     }
     wr32(out + 0x00, buffer);
     wr32(out + 0x04, static_cast<u32>(frame.index));
@@ -402,7 +417,10 @@ void write_movie_report(JsonWriter& out, const MovieState& m) {
     out.field("get_frame_calls", m.get_frames).field("frames_given", m.frames_given);
     out.field("frames_too_large", m.frames_too_large);
     out.key("played").begin_array();
-    for (const MovieRecord& r : m.played) {
+    for (size_t i = 0; i < m.played.size(); ++i) {
+        MovieRecord r = m.played[i];
+        for (const MoviePlayer& p : m.players)
+            if (p.used && p.record == i) record_progress(r, p);
         out.begin_object().field("path", r.path).field("width", r.width).field("height", r.height);
         if (!r.requested.empty()) out.field("requested", r.requested);
         out.field("fps", r.fps_den ? static_cast<double>(r.fps_num) / r.fps_den : 0.0);

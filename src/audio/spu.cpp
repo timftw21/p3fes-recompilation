@@ -9,6 +9,21 @@ namespace p3fes::audio {
 // PS-ADPCM
 // ---------------------------------------------------------------------------------------------------------
 
+void upload_sound(std::span<SoundBlock> memory, u32 offset, std::span<const u8> bytes) {
+    if (offset > memory.size_bytes() || bytes.size() > memory.size_bytes() - offset)
+        fail("sound upload outside bank memory");
+    while (!bytes.empty()) {
+        SoundBlock& target = memory[offset / kVagBlockBytes];
+        const u32 within = offset % kVagBlockBytes;
+        const size_t n = std::min<size_t>(bytes.size(), kVagBlockBytes - within);
+        SoundBlock block = n == kVagBlockBytes ? 0 : __atomic_load_n(&target, __ATOMIC_RELAXED);
+        std::memcpy(reinterpret_cast<u8*>(&block) + within, bytes.data(), n);
+        __atomic_store_n(&target, block, __ATOMIC_RELAXED);
+        offset += static_cast<u32>(n);
+        bytes = bytes.subspan(n);
+    }
+}
+
 u8 vag_decode_block(const u8* block, AdpcmState& state, s16* out) {
     // The two predictor coefficients of each filter, in 64ths (the same table CD-XA ADPCM uses).
     static constexpr s32 kF0[5] = {0, 60, 115, 98, 122};
@@ -119,56 +134,64 @@ void Adsr::tick() {
 // Reverb
 // ---------------------------------------------------------------------------------------------------------
 
-Reverb::Reverb() {
-    // Freeverb's tunings (comb delays 1116, 1188, 1277, 1356 and all-pass delays 556, 441 at 44.1 kHz, the right side
-    // 23 samples longer) scaled to 48 kHz.
-    static constexpr u32 kCombs44[kCombs] = {1116, 1188, 1277, 1356};
-    static constexpr u32 kAps44[kAllpasses] = {556, 441};
-    for (size_t i = 0; i < kCombs; ++i) {
-        comb_l_[i].size = kCombs44[i] * 48000 / 44100;
-        comb_r_[i].size = (kCombs44[i] + 23) * 48000 / 44100;
-    }
-    for (size_t i = 0; i < kAllpasses; ++i) {
-        ap_l_[i].size = kAps44[i] * 48000 / 44100;
-        ap_r_[i].size = (kAps44[i] + 23) * 48000 / 44100;
-    }
-}
-
 void Reverb::clear() {
-    for (auto* group : {&comb_l_, &comb_r_})
-        for (Delay& d : *group) d = Delay{.size = d.size};
-    for (auto* group : {&ap_l_, &ap_r_})
-        for (Delay& d : *group) d = Delay{.size = d.size};
+    delay_.fill(0);
+    input_ = {};
+    output_ = {};
+    cursor_ = phase_ = 0;
 }
 
 void Reverb::process(float in_l, float in_r, float& out_l, float& out_r) {
-    constexpr float kFeedback = 0.86f, kDamp = 0.25f, kApFeedback = 0.5f, kInputGain = 0.2f;
-    const float input = (in_l + in_r) * kInputGain;
-    const auto comb = [&](Delay& d) {
-        const float out = d.buf[d.pos];
-        d.state = out * (1.0f - kDamp) + d.state * kDamp;
-        d.buf[d.pos] = input + d.state * kFeedback;
-        if (++d.pos >= d.size) d.pos = 0;
-        return out;
+    // Hall coefficients and delay offsets from libsd. Delay offsets are in groups of four samples.
+    static constexpr int same[] = {0x15ba, 0x11bb}, same_tap[] = {0x11c0, 0x0dc3};
+    static constexpr int diff[] = {0x0dc0, 0x09c1}, diff_tap[] = {0x09c2, 0x05c1};
+    static constexpr int comb[4][2] = {{0x14c2, 0x10bd}, {0x11bc, 0x0dc1}, {0x0bc4, 0x07c1}, {0x0a00, 0x06cd}};
+    static constexpr int gain[] = {0x5000, 0x4c00, -0x4800, -0x4400};
+    static constexpr int ap[2][2] = {{0x05c0, 0x041a}, {0x0274, 0x013a}};
+    static constexpr int ap_delay[] = {0x01a5, 0x0139}, ap_gain[] = {0x6000, 0x5c00};
+    static constexpr int fir[] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246};
+    const auto clip = [](s32 x) { return static_cast<s16>(std::clamp(x, -32768, 32767)); };
+    const auto q15 = [](s64 x) { return static_cast<s32>(x >> 15); };
+    const auto filter = [&](const std::array<s16, 64>& samples, int scale) {
+        s64 sum = samples[(phase_ - 19) & 63] * 0x4000;
+        for (u32 i = 0; i < std::size(fir); ++i)
+            sum += fir[i] * (samples[(phase_ - 2 * i) & 63] + samples[(phase_ - 38 + 2 * i) & 63]);
+        return clip(q15(sum * scale));
     };
-    const auto allpass = [&](Delay& d, float x) {
-        const float buffered = d.buf[d.pos];
-        const float out = buffered - x;
-        d.buf[d.pos] = x + buffered * kApFeedback;
-        if (++d.pos >= d.size) d.pos = 0;
-        return out;
+    const auto tap = [&](int units, int offset = 0) -> s16& {
+        return delay_[(cursor_ + kSamples + units * 4 + offset) % kSamples];
     };
-    float l = 0, r = 0;
-    for (Delay& d : comb_l_) l += comb(d);
-    for (Delay& d : comb_r_) r += comb(d);
-    for (Delay& d : ap_l_) l = allpass(d, l);
-    for (Delay& d : ap_r_) r = allpass(d, r);
-    out_l = l;
-    out_r = r;
+    const float in[] = {in_l, in_r};
+    for (u32 ch = 0; ch < 2; ++ch) {
+        input_[ch][phase_] = clip(static_cast<s32>(std::clamp(in[ch], -1.0f, 1.0f) * 32768));
+        s32 wet = 0;
+        if ((phase_ & 1) == 0) {
+            const s32 input = -static_cast<s32>(filter(input_[ch], 1));
+            const auto reflect = [&](int dest, int src) {
+                const int prev = tap(dest, -1);
+                tap(dest) = clip(prev + q15((input + q15(-0x4000 * tap(src)) - prev) * s64{0x6000}));
+            };
+            reflect(same[ch], same_tap[ch]);
+            reflect(diff[ch], diff_tap[ch ^ 1]);
+            s64 sum = 0;
+            for (u32 i = 0; i < 4; ++i) sum += gain[i] * tap(comb[i][ch]);
+            wet = q15(sum);
+            for (u32 i = 0; i < 2; ++i) {
+                const int delayed = tap(ap[i][ch] - ap_delay[i]);
+                const int value = wet - q15(delayed * ap_gain[i]);
+                tap(ap[i][ch]) = clip(value);
+                wet = delayed + q15(s64{value} * ap_gain[i]);
+            }
+        }
+        output_[ch][phase_] = clip(wet);
+        (ch == 0 ? out_l : out_r) = filter(output_[ch], 2) / 32768.0f;
+    }
+    if ((phase_ & 1) == 0) cursor_ = (cursor_ + 1) % kSamples;
+    phase_ = (phase_ + 1) & 63;
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// The synthesizer
+// Voices
 // ---------------------------------------------------------------------------------------------------------
 
 // The measured four-tap Gaussian coefficients published in psx-spx, SPU ADPCM Pitch.
@@ -216,7 +239,8 @@ u32 Synth::active_voices() const {
 }
 
 void Synth::begin_block(Voice& v) {
-    if (static_cast<u64>(v.next_block) + kVagBlockBytes > memory_size_ || !memory_) {
+    if (static_cast<u64>(v.next_block) + kVagBlockBytes > v.end || (!memory_ && !shared_) ||
+        (shared_ && v.next_block % kVagBlockBytes)) {
         v.active = false;
         ++ended;
         return;
@@ -225,12 +249,40 @@ void Synth::begin_block(Voice& v) {
     v.buf[0] = v.buf[kVagBlockSamples];
     v.buf[1] = v.buf[kVagBlockSamples + 1];
     v.buf[2] = v.buf[kVagBlockSamples + 2];
-    const u8 flags = vag_decode_block(memory_ + v.next_block, v.adpcm, v.buf + 3);
+    SoundBlock block;
+    if (shared_) block = __atomic_load_n(shared_ + v.next_block / kVagBlockBytes, __ATOMIC_RELAXED);
+    else std::memcpy(&block, memory_ + v.next_block, sizeof(block));
+    const u8 flags = vag_decode_block(reinterpret_cast<const u8*>(&block), v.adpcm, v.buf + 3);
     if (flags & kVagLoopStart) v.loop_block = v.next_block;
     v.ended_flag = (flags & kVagEnd) != 0;
     v.loop_after = (flags & kVagRepeat) != 0;
     v.next_block += kVagBlockBytes;
     v.index = 0;
+}
+
+static void apply_controls(Voice& v, MidiControls controls) {
+    const int pan = std::clamp(v.midi.pan_offset + controls.pan, 0, 127);
+    const float gain = v.midi.gain * (controls.volume / 127.0f);
+    v.gain_l = gain * (pan <= 64 ? 1.0f : (127 - pan) / 63.0f);
+    v.gain_r = gain * (pan >= 64 ? 1.0f : pan / 64.0f);
+    const double bend = (controls.bend < 0 ? v.midi.bend_down : v.midi.bend_up) * (controls.bend / (128.0 * 8192));
+    v.pitch = static_cast<u16>(std::lround(std::clamp(v.midi.pitch * std::exp2(bend / 12.0), 1.0, 16383.0)));
+}
+
+void Synth::midi_control(u32 owner, u32 channel, MidiControls controls) {
+    for (auto& v : voices_)
+        if (v.active && v.owner == owner && v.midi.channel == channel) apply_controls(v, controls);
+}
+
+void Synth::pitch_slide(u32 owner, u32 tone, s32 cents, u64 frames) {
+    for (auto& v : voices_) {
+        if (!v.active || v.owner != owner || v.tone != tone) continue;
+        v.slide_pitch = v.pitch;
+        v.slide_end = v.pitch * std::exp2(cents / 1200.0);
+        v.slide_frames = frames;
+        if (frames) v.slide_ratio = std::exp2(cents / (1200.0 * frames));
+        else v.pitch = static_cast<u16>(std::lround(std::clamp(v.slide_end, 1.0, 16383.0)));
+    }
 }
 
 void Synth::voice_on(const VoiceStart& s) {
@@ -266,17 +318,21 @@ void Synth::voice_on(const VoiceStart& s) {
     Voice& v = *slot;
     v = Voice{};
     v.active = true;
+    v.bank = s.bank;
     v.owner = s.owner;
     v.tone = s.tone;
     v.priority = s.priority;
     v.started = ++order_;
     v.next_block = s.address;
     v.loop_block = s.address;
+    v.end = std::min(s.end, memory_size_);
     v.pitch = std::min<u16>(s.pitch, 0x3FFF);
     v.gain_l = s.gain_l;
     v.gain_r = s.gain_r;
     v.send_l = s.send_l;
     v.send_r = s.send_r;
+    v.midi = s.midi;
+    if (v.midi.channel != 0xFF) apply_controls(v, v.midi.controls);
     v.adsr.key_on(s.adsr1, s.adsr2);
     begin_block(v);
     ++started;
@@ -299,14 +355,25 @@ void Synth::stop_owner(u32 owner) {
         }
 }
 
+void Synth::kill_bank(u32 bank) {
+    for (Voice& v : voices_) {
+        if (v.active && v.bank == bank) {
+            v.active = false;
+            ++ended;
+        }
+    }
+}
+
 void Synth::kill_all() {
     for (Voice& v : voices_) v.active = false;
     reverb_.clear();
 }
 
-void Synth::set_reverb(bool enabled, float volume) {
+void Synth::set_reverb(bool enabled, float left, float right, bool clear) {
+    if (clear) reverb_.clear();
     reverb_enabled_ = enabled;
-    reverb_volume_ = volume;
+    reverb_l_ = left;
+    reverb_r_ = right;
 }
 
 void Synth::render(float* l, float* r, u32 frames) {
@@ -316,10 +383,8 @@ void Synth::render(float* l, float* r, u32 frames) {
         const u32 n = std::min(kBlock, frames - base);
         std::fill_n(send_l, n, 0.0f);
         std::fill_n(send_r, n, 0.0f);
-        bool any_send = false;
         for (Voice& v : voices_) {
             if (!v.active) continue;
-            any_send |= (v.send_l != 0 || v.send_r != 0);
             for (u32 i = 0; i < n; ++i) {
                 const u32 phase = v.frac >> 4;
                 const s16* pcm = v.buf + v.index;
@@ -340,6 +405,10 @@ void Synth::render(float* l, float* r, u32 frames) {
                     break;
                 }
                 v.frac += v.pitch;
+                if (v.slide_frames) {
+                    v.slide_pitch = --v.slide_frames ? v.slide_pitch * v.slide_ratio : v.slide_end;
+                    v.pitch = static_cast<u16>(std::lround(std::clamp(v.slide_pitch, 1.0, 16383.0)));
+                }
                 while (v.frac >= 0x1000 && v.active) {
                     v.frac -= 0x1000;
                     if (++v.index >= kVagBlockSamples) {
@@ -358,20 +427,12 @@ void Synth::render(float* l, float* r, u32 frames) {
                 if (!v.active) break;
             }
         }
-        if (reverb_enabled_ && any_send) {
+        if (reverb_enabled_) {
             for (u32 i = 0; i < n; ++i) {
                 float wl, wr;
                 reverb_.process(send_l[i], send_r[i], wl, wr);
-                l[base + i] += wl * reverb_volume_;
-                r[base + i] += wr * reverb_volume_;
-            }
-        } else if (reverb_enabled_) {
-            // Let the tail ring out with a silent input.
-            for (u32 i = 0; i < n; ++i) {
-                float wl, wr;
-                reverb_.process(0.0f, 0.0f, wl, wr);
-                l[base + i] += wl * reverb_volume_;
-                r[base + i] += wr * reverb_volume_;
+                l[base + i] += wl * reverb_l_;
+                r[base + i] += wr * reverb_r_;
             }
         }
     }

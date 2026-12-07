@@ -345,11 +345,27 @@ void sound(Context& c) {
     for (u32 i = 0; i < 0x1000; ++i) guest_write<u8>(kC + i, static_cast<u8>(i ^ 0x5A));
     wr32(kB, kC), wr32(kB + 4, iop), wr32(kB + 8, 0x1000), wr32(kB + 12, 0);
     call(c, 0x00506088, kB, 1);
-    expect(call32(c, 0x0051DBC0, 1, iop, 0x5010, 0x1000) == 0x1000 && std::memcmp(services().sound.spu2_ram.data() + 0x5010, guest_ptr(kC), 0x1000) == 0,
+    expect(call32(c, 0x0051DBC0, 1, iop, 0x5010, 0x1000) == 0x1000 && std::memcmp(reinterpret_cast<const u8*>(services().sound.spu2_ram.data()) + 0x5010, guest_ptr(kC), 0x1000) == 0,
            "a voice transfer copies the IOP's bytes into sound memory");
+    // The wrappers parse their input. Exercise both rejected data and valid empty HD and SQ containers.
+    expect(call32(c, 0x0051DC70, 3, static_cast<u64>(-1), iop, 0x100, 0x5010, 0x1000) == -102 &&
+           call32(c, 0x0051DDF0, 0, static_cast<u64>(-1), iop, 0x80) == -102,
+           "malformed sound files return a parameter error without taking a slot");
+    const auto empty_file = [&](u32 offset, const char* tag, u32 size) {
+        u8* p = services().iop.data(iop + offset);
+        std::memset(p, 0xFF, size);
+        std::memcpy(p, "IECSsreV", 8);
+        const u32 version_size = 16, header_size = size - 16;
+        std::memcpy(p + 8, &version_size, 4);
+        std::memcpy(p + 16, tag, 8);
+        std::memcpy(p + 24, &header_size, 4);
+        std::memcpy(p + 28, &size, 4);
+    };
+    empty_file(0, "IECSdaeH", 0x50);
+    empty_file(0x100, "IECSuqeS", 0x30);
     const s32 bank = call32(c, 0x0051DC70, 3, static_cast<u64>(-1), iop, 0x100, 0x5010, 0x1000);
     const s32 entry = call32(c, 0x0051DC70, 5, static_cast<u64>(-1), static_cast<u64>(bank), 0, 0);
-    const s32 data = call32(c, 0x0051DDF0, 0, static_cast<u64>(-1), iop, 0x80, 0);
+    const s32 data = call32(c, 0x0051DDF0, 0, static_cast<u64>(-1), iop + 0x100, 0x30, 0);
     const s32 player = call32(c, 0x0051DDF0, 5, static_cast<u64>(entry), static_cast<u64>(data), 0, 0);
     const s32 started = call32(c, 0x0051DF58, static_cast<u64>(player), 0, 10, 0, 0);
     const s32 bad_bank = call32(c, 0x0051DC70, 5, static_cast<u64>(-1), 7, 0, 0);

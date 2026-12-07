@@ -250,7 +250,7 @@ struct KitSequenceData {
 struct SoundState {
     bool remote_up = false;
     std::map<u32, u32> params;           // sceSdSetParam entry -> value (MMIX, master and effect volumes)
-    std::vector<u8> spu2_ram;            // 2 MiB of sound memory
+    std::vector<audio::SoundBlock> spu2_ram;            // 2 MiB of sound memory
     u32 spdif_mode = 0;
     std::array<u32, 2> effect_enable{}, effect_mode{}, effect_delay{}, effect_feedback{}, mute{};
     std::array<KitBank, 8> banks;
@@ -307,7 +307,7 @@ struct CriState {
 class MovieAudioQueue final : public media::AudioSink {
 public:
     void submit(const s16* interleaved, u32 frames, u32 rate, u32 channels, double time) override;
-    void drain(audio::Mixer& mixer, u32 slot, double until);
+    void drain(audio::Mixer& mixer, u32 slot, double from, double until);
 private:
     struct Block {
         double time;
@@ -335,7 +335,8 @@ struct MoviePlayer {
     bool holding = false; // between GetCurFrm and RelCurFrm
     bool misfit_reported = false; // a picture larger than the work area was reported once for this movie
     u64 frames_delivered = 0, frames_skipped = 0;
-    size_t record = 0; // index of this movie in MovieState::played
+    u64 previous_frames = 0, previous_samples = 0;
+    size_t record = SIZE_MAX; // index of this movie in MovieState::played
 };
 struct MovieRecord {
     std::string path;

@@ -25,14 +25,14 @@ namespace p3fes::media {
 using ReadAt = std::function<size_t(u64 offset, u8* out, size_t size)>;
 
 // One decoded picture: width x height pixels of R, G, B, A bytes (A = 0x80, the GS's 1.0). The colours follow the
-// IPU's conversion (media/movie.cpp yuv_to_rgba; UNVERIFIED).
+// IPU conversion described in the EE User's Manual, section 8.6.1.
 struct VideoFrame {
     u32 width = 0, height = 0;
     u64 index = 0; // the number of the frame in display order, from 0
     std::vector<u8> rgba;
 };
 
-// Where a movie's audio goes. The mixer (another part of the project) implements it: `interleaved` holds `frames`
+// Where a movie's audio goes. Each native player queues samples for its mixer slot: `interleaved` holds `frames`
 // sample frames of `channels` signed 16-bit samples, `time_seconds` is the movie time of the first one. Called on the
 // decode thread, a little ahead of the video frame of the same time; an implementation must not block for long.
 class AudioSink {
@@ -64,7 +64,7 @@ public:
     const MovieInfo& info() const { return info_; }
 
     // The frame with display index `index`: waits for the worker; frames before it are dropped. False when the movie
-    // ends first (`finished()` is then true and `frames_total()` is known).
+    // ends first, or when that index has already been consumed. At EOF frames_total() is known.
     bool frame(u64 index, VideoFrame& out);
     // Waits until the audio sent to the sink reaches `seconds` of movie time, the movie ends, or the worker waits for room
     // for its next picture, and returns how far the audio reached (seconds; every block that starts earlier has been
@@ -102,8 +102,7 @@ private:
     std::thread thread_;
 };
 
-// The conversion of one planar 4:2:0 picture to RGBA (the IPU's colour space conversion as ps2tek describes it:
-// BT.601 limited range, chroma replicated; UNVERIFIED). Exposed for the tests.
+// Planar 4:2:0 to RGBA using the fixed-point conversion from EE User's Manual 8.6.1.
 void yuv420_to_rgba(const u8* y, int y_stride, const u8* u, int u_stride, const u8* v, int v_stride, u32 width, u32 height,
                     u8* rgba);
 

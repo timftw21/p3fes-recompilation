@@ -93,9 +93,7 @@ void adpcm_cases() {
     vag_decode_block(block, st, out);
     block[0] = 0x44;
     vag_decode_block(block, st, out);
-    bool clipped = true;
-    for (const s16 s : out) clipped &= s >= -32768;
-    expect(clipped && out[27] > 1792, "PS-ADPCM: a predictor that runs away saturates at 16 bits instead of wrapping");
+    expect(std::ranges::find(out, static_cast<s16>(32767)) != std::end(out) && out[27] > 1792, "PS-ADPCM: a predictor that runs away saturates at 16 bits instead of wrapping");
 }
 
 // ---- ADSR ----
@@ -200,6 +198,27 @@ std::vector<float> render_stream(Mixer& mixer, u64 frames) {
 }
 
 void mixer_cases() {
+    {
+        Mixer mixer;
+        const s16 old_samples[] = {100, 200}, samples[] = {10000, 11000, 12000, 13000};
+        mixer.queue_pcm(0, 1, kSampleRate, old_samples, 2);
+        mixer.close_pcm(0);
+        mixer.queue_pcm(0, 2, kSampleRate, samples, 2);
+        mixer.master(1, 0, 0);
+        mixer.master(0, 1, 1);
+        const auto out = render_stream(mixer, 2);
+        expect(near(out[0], 10000 / 32768.0, 1e-6) && near(out[1], 11000 / 32768.0, 1e-6) &&
+               out[2] == 0 && out[3] == 0, "a reopened stream starts with its new PCM and commands apply in timestamp order");
+    }
+    {
+        Mixer mixer;
+        std::array<s16, 2048> input;
+        for (size_t i = 0; i < input.size(); ++i) input[i] = i % 2 ? 20000 : -20000;
+        mixer.queue_pcm(0, 1, 96000, input.data(), static_cast<u32>(input.size()));
+        const auto output = render_stream(mixer, 1000);
+        expect(std::ranges::all_of(std::span(output).subspan(40), [](float x) { return std::abs(x) < 0.002f; }),
+               "96 kHz input rejects a tone above the output Nyquist frequency");
+    }
     // The kernel: every phase sums to 1 and the centre phase is the identity at the interpolation point.
     bool sums = true;
     for (float phase : {0.0f, 0.25f, 0.5f, 0.75f, 0.999f}) {
@@ -451,7 +470,7 @@ void kit_cases() {
         bool ok = decode_se_event(trigger, trigger + 4, e) && e.kind == SeEvent::Trigger && e.tone == 2 * 128 + 0x7F &&
                   e.value == 0x50 && e.length == 4;
         ok &= decode_se_event(release, release + 4, e) && e.kind == SeEvent::Release && e.tone == 128 + 0x72;
-        ok &= decode_se_event(ramp, ramp + 8, e) && e.kind == SeEvent::Ramp && e.length == 8;
+        ok &= decode_se_event(ramp, ramp + 8, e) && e.kind == SeEvent::Ramp && e.length == 8 && e.duration == 1000 && e.amount == 400;
         ok &= decode_se_event(end, end + 1, e) && e.kind == SeEvent::End;
         const u8* p = ramp + 4;
         ok &= read_vlq(p, ramp + 8) == 1000 && p == ramp + 6;
@@ -540,6 +559,21 @@ void kit_cases() {
         r3.mixer.advance_to(200);
         expect(early == 1 && r3.mixer.synth().active_voices() == 0,
                "sound kit: a voice whose sample has the end flag and no repeat ends with its data");
+    }
+    // Queued events retain valid data across a failed replacement and are cancelled when that data is deleted.
+    {
+        KitRig rig;
+        const auto hd = make_hd(48000, 0xFF, 0);
+        const auto sq = make_sq({{0, 0x90, 0, 0, 127, 1, 0xFF}});
+        bool ok = rig.kit.bank_hd(0, hd, rig.error) && rig.kit.data_created(0, sq, rig.error);
+        rig.kit.start(0, 0, 0, 0, 0, 0, 0);
+        ok &= !rig.kit.bank_hd(0, std::span(hd).first(32), rig.error);
+        ok &= !rig.kit.data_created(0, std::span(sq).first(sq.size() - 1), rig.error);
+        rig.kit.advance(0);
+        ok &= rig.kit.active(0) && rig.kit.missing_tones == 1; // BD has not arrived
+        rig.kit.data_deleted(0);
+        expect(ok && !rig.kit.active(0) && rig.kit.bank(0)->vags.size() == 1,
+               "a failed bank or sequence replacement preserves the playing instance, and deletion stops it");
     }
     // Pitch: a looped 28-sample block repeats every 28 output samples at 0x1000 and every 56 at 0x0800.
     {
@@ -659,6 +693,17 @@ void game_data_cases(const Paths& paths) {
                            e.name, e.vags, e.se_sets, e.sq_sets, e.sequences),
                std::format("{} {} vags {} sets {} sq sets {} sequences {} clean {} {}", hd_ok, sq_ok, bank.vags.size(),
                            bank.se_sets.size(), data.se_sets.size(), sequences, clean, error));
+        if (std::string_view(e.name) == "SOUND/SPU/COMSE") {
+            KitRig rig;
+            rig.kit.bank_hd(0, hd, error);
+            rig.kit.bank_bd(0, 0, bank.bd_size);
+            rig.kit.data_created(0, sq, error);
+            rig.kit.start(0, 0, 0, 0, 0, 10, 0);
+            rig.kit.advance(2 * kSampleRate);
+            expect(rig.kit.triggers == 46 && rig.kit.sequences_ended == 1 && !rig.kit.unknown_events,
+                   "COMSE sequence 0/10 plays both notes on all 23 passes before ending",
+                   std::format("{} triggers", rig.kit.triggers));
+        }
         expect(triggers > 0 && tones_missing == 0,
                std::format("sound kit: every tone {} triggers exists in its bank ({} triggers)", e.name, triggers),
                std::format("{} missing", tones_missing));
@@ -728,6 +773,15 @@ void game_data_cases(const Paths& paths) {
         const MixerStats s = r.mixer.stats();
         fs::create_directories(g_audio_dir);
         r.mixer.write_capture(g_audio_dir / "selftest_bse_midi.wav");
+        KitRig all;
+        all.kit.bank_hd(0, hd, error);
+        all.kit.bank_bd(0, 0, static_cast<u32>(bd.size()));
+        all.kit.data_created(0, sq, error);
+        for (u32 i = 0; i < data.midi.size(); ++i) all.kit.start(i, 0, 0, 0, 0, i, 0);
+        all.kit.advance(60 * kSampleRate);
+        expect(all.kit.sequences_ended == 17 && all.kit.midi_notes == 59 && !all.kit.unknown_events &&
+               all.kit.triggers == 59 && !all.kit.missing_tones, "all 17 BSE MIDI sequences end after their 59 notes",
+               std::format("{} notes, {} ended, {} unknown", all.kit.midi_notes, all.kit.sequences_ended, all.kit.unknown_events));
         expect(r.kit.midi_notes > 4 && r.mixer.synth().started > 4 && s.peak > 0.02 && r.kit.missing_tones == 0,
                "sound kit: four of the MIDI bank's sequences play notes through the programs and splits (not silence)",
                std::format("{} notes, {} triggers, {} voices, peak {:.3f}, {} tones missing", r.kit.midi_notes,
@@ -748,7 +802,7 @@ void game_data_cases(const Paths& paths) {
             r.kit.bank_hd(0, hd, error);
             r.kit.bank_bd(0, 0x5010, static_cast<u32>(bd.size()));
             r.kit.data_created(0, sq, error);
-            r.kit.set_effect(0, true, 15480);
+            r.kit.set_effect(0, true, 15480, 15480);
             r.mixer.enable_capture(true);
             const u32 plan[][2] = {{0, 0}, {0, 3}, {1, 0}, {1, 7}, {2, 2}, {0, 8}, {1, 32}, {2, 20}};
             u32 handle = 0;

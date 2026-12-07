@@ -45,6 +45,7 @@ commands:
                                                        BGM.CVM or DATA.CVM)
   census     find the executable's code, name what the evidence names, count instructions, kernel calls,
              hardware accesses and VU microcode, and survey the CVM archives' assets, into knowledge/
+             --movies                        refresh only the movie table from the indexed disc files
   inspect    --address <hex> [--count <n>]   disassemble around an address and name its function
              --function <hex>                disassemble a whole function
              --vu <hex> [--count <n>]        disassemble VU microcode
@@ -289,6 +290,11 @@ std::vector<std::string_view> strings_with(std::span<const u8> bytes, std::span<
 int census(const Args& args, JsonWriter& out) {
     Paths paths = paths_for(args);
     if (paths.iso.empty()) paths.iso = find_iso(paths.root);
+    if (args.has("movies")) {
+        const Disc disc(paths.iso);
+        out.begin_object().field("ok", true).field("movies", census_movies(disc, paths.knowledge)).end_object();
+        return 0;
+    }
     if (!fs::exists(paths.executable()))
         fail("{} is missing: run p3fes-tool extract first", display(paths.executable()));
     std::vector<u8> elf_bytes = read_file(paths.executable());

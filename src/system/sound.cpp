@@ -29,14 +29,7 @@ constexpr u32 kSpu2Size = 2u << 20;
 // The IOP's own name for a missing argument: -1 means "allocate".
 bool allocate_request(u32 id) { return static_cast<s32>(id) < 0; }
 
-SoundState& sound() {
-    SoundState& s = services().sound;
-    if (s.spu2_ram.empty()) {
-        s.spu2_ram.assign(kSpu2Size, 0);
-        services().audio->mixer.bind_sound_memory(s.spu2_ram.data(), kSpu2Size); // never reallocated from here on
-    }
-    return s;
-}
+SoundState& sound() { return services().sound; }
 
 audio::AudioSystem& audio() { return *services().audio; }
 u64 now_samples() { return audio::Mixer::samples_at(services().kernel.now()); }
@@ -44,10 +37,13 @@ u64 now_samples() { return audio::Mixer::samples_at(services().kernel.now()); }
 void tick() { audio().advance(services().kernel.now()); }
 
 // The effect the kit's mode, enable and volume operations describe: the hall reverb with the volume the game sets.
-void refresh_effect(const SoundState& s) {
-    const bool enabled = s.effect_enable[1] != 0 && (s.effect_mode[1] & 0xFF) != 0;
-    const auto volume = s.params.find(0xB80);
-    audio().kit.set_effect(now_samples(), enabled, volume == s.params.end() ? 0 : volume->second);
+void refresh_effect(const SoundState& s, bool clear = false) {
+    const bool enabled = s.effect_enable[1] && (s.effect_mode[1] & 0xFF) == 5;
+    const auto volume = [&](u32 entry) -> s16 {
+        const auto it = s.params.find(entry);
+        return it == s.params.end() ? 0 : static_cast<s16>(it->second);
+    };
+    audio().kit.set_effect(now_samples(), enabled, volume(0xB81), volume(0xC81), clear);
 }
 
 std::span<const u8> iop_bytes(u32 address, u32 size) {
@@ -79,6 +75,7 @@ void sdr_remote(Context& c) {
     switch (command) {
     case 0x8010: // sceSdSetParam(entry, value)
         s.params[arg32(c, 2)] = arg32(c, 3);
+        if (arg32(c, 2) == 0xB81 || arg32(c, 2) == 0xC81) refresh_effect(s);
         return set_result(c, 0);
     case 0xE620: // the IOP creates its callback thread: nothing here
         return set_result(c, 0);
@@ -109,16 +106,21 @@ void sk_set(Context& c) {
         s.params[0xA81] = (p3 * 129) & 0x7FFF;
         audio().kit.set_master(now_samples(), std::min(p2, 127u), std::min(p3, 127u));
         break;
-    case 0x81: s.mute = {p2 & 0xFFFF, p2 & 0xFFFF}; break;
+    case 0x81:
+        s.mute = {p2 & 0xFFFF, p2 & 0xFFFF};
+        audio().kit.set_muted(now_samples(), !(p2 & 1));
+        break;
     case 0x82:
         s.effect_enable = {p2 & 0xFFFF, p2 & 0xFFFF};
         refresh_effect(s);
         break;
     case 0x83: // effect mode on both cores
+        if ((p2 & ~0x100u) != 0 && (p2 & ~0x100u) != 5)
+            stop_iop(c, "SKSOUND effect", 0x8000'0701u, 0x90F0, std::format("effect mode 0x{:x} is unbound", p2));
         s.effect_mode = {p2, p2};
         s.effect_delay = {p3, p3};
         s.effect_feedback = {p4, p4};
-        refresh_effect(s);
+        refresh_effect(s, (p2 & 0x100) != 0);
         break;
     case 0x84: { // effect volume: 7-bit to 15 bits
         const u32 left = static_cast<u32>(static_cast<u64>(p2) * 32767 / 127), right = static_cast<u32>(static_cast<u64>(p3) * 32767 / 127);
@@ -142,7 +144,7 @@ void sk_voice_trans(Context& c) {
     if (!services_.iop.contains(iop, size) || spu2 > kSpu2Size || size > kSpu2Size - spu2)
         stop_iop(c, "SKSOUND voice transfer", 0x8000'0701u, 0x90F0,
                  std::format("IOP 0x{:x} to sound memory 0x{:x}, {} bytes: out of range", iop, spu2, size));
-    std::memcpy(s.spu2_ram.data() + spu2, services_.iop.data(iop), size);
+    audio::upload_sound(s.spu2_ram, spu2, {services_.iop.data(iop), size});
     ++s.voice_trans_calls;
     s.voice_trans_bytes += size;
     set_result(c, static_cast<s32>(size));
@@ -159,11 +161,19 @@ void hsyn_create(Context& c) {
         if (index < 0 || index >= static_cast<s32>(s.banks.size())) return set_result(c, kNoSlot);
         KitBank& bank = s.banks[static_cast<size_t>(index)];
         audio::SoundKit& kit = audio().kit;
+        if (type & 2) {
+            const u32 address = type == 2 ? p2 : p4, size = type == 2 ? p3 : p5;
+            if (address % audio::kVagBlockBytes || address > kSpu2Size || size > kSpu2Size - address)
+                return set_result(c, kBadParameter);
+        }
         if (type & 1) {
+            std::string error;
+            if (!kit.bank_hd(static_cast<u32>(index), iop_bytes(p2, p3), error)) {
+                s.kit_error = "bank HD: " + error;
+                return set_result(c, kBadParameter);
+            }
             bank.hd_address = p2, bank.hd_size = p3;
             bank.flags |= 1;
-            std::string error;
-            if (!kit.bank_hd(static_cast<u32>(index), iop_bytes(p2, p3), error)) s.kit_error = "bank HD: " + error;
         }
         if (type == 2) {
             bank.bd_address = p2, bank.bd_size = p3;
@@ -218,10 +228,12 @@ void sesq_create(Context& c) {
     if (type == 0) {
         s32 index = allocate_request(id) ? first_free(s.sequence_data, 1, 0) : static_cast<s32>(id);
         if (index < 0 || index >= static_cast<s32>(s.sequence_data.size())) return set_result(c, kNoSlot);
-        s.sequence_data[static_cast<size_t>(index)] = KitSequenceData{1, p2, p3};
         std::string error;
-        if (!audio().kit.data_created(static_cast<u32>(index), iop_bytes(p2, p3), error))
+        if (!audio().kit.data_created(static_cast<u32>(index), iop_bytes(p2, p3), error)) {
             s.kit_error = "sequence data: " + error;
+            return set_result(c, kBadParameter);
+        }
+        s.sequence_data[static_cast<size_t>(index)] = KitSequenceData{1, p2, p3};
         return set_result(c, index);
     }
     if (type == 5) {

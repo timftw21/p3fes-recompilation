@@ -53,8 +53,7 @@ u8 clamp8(int v) { return static_cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 } // namespace
 
-// The IPU's CSC as ps2tek gives it: R = 1.164 (Y - 16) + 1.596 (Cr - 128), G = 1.164 (Y - 16) - 0.392 (Cb - 128) - 0.813
-// (Cr - 128), B = 1.164 (Y - 16) + 2.017 (Cb - 128), in 8.8 fixed point with rounding, chroma shared by each 2 x 2 block.
+// RAW8 to RGB32, EE User's Manual 8.6.1. Each product loses six bits before the channel sums.
 void yuv420_to_rgba(const u8* y, int y_stride, const u8* u, int u_stride, const u8* v, int v_stride, u32 width, u32 height,
                     u8* rgba) {
     for (u32 row = 0; row < height; ++row) {
@@ -63,11 +62,11 @@ void yuv420_to_rgba(const u8* y, int y_stride, const u8* u, int u_stride, const 
         const u8* vr = v + ptrdiff_t(row / 2) * v_stride;
         u8* out = rgba + size_t(row) * width * 4;
         for (u32 col = 0; col < width; ++col) {
-            const int yy = 298 * (int(yr[col]) - 16);
+            const int yy = (0x95 * std::max(0, int(yr[col]) - 16)) >> 6;
             const int cb = int(ur[col / 2]) - 128, cr = int(vr[col / 2]) - 128;
-            out[0] = clamp8((yy + 409 * cr + 128) >> 8);
-            out[1] = clamp8((yy - 100 * cb - 208 * cr + 128) >> 8);
-            out[2] = clamp8((yy + 516 * cb + 128) >> 8);
+            out[0] = clamp8((yy + ((0xCC * cr) >> 6) + 1) >> 1);
+            out[1] = clamp8((yy - ((0x32 * cb) >> 6) - ((0x68 * cr) >> 6) + 1) >> 1);
+            out[2] = clamp8((yy + ((0x102 * cb) >> 6) + 1) >> 1);
             out[3] = 0x80;
             out += 4;
         }
@@ -85,6 +84,7 @@ struct MovieDecoder::Impl {
     AVFrame* frame = nullptr;
     AVCodecParserContext* parser = nullptr;
     u64 audio_sent = 0;
+    std::optional<u32> adx_length;
     ~Impl() {
         if (parser) av_parser_close(parser);
         if (packet) av_packet_free(&packet);
@@ -119,7 +119,8 @@ bool MovieDecoder::open(std::string& error) {
     }
     error.clear();
     info_ = {};
-    av_log_set_level(AV_LOG_QUIET);
+    static std::once_flag logging;
+    std::call_once(logging, [] { av_log_set_level(AV_LOG_QUIET); });
     impl_ = std::make_unique<Impl>();
     Impl& m = *impl_;
     m.read_context.read = &read_;
@@ -292,16 +293,18 @@ void MovieDecoder::run() {
         check(avcodec_send_packet(m.video, &pkt), "send movie picture");
         return drain_video();
     };
+    std::vector<s16> interleaved;
     const auto drain_audio = [&]() {
         AVFrame* a = m.frame;
-        std::vector<s16> interleaved;
         for (;;) {
             const int rc = avcodec_receive_frame(m.audio, a);
             if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
             check(rc, "receive movie audio");
             const u32 channels = static_cast<u32>(a->ch_layout.nb_channels), rate = static_cast<u32>(a->sample_rate);
-            const u32 samples = static_cast<u32>(a->nb_samples);
-            if (!channels || !rate || !samples) fail("invalid decoded movie audio format");
+            if (channels < 1 || channels > 2 || !rate || a->nb_samples <= 0) fail("invalid decoded movie audio format");
+            const u32 samples = static_cast<u32>(std::min<u64>(a->nb_samples,
+                m.adx_length ? *m.adx_length - m.audio_sent : UINT64_MAX));
+            if (!samples) { av_frame_unref(a); continue; }
             interleaved.resize(size_t(samples) * channels);
             if (a->format == AV_SAMPLE_FMT_S16P) {
                 for (u32 c = 0; c < channels; ++c)
@@ -345,6 +348,12 @@ void MovieDecoder::run() {
                 if (out_size > 0) alive = decode_video(out, out_size);
             }
         } else if (m.audio && m.packet->stream_index == m.audio_index) {
+            if (m.audio->codec_id == AV_CODEC_ID_ADPCM_ADX && !m.adx_length) {
+                const u8* header = m.packet->data;
+                if (m.packet->size < 16 || header[0] != 0x80 || header[1] != 0)
+                    fail("missing ADX stream header");
+                m.adx_length = std::byteswap(load<u32>(header + 12));
+            }
             check(avcodec_send_packet(m.audio, m.packet), "send movie audio");
             drain_audio();
         }
@@ -360,6 +369,8 @@ void MovieDecoder::run() {
         if (m.audio) {
             check(avcodec_send_packet(m.audio, nullptr), "flush movie audio");
             drain_audio();
+            if (m.adx_length && m.audio_sent != *m.adx_length)
+                fail("ADX stream ended at sample {} of {}", m.audio_sent, *m.adx_length);
         }
     }
 

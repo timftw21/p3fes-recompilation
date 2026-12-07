@@ -22,6 +22,11 @@ inline constexpr u32 kVagBlockBytes = 16, kVagBlockSamples = 28;
 // bit 2 loop start.
 inline constexpr u8 kVagEnd = 1, kVagRepeat = 2, kVagLoopStart = 4;
 
+// A sound transfer and an audio callback can access the same encoded block concurrently in play.
+using SoundBlock = unsigned __int128;
+static_assert(sizeof(SoundBlock) == kVagBlockBytes && __atomic_always_lock_free(sizeof(SoundBlock), nullptr));
+void upload_sound(std::span<SoundBlock> memory, u32 offset, std::span<const u8> bytes);
+
 // Decodes one 16-byte block into 28 samples and returns the block's flags.
 u8 vag_decode_block(const u8* block, AdpcmState& state, s16* out);
 
@@ -55,10 +60,26 @@ private:
 };
 
 // ---- voices ----
+struct MidiControls {
+    u8 volume = 100, pan = 64;
+    int bend = 0;
+};
+struct MidiVoice {
+    u8 channel = 0xFF;
+    int pan_offset = 0;
+    u16 bend_down = 256, bend_up = 256; // 1/128 semitones
+    double pitch = 0;
+    float gain = 0;
+    MidiControls controls;
+};
+
 struct VoiceStart {
+    MidiVoice midi;
+    u32 bank = UINT32_MAX;
     u32 owner = 0; // who started it (a sequence instance); the owner and the tone find it again for a key off
     u32 tone = 0;
     u32 address = 0;    // byte offset of the first ADPCM block in sound memory
+    u32 end = UINT32_MAX; // exclusive extent of this sample in sound memory
     u16 pitch = 0x1000; // 4.12 fixed point: 0x1000 plays 48,000 samples a second
     u16 adsr1 = 0, adsr2 = 0;
     float gain_l = 0, gain_r = 0; // dry mix
@@ -67,12 +88,16 @@ struct VoiceStart {
 };
 
 struct Voice {
+    MidiVoice midi;
+    u32 bank = UINT32_MAX;
+    double slide_pitch = 0, slide_ratio = 1, slide_end = 0;
+    u64 slide_frames = 0;
     bool active = false, released = false;
     u32 owner = 0, tone = 0;
     u8 priority = 0;
     u64 started = 0;    // start order, for stealing
     u32 next_block = 0; // sound memory offset of the block to decode next
-    u32 loop_block = 0;
+    u32 loop_block = 0, end = 0;
     bool ended_flag = false; // the block being played carries the end flag; stop after it (or loop)
     bool loop_after = false;
     AdpcmState adpcm;
@@ -84,23 +109,17 @@ struct Voice {
     Adsr adsr;
 };
 
-// A small stereo reverb (the sound kit's "hall" effect, approximated: DESIGN.txt section 5; the SPU2's preset tables
-// are not reproduced, knowledge/audio_rules.md A-REVERB).
+// The sound kit's hall send, with its documented stereo taps and half-rate delay line.
 class Reverb {
 public:
-    Reverb();
     void clear();
     void process(float in_l, float in_r, float& out_l, float& out_r);
 
 private:
-    static constexpr size_t kCombs = 4, kAllpasses = 2, kMaxDelay = 2048;
-    struct Delay {
-        std::array<float, kMaxDelay> buf{};
-        u32 size = 1, pos = 0;
-        float state = 0;
-    };
-    std::array<Delay, kCombs> comb_l_, comb_r_;
-    std::array<Delay, kAllpasses> ap_l_, ap_r_;
+    static constexpr u32 kSamples = 0xADE * 8;
+    std::array<s16, kSamples> delay_{};
+    std::array<std::array<s16, 64>, 2> input_{}, output_{};
+    u32 cursor_ = 0, phase_ = 0;
 };
 
 class Synth {
@@ -111,13 +130,22 @@ public:
     // Sound memory: the 2 MiB the banks were copied into (never reallocated after this call).
     void bind_memory(const u8* memory, u32 size) {
         memory_ = memory;
+        shared_ = nullptr;
         memory_size_ = size;
+    }
+    void bind_memory(std::span<const SoundBlock> blocks) {
+        shared_ = blocks.data();
+        memory_ = nullptr;
+        memory_size_ = static_cast<u32>(blocks.size_bytes());
     }
     void voice_on(const VoiceStart& start);
     void voice_off(u32 owner, u32 tone); // key off the voices an owner started for a tone
     void stop_owner(u32 owner);          // key off every voice of an owner
+    void pitch_slide(u32 owner, u32 tone, s32 cents, u64 frames);
+    void midi_control(u32 owner, u32 channel, MidiControls controls);
+    void kill_bank(u32 bank);
     void kill_all();
-    void set_reverb(bool enabled, float volume);
+    void set_reverb(bool enabled, float left, float right, bool clear);
 
     // Adds `frames` of output to `l` and `r`.
     void render(float* l, float* r, u32 frames);
@@ -129,10 +157,11 @@ public:
 private:
     void begin_block(Voice& v);
     const u8* memory_ = nullptr;
+    const SoundBlock* shared_ = nullptr;
     u32 memory_size_ = 0;
     std::array<Voice, kVoices> voices_;
     bool reverb_enabled_ = false;
-    float reverb_volume_ = 0;
+    float reverb_l_ = 0, reverb_r_ = 0;
     Reverb reverb_;
     u64 order_ = 0;
 };

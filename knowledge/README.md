@@ -121,7 +121,7 @@ changed. Findings go in this README.
   223 BGM streams (24 kHz and 48 kHz stereo), 378 other ADX files and 12,196
   voice entries in 366 AFS archives (mostly 24 kHz mono). Movies: 42 Sofdec
   files, 39 MPEG-1 and 3 MPEG-2 (P3CTOP, P3FCT003, STAFF_ROLL_F), 640x368 or
-  640x448 at 29.97 fps with one to nine 48 kHz stereo ADX streams; one
+  640x448 at 29.97 fps with one 48 kHz stereo ADX stream each; one
   (SOUND/P3CT003.SFD) is 512x448 at 30 fps with no audio.
 
 ## Findings from step 2 (2026-12-06)
@@ -773,3 +773,32 @@ Both release configurations passed `selftest` (270 checks), the fault (9), threa
 Unicorn covers the shared integer instruction set. Its whole-function report separately identifies 54 inputs that looped in the original and six effective-address cases where MIPS64 and the EE differ. The hardware captures cover specific inputs and console revisions. Exhaustive low-bit floating-point agreement, writes to undocumented FPU control aliases and mixed-unit VU reset sequencing remain unverified.
 
 The optimized build reached the requested 36,500 presents in both campaign scripts. The Journey recorded 10,722 movie frames and 4,635 immediate-mode 3D draws. The Answer recorded 7,772 movie frames and 3,556,692 mesh draws. Both stopped at the frame limit. In a separate startup run, a 50 ms watchdog produced the expected time-limit report. These runs cover the campaign openings. Full playthroughs and direct measurements on a local PS2 were outside the verification.
+
+## Audio and movie correctness audit, 2026-12-07
+
+The audit covered all seven files in `src/audio` and both files in `src/media`.
+It followed their callers through the Sony sound kit, PS2RNA, the movie player,
+the live audio callback and the headless capture path.
+
+- The mixer now keeps both stereo channels on the same source sample during
+  starvation, resets resampling history at stream boundaries and orders commands
+  by their scheduled sample. Sound transfers publish complete ADPCM blocks to
+  the audio thread. A voice stops at the end of its VAG or when its bank is retired.
+- The four shipped HD/SQ pairs account for 372 SE sequences and 17 Sony MIDI
+  sequences. The MIDI sequences play 59 notes. COMSE set 0, sequence 10 plays
+  two notes 23 times. The sequencer now implements that counted jump, pitch
+  slides and the Sony MIDI running-status and delta rules. Bank and sequence
+  replacement validates the new file before changing active state.
+  [Bank, sequence and synthesizer evidence](audio_rules.md)
+- All 42 Sofdec files decoded through the movie command, totalling 107,893
+  pictures and 171,599,441 audio sample frames. Each movie matched its indexed
+  dimensions and MPEG version. The 41 audio tracks matched their individual
+  ADX header lengths exactly. The other movie is silent. Packet boundaries
+  explain the former multi-track counts. The corrected table can be regenerated
+  with `p3fes-tool census --movies`. [Movie rules and sources](movies.md)
+- The release build, general self-test and all nine runtime self-test suites
+  passed. Two headless Journey runs with the same input produced identical
+  5,000-present WAV captures. An Answer run reached the same present count.
+  These checks cover the software paths and disc data. Physical PS2 sound and
+  picture parity, including voice stealing and the pitch-slide update interval,
+  remain unverified.

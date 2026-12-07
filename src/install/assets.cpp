@@ -199,27 +199,48 @@ Movie probe_movie(const IsoVolume& v, const IsoEntry& e) {
     const std::span<const u8> h(head);
     std::set<u8> audio_streams;
     std::optional<Adx> adx;
-    for (size_t i = 0; i + 12 < h.size(); ++i) {
-        if (h[i] != 0 || h[i + 1] != 0 || h[i + 2] != 1) continue;
-        const u8 code = h[i + 3];
-        if (code == 0xb3 && m.width == 0) {
-            m.width = static_cast<u16>(h[i + 4] << 4 | h[i + 5] >> 4);
-            m.height = static_cast<u16>((h[i + 5] & 15) << 8 | h[i + 6]);
-            m.aspect_code = h[i + 7] >> 4;
-            m.frame_rate_code = h[i + 7] & 15;
+    // Follow the program-stream packet lengths. Compressed audio can contain any start-code byte pattern.
+    for (size_t p = 0; p + 14 <= h.size();) {
+        if (h[p] || h[p + 1] || h[p + 2] != 1) break;
+        const u8 code = h[p + 3];
+        if (code == 0xBA) {
+            p += (h[p + 4] & 0xC0) == 0x40 ? 14u + (h[p + 13] & 7) : 12u;
+            continue;
+        }
+        if (code == 0xB9) break;
+        const size_t length = (size_t{h[p + 4]} << 8) + h[p + 5];
+        const auto packet = h.subspan(p + 6, std::min(length, h.size() - p - 6));
+        p += 6 + length;
+        if (code < 0xC0 || code > 0xEF || packet.empty()) continue;
+        size_t data = 0;
+        if ((packet[0] & 0xC0) == 0x80) {
+            if (packet.size() < 3) continue;
+            data = 3u + packet[2];
+        } else {
+            while (data < packet.size() && packet[data] == 0xFF) ++data;
+            if (data < packet.size() && (packet[data] & 0xC0) == 0x40) data += 2;
+            if (data >= packet.size()) continue;
+            const u8 marker = packet[data] >> 4;
+            data += marker == 3 ? 10u : marker == 2 ? 5u : 1u;
+        }
+        if (data >= packet.size()) continue;
+        if (code < 0xE0) {
+            audio_streams.insert(code);
+            if (!adx) adx = parse_adx(packet, data);
+            continue;
+        }
+        for (size_t i = data; i + 8 <= packet.size() && m.width == 0; ++i) {
+            if (packet[i] || packet[i + 1] || packet[i + 2] != 1 || packet[i + 3] != 0xB3) continue;
+            m.width = static_cast<u16>(packet[i + 4] << 4 | packet[i + 5] >> 4);
+            m.height = static_cast<u16>((packet[i + 5] & 15) << 8 | packet[i + 6]);
+            m.aspect_code = packet[i + 7] >> 4;
+            m.frame_rate_code = packet[i + 7] & 15;
             m.video = "MPEG-1";
-            // MPEG-2 has a sequence extension right after the sequence header.
-            for (size_t k = i + 12; k + 4 < h.size() && k < i + 160; ++k)
-                if (h[k] == 0 && h[k + 1] == 0 && h[k + 2] == 1) {
-                    if (h[k + 3] == 0xb5 && (h[k + 4] >> 4) == 1) m.video = "MPEG-2";
+            for (size_t k = i + 12; k + 5 <= packet.size() && k < i + 160; ++k)
+                if (!packet[k] && !packet[k + 1] && packet[k + 2] == 1) {
+                    if (packet[k + 3] == 0xB5 && (packet[k + 4] >> 4) == 1) m.video = "MPEG-2";
                     break;
                 }
-        } else if (code >= 0xc0 && code <= 0xdf) {
-            audio_streams.insert(code);
-            if (!adx)
-                for (size_t k = i + 6; k < i + 48 && k + 0x14 < h.size(); ++k)
-                    if (h[k] == 0x80 && h[k + 1] == 0x00)
-                        if ((adx = parse_adx(h, k))) break;
         }
     }
     if (adx)
@@ -231,7 +252,7 @@ Movie probe_movie(const IsoVolume& v, const IsoEntry& e) {
     const u32 tail = std::min<u32>(e.size, 4u << 20);
     std::vector<u8> end(tail);
     v.read(e, e.size - tail, end);
-    for (size_t i = end.size() >= 8 ? end.size() - 8 : 0; i-- > 0;) {
+    for (size_t i = end.size() >= 8 ? end.size() - 7 : 0; i-- > 0;) {
         if (end[i] == 0 && end[i + 1] == 0 && end[i + 2] == 1 && end[i + 3] == 0xb8) {
             const u8 b0 = end[i + 4], b1 = end[i + 5], b2 = end[i + 6], b3 = end[i + 7];
             m.last_gop_time = std::format("{:02}:{:02}:{:02}+{:02}f", (b0 >> 2) & 0x1f, ((b0 & 3) << 4) | (b1 >> 4),
@@ -243,6 +264,21 @@ Movie probe_movie(const IsoVolume& v, const IsoEntry& e) {
 }
 
 }  // namespace
+
+size_t census_movies(const Disc& disc, const fs::path& knowledge) {
+    std::vector<Movie> movies;
+    for (const CvmArchive& cvm : disc.cvms())
+        for (const IsoEntry& entry : cvm.volume->files())
+            if (lower(fs::path(entry.path).extension().string()) == ".sfd")
+                movies.push_back(probe_movie(*cvm.volume, entry));
+    std::string t = "path\tsize\tvideo\twidth\theight\tframe_rate\taspect_code\taudio\tlast_gop_time\n";
+    for (const Movie& m : movies)
+        t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", m.path, m.size, m.video, m.width, m.height,
+                         m.frame_rate_code < std::size(kFrameRates) ? kFrameRates[m.frame_rate_code] : "?",
+                         m.aspect_code, m.audio, m.last_gop_time);
+    write_text(knowledge / "movies.tsv", t);
+    return movies.size();
+}
 
 void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out) {
     struct Count {
@@ -279,7 +315,6 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
         std::map<std::string, u64> textures;
     };
     std::map<std::tuple<u32, u32, u32>, MatFxStat> matfx;  // (effect, slot 0 type, slot 1 type)
-    std::vector<Movie> movies;
     u64 total_files = 0, total_bytes = 0, scanned_bytes = 0;
 
     const auto add_texture = [&](std::string_view source, const Tmx& t) {
@@ -315,9 +350,6 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
             cd.bytes += e.size;
 
             const bool media = uext == ".sfd" || uext == ".adx" || uext == ".afs";
-            if (uext == ".sfd") {
-                movies.push_back(probe_movie(*cvm.volume, e));
-            }
             // Media files are read in part; everything else whole, to find what it embeds.
             if (media) {
                 buffer = cvm.volume->read_head(e, 64);
@@ -412,12 +444,6 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
             t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t0x{:02x}\t{}\t{:.0f}\n", k.container, k.kind, k.version,
                              k.encoding, k.channels, k.rate, k.flags, s.count, s.seconds);
         write_text(knowledge / "audio_streams.tsv", t);
-        t = "path\tsize\tvideo\twidth\theight\tframe_rate\taspect_code\taudio\tlast_gop_time\n";
-        for (const Movie& m : movies)
-            t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", m.path, m.size, m.video, m.width, m.height,
-                             m.frame_rate_code < std::size(kFrameRates) ? kFrameRates[m.frame_rate_code] : "?",
-                             m.aspect_code, m.audio, m.last_gop_time);
-        write_text(knowledge / "movies.tsv", t);
         t = "type\tname\tlibrary_version\tcount\n";
         for (const auto& [k, n] : rw_chunks)
             t += std::format("0x{:x}\t{}\t{}\t{}\n", k.first, rw_chunk_name(k.first), k.second, n);
@@ -464,7 +490,7 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
         adx_seconds += s.seconds;
     }
     out.field("adx_streams", adx_count).field("adx_hours", adx_seconds / 3600.0);
-    out.field("movies", movies.size());
+    out.field("movies", census_movies(disc, knowledge));
     std::map<std::string, u64> rw_versions;
     for (const auto& [k, n] : rw_chunks) rw_versions[k.second] += n;
     out.key("renderware_chunk_versions").begin_object();

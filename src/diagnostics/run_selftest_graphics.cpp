@@ -844,6 +844,13 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
     g_results = &results;
     out.begin_object().key("checks").begin_array();
     bool all = true;
+    {
+        const u8 luma[] = {16, 235, 0, 81}, cb[] = {90}, cr[] = {240};
+        std::array<u8, 16> rgba;
+        media::yuv420_to_rgba(luma + 2, -2, cb, 1, cr, 1, 2, 2, rgba.data());
+        const std::array<u8, 16> expected{179, 0, 0, 128, 254, 0, 0, 128, 179, 0, 0, 128, 255, 179, 178, 128};
+        expect(rgba == expected, "movie conversion follows the IPU fixed-point stages and a bottom-up luma plane");
+    }
     const auto flush = [&] {
         for (const Result& r : results) {
             out.begin_object().field("check", r.name).field("ok", r.ok);

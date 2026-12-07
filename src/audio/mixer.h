@@ -50,13 +50,17 @@ enum class CommandKind : u8 {
     VoiceOn,
     VoiceOff,  // owner and tone
     StopOwner, // owner
+    PitchSlide,
+    MidiControl,
+    KillBank,
     KillVoices,
     Master, // f[0] left, f[1] right
     Reverb, // a: enabled, f[0]: volume
 };
 
 struct Command {
-    u64 at = 0, order = 0;
+    u64 at = 0, order = 0, slide_frames = 0;
+    s32 cents = 0;
     std::array<u64, 2> boundary{}; // producer positions at flush or close
     CommandKind kind = CommandKind::KillVoices;
     u8 slot = 0;
@@ -165,9 +169,12 @@ public:
     void voice_on(u64 at, const VoiceStart& start);
     void voice_off(u64 at, u32 owner, u32 tone);
     void stop_owner(u64 at, u32 owner);
+    void pitch_slide(u64 at, u32 owner, u32 tone, s32 cents, u64 frames);
+    void midi_control(u64 at, u32 owner, u32 channel, MidiControls controls);
+    void kill_bank(u64 at, u32 bank);
     void kill_voices(u64 at);
     void master(u64 at, float left, float right);
-    void reverb(u64 at, bool enabled, float volume);
+    void reverb(u64 at, bool enabled, float left, float right, bool clear);
 
     // ---- the render side ----
     // Virtual mode (headless runs): renders until the position reaches `target`, keeping the output in the capture and
@@ -176,7 +183,7 @@ public:
     // Play: renders `frames` frames (interleaved stereo) at the current position. Real-time safe.
     void render(float* out, u32 frames);
 
-    // Virtual mode: the control side renders (a full command ring is drained by rendering up to its newest command).
+    // Virtual mode: the control side owns both the command queue and the renderer.
     void set_virtual(bool on) { virtual_ = on; }
     bool virtual_mode() const { return virtual_; }
     // The capture (headless): everything advance_to produced, as 16-bit samples.
@@ -206,6 +213,7 @@ private:
     CommandRing commands_;
     std::vector<Command> pending_;
     u64 next_order_ = 0;
+    std::atomic<u64> applied_{0};
     std::unique_ptr<Synth> synth_;
     std::atomic<u64> position_{0};
     float master_l_ = 1, master_r_ = 1;

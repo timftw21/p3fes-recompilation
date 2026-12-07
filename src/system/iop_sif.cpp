@@ -127,6 +127,8 @@ Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
     mc2_open_cards(*this);
     install_graphics_hooks(*this);
     audio = std::make_unique<audio::AudioSystem>();
+    sound.spu2_ram.resize((2u << 20) / audio::kVagBlockBytes);
+    audio->mixer.synth().bind_memory(sound.spu2_ram);
     if (!options.audio_capture.empty()) audio->mixer.enable_capture(true);
     if (options.live_audio) {
         // Play: the audio device's thread renders the mix (system/audio_source.h), starting at the EE's virtual time;

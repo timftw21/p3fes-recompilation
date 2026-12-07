@@ -9,24 +9,68 @@ namespace {
 
 constexpr u32 kNone = 0xFFFF'FFFFu;
 
-bool has_id(std::span<const u8> b, u32 at, const char* id) {
-    return at <= b.size() && b.size() - at >= 8 && std::memcmp(b.data() + at, id, 8) == 0;
+using Bytes = std::span<const u8>;
+
+Bytes chunk(Bytes file, u32 offset, std::string_view id) {
+    const auto tag = slice(file, offset, 12);
+    if (std::memcmp(tag.data(), id.data(), 8) != 0) fail("missing {} chunk", id);
+    const u32 size = load<u32>(tag, 8);
+    if (size < 12) fail("invalid {} chunk size", id);
+    return slice(file, offset, size);
 }
-u32 rd32(std::span<const u8> b, u32 at) { return at + 4 <= b.size() ? load<u32>(b.data() + at) : kNone; }
-u16 rd16(std::span<const u8> b, u32 at) { return at + 2 <= b.size() ? load<u16>(b.data() + at) : 0; }
-u8 rd8(std::span<const u8> b, u32 at) { return at < b.size() ? b[at] : 0; }
+
+// Each offset is relative to the chunk, including offsets listed by nested set tables.
+std::vector<u32> offsets(Bytes b, size_t table, u32 last) {
+    const size_t count = last == kNone ? 0 : size_t{last} + 1;
+    const Bytes entries = slice(b, table, count * 4);
+    std::vector<u32> result(count);
+    for (size_t i = 0; i < count; ++i) {
+        result[i] = load<u32>(entries, i * 4);
+        if (result[i] != kNone && (result[i] < table + entries.size() || result[i] >= b.size()))
+            fail("invalid sound-kit record offset {}", result[i]);
+    }
+    return result;
+}
+
+template<class F>
+void records(Bytes b, size_t table, u32 last, F visit) {
+    const auto index = offsets(b, table, last);
+    auto ends = index;
+    ends.push_back(static_cast<u32>(b.size()));
+    std::ranges::sort(ends);
+    for (u32 offset : index) {
+        if (offset == kNone) visit(Bytes{});
+        else visit(slice(b, offset, *std::ranges::upper_bound(ends, offset) - offset));
+    }
+}
 
 // The kit's volume operations turn 7 bits into 15 by x * 129, so the loudest voice has 0x3FFF of the chip's 0x7FFF:
 // half scale (knowledge/audio_rules.md A-VOLUME).
 constexpr float kVoiceScale = 0.5f;
 
-float pan_left(float p) { return std::min(1.0f, 2.0f * (1.0f - p)); }
-float pan_right(float p) { return std::min(1.0f, 2.0f * p); }
+float pan_left(int pan) { return pan <= 64 ? 1.0f : (127 - pan) / 63.0f; }
+float pan_right(int pan) { return pan >= 64 ? 1.0f : pan / 64.0f; }
 
 // 4.12 pitch for a sample of `rate` Hz played `semitones` away from its own pitch.
 u16 pitch_for(u32 rate, double semitones) {
     const double step = static_cast<double>(rate) / kSampleRate * std::exp2(semitones / 12.0);
-    return static_cast<u16>(std::clamp(std::lround(step * 4096.0), 1L, 0x3FFFL));
+    return static_cast<u16>(std::lround(std::clamp(step * 4096.0, 1.0, 16383.0)));
+}
+
+u64 event_time(const SequenceInstance& s, u32* remainder = nullptr) {
+    // 48,000 / 1,000,000 reduces to 6 / 125. Divide ticks first so even the slowest MIDI tempo fits.
+    static_assert(kSampleRate == 48000);
+    const u64 ticks = s.midi ? s.tick - s.tempo_tick : s.tick;
+    const u64 divisor = s.midi ? s.ticks_per_second * 125ull : s.ticks_per_second;
+    const u64 scale = s.midi ? s.tempo_us * 6ull : kSampleRate;
+    const u64 fraction = (ticks % divisor) * scale + s.tempo_remainder;
+    if (remainder) *remainder = static_cast<u32>(fraction % divisor);
+    u64 at;
+    if (__builtin_mul_overflow(ticks / divisor, scale, &at) ||
+        __builtin_add_overflow(at, fraction / divisor, &at) ||
+        __builtin_add_overflow(at, s.tempo_sample, &at) || __builtin_add_overflow(at, s.start, &at))
+        return UINT64_MAX;
+    return at;
 }
 
 } // namespace
@@ -35,210 +79,174 @@ u16 pitch_for(u32 rate, double semitones) {
 // The bank
 // ---------------------------------------------------------------------------------------------------------
 
-bool ToneBank::parse(std::span<const u8> hd, std::string& error) {
-    *this = ToneBank{};
-    if (!has_id(hd, 0, "IECSsreV") || !has_id(hd, 0x10, "IECSdaeH")) {
-        error = "not a sound-kit HD (SCEIVers and SCEIHead chunks expected)";
-        return false;
-    }
-    bd_size = rd32(hd, 0x20);
-    const u32 prog = rd32(hd, 0x24), sset = rd32(hd, 0x28), smpl = rd32(hd, 0x2C), vagi = rd32(hd, 0x30),
-              setb = rd32(hd, 0x34);
-
-    if (vagi != kNone) {
-        if (!has_id(hd, vagi, "IECSigaV")) {
-            error = "the Vagi chunk is missing";
-            return false;
+bool ToneBank::parse(Bytes hd, std::string& error) try {
+    *this = {};
+    error.clear();
+    const auto version = chunk(hd, 0, "IECSsreV");
+    const auto head = chunk(hd, static_cast<u32>(version.size()), "IECSdaeH");
+    hd = slice(hd, 0, load<u32>(head, 12));
+    bd_size = load<u32>(head, 16);
+    const auto each = [&](u32 field, std::string_view id, auto visit) {
+        const u32 addr = load<u32>(head, field);
+        if (addr != kNone) {
+            const auto b = chunk(hd, addr, id);
+            records(b, 16, load<u32>(b, 12), visit);
         }
-        const u32 max = rd32(hd, vagi + 12);
-        for (u32 i = 0; i <= max && i < 4096; ++i) {
-            const u32 off = rd32(hd, vagi + 16 + 4 * i);
-            VagEntry e;
-            if (off != kNone && vagi + off + 8 <= hd.size()) {
-                e.offset = rd32(hd, vagi + off);
-                e.rate = rd16(hd, vagi + off + 4);
-                e.attr = rd8(hd, vagi + off + 6);
-            }
-            vags.push_back(e);
-        }
-    }
+    };
+    each(32, "IECSigaV", [&](Bytes r) {
+        auto& vag = vags.emplace_back();
+        if (r.empty()) return;
+        vag.offset = load<u32>(r, 0);
+        vag.rate = load<u16>(r, 4);
+        vag.attr = load<u8>(r, 6);
+        if (vag.rate && (vag.offset % kVagBlockBytes || vag.offset >= bd_size)) fail("invalid VAG offset");
+    });
+    std::vector<u32> ends{bd_size};
+    for (const auto& v : vags) if (v.rate) ends.push_back(v.offset);
+    std::ranges::sort(ends);
+    for (auto& v : vags) if (v.rate) v.end = *std::ranges::upper_bound(ends, v.offset);
 
+    const u32 setb = load<u32>(head, 36);
     if (setb != kNone) {
-        if (!has_id(hd, setb, "IECSbteS")) {
-            error = "the Setb chunk is missing";
-            return false;
-        }
-        const u32 size = rd32(hd, setb + 8), table = rd32(hd, setb + 16);
-        const u32 count = rd32(hd, setb + table) + 1;
-        if (count > 256) {
-            error = "implausible Setb set count";
-            return false;
-        }
-        for (u32 k = 0; k < count; ++k) {
-            const u32 off = rd32(hd, setb + table + 4 + 4 * k);
-            const u32 next = k + 1 < count ? rd32(hd, setb + table + 4 + 4 * (k + 1)) : size;
-            std::vector<SeTone> tones;
-            if (off != kNone && next > off) {
-                const u32 header = rd32(hd, setb + off);
-                const u32 records = header < next - off ? (next - off - header) / 50 : 0;
-                for (u32 i = 0; i < records; ++i) {
-                    const u32 r =
-                        setb + off + 4 + 50 * i; // the set's first word is 8; the first record starts 4 bytes in
-                    if (r + 50 > hd.size()) break;
-                    SeTone t;
-                    t.vag = rd16(hd, r + 4);
-                    t.volume = rd8(hd, r + 7);
-                    t.pan = rd8(hd, r + 8);
-                    t.transpose = static_cast<s8>(rd8(hd, r + 9));
-                    t.fine = static_cast<s8>(rd8(hd, r + 10));
-                    t.mix = rd8(hd, r + 17);
-                    t.adsr1 = rd16(hd, r + 18);
-                    t.adsr2 = rd16(hd, r + 20);
-                    t.present = t.vag < vags.size() && vags[t.vag].rate != 0;
-                    tones.push_back(t);
-                }
+        const auto b = chunk(hd, setb, "IECSbteS");
+        const size_t table = load<u32>(b, 16);
+        records(b, table + 4, load<u32>(b, table), [&](Bytes set) {
+            auto& tones = se_sets.emplace_back();
+            if (set.empty()) return;
+            const size_t header = load<u32>(set, 0);
+            if (header != 8 || header > set.size()) fail("invalid Setb tone header");
+            const size_t count = (set.size() - header) / 50;
+            if (count > 128) fail("invalid Setb tone count");
+            for (size_t i = 0; i < count; ++i) {
+                const auto r = slice(set, 4 + 50 * i, 50);
+                auto& t = tones.emplace_back();
+                t.vag = load<u16>(r, 4);
+                t.volume = r[7];
+                t.pan = r[8];
+                t.transpose = static_cast<s8>(r[9]);
+                t.fine = static_cast<s8>(r[10]);
+                t.mix = r[17];
+                t.adsr1 = load<u16>(r, 18);
+                t.adsr2 = load<u16>(r, 20);
+                t.present = t.vag < vags.size() && vags[t.vag].rate != 0;
             }
-            se_sets.push_back(std::move(tones));
-        }
+        });
     }
-
-    if (smpl != kNone && has_id(hd, smpl, "IECSlpmS")) {
-        const u32 max = rd32(hd, smpl + 12);
-        for (u32 i = 0; i <= max && i < 4096; ++i) {
-            const u32 off = rd32(hd, smpl + 16 + 4 * i);
-            MidiSample s;
-            if (off != kNone) {
-                const u32 r = smpl + off;
-                s.vag = rd16(hd, r);
-                s.pan = rd8(hd, r + 3);
-                s.volume = rd8(hd, r + 4);
-                s.root = rd8(hd, r + 11);
-                s.fine = static_cast<s8>(rd8(hd, r + 12));
-                s.adsr1 = rd16(hd, r + 18);
-                s.adsr2 = rd16(hd, r + 20);
-            }
-            samples.push_back(s);
+    each(28, "IECSlpmS", [&](Bytes r) {
+        auto& s = samples.emplace_back();
+        if (r.empty()) return;
+        r = slice(r, 0, 22);
+        s.vag = load<u16>(r, 0);
+        s.low = r[2];
+        s.high = r[4];
+        s.root = r[11];
+        s.fine = static_cast<s8>(r[12]);
+        s.pan = r[13];
+        s.priority = r[15];
+        s.volume = r[16];
+        s.adsr1 = load<u16>(r, 18);
+        s.adsr2 = load<u16>(r, 20);
+    });
+    each(24, "IECStesS", [&](Bytes r) {
+        auto& set = sample_sets.emplace_back();
+        if (r.empty()) return;
+        const size_t count = load<u8>(r, 3);
+        set.low = r[1];
+        set.high = r[2];
+        for (size_t i = 0; i < count; ++i) set.layers.push_back(load<u16>(r, 4 + i * 2));
+    });
+    each(20, "IECSgorP", [&](Bytes r) {
+        auto& p = programs.emplace_back();
+        if (r.empty()) return;
+        const size_t header = load<u32>(r, 0);
+        const auto info = slice(r, 0, 10);
+        const u32 count = info[4], stride = info[5];
+        if (header < info.size() || (count && stride < 20)) fail("invalid program split header");
+        const auto splits = slice(r, header, size_t{count} * stride);
+        p.present = true;
+        p.volume = info[6];
+        p.pan = info[7];
+        p.transpose = static_cast<s8>(info[8]);
+        p.detune = static_cast<s8>(info[9]);
+        for (size_t k = 0; k < count; ++k) {
+            const auto s = splits.subspan(k * stride, stride);
+            auto& sp = p.splits.emplace_back();
+            sp.sample_set = load<u16>(s, 0);
+            sp.bend_down = load<u16>(s, 6);
+            sp.bend_up = load<u16>(s, 8);
+            sp.low = s[2];
+            sp.high = s[4];
+            sp.volume = s[16];
+            sp.pan = s[17];
+            sp.transpose = static_cast<s8>(s[18]);
+            sp.detune = static_cast<s8>(s[19]);
         }
-    }
-    if (sset != kNone && has_id(hd, sset, "IECStesS")) {
-        const u32 max = rd32(hd, sset + 12);
-        for (u32 i = 0; i <= max && i < 4096; ++i) {
-            const u32 off = rd32(hd, sset + 16 + 4 * i);
-            sample_sets.push_back(off == kNone ? 0xFFFF : rd16(hd, sset + off + 4));
-        }
-    }
-    if (prog != kNone && has_id(hd, prog, "IECSgorP")) {
-        const u32 max = rd32(hd, prog + 12);
-        for (u32 i = 0; i <= max && i < 256; ++i) {
-            const u32 off = rd32(hd, prog + 16 + 4 * i);
-            MidiProgram p;
-            if (off != kNone) {
-                const u32 r = prog + off, header = rd32(hd, r);
-                const u32 count = rd8(hd, r + 4), stride = rd8(hd, r + 5);
-                p.present = true;
-                p.volume = rd8(hd, r + 6);
-                p.pan = rd8(hd, r + 7);
-                p.transpose = static_cast<s8>(rd8(hd, r + 8));
-                p.detune = static_cast<s8>(rd8(hd, r + 9));
-                for (u32 k = 0; k < count && stride >= 20; ++k) {
-                    const u32 s =
-                        r + header + k * stride; // the program's first word is the offset of its splits from its start
-                    MidiSplit sp;
-                    sp.sample_set = rd16(hd, s);
-                    sp.low = rd8(hd, s + 2);
-                    sp.high = rd8(hd, s + 4);
-                    sp.volume = rd8(hd, s + 16);
-                    sp.pan = rd8(hd, s + 17);
-                    sp.transpose = static_cast<s8>(rd8(hd, s + 18));
-                    sp.detune = static_cast<s8>(rd8(hd, s + 19));
-                    p.splits.push_back(sp);
-                }
-            }
-            programs.push_back(std::move(p));
-        }
-    }
+    });
     return true;
+} catch (const Failure& ex) {
+    *this = {};
+    error = ex.what();
+    return false;
 }
 
-// ---------------------------------------------------------------------------------------------------------
-// The sequence data
-// ---------------------------------------------------------------------------------------------------------
-
-bool SequenceData::parse(std::span<const u8> sq, std::string& error) {
-    *this = SequenceData{};
-    if (!has_id(sq, 0, "IECSsreV") || !has_id(sq, 0x10, "IECSuqeS")) {
-        error = "not sound-kit sequence data (SCEIVers and SCEISequ chunks expected)";
-        return false;
+bool SequenceData::parse(Bytes sq, std::string& error) try {
+    *this = {};
+    error.clear();
+    const auto version = chunk(sq, 0, "IECSsreV");
+    const auto head = chunk(sq, static_cast<u32>(version.size()), "IECSuqeS");
+    sq = slice(sq, 0, load<u32>(head, 12));
+    const u32 midi_chunk = load<u32>(head, 20), se_chunk = load<u32>(head, 24);
+    if (se_chunk != kNone) {
+        const auto b = chunk(sq, se_chunk, "IECSqseS");
+        for (u32 set : offsets(b, 32, load<u32>(b, 12))) {
+            auto& sequences = se_sets.emplace_back();
+            if (set == kNone) continue;
+            for (u32 e : offsets(b, size_t{set} + 16, load<u32>(b, set))) {
+                auto& q = sequences.emplace_back();
+                if (e == kNone) continue;
+                const auto h = slice(b, e, 12);
+                const u32 header = load<u32>(h, 0);
+                q.resolution = load<u16>(h, 6);
+                if (header < h.size() || !q.resolution) fail("invalid Sesq event header");
+                const auto events = slice(b, size_t{e} + header, load<u32>(h, 8));
+                q.present = true;
+                q.volume = h[4];
+                q.pan = h[5];
+                q.header = se_chunk + e;
+                q.offset = static_cast<u32>(events.data() - sq.data());
+                q.size = static_cast<u32>(events.size());
+            }
+        }
+    }
+    if (midi_chunk != kNone) {
+        const auto b = chunk(sq, midi_chunk, "IECSidiM");
+        records(b, 16, load<u32>(b, 12), [&](Bytes r) {
+            auto& m = midi.emplace_back();
+            if (r.empty()) return;
+            const size_t header = load<u32>(r, 0);
+            m.division = load<u16>(r, 4);
+            if (header < 6 || header >= r.size() || !m.division) fail("invalid MIDI sequence header");
+            m.present = true;
+            m.offset = static_cast<u32>(r.data() + header - sq.data());
+            m.size = static_cast<u32>(r.size() - header);
+        });
     }
     bytes.assign(sq.begin(), sq.end());
-    const std::span<const u8> b(bytes);
-    const u32 midi_chunk = rd32(b, 0x24), se_chunk = rd32(b, 0x28);
-
-    if (se_chunk != kNone) {
-        if (!has_id(b, se_chunk, "IECSqseS")) {
-            error = "the Sesq chunk is missing";
-            return false;
-        }
-        const u32 sets = rd32(b, se_chunk + 12) + 1;
-        if (sets > 256) {
-            error = "implausible Sesq set count";
-            return false;
-        }
-        for (u32 i = 0; i < sets; ++i) {
-            const u32 so = rd32(b, se_chunk + 0x20 + 4 * i);
-            std::vector<SeSequence> seqs;
-            if (so != kNone) {
-                const u32 s = se_chunk + so;
-                const u32 count = rd32(b, s) + 1;
-                for (u32 k = 0; k < count && k < 4096; ++k) {
-                    const u32 eo = rd32(b, s + 16 + 4 * k);
-                    SeSequence q;
-                    if (eo != kNone) {
-                        const u32 e = se_chunk + eo, header = rd32(b, e), length = rd32(b, e + 8);
-                        if (header < 0x1000 && e + header + length <= b.size()) {
-                            q.present = true;
-                            q.volume = rd8(b, e + 4);
-                            q.pan = rd8(b, e + 5);
-                            q.resolution = std::max<u16>(rd16(b, e + 6), 1);
-                            q.offset = e + header;
-                            q.size = length;
-                        }
-                    }
-                    seqs.push_back(q);
-                }
-            }
-            se_sets.push_back(std::move(seqs));
-        }
-    }
-    if (midi_chunk != kNone && has_id(b, midi_chunk, "IECSidiM")) {
-        const u32 size = rd32(b, midi_chunk + 8), count = rd32(b, midi_chunk + 12) + 1;
-        for (u32 i = 0; i < count && i < 4096; ++i) {
-            const u32 off = rd32(b, midi_chunk + 16 + 4 * i);
-            MidiSequence m;
-            if (off != kNone) {
-                const u32 next = i + 1 < count ? rd32(b, midi_chunk + 16 + 4 * (i + 1)) : size;
-                const u32 e = midi_chunk + off, header = rd32(b, e);
-                if (next > off && header < next - off && e + (next - off) <= b.size()) {
-                    m.present = true;
-                    m.division = std::max<u16>(rd16(b, e + 4), 1);
-                    m.offset = e + header;
-                    m.size = next - off - header;
-                }
-            }
-            midi.push_back(m);
-        }
-    }
     return true;
+} catch (const Failure& ex) {
+    *this = {};
+    error = ex.what();
+    return false;
 }
 
 u32 read_vlq(const u8*& p, const u8* end) {
     u32 value = 0;
-    while (p < end) {
+    for (u32 i = 0; i < 4 && p < end; ++i) {
         const u8 byte = *p++;
         value = (value << 7) | (byte & 0x7F);
-        if (!(byte & 0x80)) break;
+        if (!(byte & 0x80)) return value;
     }
-    return value;
+    return kNone;
 }
 
 bool decode_se_event(const u8* p, const u8* end, SeEvent& out) {
@@ -259,15 +267,25 @@ bool decode_se_event(const u8* p, const u8* end, SeEvent& out) {
         out.tone = (static_cast<u32>(p[1] & 0x7F) << 7) | (p[2] & 0x7F);
         out.value = p[3];
         const u8* q = p + 4;
-        read_vlq(q, end);
+        out.duration = read_vlq(q, end);
+        if (out.duration == kNone || (out.value != 14 && out.value != 15)) return false;
         if (end - q < 2) return false;
+        out.amount = load<u16>(q);
         out.length = static_cast<u32>(q + 2 - p);
         return true;
     }
     case 0xC0:
         out.kind = SeEvent::Mode;
-        out.length = (end - p >= 2 && p[1] == 0x7F) ? 2 : 6;
-        return static_cast<u32>(end - p) >= out.length;
+        if (end - p < 2) return false;
+        out.value = p[1];
+        out.length = out.value == 0x7F ? 2 : 6;
+        if (end - p < out.length) return false;
+        if (out.value == 0x7F) return true;
+        if (out.value > 1) return false;
+        out.loop_id = p[2];
+        out.amount = load<u16>(p + 3);
+        out.repeats = p[5];
+        return true;
     case 0xFF:
         out.kind = SeEvent::End;
         out.length = 1;
@@ -286,33 +304,44 @@ SoundKit::SoundKit(Mixer& mixer) : mixer_(mixer) {}
 bool SoundKit::bank_hd(u32 id, std::span<const u8> hd, std::string& error) {
     if (id >= banks_.size()) return false;
     auto bank = std::make_unique<ToneBank>();
-    const bool ok = bank->parse(hd, error);
-    if (banks_[id]) bank->bd_size = banks_[id]->bd_size;
+    if (!bank->parse(hd, error)) return false;
+    if (banks_[id]) retire_bank(id);
     banks_[id] = std::move(bank);
-    return ok;
+    return true;
 }
 
 void SoundKit::bank_bd(u32 id, u32 address, u32 size) {
     if (id >= banks_.size()) return;
-    if (!banks_[id]) banks_[id] = std::make_unique<ToneBank>();
+    if (bank_size_[id]) retire_bank(id);
     bank_address_[id] = address;
-    banks_[id]->bd_size = size;
+    bank_size_[id] = size;
+}
+
+void SoundKit::retire_bank(u32 id) {
+    for (auto& s : instances_) if (s.active && s.bank == id) s.active = false;
+    mixer_.kill_bank(mixer_.position(), id);
 }
 
 void SoundKit::bank_deleted(u32 id) {
-    if (id < banks_.size()) banks_[id].reset();
+    if (id >= banks_.size()) return;
+    retire_bank(id);
+    banks_[id].reset();
+    bank_size_[id] = 0;
 }
 
 bool SoundKit::data_created(u32 id, std::span<const u8> sq, std::string& error) {
     if (id >= data_.size()) return false;
     auto data = std::make_unique<SequenceData>();
-    const bool ok = data->parse(sq, error);
+    if (!data->parse(sq, error)) return false;
+    data_deleted(id);
     data_[id] = std::move(data);
-    return ok;
+    return true;
 }
 
 void SoundKit::data_deleted(u32 id) {
-    if (id < data_.size()) data_[id].reset();
+    if (id >= data_.size()) return;
+    for (auto& s : instances_) if (s.active && s.data == id) stop(s.handle, mixer_.position());
+    data_[id].reset();
 }
 
 u32 SoundKit::active_count() const {
@@ -331,11 +360,17 @@ void SoundKit::set_master(u64 now, u32 left7, u32 right7) {
     if (left7 == master_left_ && right7 == master_right_) return;
     master_left_ = left7;
     master_right_ = right7;
-    mixer_.master(now, static_cast<float>(left7) / 127.0f, static_cast<float>(right7) / 127.0f);
+    if (!muted_) mixer_.master(now, left7 / 127.0f, right7 / 127.0f);
 }
 
-void SoundKit::set_effect(u64 now, bool enabled, u32 volume15) {
-    mixer_.reverb(now, enabled, static_cast<float>(volume15) / 32767.0f);
+void SoundKit::set_muted(u64 now, bool muted) {
+    if (muted == muted_) return;
+    muted_ = muted;
+    mixer_.master(now, muted ? 0.0f : master_left_ / 127.0f, muted ? 0.0f : master_right_ / 127.0f);
+}
+
+void SoundKit::set_effect(u64 now, bool enabled, s32 left, s32 right, bool clear) {
+    mixer_.reverb(now, enabled, left / 32768.0f, right / 32768.0f, clear);
 }
 
 void SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 index, u64 now) {
@@ -357,6 +392,7 @@ void SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 ind
     if (d && set < d->se_sets.size() && index < d->se_sets[set].size() && d->se_sets[set][index].present) {
         const SeSequence& q = d->se_sets[set][index];
         s.midi = false;
+        s.header = q.header;
         s.offset = q.offset;
         s.end = q.offset + q.size;
         s.position = q.offset;
@@ -366,6 +402,7 @@ void SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 ind
         const u8* p = d->bytes.data() + s.position;
         const u8* limit = d->bytes.data() + s.end;
         s.tick = read_vlq(p, limit);
+        if (s.tick == kNone) { ++unknown_events; finish(s, now); }
         s.position = static_cast<u32>(p - d->bytes.data());
     } else if (d && set == 0 && index < d->midi.size() && d->midi[index].present && d->se_sets.empty()) {
         const MidiSequence& m = d->midi[index];
@@ -377,6 +414,7 @@ void SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 ind
         const u8* p = d->bytes.data() + s.position;
         const u8* limit = d->bytes.data() + s.end;
         s.tick = read_vlq(p, limit);
+        if (s.tick == kNone) { ++unknown_events; finish(s, now); }
         s.position = static_cast<u32>(p - d->bytes.data());
     } else {
         // A sequence the data does not hold: the instance stays until it is stopped (knowledge/audio_rules.md
@@ -405,12 +443,20 @@ void SoundKit::finish(SequenceInstance& s, u64) {
 }
 
 void SoundKit::advance(u64 now) {
-    for (SequenceInstance& s : instances_) {
-        if (!s.active || s.idle) continue;
-        if (s.midi)
-            run_midi(s, now);
-        else
-            run_se(s, now);
+    for (;;) {
+        SequenceInstance* next = nullptr;
+        u64 earliest = now;
+        for (auto& s : instances_) {
+            if (!s.active || s.idle) continue;
+            const u64 at = event_time(s);
+            if (at < earliest || (at == earliest && !next)) {
+                earliest = at;
+                next = &s;
+            }
+        }
+        if (!next) break;
+        if (next->midi) run_midi(*next, earliest);
+        else run_se(*next, earliest);
     }
 }
 
@@ -426,19 +472,27 @@ void SoundKit::trigger_se(SequenceInstance& s, u64 at, u32 tone, u8 velocity) {
     const VagEntry& vag = bank->vags[t.vag];
     VoiceStart v;
     v.owner = s.serial;
+    v.bank = s.bank;
     v.tone = tone;
+    const u64 end = u64{bank_address_[s.bank]} + std::min(vag.end, bank_size_[s.bank]);
+    if (end > UINT32_MAX || u64{bank_address_[s.bank]} + vag.offset + kVagBlockBytes > end) {
+        ++missing_tones;
+        return;
+    }
+    v.end = static_cast<u32>(end);
     v.address = bank_address_[s.bank] + vag.offset;
     v.pitch = pitch_for(vag.rate, t.transpose + t.fine / 128.0);
     v.adsr1 = t.adsr1;
     v.adsr2 = t.adsr2;
     const int pan = std::clamp(static_cast<int>(t.pan) + static_cast<int>(s.sequence_pan) - 64, 0, 127);
-    const float p = static_cast<float>(pan) / 127.0f;
     const float gain = kVoiceScale * (static_cast<float>(s.sequence_volume) / 127.0f) *
                        (static_cast<float>(velocity) / 127.0f) * (static_cast<float>(t.volume) / 127.0f);
-    v.gain_l = gain * pan_left(p);
-    v.gain_r = gain * pan_right(p);
+    v.gain_l = gain * pan_left(pan);
+    v.gain_r = gain * pan_right(pan);
     if (t.mix & 4) v.send_l = v.gain_l;
     if (t.mix & 8) v.send_r = v.gain_r;
+    if (!(t.mix & 1)) v.gain_l = 0;
+    if (!(t.mix & 2)) v.gain_r = 0;
     mixer_.voice_on(at, v);
     ++triggers;
 }
@@ -451,7 +505,7 @@ void SoundKit::run_se(SequenceInstance& s, u64 now) {
     }
     const u8* base = d->bytes.data();
     while (s.active) {
-        const u64 at = s.start + s.tick * kSampleRate / s.ticks_per_second;
+        const u64 at = event_time(s);
         if (at > now) break;
         SeEvent e;
         if (s.position >= s.end || !decode_se_event(base + s.position, base + s.end, e)) {
@@ -470,15 +524,38 @@ void SoundKit::run_se(SequenceInstance& s, u64 now) {
             ++releases;
             break;
         case SeEvent::Ramp:
-        case SeEvent::Mode:
+            mixer_.pitch_slide(at, s.serial, e.tone, e.value == 14 ? e.amount : -static_cast<int>(e.amount),
+                               u64{e.duration} * kSampleRate / 1000);
             break;
+        case SeEvent::Mode: {
+            if (e.value == 0x7F) break;
+            auto loop = std::ranges::find(s.loops, e.loop_id, &SequenceInstance::Loop::id);
+            if (loop == s.loops.end()) {
+                loop = std::ranges::find(s.loops, 0xFF, &SequenceInstance::Loop::id);
+                if (loop == s.loops.end()) { ++unknown_events; finish(s, at); break; }
+                *loop = {e.loop_id, e.repeats, s.tick};
+            } else if (loop->remaining && --loop->remaining == 0) {
+                *loop = {};
+                break;
+            } else if (!e.repeats && s.tick == loop->tick) {
+                ++unknown_events; finish(s, at); break; // endless jump with no elapsed time
+            }
+            loop->tick = s.tick;
+            const u64 target = u64{s.header} + e.amount;
+            if (target < s.offset || target >= s.end) { ++unknown_events; finish(s, at); break; }
+            s.position = static_cast<u32>(target);
+            if (e.value == 1) continue; // this form targets the opcode after its delta
+            break;
+        }
         case SeEvent::End:
             finish(s, at);
             break;
         }
         if (!s.active) break;
         const u8* p = base + s.position;
-        s.tick += read_vlq(p, base + s.end);
+        const u32 delta = read_vlq(p, base + s.end);
+        if (delta == kNone) { ++unknown_events; finish(s, at); break; }
+        s.tick += delta;
         s.position = static_cast<u32>(p - base);
     }
 }
@@ -492,28 +569,40 @@ void SoundKit::note_on(SequenceInstance& s, u64 at, u32 channel, u32 note, u32 v
     const MidiProgram& prog = bank->programs[s.program[channel]];
     for (const MidiSplit& sp : prog.splits) {
         if (note < sp.low || note > sp.high || sp.sample_set >= bank->sample_sets.size()) continue;
-        const u16 sample_index = bank->sample_sets[sp.sample_set];
-        if (sample_index >= bank->samples.size()) continue;
-        const MidiSample& smp = bank->samples[sample_index];
-        if (smp.vag >= bank->vags.size() || bank->vags[smp.vag].rate == 0) continue;
-        const VagEntry& vag = bank->vags[smp.vag];
-        VoiceStart v;
-        v.owner = s.serial;
-        v.tone = (channel << 8) | note;
-        v.address = bank_address_[s.bank] + vag.offset;
-        const double semitones =
-            static_cast<double>(static_cast<int>(note) - smp.root + prog.transpose + sp.transpose) +
-            (smp.fine + prog.detune + sp.detune) / 128.0 + (s.bend[channel] / 8192.0) * 2.0;
-        v.pitch = pitch_for(vag.rate, semitones);
-        v.adsr1 = smp.adsr1;
-        v.adsr2 = smp.adsr2;
-        const float gain = kVoiceScale * (static_cast<float>(velocity) / 127.0f) * (smp.volume / 127.0f) *
-                           (sp.volume / 127.0f) * (prog.volume / 127.0f) * (s.channel_volume[channel] / 127.0f);
-        const float p = static_cast<float>(std::clamp<int>(s.channel_pan[channel], 0, 127)) / 127.0f;
-        v.gain_l = gain * pan_left(p);
-        v.gain_r = gain * pan_right(p);
-        mixer_.voice_on(at, v);
-        ++triggers;
+        const auto& set = bank->sample_sets[sp.sample_set];
+        if (velocity < set.low || velocity > set.high) continue;
+        for (u16 index : set.layers) {
+            if (index >= bank->samples.size()) continue;
+            const MidiSample& smp = bank->samples[index];
+            if (velocity < smp.low || velocity > smp.high || smp.vag >= bank->vags.size()) continue;
+            const VagEntry& vag = bank->vags[smp.vag];
+            const u64 end = u64{bank_address_[s.bank]} + std::min(vag.end, bank_size_[s.bank]);
+            if (!vag.rate || end > UINT32_MAX || u64{bank_address_[s.bank]} + vag.offset + kVagBlockBytes > end) {
+                ++missing_tones;
+                continue;
+            }
+            VoiceStart v;
+            v.owner = s.serial;
+            v.bank = s.bank;
+            v.tone = (channel << 8) | note;
+            v.address = bank_address_[s.bank] + vag.offset;
+            v.end = static_cast<u32>(end);
+            v.priority = smp.priority;
+            v.midi.channel = static_cast<u8>(channel);
+            v.midi.bend_down = sp.bend_down;
+            v.midi.bend_up = sp.bend_up;
+            const double semitones = static_cast<int>(note) - smp.root + prog.transpose + sp.transpose +
+                (smp.fine + prog.detune + sp.detune) / 128.0;
+            v.midi.pitch = static_cast<double>(vag.rate) / kSampleRate * 4096 * std::exp2(semitones / 12.0);
+            v.midi.gain = kVoiceScale * (velocity / 127.0f) * (smp.volume / 127.0f) * (sp.volume / 127.0f) *
+                          (prog.volume / 127.0f);
+            v.midi.pan_offset = prog.pan + sp.pan + smp.pan - 3 * 64;
+            v.adsr1 = smp.adsr1;
+            v.adsr2 = smp.adsr2;
+            v.midi.controls = {s.channel_volume[channel], s.channel_pan[channel], s.bend[channel]};
+            mixer_.voice_on(at, v);
+            ++triggers;
+        }
     }
     ++midi_notes;
 }
@@ -526,15 +615,11 @@ void SoundKit::run_midi(SequenceInstance& s, u64 now) {
     }
     const u8* base = d->bytes.data();
     const u8* end = base + s.end;
-    const auto time_of = [&](u64 tick) {
-        // Samples from the tempo change: ticks * (microseconds a quarter note) / division / 1,000,000 seconds.
-        return s.start + s.tempo_sample +
-               (tick - s.tempo_tick) * s.tempo_us * kSampleRate / (u64{s.ticks_per_second} * 1'000'000);
-    };
     while (s.active) {
-        const u64 at = time_of(s.tick);
+        const u64 at = event_time(s);
         if (at > now) break;
         if (s.position >= s.end) {
+            ++unknown_events;
             finish(s, at);
             break;
         }
@@ -542,39 +627,37 @@ void SoundKit::run_midi(SequenceInstance& s, u64 now) {
         u8 status = *p;
         if (status & 0x80) {
             ++p;
-            s.running = status;
+            if (status != 0xFF) s.running = status;
         } else {
             status = s.running;
         }
         const u32 channel = status & 0x0F;
         const u8 type = status & 0xF0;
-        bool done = false;
-        if (type == 0xF0 && status == 0xFF) {
-            if (p >= end) {
-                finish(s, at);
-                break;
-            }
+        bool skip_delta = false;
+        if (status == 0xFF) {
+            if (p == end) { ++unknown_events; finish(s, at); break; }
             const u8 meta = *p++;
+            if (meta == 0x2F) { ++s.events; finish(s, at); break; }
             const u32 len = read_vlq(p, end);
-            if (meta == 0x2F)
-                done = true;
-            else if (meta == 0x51 && len >= 3 && p + 3 <= end) {
-                s.tempo_sample = time_of(s.tick) - s.start;
-                s.tempo_tick = s.tick;
-                s.tempo_us = (static_cast<u32>(p[0]) << 16) | (static_cast<u32>(p[1]) << 8) | p[2];
+            if (len == kNone || len > static_cast<size_t>(end - p) || (meta == 0x51 && len != 3)) {
+                ++unknown_events; finish(s, at); break;
             }
-            p += len;
-        } else if (type == 0xF0) {
-            const u32 len = read_vlq(p, end);
+            if (meta == 0x51) {
+                event_time(s, &s.tempo_remainder);
+                s.tempo_sample = at - s.start;
+                s.tempo_tick = s.tick;
+                s.tempo_us = (u32{p[0]} << 16) | (u32{p[1]} << 8) | p[2];
+                if (!s.tempo_us) { ++unknown_events; finish(s, at); break; }
+            }
             p += len;
         } else {
-            const u32 data_bytes = (type == 0xC0 || type == 0xD0) ? 1 : 2;
-            if (end - p < data_bytes) {
-                finish(s, at);
-                break;
+            const u32 count = type == 0x80 || type == 0xC0 || type == 0xD0 ? 1 : 2;
+            if (type < 0x80 || type >= 0xF0 || end - p < count || (count == 2 && p[0] >= 128)) {
+                ++unknown_events; finish(s, at); break;
             }
-            const u8 a = p[0], b = data_bytes == 2 ? p[1] : 0;
-            p += data_bytes;
+            skip_delta = (p[count - 1] & 0x80) != 0;
+            const u8 a = p[0] & 0x7F, b = count == 2 ? p[1] & 0x7F : 0;
+            p += count;
             switch (type) {
             case 0x80:
                 mixer_.voice_off(at, s.serial, (channel << 8) | a);
@@ -590,12 +673,15 @@ void SoundKit::run_midi(SequenceInstance& s, u64 now) {
                     s.channel_volume[channel] = b;
                 else if (a == 10)
                     s.channel_pan[channel] = b;
+                if (a == 7 || a == 10)
+                    mixer_.midi_control(at, s.serial, channel, {s.channel_volume[channel], s.channel_pan[channel], s.bend[channel]});
                 break;
             case 0xC0:
                 s.program[channel] = a;
                 break;
             case 0xE0:
                 s.bend[channel] = ((static_cast<s32>(b) << 7) | a) - 8192;
+                mixer_.midi_control(at, s.serial, channel, {s.channel_volume[channel], s.channel_pan[channel], s.bend[channel]});
                 break;
             default:
                 break;
@@ -603,11 +689,11 @@ void SoundKit::run_midi(SequenceInstance& s, u64 now) {
         }
         ++s.events;
         s.position = static_cast<u32>(p - base);
-        if (done) {
-            finish(s, at);
-            break;
+        if (!skip_delta) {
+            const u32 delta = read_vlq(p, end);
+            if (delta == kNone) { ++unknown_events; finish(s, at); break; }
+            s.tick += delta;
         }
-        s.tick += read_vlq(p, end);
         s.position = static_cast<u32>(p - base);
     }
 }

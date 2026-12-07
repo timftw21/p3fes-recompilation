@@ -16,6 +16,7 @@ namespace p3fes::audio {
 // ---- the bank (HD) ----
 struct VagEntry {
     u32 offset = 0; // byte offset of the VAG in the BD
+    u32 end = 0;    // exclusive BD offset of the next sample or the bank end
     u32 rate = 0;   // sample rate, Hz
     u8 attr = 0;
 };
@@ -33,7 +34,7 @@ struct SeTone {
 
 // A MIDI bank's program, sample set and sample (the HD's Prog, Sset and Smpl chunks).
 struct MidiSplit {
-    u16 sample_set = 0;
+    u16 sample_set = 0, bend_down = 256, bend_up = 256;
     u8 low = 0, high = 127, volume = 127, pan = 64;
     s8 transpose = 0, detune = 0;
 };
@@ -44,7 +45,8 @@ struct MidiProgram {
     std::vector<MidiSplit> splits;
 };
 struct MidiSample {
-    u16 vag = 0;
+    u16 vag = 0xFFFF;
+    u8 low = 0, high = 127, priority = 0;
     u8 volume = 127, pan = 64, root = 60;
     s8 fine = 0;
     u16 adsr1 = 0, adsr2 = 0;
@@ -54,7 +56,11 @@ struct ToneBank {
     std::vector<VagEntry> vags;
     std::vector<std::vector<SeTone>> se_sets;
     std::vector<MidiProgram> programs;
-    std::vector<u16> sample_sets; // sample set -> sample (the first velocity layer)
+    struct SampleSet {
+        u8 low = 0, high = 127;
+        std::vector<u16> layers;
+    };
+    std::vector<SampleSet> sample_sets;
     std::vector<MidiSample> samples;
     u32 bd_size = 0;
     bool parse(std::span<const u8> hd, std::string& error);
@@ -65,7 +71,7 @@ struct SeSequence {
     bool present = false;
     u8 volume = 0x7F, pan = 0x40;
     u16 resolution = 1000;    // ticks a second
-    u32 offset = 0, size = 0; // the events, in SequenceData::bytes
+    u32 header = 0, offset = 0, size = 0; // record and events, in SequenceData::bytes
 };
 struct MidiSequence {
     bool present = false;
@@ -83,7 +89,10 @@ struct SequenceData {
 struct SeEvent {
     enum Kind : u8 { Trigger, Release, Ramp, Mode, End } kind = End;
     u32 tone = 0;   // set * 128 + index
-    u8 value = 0;   // velocity
+    u32 duration = 0;
+    u16 amount = 0;
+    u8 value = 0;   // velocity, pitch direction or loop operation
+    u8 loop_id = 0, repeats = 0;
     u32 length = 0; // bytes of the event, the delta not included
 };
 // Decodes the event at `p` (just after its delta). `end` bounds the data.
@@ -99,15 +108,16 @@ struct SequenceInstance {
     bool midi = false;
     u8 running = 0;          // MIDI running status
     u32 data = 0, bank = 0;  // sequence data and bank ids
-    u32 offset = 0, end = 0; // events, in the data's bytes
+    u32 header = 0, offset = 0, end = 0; // record and events, in the data's bytes
     u32 position = 0;        // the next byte
     u64 start = 0;           // mixer sample the sequence began at
     u64 tick = 0;            // the tick of the next event
     u32 ticks_per_second = 1000;
-    float volume = 1, pan = 0.5f;
+    struct Loop { u8 id = 0xFF, remaining = 0; u64 tick = 0; };
+    std::array<Loop, 8> loops;
     u8 sequence_volume = 127, sequence_pan = 64;
     // MIDI
-    u32 tempo_us = 500000;
+    u32 tempo_us = 500000, tempo_remainder = 0;
     u64 tempo_tick = 0, tempo_sample = 0; // the tick and sample the current tempo took effect at
     std::array<u8, 16> program{}, channel_volume{}, channel_pan{};
     std::array<s32, 16> bend{};
@@ -139,7 +149,8 @@ public:
 
     // The effect and master settings the kit's SKSOUND operations make.
     void set_master(u64 now, u32 left7, u32 right7);
-    void set_effect(u64 now, bool enabled, u32 volume15);
+    void set_muted(u64 now, bool muted);
+    void set_effect(u64 now, bool enabled, s32 left, s32 right, bool clear = false);
 
     const ToneBank* bank(u32 id) const { return id < banks_.size() && banks_[id] ? banks_[id].get() : nullptr; }
     const SequenceData* data(u32 id) const { return id < data_.size() && data_[id] ? data_[id].get() : nullptr; }
@@ -148,6 +159,7 @@ public:
         midi_notes = 0;
 
 private:
+    void retire_bank(u32 id);
     void run_se(SequenceInstance& s, u64 now);
     void run_midi(SequenceInstance& s, u64 now);
     void trigger_se(SequenceInstance& s, u64 at, u32 tone, u8 velocity);
@@ -157,9 +169,10 @@ private:
     Mixer& mixer_;
     std::array<std::unique_ptr<ToneBank>, 8> banks_;
     std::array<std::unique_ptr<SequenceData>, 16> data_;
-    std::array<u32, 8> bank_address_{};
+    std::array<u32, 8> bank_address_{}, bank_size_{};
     std::array<SequenceInstance, 32> instances_;
     u32 next_serial_ = 1;
+    bool muted_ = false;
     u32 master_left_ = 127, master_right_ = 127;
 };
 

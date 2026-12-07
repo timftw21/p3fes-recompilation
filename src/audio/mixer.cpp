@@ -23,13 +23,21 @@ double bessel_i0(double x) {
 }
 
 // The windowed-sinc kernel table: `kPhases + 1` phases of `kTaps` taps. A phase `f` has its taps at the distances
-// (j - 7) - f from the interpolation point; the cutoff is 0.97 of the input's Nyquist frequency and the window is a
-// Kaiser window with beta 8 (about -80 dB of image and alias rejection). Each phase sums to 1.
+// (j - 7) - f from the interpolation point; the cutoff is 0.97 of the input's Nyquist frequency for upsampling and the window is a
+// Kaiser window with beta 8. Downsampling scales the cutoff to the output Nyquist frequency. Each phase sums to 1.
 struct KernelTable {
     float h[kPhases + 1][kTaps];
+    static constexpr u32 kDistances = 4096;
+    float sinc[kDistances + 1], window[kDistances + 1];
     KernelTable() {
         constexpr double fc = 0.97, beta = 8.0, half = 8.0;
         const double i0b = bessel_i0(beta);
+        for (u32 i = 0; i <= kDistances; ++i) {
+            const double t = static_cast<double>(i) / kDistances;
+            const double a = std::numbers::pi * half * t;
+            sinc[i] = i ? static_cast<float>(std::sin(a) / a) : 1.0f;
+            window[i] = static_cast<float>(bessel_i0(beta * std::sqrt(1.0 - t * t)) / i0b);
+        }
         for (u32 p = 0; p <= kPhases; ++p) {
             const double f = static_cast<double>(p) / kPhases;
             double sum = 0, tmp[kTaps];
@@ -45,6 +53,14 @@ struct KernelTable {
             for (u32 j = 0; j < kTaps; ++j) h[p][j] = static_cast<float>(tmp[j] / sum);
         }
     }
+    float downsample(float distance, float cutoff) const {
+        const auto lookup = [](const float* table, float at) {
+            const u32 i = std::min(static_cast<u32>(at), kDistances - 1);
+            return std::lerp(table[i], table[i + 1], at - static_cast<float>(i));
+        };
+        const float x = std::abs(distance) * (kDistances / 8);
+        return x >= kDistances ? 0.0f : lookup(window, x) * lookup(sinc, x * cutoff);
+    }
 };
 const KernelTable& kernel() {
     static const KernelTable table;
@@ -54,6 +70,7 @@ const KernelTable& kernel() {
 } // namespace
 
 float resampler_tap(u32 tap, float phase) {
+    if (tap >= kTaps || !std::isfinite(phase)) return 0;
     const float scaled = std::clamp(phase, 0.0f, 1.0f) * kPhases;
     const u32 p0 = std::min<u32>(static_cast<u32>(scaled), kPhases - 1);
     const float w = scaled - static_cast<float>(p0);
@@ -78,19 +95,29 @@ Mixer::~Mixer() = default;
 void Mixer::post(const Command& c) {
     if ((c.kind == CommandKind::StreamConfig || c.kind == CommandKind::StreamFlush ||
          c.kind == CommandKind::StreamClose) && c.slot >= kStreamSlots) return;
-    Command command = c;
-    command.order = next_order_++;
-    if (commands_.push(command)) return;
-    if (virtual_) {
-        advance_to(std::max(c.at, position()));
-        collect_commands(position());
-        if (commands_.push(command)) return;
+    // On the device every accepted event must fit in the render-side heap, even if it arrives out of time order.
+    if (!virtual_ && next_order_ - applied_.load(std::memory_order_acquire) >= kCommandRing) {
+        ++stats_.commands_dropped;
+        return;
     }
-    ++stats_.commands_dropped;
+    Command command = c;
+    command.order = next_order_;
+    if (!commands_.push(command)) {
+        if (!virtual_) {
+            ++stats_.commands_dropped;
+            return;
+        }
+        // Headless mode owns both sides. Preserve future events without advancing the clock during submission.
+        if (pending_.capacity() - pending_.size() < kCommandRing)
+            pending_.reserve(std::max(pending_.capacity() * 2, pending_.size() + kCommandRing));
+        collect_commands(position());
+        if (!commands_.push(command)) fail("could not drain the virtual audio command ring");
+    }
+    ++next_order_;
 }
 
 void Mixer::stream_push(u32 slot, u32 channel, const s16* samples, u32 count) {
-    if (slot >= kStreamSlots || channel >= 2 || !count) return;
+    if (slot >= kStreamSlots || channel >= 2 || !samples || !count) return;
     StreamChannel& sc = streams_[slot].channel[channel];
     u64 w = sc.written.load(std::memory_order_relaxed);
     const u32 first = count > kStreamRing ? count - kStreamRing : 0;
@@ -120,8 +147,9 @@ void Mixer::stream_config(u64 at, u32 slot, u32 channels, u32 rate, const float 
 }
 
 void Mixer::queue_pcm(u32 slot, u32 channels, u32 rate, const s16* interleaved, u32 frames) {
-    if (slot >= kStreamSlots || channels < 1 || channels > 2 || rate == 0) return;
+    if (slot >= kStreamSlots || channels < 1 || channels > 2 || !rate || !interleaved || !frames) return;
     if (pcm_channels_[slot] != channels || pcm_rate_[slot] != rate) {
+        if (pcm_channels_[slot]) stream_flush(position(), slot);
         const float gain[2] = {1.0f, 1.0f};
         const float pan[2] = {channels == 1 ? 0.0f : -15.0f, channels == 1 ? 0.0f : 15.0f};
         stream_config(position(), slot, channels, rate, gain, pan);
@@ -191,6 +219,35 @@ void Mixer::stop_owner(u64 at, u32 owner) {
     post(c);
 }
 
+void Mixer::pitch_slide(u64 at, u32 owner, u32 tone, s32 cents, u64 frames) {
+    Command c;
+    c.at = at;
+    c.kind = CommandKind::PitchSlide;
+    c.owner = owner;
+    c.tone = tone;
+    c.cents = cents;
+    c.slide_frames = frames;
+    post(c);
+}
+
+void Mixer::midi_control(u64 at, u32 owner, u32 channel, MidiControls controls) {
+    Command c;
+    c.at = at;
+    c.kind = CommandKind::MidiControl;
+    c.owner = owner;
+    c.tone = channel;
+    c.voice.midi.controls = controls;
+    post(c);
+}
+
+void Mixer::kill_bank(u64 at, u32 bank) {
+    Command c;
+    c.at = at;
+    c.kind = CommandKind::KillBank;
+    c.voice.bank = bank;
+    post(c);
+}
+
 void Mixer::kill_voices(u64 at) {
     Command c;
     c.at = at;
@@ -207,12 +264,14 @@ void Mixer::master(u64 at, float left, float right) {
     post(c);
 }
 
-void Mixer::reverb(u64 at, bool enabled, float volume) {
+void Mixer::reverb(u64 at, bool enabled, float left, float right, bool clear) {
     Command c;
     c.at = at;
     c.kind = CommandKind::Reverb;
     c.a = enabled;
-    c.f[0] = volume;
+    c.f[0] = left;
+    c.f[1] = right;
+    c.tone = clear;
     post(c);
 }
 
@@ -249,6 +308,15 @@ void Mixer::apply(const Command& c) {
     case CommandKind::StopOwner:
         synth_->stop_owner(c.owner);
         break;
+    case CommandKind::PitchSlide:
+        synth_->pitch_slide(c.owner, c.tone, c.cents, c.slide_frames);
+        break;
+    case CommandKind::MidiControl:
+        synth_->midi_control(c.owner, c.tone, c.voice.midi.controls);
+        break;
+    case CommandKind::KillBank:
+        synth_->kill_bank(c.voice.bank);
+        break;
     case CommandKind::KillVoices:
         synth_->kill_all();
         break;
@@ -257,7 +325,7 @@ void Mixer::apply(const Command& c) {
         master_r_ = c.f[1];
         break;
     case CommandKind::Reverb:
-        synth_->set_reverb(c.a != 0, c.f[0]);
+        synth_->set_reverb(c.a != 0, c.f[0], c.f[1], c.tone != 0);
         break;
     }
 }
@@ -300,12 +368,18 @@ void Mixer::mix_streams(float* l, float* r, u32 frames) {
                     const u32 phase = sc.fraction * kPhases;
                     const u32 p = phase / kSampleRate;
                     const float blend = static_cast<float>(phase % kSampleRate) / kSampleRate;
+                    const bool down = s.rate > kSampleRate;
+                    const float cutoff = down ? (0.97f * kSampleRate) / s.rate : 0.0f;
+                    const float fraction = static_cast<float>(sc.fraction) / kSampleRate;
+                    float weights = 0;
                     for (u32 j = 0; j < kTaps; ++j) {
                         const u32 back = kTaps - 1 - j;
-                        if (sc.pos - sc.history_start < back) continue;
-                        const float h = k.h[p][j] + blend * (k.h[p + 1][j] - k.h[p][j]);
-                        sample[ch] += read(sc.pos - back) * h;
+                        const float h = down ? k.downsample(static_cast<float>(j) - 7.0f - fraction, cutoff)
+                                             : k.h[p][j] + blend * (k.h[p + 1][j] - k.h[p][j]);
+                        weights += h;
+                        if (sc.pos - sc.history_start >= back) sample[ch] += read(sc.pos - back) * h;
                     }
+                    if (down) sample[ch] /= weights;
                 }
             }
             if (!available) continue; // starved stereo channels resume on the same sample
@@ -355,6 +429,7 @@ void Mixer::collect_commands(u64 now) {
         if (due.at < now) ++stats_.commands_late;
         apply(due);
         pending_.pop_back();
+        applied_.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -441,8 +516,8 @@ void Mixer::write_capture(const fs::path& wav) const { write_wav16(wav, capture_
 
 MixerThread::MixerThread(Mixer& mixer, AudioSink& sink, u32 block_frames)
     : mixer_(mixer), sink_(sink), block_(std::clamp<u32>(block_frames, 64, 2048)) {
-    thread_ = std::thread([this] {
-        std::vector<float> buffer(size_t{block_} * 2); // allocated before the loop, never again
+    mixer_.set_virtual(false);
+    thread_ = std::thread([this, buffer = std::vector<float>(size_t{block_} * 2)]() mutable {
         while (!stop_.load(std::memory_order_acquire)) {
             mixer_.render(buffer.data(), block_);
             sink_.submit(buffer.data(), block_); // the sink waits for the device

@@ -37,7 +37,7 @@ every rule it can check (the case names say which).
   choice.
 - **A-RESAMPLE** A stream whose rate is not 48 kHz goes through a windowed
   sinc: 16 taps (8 each side), a Kaiser window with beta 8, a cutoff of 0.97
-  of the input's Nyquist frequency, 512 phases with linear interpolation
+  of the lower input or output Nyquist frequency, 512 phases for upsampling with linear interpolation
   between them, each phase normalised to 1. The centre is 8 samples behind the
   newest, so every tap is already in the ring (a delay of 8 input samples,
   0.33 ms at 24 kHz). A 48 kHz stream is copied. Checked: an image above the
@@ -100,14 +100,14 @@ every rule it can check (the case names say which).
   is over. Source: psx-spx "SPU ADSR"; the PS2's chip is documented (ps2tek)
   as the same generator. Checked: attack, decay, release lengths. UNVERIFIED
   for the PS2's chip where it might differ.
-- **A-INTERP** A voice steps through its samples by `pitch` / 4096 (0x1000 is
-  one output sample per sample, i.e. a sample rate of 48 kHz) and interpolates
-  with a Catmull-Rom cubic over four samples, one sample behind the newest. The
-  chip's own Gaussian table is not reproduced (it could not be consulted):
-  UNVERIFIED, audible only as a slightly different high-frequency roll-off.
+- **A-INTERP** Four taps of the Gaussian table are selected by the upper eight
+  fractional pitch bits. Each signed product is shifted down by 15 before
+  summation. The measured table and arithmetic come from the PS1 SPU reference.
+  The corresponding PS2 silicon has not been measured here. [SPU interpolation](https://psx-spx.consoledev.net/soundprocessingunitspu/)
+
 - **A-VOICES** 48 voices. A new voice takes a free one; with none free, the
   one in its release with the lowest level, else the oldest of the lowest
-  priority (all priorities are 0 today). The kit's real allocation is not
+  priority. MIDI samples carry their bank priority. The kit's real allocation is not
   documented. Own choice. UNVERIFIED.
 - **A-VOLUME** A voice's gain is the product of the sequence's volume, the
   trigger's velocity and the tone's volume (each over 127), times 0.5: the kit
@@ -118,14 +118,14 @@ every rule it can check (the case names say which).
   SKSOUND operation 0x80, 7 bits each side) is a plain multiplier that is 1 at
   127; the game sets 127. Own choices (the reference is how loud the stream
   path is, which is not known). UNVERIFIED.
-- **A-REVERB** The kit's effect mode (SKSOUND 0x83: 0x105 is the hall preset
-  with the clear-work-area bit), enable (0x82) and volume (0x84, 60 of 127 as
-  15,480) switch a small Freeverb-style reverb (four comb and two all-pass
-  filters on each side) on with the volume 15,480 / 32,767 on its return. A
-  voice sends to it with the tone's routing bits 2 (left) and 3 (right), at
-  the voice's gain. The chip's preset tables are not reproduced and which bits
-  route to the effect is inferred from the values the game's tones hold (0x03,
-  0x0F, 0x1C, 0x1F, 0x2F). UNVERIFIED.
+- **A-REVERB** The game selects hall with clear (0x105). The native effect uses
+  libsd's hall coefficients, stereo reflection delays, four comb taps and two
+  all-pass stages, with a half-rate delay line and a 39-tap input and output filter.
+  Left and right return levels are independent. Tone routing bits 0 and 1 feed
+  the dry outputs, 2 and 3 feed the effect. Route assignments and exact SPU2
+  rounding remain unverified against a physical recording.
+  [PS2SDK effect parameters](https://github.com/ps2dev/ps2sdk/blob/master/iop/sound/libsd/src/effect.c),
+  [SPU reverb equations](https://psx-spx.consoledev.net/soundprocessingunitspu/#spu-reverb-formula)
 
 ## The bank and sequence files
 
@@ -155,16 +155,15 @@ holds are asserted by `run --selftest audio`.
   +16 and +22 onwards (constants such as 0x0A, 0xFF 0xFF, 0x64 and 0x80) are
   not used: UNVERIFIED what they hold. The meaning of +9 and +10 as pitch is
   inferred from their values. UNVERIFIED.
-- **F-PROG-SMPL-SSET** The MIDI bank (`SOUND/BSE`). Prog: the offset table,
-  each program a word (the offset of its splits from its start, 0x24), the
-  number of splits, the splits' size (20), volume, pan, transposition and
-  detune, then the splits: u16 sample set, +2 lowest key, +4 highest key,
-  +16 volume, +17 pan, +18 transposition, +19 detune. Sset: each set 6 bytes
-  whose u16 at +4 is its first sample. Smpl: 42-byte samples: +0 u16 VAG,
-  +3 pan, +4 volume, +11 root key, +12 fine tune, +18 ADSR1, +20 ADSR2. The
-  game's `BSE` holds one program of 29 splits (keys 0x24 to 0x5C, every second
-  key), 29 sets and samples and 16 VAGs. UNVERIFIED for every field the
-  program and sample do not show a use of.
+- **F-PROG-SMPL-SSET** SOUND/BSE has one program, 29 splits, 29 sample sets,
+  29 samples and 16 VAGs. Every shipped sample set has one layer. A sample-set
+  header stores the velocity limits at +1/+2 and the layer count at +3, followed
+  by 16-bit sample indices. Each sample stores its VAG index at +0, velocity
+  limits at +2/+4, root and detune at +11/+12, pan at +13, priority at +15,
+  volume at +16 and ADSR at +18/+20. Every sample on the disc has volume 100
+  and priority 10. The split, program, sample and channel contribute to the
+  final pitch, volume and pan. [Sony PS2 bank structure](https://github.com/vgmtrans/vgmtrans/blob/master/src/main/formats/SonyPS2/SonyPS2InstrSet.h)
+
 - **F-SQ** `Vers`, `Sequ` at 0x10 (size 0x20) whose slots at 0x24 and 0x28
   hold the absolute offsets of a `Midi` and a `Sesq` chunk.
 - **F-SESQ** The sound-effect sequences. Chunk id, size, the highest set
@@ -180,20 +179,21 @@ holds are asserted by `run --selftest audio`.
   hi * 128 + lo (the Setb set hi, the record lo; the hi bytes seen run 0 to
   6, the number of Setb sets of the bank each file belongs to), `A0 hi lo 00`
   releases the voice that tone's trigger started, `B0 hi lo p q r` (p a
-  parameter 0x0E or 0x0F, q a quantity, r 16 bits) and `C0` (1 byte after
-  0x7F, else 5) are not played, `FF` ends the sequence. All 372 sequences of
-  the three banks parse to their end under this grammar and every tone they
-  trigger is in the bank. What `B0` and `C0` do is UNVERIFIED (they look like
-  fades and a set-up); a sequence ends where its `FF` is and its voices keep
-  playing (A-KIT-END).
-- **F-MIDI** The `Midi` chunk: id, size, the highest number (16), the offsets
-  (from the chunk's start), each sequence a word (6: the header's size), the
-  division (u16: 480) and a standard MIDI event stream with running status and
-  meta events (tempo 0x51, end 0x2F), without the file header. Note on and
-  off, program change (0xC), controllers 7 and 10 and pitch bend are played
-  (a bend only changes notes started after it; +-2 semitones); the rest is
-  skipped. UNVERIFIED: the game's boot never starts one, so nothing the game
-  does with them is known.
+  parameter 0x0E or 0x0F, q a quantity, r little-endian cents) slides the
+  current pitch up or down. MODSESQ 0x1168 reads the command, MODHSYN 0x25a4
+  matches sounding voices and 0xaf78 scales cents by 128/100 and reverses
+  direction for 0x0F. The native slide uses the given milliseconds and a
+  continuous change in cents. The IOP's update granularity remains unverified.
+  COMSE 0/10 uses C0 7F as a marker and C0 01 as a counted jump. MODSESQ
+  0x13ec reads a loop id, a 16-bit offset relative to the sequence header and
+  a repeat count. Form 1 resumes at the opcode, form 0 at the delta. The
+  shipped sequence plays its two triggers 23 times. FF ends a sequence.
+- **F-MIDI** All 17 SOUND/BSE sequences use the Sony event stream. Note-off
+  has a single key byte. Bit 7 of the last channel data byte suppresses the
+  next delta. Running status survives metadata, and FF 2F ends playback.
+  The shipped sequences contain 59 note-ons. Tempo changes retain fractional
+  sample time. Channel volume, pan and bend also reach active voices.
+  [Sony PS2 event reader](https://github.com/vgmtrans/vgmtrans/blob/master/src/main/formats/SonyPS2/SonyPS2Seq.cpp)
 
 ## The kit's calls
 
@@ -211,8 +211,7 @@ holds are asserted by `run --selftest audio`.
   plays and 0 when it has ended or was stopped; selector 0 answers how many
   sequences play on the track, 3 answers 0. The game ignores every result
   (0x0010DB60), so the numbers of the selectors are UNVERIFIED.
-- **A-KIT-MISSING** A sequence the data does not hold (an unparsable file, a
-  number past the end) is started and stays until it is stopped, making no
+- **A-KIT-MISSING** A sequence the data does not hold (a number past the end of a loaded file) is started and stays until it is stopped, making no
   sound. This keeps the game's ids and stops as they were before the kit had
   data. UNVERIFIED.
 - **A-KIT-END** A sequence that reaches its end event ends; the voices it
