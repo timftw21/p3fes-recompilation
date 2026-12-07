@@ -121,7 +121,8 @@ void write_executable(JsonWriter& j, const EeImage& elf, std::string_view sha256
         j.begin_object();
         j.field("type", s.type).field("offset", hex32(s.offset)).field("vaddr", hex32(s.vaddr));
         j.field("filesz", s.filesz).field("memsz", s.memsz);
-        j.field("flags", std::format("{}{}{}", s.flags & 4 ? "r" : "-", s.flags & 2 ? "w" : "-", s.flags & 1 ? "x" : "-"));
+        j.field("flags",
+                std::format("{}{}{}", s.flags & 4 ? "r" : "-", s.flags & 2 ? "w" : "-", s.flags & 1 ? "x" : "-"));
         j.field("align", s.align);
         j.end_object();
     }
@@ -243,7 +244,8 @@ void extract_command(const Paths& paths_in, JsonWriter& out) {
     }
     const std::vector<u8> elf_bytes = disc.root().read_all(*disc.root().find(supported::kBootFile));
     const std::string elf_sha = hex(Sha256::of(elf_bytes));
-    if (elf_sha != supported::kElfSha256) fail("{}'s SHA-256 is {}, not the supported build's", supported::kBootFile, elf_sha);
+    if (elf_sha != supported::kElfSha256)
+        fail("{}'s SHA-256 is {}, not the supported build's", supported::kBootFile, elf_sha);
     const EeImage elf(elf_bytes);
 
     // knowledge/disc_index.tsv: every file of the disc and of the three CVM archives.
@@ -258,9 +260,9 @@ void extract_command(const Paths& paths_in, JsonWriter& out) {
     std::string iop_tsv = "container\tpath\tsize\tsha256\tmodule\tversion\ttext\tdata\tbss\texports\timports\tnote\n";
     for (const IopRecord& r : iop) {
         if (r.irx)
-            iop_tsv += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.container, r.path, r.size, r.sha256,
-                                   r.irx->name, version_text(r.irx->version), r.irx->text_size, r.irx->data_size,
-                                   r.irx->bss_size, libraries_text(r.irx->exports, true),
+            iop_tsv += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.container, r.path, r.size,
+                                   r.sha256, r.irx->name, version_text(r.irx->version), r.irx->text_size,
+                                   r.irx->data_size, r.irx->bss_size, libraries_text(r.irx->exports, true),
                                    libraries_text(r.irx->imports, false), r.note);
         else
             iop_tsv += std::format("{}\t{}\t{}\t{}\t\t\t\t\t\t\t\t{}\n", r.container, r.path, r.size, r.sha256, r.note);

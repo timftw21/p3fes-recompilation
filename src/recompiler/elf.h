@@ -30,7 +30,9 @@ public:
     // The loaded image (the LOAD segment with file data).
     u32 base() const { return base_; }
     u32 end() const { return base_ + static_cast<u32>(image_.size()); }
-    bool contains(u32 va, u32 size = 1) const { return va >= base_ && va - base_ <= image_.size() && image_.size() - (va - base_) >= size; }
+    bool contains(u32 va, u32 size = 1) const {
+        return va >= base_ && va - base_ <= image_.size() && image_.size() - (va - base_) >= size;
+    }
     std::span<const u8> image() const { return image_; }
     u32 word(u32 va) const { return load<u32>(image_, va - base_); }
     // NUL-terminated printable text at va, or empty.

@@ -204,7 +204,9 @@ struct Parser {
         if (c == '-' || (c >= '0' && c <= '9')) {
             const size_t start = at;
             if (text[at] == '-') ++at;
-            while (at < text.size() && ((text[at] >= '0' && text[at] <= '9') || text[at] == '.' || text[at] == 'e' || text[at] == 'E' || text[at] == '+' || text[at] == '-')) ++at;
+            while (at < text.size() && ((text[at] >= '0' && text[at] <= '9') || text[at] == '.' || text[at] == 'e' ||
+                                        text[at] == 'E' || text[at] == '+' || text[at] == '-'))
+                ++at;
             double number = 0;
             const auto [end, ec] = std::from_chars(text.data() + start, text.data() + at, number);
             if (ec != std::errc() || end != text.data() + at || !std::isfinite(number)) {

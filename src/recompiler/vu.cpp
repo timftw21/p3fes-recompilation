@@ -240,7 +240,8 @@ std::string disassemble(const Pair& p, u32 index) {
                              (index + 1 + branch_offset(p)) * 8);
             break;
         case L::IBEQ: case L::IBNE:
-            lo = std::format("{} vi{}, vi{}, 0x{:x}", lower_mnemonic(p.lower), it, is, (index + 1 + branch_offset(p)) * 8);
+            lo = std::format("{} vi{}, vi{}, 0x{:x}", lower_mnemonic(p.lower), it, is,
+                             (index + 1 + branch_offset(p)) * 8);
             break;
         case L::IBLTZ: case L::IBGTZ: case L::IBLEZ: case L::IBGEZ:
             lo = std::format("{} vi{}, 0x{:x}", lower_mnemonic(p.lower), is, (index + 1 + branch_offset(p)) * 8);
@@ -254,7 +255,8 @@ std::string disassemble(const Pair& p, u32 index) {
             break;
         case L::IADDI: lo = std::format("iaddi vi{}, vi{}, {}", it, is, sext(id, 5)); break;
         case L::IADDIU: case L::ISUBIU:
-            lo = std::format("{} vi{}, vi{}, 0x{:x}", lower_mnemonic(p.lower), it, is, ((l >> 10) & 0x7800) | (l & 0x7ff));
+            lo = std::format("{} vi{}, vi{}, 0x{:x}", lower_mnemonic(p.lower), it, is,
+                             ((l >> 10) & 0x7800) | (l & 0x7ff));
             break;
         case L::LQ: lo = std::format("lq{} vf{}, {}(vi{})", dest_text(l), it, sext(l & 0x7ff, 11), is); break;
         case L::SQ: lo = std::format("sq{} vf{}, {}(vi{})", dest_text(l), is, sext(l & 0x7ff, 11), it); break;

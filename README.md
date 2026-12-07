@@ -4,7 +4,7 @@ An unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Pers
 
 **There are no downloads.** You build the game yourself from your own copy of the disc. Game files and compiled game code are not distributed here. See [Legal](#legal).
 
-**Early development.** Step 1 of the [implementation order](DESIGN.txt) is done: the disc is verified and catalogued, and the executable's code, libraries, kernel calls, hardware accesses, VU microcode and assets are recorded in [knowledge/](knowledge/README.md). The game does not run yet.
+**Early development.** Steps 1 and 2 of the [implementation order](DESIGN.txt) are done: the disc is verified and catalogued in [knowledge/](knowledge/README.md), and the whole executable is translated to C++, builds, and passes its CPU checks. The game does not run yet: a headless run stops at its first kernel call, which step 3 binds.
 
 ## AI disclosure
 
@@ -34,6 +34,14 @@ This section describes the project's policy. It is not legal advice, and you are
 2. Run `Install.cmd`. It builds the tools, runs their self-tests, verifies your disc (size and SHA-256; the supported image matches Redump's verified dump) and records what it contains in `knowledge\`.
 
 `build\release\p3fes-tool.exe` runs each step on its own (`selftest`, `verify`, `extract`, `census`, `inspect`). Every command prints JSON and saves it in `data\local\reports\`.
+
+## Translating the game's code
+
+1. Run `build\release\p3fes-tool.exe recompile --stage all`. It writes the translated code to `data\local\generated\` (about a second).
+2. Run `Build.cmd` again. It compiles that code into the tool (about a minute).
+3. `p3fes-tool run --headless` starts the translated game. For now it stops at the first kernel call.
+
+The CPU checks compare the translated code with independent references. They need [Unicorn 2.1.4](https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz) saved as `data\local\downloads\unicorn-2.1.4.tar.gz`; `third_party\unicorn\build.cmd` checks it and builds it. Then run `p3fes-tool recompile --stage tests`, `Build.cmd`, and `p3fes-tool cpu --unicorn`, `cpu --unicorn-functions`, `cpu --model` and `cpu --mmi`. Unicorn is used by these checks only and is never part of the game.
 
 ## License
 

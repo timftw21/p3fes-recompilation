@@ -246,7 +246,8 @@ Insn decode(u32 word) {
                 case 0x28: in.op = kMmi1[in.sa]; return in;
                 case 0x29: in.op = kMmi3[in.sa]; return in;
                 case 0x30: {
-                    constexpr Op fmt[8] = {Op::PMFHL_LW, Op::PMFHL_UW, Op::PMFHL_SLW, Op::PMFHL_LH, Op::PMFHL_SH, I, I, I};
+                    constexpr Op fmt[8] = {
+                        Op::PMFHL_LW, Op::PMFHL_UW, Op::PMFHL_SLW, Op::PMFHL_LH, Op::PMFHL_SH, I, I, I};
                     in.op = in.sa < 8 ? fmt[in.sa] : Op::Invalid;
                     return in;
                 }
@@ -419,7 +420,9 @@ std::string disassemble(const Insn& in, u32 pc) {
         case Op::CFC1: case Op::CTC1: return std::format("{} {}, $fcr{}", m, R(in.rt), in.rd);
         case Op::QMFC2: case Op::QMTC2: return std::format("{} {}, $vf{}", m, R(in.rt), in.rd);
         case Op::CFC2: case Op::CTC2: return std::format("{} {}, $vi{}", m, R(in.rt), in.rd);
-        case Op::SQRT_S: case Op::ABS_S: case Op::MOV_S: case Op::NEG_S: case Op::CVT_W_S: case Op::CVT_S_W:
+        case Op::SQRT_S:  // the R5900's square root reads ft (bits 20-16), not fs
+            return std::format("{} $f{}, $f{}", m, in.sa, in.rt);
+        case Op::ABS_S: case Op::MOV_S: case Op::NEG_S: case Op::CVT_W_S: case Op::CVT_S_W:
             return std::format("{} $f{}, $f{}", m, in.sa, in.rd);
         case Op::RSQRT_S: case Op::ADD_S: case Op::SUB_S: case Op::MUL_S: case Op::DIV_S: case Op::MADD_S:
         case Op::MSUB_S: case Op::MAX_S: case Op::MIN_S:

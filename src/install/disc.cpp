@@ -24,7 +24,8 @@ CvmArchive open_cvm(const InputFile& file, const IsoVolume& root, std::string_vi
     if (std::memcmp(head.data(), "CVMH", 4) != 0) fail("{} has no CVMH header", name);
     if (std::memcmp(head.data() + 0x800, "ZONE", 4) != 0) fail("{} has no ZONE chunk at 0x800", name);
     cvm.total_size = load_be64(h, 0x1c);
-    cvm.built = std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", 1900 + h[0x24], h[0x25], h[0x26], h[0x27], h[0x28], h[0x29]);
+    cvm.built =
+        std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", 1900 + h[0x24], h[0x25], h[0x26], h[0x27], h[0x28], h[0x29]);
     cvm.builder = std::string(c_string(h.subspan(0x38, 0x40)));
     cvm.volume_offset = 0x1800;
     cvm.volume_size = load_be32(h, 0x834);
@@ -83,7 +84,8 @@ fs::path find_iso(const fs::path& root) {
     for (const auto& item : fs::directory_iterator(folder))
         if (item.is_regular_file() && lower(display(item.path().extension())) == ".iso") isos.push_back(item.path());
     if (isos.empty()) fail("no .iso file in \"{}\": put your disc image there", display(folder));
-    if (isos.size() > 1) fail("more than one .iso file in \"{}\": keep only Persona 3 FES (SLUS-21621)", display(folder));
+    if (isos.size() > 1)
+        fail("more than one .iso file in \"{}\": keep only Persona 3 FES (SLUS-21621)", display(folder));
     return isos.front();
 }
 

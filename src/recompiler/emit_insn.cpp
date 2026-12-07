@@ -1,0 +1,663 @@
+#include <functional>
+
+#include "recompiler/emit_internal.h"
+
+namespace p3fes::ee {
+
+std::string hex32(u32 v) { return std::format("0x{:x}u", v); }
+std::string hex64(u64 v) { return std::format("0x{:x}ull", v); }
+std::string label_name(u32 address) { return std::format("L_{:x}", address); }
+std::string function_name(u32 address) { return std::format("f_{:08x}", address); }
+
+namespace {
+
+std::string pc_text(u32 pc) { return hex32(pc); }
+
+std::string sign_extended(s32 v) { return hex64(static_cast<u64>(static_cast<s64>(v))); }
+
+// The effective address of a load or store.
+std::string address(Spell& s, const Insn& in) {
+    if (in.rs == 0) return hex32(static_cast<u32>(in.imm));
+    return std::format("ea({}, {})", s.gpr(in.rs), in.imm);
+}
+
+// A load or store: `body` spells the access given the address expression. When the analysis proved the address
+// is a hardware register, the generated code stops with HardwareAccess if it really is that address.
+std::string memory_access(Spell& s, const Insn& in, u32 pc, const ConstantRef* ref, bool store, bool& hardware,
+                          const std::function<std::string(const std::string&)>& body) {
+    if (ref && ps2::hardware_register(ref->value)) {
+        hardware = true;
+        return std::format("{{ const u32 a = {}; if (a == {}) hardware_access({}, a, {}, {}); {} }}", address(s, in),
+                           hex32(ref->value), pc_text(pc), access_size(in.op), store ? "true" : "false", body("a"));
+    }
+    return body(address(s, in));
+}
+
+// ---- VU0 ----
+
+struct VuArith {
+    const char* op;    // vu0::Fmac, or "max" / "mini"
+    char operand;      // 'v' vector, 'b' broadcast field, 'q', 'i'
+    bool accumulator;  // the result goes to ACC
+};
+
+std::optional<VuArith> vu_arith(Op op) {
+    switch (op) {
+        case Op::VADD: return VuArith{"Add", 'v', false};
+        case Op::VADDbc: return VuArith{"Add", 'b', false};
+        case Op::VADDq: return VuArith{"Add", 'q', false};
+        case Op::VADDi: return VuArith{"Add", 'i', false};
+        case Op::VADDA: return VuArith{"Add", 'v', true};
+        case Op::VADDAbc: return VuArith{"Add", 'b', true};
+        case Op::VADDAq: return VuArith{"Add", 'q', true};
+        case Op::VADDAi: return VuArith{"Add", 'i', true};
+        case Op::VSUB: return VuArith{"Sub", 'v', false};
+        case Op::VSUBbc: return VuArith{"Sub", 'b', false};
+        case Op::VSUBq: return VuArith{"Sub", 'q', false};
+        case Op::VSUBi: return VuArith{"Sub", 'i', false};
+        case Op::VSUBA: return VuArith{"Sub", 'v', true};
+        case Op::VSUBAbc: return VuArith{"Sub", 'b', true};
+        case Op::VSUBAq: return VuArith{"Sub", 'q', true};
+        case Op::VSUBAi: return VuArith{"Sub", 'i', true};
+        case Op::VMUL: return VuArith{"Mul", 'v', false};
+        case Op::VMULbc: return VuArith{"Mul", 'b', false};
+        case Op::VMULq: return VuArith{"Mul", 'q', false};
+        case Op::VMULi: return VuArith{"Mul", 'i', false};
+        case Op::VMULA: return VuArith{"Mul", 'v', true};
+        case Op::VMULAbc: return VuArith{"Mul", 'b', true};
+        case Op::VMULAq: return VuArith{"Mul", 'q', true};
+        case Op::VMULAi: return VuArith{"Mul", 'i', true};
+        case Op::VMADD: return VuArith{"Madd", 'v', false};
+        case Op::VMADDbc: return VuArith{"Madd", 'b', false};
+        case Op::VMADDq: return VuArith{"Madd", 'q', false};
+        case Op::VMADDi: return VuArith{"Madd", 'i', false};
+        case Op::VMADDA: return VuArith{"Madd", 'v', true};
+        case Op::VMADDAbc: return VuArith{"Madd", 'b', true};
+        case Op::VMADDAq: return VuArith{"Madd", 'q', true};
+        case Op::VMADDAi: return VuArith{"Madd", 'i', true};
+        case Op::VMSUB: return VuArith{"Msub", 'v', false};
+        case Op::VMSUBbc: return VuArith{"Msub", 'b', false};
+        case Op::VMSUBq: return VuArith{"Msub", 'q', false};
+        case Op::VMSUBi: return VuArith{"Msub", 'i', false};
+        case Op::VMSUBA: return VuArith{"Msub", 'v', true};
+        case Op::VMSUBAbc: return VuArith{"Msub", 'b', true};
+        case Op::VMSUBAq: return VuArith{"Msub", 'q', true};
+        case Op::VMSUBAi: return VuArith{"Msub", 'i', true};
+        case Op::VMAX: return VuArith{"max", 'v', false};
+        case Op::VMAXbc: return VuArith{"max", 'b', false};
+        case Op::VMAXi: return VuArith{"max", 'i', false};
+        case Op::VMINI: return VuArith{"mini", 'v', false};
+        case Op::VMINIbc: return VuArith{"mini", 'b', false};
+        case Op::VMINIi: return VuArith{"mini", 'i', false};
+        default: return std::nullopt;
+    }
+}
+
+std::string dest_mask(u8 dest) { return std::format("0x{:x}", dest); }
+
+// Without promotion and with every flag computed, the text is what the first generator wrote: the context's own
+// accumulator and Q and the calls that take the context. That keeps the old output reproducible for comparison.
+bool context_form(const Spell& s) { return !s.ctx().promoted && s.ctx().exact_flags; }
+
+std::optional<std::string> emit_vu(Spell& s, const Insn& in, u32 pc) {
+    const unsigned fd = in.sa, fs = in.rd, ft = in.rt;
+    const std::string dest = dest_mask(in.dest);
+    const EmitContext& ctx = s.ctx();
+    if (const auto arith = vu_arith(in.op)) {
+        const std::string_view op = arith->op;
+        const std::string out = arith->accumulator ? s.vector_out(kResVuAcc) : s.vector_out(kResVf + fd);
+        if (op == "max" || op == "mini") {
+            const std::string name = op == "max" ? "vu0::vmax" : "vu0::vmini";
+            switch (arith->operand) {
+                case 'v':
+                    return std::format("{}({}, {}, {}, {});", name, out, s.vector(kResVf + fs), s.vector(kResVf + ft),
+                                       dest);
+                case 'b':
+                    return std::format("{}_scalar({}, {}, {}[{}], {});", name, out, s.vector(kResVf + fs),
+                                       s.vector(kResVf + ft), in.bc, dest);
+                default:
+                    return std::format("{}_scalar({}, {}, {}, {});", name, out, s.vector(kResVf + fs),
+                                       s.scalar(kResVuI), dest);
+            }
+        }
+        const bool reads_acc = op == "Madd" || op == "Msub";
+        const std::string acc = reads_acc ? s.vector(kResVuAcc) : "nullptr";
+        const std::string source = s.vector(kResVf + fs);
+        std::string t;  // the second operand: a vector for 'v', a scalar otherwise
+        switch (arith->operand) {
+            case 'v': t = s.vector(kResVf + ft); break;
+            case 'b': t = std::format("{}[{}]", s.vector(kResVf + ft), in.bc); break;
+            case 'q': t = s.scalar(kResVuQ); break;
+            default: t = s.scalar(kResVuI); break;
+        }
+        const bool scalar = arith->operand != 'v';
+        if (context_form(s)) {
+            return std::format("vu0::fmac{}(c, vu0::Fmac::{}, {}, {}, {}, {});", scalar ? "_scalar" : "", op, out,
+                               source, t, dest);
+        }
+        const bool flags = ctx.vu_mac_status();
+        return std::format("vu0::fmac{}{}({}vu0::Fmac::{}, {}, {}, {}, {}, {});", scalar ? "_scalar" : "",
+                           flags ? "_flags" : "", flags ? "c, " : "", op, out, acc, source, t, dest);
+    }
+    const u32 fsf = (in.word >> 21) & 3, ftf = (in.word >> 23) & 3;
+    const auto convert = [&](const char* helper, unsigned bits) {
+        return std::format("vu0::{}({}, {}, {}, {});", helper, s.vector_out(kResVf + ft), s.vector(kResVf + fs), bits,
+                           dest);
+    };
+    const auto unary = [&](const char* helper) {
+        return std::format("vu0::{}({}, {}, {});", helper, s.vector_out(kResVf + ft), s.vector(kResVf + fs), dest);
+    };
+    switch (in.op) {
+        case Op::VOPMULA: {
+            const std::string acc = s.vector_out(kResVuAcc);
+            const std::string source = s.vector(kResVf + fs), t = s.vector(kResVf + ft);
+            if (context_form(s)) return std::format("vu0::opmula(c, {}, {});", source, t);
+            return ctx.vu_mac_status() ? std::format("vu0::opmula_flags(c, {}, {}, {});", acc, source, t)
+                                       : std::format("vu0::opmula({}, {}, {});", acc, source, t);
+        }
+        case Op::VOPMSUB: {
+            const std::string out = s.vector_out(kResVf + fd), acc = s.vector(kResVuAcc);
+            const std::string source = s.vector(kResVf + fs), t = s.vector(kResVf + ft);
+            if (context_form(s)) return std::format("vu0::opmsub(c, {}, {}, {});", out, source, t);
+            return ctx.vu_mac_status() ? std::format("vu0::opmsub_flags(c, {}, {}, {}, {});", out, acc, source, t)
+                                       : std::format("vu0::opmsub({}, {}, {}, {});", out, acc, source, t);
+        }
+        case Op::VITOF0: return convert("vitof", 0);
+        case Op::VITOF4: return convert("vitof", 4);
+        case Op::VITOF12: return convert("vitof", 12);
+        case Op::VITOF15: return convert("vitof", 15);
+        case Op::VFTOI0: return convert("vftoi", 0);
+        case Op::VFTOI4: return convert("vftoi", 4);
+        case Op::VFTOI12: return convert("vftoi", 12);
+        case Op::VFTOI15: return convert("vftoi", 15);
+        case Op::VABS: return unary("vabs");
+        case Op::VMOVE: return unary("vmove");
+        case Op::VMR32: return unary("vmr32");
+        case Op::VCLIPw:
+            if (!ctx.vu_clip()) return std::string();  // nothing reads the clip flag
+            return std::format("vu0::vclip(c, {}, {}[3]);", s.vector(kResVf + fs), s.vector(kResVf + ft));
+        case Op::VDIV:
+        case Op::VSQRT:
+        case Op::VRSQRT: {
+            const bool two = in.op != Op::VSQRT;  // SQRT reads only ft
+            const std::string a = two ? std::format("{}[{}]", s.vector(kResVf + fs), fsf) : std::string();
+            const std::string b = std::format("{}[{}]", s.vector(kResVf + ft), ftf);
+            const char* name = in.op == Op::VDIV ? "vdiv" : in.op == Op::VSQRT ? "vsqrt" : "vrsqrt";
+            if (context_form(s)) return std::format("vu0::{}(c, {});", name, two ? a + ", " + b : b);
+            const bool flags = ctx.vu_mac_status();
+            const std::string call = std::format("vu0::{}_{}({}{})", name, flags ? "flags" : "value",
+                                                 flags ? "c, " : "", two ? a + ", " + b : b);
+            return s.put_scalar(kResVuQ, call);
+        }
+        case Op::VWAITQ:  // Q is available at once
+        case Op::VNOP: return std::string();
+        case Op::VIADD: return fd ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] + c.vi[{}]);", fd, fs, ft) : "";
+        case Op::VISUB: return fd ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] - c.vi[{}]);", fd, fs, ft) : "";
+        case Op::VIAND: return fd ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] & c.vi[{}]);", fd, fs, ft) : "";
+        case Op::VIOR: return fd ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] | c.vi[{}]);", fd, fs, ft) : "";
+        case Op::VIADDI:
+            return ft ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] + ({}));", ft, fs, in.imm) : "";
+        case Op::VMTIR:
+            return ft ? std::format("c.vi[{}] = static_cast<u16>({}[{}]);", ft, s.vector(kResVf + fs), fsf) : "";
+        case Op::VMFIR:
+            return std::format(
+                "vu0::vbroadcast({}, static_cast<u32>(static_cast<s32>(static_cast<s16>(c.vi[{}]))), {});",
+                s.vector_out(kResVf + ft), fs, dest);
+        default: break;
+    }
+    (void)pc;
+    return std::nullopt;
+}
+
+// ---- MMI ----
+
+std::string with_hi_lo_stores(const std::string& call, const std::string& result_stores) {
+    return std::format("{{ const auto m = {}; {} }}", call, result_stores);
+}
+
+std::optional<std::string> emit_mmi(Spell& s, const Insn& in) {
+    const unsigned rs = in.rs, rt = in.rt, rd = in.rd;
+    const std::string name = [&] {
+        std::string n(op_name(in.op));
+        for (char& ch : n)
+            if (ch == '.') ch = '_';
+        return n;
+    }();
+    const auto RS = [&] { return s.whole(rs); };
+    const auto RT = [&] { return s.whole(rt); };
+    const auto hi_lo_results = [&](bool with_rd) {
+        std::string text = s.put_whole(kResHi, "m.hi") + " " + s.put_whole(kResLo, "m.lo");
+        if (with_rd) text += " " + (rd ? s.put_whole(rd, "m.rd") : std::string());
+        return text;
+    };
+    switch (in.op) {
+        // rd = f(rs, rt)
+        case Op::PADDW: case Op::PSUBW: case Op::PCGTW: case Op::PMAXW: case Op::PADDH: case Op::PSUBH:
+        case Op::PCGTH: case Op::PMAXH: case Op::PADDB: case Op::PSUBB: case Op::PCGTB: case Op::PADDSW:
+        case Op::PSUBSW: case Op::PEXTLW: case Op::PPACW: case Op::PADDSH: case Op::PSUBSH: case Op::PEXTLH:
+        case Op::PPACH: case Op::PADDSB: case Op::PSUBSB: case Op::PEXTLB: case Op::PPACB: case Op::PCEQW:
+        case Op::PMINW: case Op::PADSBH: case Op::PCEQH: case Op::PMINH: case Op::PCEQB: case Op::PADDUW:
+        case Op::PSUBUW: case Op::PEXTUW: case Op::PADDUH: case Op::PSUBUH: case Op::PEXTUH: case Op::PADDUB:
+        case Op::PSUBUB: case Op::PEXTUB: case Op::PSLLVW: case Op::PSRLVW: case Op::PSRAVW: case Op::PINTH:
+        case Op::PCPYLD: case Op::PAND: case Op::PXOR: case Op::PINTEH: case Op::PCPYUD: case Op::POR:
+        case Op::PNOR:
+            return s.put_whole(rd, std::format("{}({}, {})", name, RS(), RT()));
+        case Op::QFSRV: return s.put_whole(rd, std::format("qfsrv({}, {}, c.sa)", RS(), RT()));
+        // rd = f(rt)
+        case Op::PABSW: case Op::PABSH: case Op::PEXEH: case Op::PREVH: case Op::PEXEW: case Op::PROT3W:
+        case Op::PEXCH: case Op::PCPYH: case Op::PEXCW: case Op::PEXT5: case Op::PPAC5:
+            return s.put_whole(rd, std::format("{}({})", name, RT()));
+        // rd = f(rt, sa)
+        case Op::PSLLH: case Op::PSRLH: case Op::PSRAH: case Op::PSLLW: case Op::PSRLW: case Op::PSRAW:
+            return s.put_whole(rd, std::format("{}({}, {})", name, RT(), in.sa));
+        case Op::PLZCW: return rd ? s.put_gpr(rd, std::format("plzcw({})", RS())) : "";
+        // HI and LO
+        case Op::PMFHI: return s.put_whole(rd, s.whole(kResHi));
+        case Op::PMFLO: return s.put_whole(rd, s.whole(kResLo));
+        case Op::PMTHI: return s.put_whole(kResHi, RS());
+        case Op::PMTLO: return s.put_whole(kResLo, RS());
+        case Op::PMFHL_LW: case Op::PMFHL_UW: case Op::PMFHL_SLW: case Op::PMFHL_LH: case Op::PMFHL_SH:
+            return s.put_whole(rd, std::format("{}({}, {})", name, s.whole(kResHi), s.whole(kResLo)));
+        case Op::PMTHL_LW: {
+            const std::string call = std::format("pmthl_lw({}, {}, {})", s.whole(kResHi), s.whole(kResLo), RS());
+            return with_hi_lo_stores(call, hi_lo_results(false));
+        }
+        // Multiplies that write HI, LO and rd
+        case Op::PMULTW: case Op::PMULTUW: case Op::PMULTH:
+            return with_hi_lo_stores(std::format("{}({}, {})", name, RS(), RT()), hi_lo_results(true));
+        case Op::PMADDW: case Op::PMADDUW: case Op::PMSUBW: case Op::PMADDH: case Op::PMSUBH: case Op::PHMADH:
+        case Op::PHMSBH: {
+            const std::string call =
+                std::format("{}({}, {}, {}, {})", name, s.whole(kResHi), s.whole(kResLo), RS(), RT());
+            return with_hi_lo_stores(call, hi_lo_results(true));
+        }
+        case Op::PDIVW: case Op::PDIVUW: case Op::PDIVBW:
+            return with_hi_lo_stores(std::format("{}({}, {})", name, RS(), RT()), hi_lo_results(false));
+        default: return std::nullopt;
+    }
+}
+
+}  // namespace
+
+int gpr_dest(const Insn& in) {
+    switch (in.op) {
+        case Op::ADDI: case Op::ADDIU: case Op::SLTI: case Op::SLTIU: case Op::ANDI: case Op::ORI: case Op::XORI:
+        case Op::LUI: case Op::DADDI: case Op::DADDIU: case Op::LB: case Op::LBU: case Op::LH: case Op::LHU:
+        case Op::LW: case Op::LWU: case Op::LWL: case Op::LWR: case Op::LD: case Op::LDL: case Op::LDR: case Op::LQ:
+        case Op::MFC0: case Op::MFC1: case Op::CFC1: case Op::QMFC2: case Op::CFC2: case Op::VMFIR:
+            return in.rt;
+        case Op::JAL: case Op::BLTZAL: case Op::BGEZAL: case Op::BLTZALL: case Op::BGEZALL: return 31;
+        case Op::JALR: return in.rd;
+        case Op::PLZCW: return in.rd;
+        default: break;
+    }
+    switch (op_class(in.op)) {
+        case Class::Integer: case Class::MulDiv: case Class::Mmi: return in.rd;
+        default: return -1;
+    }
+}
+
+bool writes_fp_condition(const Insn& in) {
+    switch (in.op) {
+        case Op::CTC1: case Op::C_F_S: case Op::C_EQ_S: case Op::C_LT_S: case Op::C_LE_S: return true;
+        default: return false;
+    }
+}
+
+bool stop_by_design(Op op) {
+    switch (op) {
+        case Op::SYSCALL: case Op::BREAK: case Op::ERET: case Op::TLBR: case Op::TLBWI: case Op::TLBWR: case Op::TLBP:
+        case Op::MTC0: case Op::MFSA: case Op::MTSA: case Op::BC0F: case Op::BC0T: case Op::BC0FL: case Op::BC0TL:
+        case Op::BC2F: case Op::BC2T: case Op::BC2FL: case Op::BC2TL: case Op::VCALLMS: case Op::VCALLMSR:
+        case Op::VILWR: case Op::VISWR: case Op::VLQI: case Op::VSQI: case Op::VLQD: case Op::VSQD: case Op::VRNEXT:
+        case Op::VRGET: case Op::VRINIT: case Op::VRXOR:
+            return true;
+        default: return false;
+    }
+}
+
+Condition branch_condition(const Insn& in, u32 pc, Spell& s) {
+    Condition c;
+    const auto one = [&](const char* relation) {
+        c.reads = {in.rs};
+        c.expr = std::format("static_cast<s64>({}) {} 0", s.gpr(in.rs), relation);
+    };
+    switch (in.op) {
+        case Op::BEQ: case Op::BEQL:
+            c.reads = {in.rs, in.rt};
+            // A register compared with itself is a constant (a promoted local would make the compiler warn).
+            c.expr = in.rs == in.rt && s.ctx().promoted ? "true" : std::format("{} == {}", s.gpr(in.rs), s.gpr(in.rt));
+            break;
+        case Op::BNE: case Op::BNEL:
+            c.reads = {in.rs, in.rt};
+            c.expr = in.rs == in.rt && s.ctx().promoted ? "false" : std::format("{} != {}", s.gpr(in.rs), s.gpr(in.rt));
+            break;
+        case Op::BLEZ: case Op::BLEZL: one("<="); break;
+        case Op::BGTZ: case Op::BGTZL: one(">"); break;
+        case Op::BLTZ: case Op::BLTZL: case Op::BLTZAL: case Op::BLTZALL: one("<"); break;
+        case Op::BGEZ: case Op::BGEZL: case Op::BGEZAL: case Op::BGEZALL: one(">="); break;
+        case Op::BC1F: case Op::BC1FL:
+            c.reads_fp_condition = true;
+            c.expr = std::format("({} & 0x800000u) == 0", s.scalar(kResFcr));
+            break;
+        case Op::BC1T: case Op::BC1TL:
+            c.reads_fp_condition = true;
+            c.expr = std::format("({} & 0x800000u) != 0", s.scalar(kResFcr));
+            break;
+        case Op::BC0F:
+        case Op::BC0FL:
+            c.through_hook = true;
+            c.expr = std::format("!cop0_condition(c, {})", pc_text(pc));
+            break;
+        case Op::BC0T:
+        case Op::BC0TL:
+            c.through_hook = true;
+            c.expr = std::format("cop0_condition(c, {})", pc_text(pc));
+            break;
+        case Op::BC2F:
+        case Op::BC2FL:
+            c.through_hook = true;
+            c.expr = std::format("!vu0_condition(c, {})", pc_text(pc));
+            break;
+        case Op::BC2T:
+        case Op::BC2TL:
+            c.through_hook = true;
+            c.expr = std::format("vu0_condition(c, {})", pc_text(pc));
+            break;
+        default: c.expr = "false"; break;
+    }
+    return c;
+}
+
+std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc, const ConstantRef* mem_ref) {
+    InsnText result;
+    Spell s(ctx);
+    const std::string P = pc_text(pc);
+    const unsigned rs = in.rs, rt = in.rt, rd = in.rd, sa = in.sa;
+    // The general registers an instruction reads are read where its text names them.
+    const auto RS = [&] { return s.gpr(rs); };
+    const auto RT = [&] { return s.gpr(rt); };
+    const std::string imm64 = sign_extended(in.imm);
+    const u32 fs = rd, ft = rt, fd = sa;  // COP1 fields
+    const auto done = [&](std::string text) -> std::optional<InsnText> {
+        result.text = std::move(text);
+        result.fx = s.fx;
+        return result;
+    };
+    const auto fpr = [&](unsigned r) { return s.scalar(kResFpr + r); };
+    const auto put_fpr = [&](unsigned r, const std::string& value) { return s.put_scalar(kResFpr + r, value); };
+    const auto load = [&](const char* helper, bool needs_pc) {
+        return memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
+            const std::string call =
+                needs_pc ? std::format("{}({}, {})", helper, a, P) : std::format("{}({})", helper, a);
+            return s.put_gpr(rt, call, true);
+        });
+    };
+    const auto store = [&](const char* helper, bool needs_pc) {
+        return memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
+            return needs_pc ? std::format("{}({}, {}, {});", helper, a, RT(), P)
+                            : std::format("{}({}, {});", helper, a, RT());
+        });
+    };
+    const auto lanes = [&](const char* helper) {  // LWL, LWR, LDL, LDR: merge into rt
+        return memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
+            return s.put_gpr(rt, std::format("{}({}, {})", helper, RT(), a), true);
+        });
+    };
+    const auto lanes_store = [&](const char* helper) {  // SWL, SWR, SDL, SDR
+        return memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
+            return std::format("{}({}, {});", helper, a, RT());
+        });
+    };
+    // A float operation that sets FCR31's cause and sticky bits through `status`, or its value-only twin.
+    const auto fpu_op = [&](const char* name, const std::string& arguments) {
+        if (ctx.fpu_flags()) {
+            s.fx.writes.set(kResFcr);
+            return std::format("fpu::{}_s({}{}{})", name, arguments, arguments.empty() ? "" : ", ", s.scalar(kResFcr));
+        }
+        return std::format("fpu::{}_v({})", name, arguments);
+    };
+
+    switch (in.op) {
+        // ---- integer ----
+        case Op::SLL:
+            if (in.word == 0) return done("");
+            return done(s.put_gpr(rd, std::format("sll({}, {})", RT(), sa)));
+        case Op::SRL: return done(s.put_gpr(rd, std::format("srl({}, {})", RT(), sa)));
+        case Op::SRA: return done(s.put_gpr(rd, std::format("sra({}, {})", RT(), sa)));
+        case Op::SLLV: return done(s.put_gpr(rd, std::format("sll({}, static_cast<u32>({}))", RT(), RS())));
+        case Op::SRLV: return done(s.put_gpr(rd, std::format("srl({}, static_cast<u32>({}))", RT(), RS())));
+        case Op::SRAV: return done(s.put_gpr(rd, std::format("sra({}, static_cast<u32>({}))", RT(), RS())));
+        case Op::DSLL: return done(s.put_gpr(rd, std::format("dsll({}, {})", RT(), sa)));
+        case Op::DSRL: return done(s.put_gpr(rd, std::format("dsrl({}, {})", RT(), sa)));
+        case Op::DSRA: return done(s.put_gpr(rd, std::format("dsra({}, {})", RT(), sa)));
+        case Op::DSLL32: return done(s.put_gpr(rd, std::format("dsll({}, {})", RT(), sa + 32)));
+        case Op::DSRL32: return done(s.put_gpr(rd, std::format("dsrl({}, {})", RT(), sa + 32)));
+        case Op::DSRA32: return done(s.put_gpr(rd, std::format("dsra({}, {})", RT(), sa + 32)));
+        case Op::DSLLV: return done(s.put_gpr(rd, std::format("dsll({}, static_cast<u32>({}))", RT(), RS())));
+        case Op::DSRLV: return done(s.put_gpr(rd, std::format("dsrl({}, static_cast<u32>({}))", RT(), RS())));
+        case Op::DSRAV: return done(s.put_gpr(rd, std::format("dsra({}, static_cast<u32>({}))", RT(), RS())));
+        case Op::MOVZ: {
+            const std::string condition = RT(), value = RS();
+            return done(rd ? std::format("if ({} == 0) {}", condition, s.put_gpr(rd, value)) : "");
+        }
+        case Op::MOVN: {
+            const std::string condition = RT(), value = RS();
+            return done(rd ? std::format("if ({} != 0) {}", condition, s.put_gpr(rd, value)) : "");
+        }
+        case Op::SYSCALL:
+            // The handler may read and change any register.
+            result.unconditional_sync = true;
+            return done(std::format("{}syscall(c, {});{}", kWriteBack, P, kReload));
+        case Op::BREAK: return done(std::format("brk({}, {});", P, (in.word >> 6) & 0xFFFFF));
+        case Op::SYNC: case Op::SYNC_P: case Op::CACHE: return done("barrier();");
+        case Op::PREF: return done("");
+        case Op::MFHI: return done(s.put_gpr(rd, s.lane(kResHi, 0)));
+        case Op::MFLO: return done(s.put_gpr(rd, s.lane(kResLo, 0)));
+        case Op::MFHI1: return done(s.put_gpr(rd, s.lane(kResHi, 1)));
+        case Op::MFLO1: return done(s.put_gpr(rd, s.lane(kResLo, 1)));
+        case Op::MTHI: return done(s.put_lane(kResHi, 0, RS()));
+        case Op::MTLO: return done(s.put_lane(kResLo, 0, RS()));
+        case Op::MTHI1: return done(s.put_lane(kResHi, 1, RS()));
+        case Op::MTLO1: return done(s.put_lane(kResLo, 1, RS()));
+        case Op::MULT: case Op::MULTU: case Op::MULT1: case Op::MULTU1: {
+            const bool one = in.op == Op::MULT1 || in.op == Op::MULTU1;
+            const bool is_signed = in.op == Op::MULT || in.op == Op::MULT1;
+            const std::string product = std::format("{}({}, {})", is_signed ? "mult32" : "multu32", RS(), RT());
+            return done(std::format("{{ const LoHi m = {}; {} {} {} }}", product, s.put_lane(kResLo, one, "m.lo"),
+                                    s.put_lane(kResHi, one, "m.hi"), rd ? s.put_gpr(rd, "m.lo") : std::string()));
+        }
+        case Op::MADD: case Op::MADDU: case Op::MADD1: case Op::MADDU1: {
+            const bool one = in.op == Op::MADD1 || in.op == Op::MADDU1;
+            const bool is_signed = in.op == Op::MADD || in.op == Op::MADD1;
+            const std::string call = std::format("{}({}, {}, {}, {})", is_signed ? "madd32" : "maddu32",
+                                                 s.lane(kResLo, one), s.lane(kResHi, one), RS(), RT());
+            return done(std::format("{{ const LoHi m = {}; {} {} {} }}", call, s.put_lane(kResLo, one, "m.lo"),
+                                    s.put_lane(kResHi, one, "m.hi"), rd ? s.put_gpr(rd, "m.lo") : std::string()));
+        }
+        case Op::DIV: case Op::DIVU: case Op::DIV1: case Op::DIVU1: {
+            const bool one = in.op == Op::DIV1 || in.op == Op::DIVU1;
+            const bool is_signed = in.op == Op::DIV || in.op == Op::DIV1;
+            return done(std::format("{{ const LoHi m = {}({}, {}); {} {} }}", is_signed ? "div32" : "divu32", RS(),
+                                    RT(), s.put_lane(kResLo, one, "m.lo"), s.put_lane(kResHi, one, "m.hi")));
+        }
+        case Op::ADD: return done(s.put_gpr(rd, std::format("add({}, {}, {})", RS(), RT(), P), true));
+        case Op::ADDU: return done(s.put_gpr(rd, std::format("addu({}, {})", RS(), RT())));
+        case Op::SUB: return done(s.put_gpr(rd, std::format("sub({}, {}, {})", RS(), RT(), P), true));
+        case Op::SUBU: return done(s.put_gpr(rd, std::format("subu({}, {})", RS(), RT())));
+        case Op::AND: return done(s.put_gpr(rd, std::format("{} & {}", RS(), RT())));
+        case Op::OR: return done(s.put_gpr(rd, std::format("{} | {}", RS(), RT())));
+        case Op::XOR: return done(s.put_gpr(rd, std::format("{} ^ {}", RS(), RT())));
+        case Op::NOR: return done(s.put_gpr(rd, std::format("~({} | {})", RS(), RT())));
+        case Op::SLT:
+            if (rs == rt && ctx.promoted) return done(s.put_gpr(rd, "0ull"));  // nothing is below itself
+            return done(s.put_gpr(
+                rd, std::format("static_cast<u64>(static_cast<s64>({}) < static_cast<s64>({}))", RS(), RT())));
+        case Op::SLTU:
+            if (rs == rt && ctx.promoted) return done(s.put_gpr(rd, "0ull"));
+            return done(s.put_gpr(rd, std::format("static_cast<u64>({} < {})", RS(), RT())));
+        case Op::DADD: return done(s.put_gpr(rd, std::format("dadd({}, {}, {})", RS(), RT(), P), true));
+        case Op::DADDU: return done(s.put_gpr(rd, std::format("{} + {}", RS(), RT())));
+        case Op::DSUB: return done(s.put_gpr(rd, std::format("dsub({}, {}, {})", RS(), RT(), P), true));
+        case Op::DSUBU: return done(s.put_gpr(rd, std::format("{} - {}", RS(), RT())));
+        case Op::TGE: return done(std::format("tge({}, {}, {});", RS(), RT(), P));
+        case Op::TGEU: return done(std::format("tgeu({}, {}, {});", RS(), RT(), P));
+        case Op::TLT: return done(std::format("tlt({}, {}, {});", RS(), RT(), P));
+        case Op::TLTU: return done(std::format("tltu({}, {}, {});", RS(), RT(), P));
+        case Op::TEQ: return done(std::format("teq({}, {}, {});", RS(), RT(), P));
+        case Op::TNE: return done(std::format("tne({}, {}, {});", RS(), RT(), P));
+        case Op::TGEI: return done(std::format("tge({}, {}, {});", RS(), imm64, P));
+        case Op::TGEIU: return done(std::format("tgeu({}, {}, {});", RS(), imm64, P));
+        case Op::TLTI: return done(std::format("tlt({}, {}, {});", RS(), imm64, P));
+        case Op::TLTIU: return done(std::format("tltu({}, {}, {});", RS(), imm64, P));
+        case Op::TEQI: return done(std::format("teq({}, {}, {});", RS(), imm64, P));
+        case Op::TNEI: return done(std::format("tne({}, {}, {});", RS(), imm64, P));
+        case Op::MTSAB: return done(std::format("c.sa = mtsab({}, {});", RS(), in.uimm));
+        case Op::MTSAH: return done(std::format("c.sa = mtsah({}, {});", RS(), in.uimm));
+        case Op::ADDI: return done(s.put_gpr(rt, std::format("add({}, {}, {})", RS(), imm64, P), true));
+        case Op::ADDIU:
+            if (rs == 0) return done(s.put_gpr(rt, sign_extended(in.imm)));
+            return done(s.put_gpr(rt, std::format("addu({}, {})", RS(), imm64)));
+        case Op::DADDI: return done(s.put_gpr(rt, std::format("dadd({}, {}, {})", RS(), imm64, P), true));
+        case Op::DADDIU: return done(s.put_gpr(rt, std::format("{} + {}", RS(), imm64)));
+        case Op::SLTI:
+            return done(s.put_gpr(rt, std::format("static_cast<u64>(static_cast<s64>({}) < {})", RS(), in.imm)));
+        case Op::SLTIU: return done(s.put_gpr(rt, std::format("static_cast<u64>({} < {})", RS(), imm64)));
+        case Op::ANDI: return done(s.put_gpr(rt, std::format("{} & {}", RS(), hex64(in.uimm))));
+        case Op::ORI: return done(s.put_gpr(rt, std::format("{} | {}", RS(), hex64(in.uimm))));
+        case Op::XORI: return done(s.put_gpr(rt, std::format("{} ^ {}", RS(), hex64(in.uimm))));
+        case Op::LUI:
+            return done(s.put_gpr(rt, hex64(static_cast<u64>(static_cast<s64>(static_cast<s32>(in.uimm << 16))))));
+
+        // ---- memory ----
+        case Op::LB: return done(load("lb", false));
+        case Op::LBU: return done(load("lbu", false));
+        case Op::LH: return done(load("lh", true));
+        case Op::LHU: return done(load("lhu", true));
+        case Op::LW: return done(load("lw", true));
+        case Op::LWU: return done(load("lwu", true));
+        case Op::LD: return done(load("ld", true));
+        case Op::LWL: return done(lanes("lwl"));
+        case Op::LWR: return done(lanes("lwr"));
+        case Op::LDL: return done(lanes("ldl"));
+        case Op::LDR: return done(lanes("ldr"));
+        case Op::LQ:
+            return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
+                return rt ? s.put_whole(rt, std::format("lq({})", a)) : std::format("(void)lq({});", a);
+            }));
+        case Op::SB: return done(store("sb", false));
+        case Op::SH: return done(store("sh", true));
+        case Op::SW: return done(store("sw", true));
+        case Op::SD: return done(store("sd", true));
+        case Op::SWL: return done(lanes_store("swl"));
+        case Op::SWR: return done(lanes_store("swr"));
+        case Op::SDL: return done(lanes_store("sdl"));
+        case Op::SDR: return done(lanes_store("sdr"));
+        case Op::SQ:
+            return done(memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
+                return std::format("sq({}, {});", a, s.whole(rt));
+            }));
+        case Op::LWC1:
+            return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
+                return put_fpr(rt, std::format("lwc1({}, {})", a, P));
+            }));
+        case Op::SWC1:
+            return done(memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
+                return std::format("swc1({}, {}, {});", a, fpr(rt), P);
+            }));
+        case Op::LQC2:
+            return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
+                return rt ? std::format("write_vf({}, lq({}));", s.vector_out(kResVf + rt), a)
+                          : std::format("(void)lq({});", a);
+            }));
+        case Op::SQC2:
+            return done(memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
+                return std::format("sq({}, read_vf({}));", a, s.vector(kResVf + rt));
+            }));
+
+        // ---- COP0 ----
+        case Op::MFC0: return done(s.put_gpr(rt, std::format("sx32(mfc0(c, {}))", rd), true));
+        case Op::MTC0: return done(std::format("stop_unsupported({}, {}, \"mtc0 ${}\");", P, hex32(in.word), rd));
+        case Op::EI: return done("ei(c);");
+        case Op::DI: return done("di(c);");
+        case Op::ERET: return done(std::format("stop_unsupported({}, {}, \"eret\");", P, hex32(in.word)));
+        case Op::TLBR: case Op::TLBWI: case Op::TLBWR: case Op::TLBP:
+            return done(std::format("stop_unsupported({}, {}, \"{}\");", P, hex32(in.word), op_name(in.op)));
+        case Op::MFSA: case Op::MTSA:
+            return done(std::format("stop_unsupported({}, {}, \"{}\");", P, hex32(in.word), op_name(in.op)));
+
+        // ---- COP1 ----
+        case Op::MFC1: return done(s.put_gpr(rt, std::format("sx32({})", fpr(fs))));
+        case Op::MTC1: return done(put_fpr(fs, std::format("static_cast<u32>({})", RT())));
+        case Op::CFC1: return done(s.put_gpr(rt, std::format("sx32(fpu::cfc1({}, {}))", rd, s.scalar(kResFcr))));
+        case Op::CTC1:
+            return done(rd == 31 ? s.put_scalar(kResFcr, std::format("fpu::ctc1_status(static_cast<u32>({}))", RT()))
+                                 : "");
+        case Op::ADD_S: return done(put_fpr(fd, fpu_op("add", fpr(fs) + ", " + fpr(ft))));
+        case Op::SUB_S: return done(put_fpr(fd, fpu_op("sub", fpr(fs) + ", " + fpr(ft))));
+        case Op::MUL_S: return done(put_fpr(fd, fpu_op("mul", fpr(fs) + ", " + fpr(ft))));
+        case Op::DIV_S: return done(put_fpr(fd, fpu_op("div", fpr(fs) + ", " + fpr(ft))));
+        case Op::SQRT_S: return done(put_fpr(fd, fpu_op("sqrt", fpr(ft))));
+        case Op::RSQRT_S: return done(put_fpr(fd, fpu_op("rsqrt", fpr(fs) + ", " + fpr(ft))));
+        case Op::ABS_S: return done(put_fpr(fd, fpu_op("abs", fpr(fs))));
+        case Op::NEG_S: return done(put_fpr(fd, fpu_op("neg", fpr(fs))));
+        case Op::MOV_S: return done(put_fpr(fd, fpr(fs)));
+        case Op::MAX_S: return done(put_fpr(fd, fpu_op("max", fpr(fs) + ", " + fpr(ft))));
+        case Op::MIN_S: return done(put_fpr(fd, fpu_op("min", fpr(fs) + ", " + fpr(ft))));
+        case Op::ADDA_S: return done(s.put_scalar(kResFpuAcc, fpu_op("add", fpr(fs) + ", " + fpr(ft))));
+        case Op::SUBA_S: return done(s.put_scalar(kResFpuAcc, fpu_op("sub", fpr(fs) + ", " + fpr(ft))));
+        case Op::MULA_S: return done(s.put_scalar(kResFpuAcc, fpu_op("mul", fpr(fs) + ", " + fpr(ft))));
+        case Op::MADD_S:
+            return done(put_fpr(fd, fpu_op("madd", s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
+        case Op::MSUB_S:
+            return done(put_fpr(fd, fpu_op("msub", s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
+        case Op::MADDA_S:
+            return done(
+                s.put_scalar(kResFpuAcc, fpu_op("madd", s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
+        case Op::MSUBA_S:
+            return done(
+                s.put_scalar(kResFpuAcc, fpu_op("msub", s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
+        case Op::CVT_W_S: return done(put_fpr(fd, std::format("fpu::cvt_w_s({})", fpr(fs))));
+        case Op::CVT_S_W: return done(put_fpr(fd, std::format("fpu::cvt_s_w({})", fpr(fs))));
+        case Op::C_F_S:
+            return done(s.put_scalar(kResFcr, std::format("fpu::with_condition({}, false)", s.scalar(kResFcr))));
+        case Op::C_EQ_S:
+            return done(s.put_scalar(kResFcr, std::format("fpu::with_condition({}, fpu::c_eq_s({}, {}))",
+                                                          s.scalar(kResFcr), fpr(fs), fpr(ft))));
+        case Op::C_LT_S:
+            return done(s.put_scalar(kResFcr, std::format("fpu::with_condition({}, fpu::c_lt_s({}, {}))",
+                                                          s.scalar(kResFcr), fpr(fs), fpr(ft))));
+        case Op::C_LE_S:
+            return done(s.put_scalar(kResFcr, std::format("fpu::with_condition({}, fpu::c_le_s({}, {}))",
+                                                          s.scalar(kResFcr), fpr(fs), fpr(ft))));
+
+        // ---- COP2 transfers ----
+        case Op::QMFC2: return done(s.put_whole(rt, std::format("read_vf({})", s.vector(kResVf + rd))));
+        case Op::QMTC2:
+            return done(rd ? std::format("write_vf({}, {});", s.vector_out(kResVf + rd), s.whole(rt)) : "");
+        case Op::CFC2:
+            // VI0-VI15, the flags, R and CMSAR0 stay in the context; I and Q are promoted.
+            if (ctx.promoted && rd == 21) return done(s.put_gpr(rt, std::format("sx32({})", s.scalar(kResVuI)), true));
+            if (ctx.promoted && rd == 22) return done(s.put_gpr(rt, std::format("sx32({})", s.scalar(kResVuQ)), true));
+            return done(s.put_gpr(rt, std::format("sx32(vu0::cfc2(c, {}, {}))", rd, P), true));
+        case Op::CTC2:
+            if (ctx.promoted && rd == 21) return done(s.put_scalar(kResVuI, std::format("static_cast<u32>({})", RT())));
+            if (ctx.promoted && rd == 22) return done(s.put_scalar(kResVuQ, std::format("static_cast<u32>({})", RT())));
+            return done(std::format("vu0::ctc2(c, {}, static_cast<u32>({}), {});", rd, RT(), P));
+        case Op::VCALLMS: case Op::VCALLMSR: case Op::VILWR: case Op::VISWR: case Op::VLQI: case Op::VSQI:
+        case Op::VLQD: case Op::VSQD: case Op::VRNEXT: case Op::VRGET: case Op::VRINIT: case Op::VRXOR:
+            return done(std::format("stop_unsupported({}, {}, \"{}\");", P, hex32(in.word), mnemonic(in)));
+        default: break;
+    }
+    if (op_class(in.op) == Class::Vu0Macro) {
+        if (auto text = emit_vu(s, in, pc)) return done(std::move(*text));
+        return std::nullopt;
+    }
+    if (op_class(in.op) == Class::Mmi || in.op == Op::PLZCW) {
+        if (auto text = emit_mmi(s, in)) return done(std::move(*text));
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+}  // namespace p3fes::ee

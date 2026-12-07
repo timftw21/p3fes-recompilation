@@ -1,0 +1,192 @@
+#include "recompiler/recompile.h"
+
+#include <chrono>
+#include <print>
+
+#include "common/sha256.h"
+#include "install/disc.h"
+#include "recompiler/emit.h"
+#include "recompiler/flags.h"
+
+namespace p3fes {
+
+EeImage load_executable(const Paths& paths) {
+    if (!fs::exists(paths.executable()))
+        fail("{} is missing: run p3fes-tool extract first", display(paths.executable()));
+    std::vector<u8> bytes = read_file(paths.executable());
+    if (hex(Sha256::of(bytes)) != supported::kElfSha256)
+        fail("{} is not the supported executable: run p3fes-tool extract again", display(paths.executable()));
+    return EeImage(std::move(bytes));
+}
+
+namespace {
+
+std::string address(u32 v) { return std::format("0x{:08x}", v); }
+
+void write_flag_sites(JsonWriter& out, std::string_view key, const std::vector<ee::FlagSite>& sites) {
+    out.key(key).begin_array();
+    for (const ee::FlagSite& s : sites) {
+        out.begin_object().field("pc", address(s.pc)).field("function", address(s.function));
+        out.field("register", s.reg);
+        if (!s.use.empty()) out.field("use", s.use);
+        out.end_object();
+    }
+    out.end_array();
+}
+
+void write_flag_consumers(JsonWriter& out, const ee::FlagConsumers& c, const ee::FlagPlan& plan) {
+    out.key("flag_consumers").begin_object();
+    write_flag_sites(out, "cfc1_fcr31", c.fcr31_reads);
+    write_flag_sites(out, "ctc1_fcr31", c.fcr31_writes);
+    out.field("bc1_sites", c.fp_condition_reads.size()).field("c_cond_sites", c.fp_condition_writes);
+    out.field("fpu_arithmetic_sites", c.fp_arithmetic_sites);
+    write_flag_sites(out, "cfc2_status", c.vu_status_reads);
+    write_flag_sites(out, "cfc2_mac", c.vu_mac_reads);
+    write_flag_sites(out, "cfc2_clip", c.vu_clip_reads);
+    write_flag_sites(out, "ctc2_flags", c.vu_status_writes);
+    out.key("cfc2_sites_by_register").begin_object();
+    for (const auto& [reg, count] : c.cfc2_by_register) out.field(std::to_string(reg), count);
+    out.end_object();
+    out.key("ctc2_sites_by_register").begin_object();
+    for (const auto& [reg, count] : c.ctc2_by_register) out.field(std::to_string(reg), count);
+    out.end_object();
+    out.field("vu0_flag_updating_sites", c.vu_flag_sites).field("vclip_sites", c.vu_clip_sites);
+    out.field("vu0_division_sites", c.vu_division_sites);
+    out.key("computed_in_lazy_mode").begin_object();
+    out.field("fcr31_condition_bit", true).field("fcr31_cause_and_sticky_bits", plan.fpu_exceptions);
+    out.field("vu0_mac", plan.vu_mac).field("vu0_status", plan.vu_status).field("vu0_clip", plan.vu_clip);
+    out.end_object();
+    out.end_object();
+}
+
+void write_forms(JsonWriter& out, std::string_view key, const std::vector<ee::FormCount>& forms) {
+    out.key(key).begin_array();
+    for (const ee::FormCount& f : forms)
+        out.begin_object()
+            .field("form", f.mnemonic)
+            .field("count", f.count)
+            .field("first", address(f.first_pc))
+            .end_object();
+    out.end_array();
+}
+
+}  // namespace
+
+int recompile_command(const Paths& paths, const RecompileOptions& options, JsonWriter& out) {
+    const auto started = std::chrono::steady_clock::now();
+    const auto seconds = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    };
+    ee::EmitOptions emit_options;
+    emit_options.shard_kib = options.shard_kib;
+    emit_options.promote = options.promote;
+    emit_options.exact_flags = options.exact_flags;
+    const EeImage elf = load_executable(paths);
+    std::println(stderr, "Analysing the executable");
+    const ee::Analysis analysis(elf);
+    if (options.tests) {
+        std::println(stderr, "Writing data/local/generated_tests ({:.1f} s)", seconds());
+        const ee::TestStats stats = ee::write_tests(analysis, paths.local / "generated_tests", emit_options);
+        out.begin_object().field("ok", true).field("stage", "tests");
+        out.field("directory", display(paths.local / "generated_tests"));
+        out.field("instruction_forms", stats.forms).field("forms_in_reached_code", stats.reached_forms);
+        out.field("branch_group_tests", stats.branch_tests).field("source_bytes", stats.bytes);
+        out.field("seconds", seconds()).end_object();
+        return 0;
+    }
+    std::println(stderr, "Translating {} functions ({:.1f} s)", analysis.functions().size(), seconds());
+    const ee::Program program = ee::emit_program(analysis, emit_options);
+    const ee::EmitReport& r = program.report;
+    const double analysed = seconds();
+
+    u64 instructions = 0, jump_table_entries = 0;
+    for (const auto& [start, f] : analysis.functions()) instructions += f.instructions;
+    for (const ee::JumpTable& t : analysis.jump_tables()) jump_table_entries += t.targets.size();
+
+    ee::WriteStats written;
+    if (options.generate) {
+        std::println(stderr, "Writing data/local/generated ({:.1f} s)", seconds());
+        written = ee::write_program(program, paths.local / "generated", emit_options);
+    }
+
+    const bool ok = r.unsupported.empty() && r.unknown_targets.empty() && analysis.undecodable().empty() &&
+                    analysis.unresolved_jumps().empty() && analysis.bad_targets().empty();
+    out.begin_object();
+    out.field("ok", ok).field("stage", options.generate ? "all" : "analysis");
+    out.field("executable_sha256", supported::kElfSha256);
+    out.key("analysis").begin_object();
+    out.field("functions", analysis.functions().size()).field("instructions", instructions);
+    out.field("code_start", address(analysis.code_start())).field("code_end", address(analysis.code_end()));
+    out.field("jump_tables", analysis.jump_tables().size()).field("jump_table_entries", jump_table_entries);
+    out.field("jalr_sites", analysis.indirect_calls().size()).field("syscall_sites", analysis.syscalls().size());
+    out.field("undecodable", analysis.undecodable().size()).field("bad_targets", analysis.bad_targets().size());
+    out.key("pointer_jumps").begin_array();
+    for (const ee::PointerJump& p : analysis.pointer_jumps()) {
+        out.begin_object().field("pc", address(p.pc));
+        if (p.variable) out.field("variable", address(p.variable));
+        else out.field("member", p.member);
+        out.end_object();
+    }
+    out.end_array();
+    out.key("unresolved_jumps").begin_array();
+    for (const ee::UnresolvedJump& u : analysis.unresolved_jumps())
+        out.begin_object().field("pc", address(u.pc)).field("reason", u.reason).end_object();
+    out.end_array();
+    out.end_object();
+
+    const ee::FlagConsumers flag_consumers = ee::find_flag_consumers(analysis);
+    write_flag_consumers(out, flag_consumers, ee::plan_flags(flag_consumers));
+
+    out.key("translation").begin_object();
+    write_forms(out, "unsupported_forms", r.unsupported);
+    write_forms(out, "stops_by_design", r.stops_by_design);
+    out.field("return_sites_with_check", r.return_sites).field("jump_table_switches", r.jump_table_switches);
+    out.field("indirect_dispatches", r.indirect_dispatches).field("indirect_calls", r.indirect_calls);
+    out.field("link_register_calls", r.link_register_calls).field("hardware_sites", r.hardware_sites);
+    out.field("loop_back_edge_safe_points", r.back_edges);
+    out.key("context_accesses").begin_object();
+    out.field("loads", r.context_loads).field("stores", r.context_stores);
+    out.field("most_in_one_function", r.most_context_accesses);
+    out.field("note", "an estimate from the generated text: sites that read or write a context field");
+    out.end_object();
+    out.field("extra_entries", r.extra_entries.size()).field("fall_throughs", r.fall_throughs.size());
+    out.field("branch_targets_inside_other_functions", r.landings.size());
+    out.key("landings").begin_array();
+    for (const ee::Landing& l : r.landings)
+        out.begin_object()
+            .field("pc", address(l.pc))
+            .field("target", address(l.target))
+            .field("function", address(l.container))
+            .end_object();
+    out.end_array();
+    out.key("extra_entry_addresses").begin_array();
+    for (const u32 a : r.extra_entries) out.value(address(a));
+    out.end_array();
+    out.key("fall_through_functions").begin_array();
+    for (const ee::FallThrough& f : r.fall_throughs)
+        out.begin_object()
+            .field("function", address(f.function))
+            .field("next", address(f.next))
+            .field("next_is_function", f.next_is_function_start)
+            .end_object();
+    out.end_array();
+    out.key("unknown_targets").begin_array();
+    for (const u32 a : r.unknown_targets) out.value(address(a));
+    out.end_array();
+    out.field("seconds", analysed);
+    out.end_object();
+
+    if (options.generate) {
+        out.key("generated").begin_object();
+        out.field("directory", display(paths.local / "generated")).field("shard_kib", options.shard_kib);
+        out.field("shards", written.shards).field("functions", program.functions.size());
+        out.field("guest_instructions", written.guest_instructions).field("source_bytes", written.source_bytes);
+        out.field("files_written", written.files_written).field("files_unchanged", written.files_unchanged);
+        out.field("files_removed", written.files_removed).field("seconds", seconds());
+        out.end_object();
+    }
+    out.end_object();
+    return ok ? 0 : 1;
+}
+
+}  // namespace p3fes

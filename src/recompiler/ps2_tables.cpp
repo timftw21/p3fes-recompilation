@@ -93,13 +93,15 @@ std::optional<HardwareRegister> hardware_register(u32 address) {
         static constexpr std::string_view regs[4] = {"COUNT", "MODE", "COMP", "HOLD"};
         const u32 timer = (a - 0x10000000) / 0x800;
         const u32 r = (a & 0x7ff) / 0x10;
-        return HardwareRegister{"TIMER", r < 4 && (a & 0xf) == 0 ? std::format("T{}_{}", timer, regs[r]) : std::string()};
+        return HardwareRegister{"TIMER",
+                                r < 4 && (a & 0xf) == 0 ? std::format("T{}_{}", timer, regs[r]) : std::string()};
     }
     if (a >= 0x10002000 && a < 0x10003000) {
         static constexpr Named ipu[] = {{0x00, "IPU_CMD"}, {0x10, "IPU_CTRL"}, {0x20, "IPU_BP"}, {0x30, "IPU_TOP"}};
         return HardwareRegister{"IPU", std::string(find_named(ipu, align - 0x10002000))};
     }
-    if (a >= 0x10003000 && a < 0x10003800) return HardwareRegister{"GIF", std::string(find_named(kGif, align - 0x10003000))};
+    if (a >= 0x10003000 && a < 0x10003800)
+        return HardwareRegister{"GIF", std::string(find_named(kGif, align - 0x10003000))};
     if (a >= 0x10003800 && a < 0x10003c00) {
         const std::string_view n = find_named(kVif, align - 0x10003800);
         return HardwareRegister{"VIF0", n.empty() ? std::string() : "VIF0_" + std::string(n)};
@@ -125,10 +127,12 @@ std::optional<HardwareRegister> hardware_register(u32 address) {
         for (int i = 9; i >= 0; --i)
             if (a >= channels[i].base) {
                 const std::string_view r = find_named(kDmaChannelRegs, align - channels[i].base);
-                return HardwareRegister{"DMAC", r.empty() ? std::string() : std::format("{}_{}", channels[i].prefix, r)};
+                return HardwareRegister{"DMAC",
+                                        r.empty() ? std::string() : std::format("{}_{}", channels[i].prefix, r)};
             }
     }
-    if (a >= 0x1000e000 && a < 0x1000f000) return HardwareRegister{"DMAC", std::string(find_named(kDmac, align - 0x10000000))};
+    if (a >= 0x1000e000 && a < 0x1000f000)
+        return HardwareRegister{"DMAC", std::string(find_named(kDmac, align - 0x10000000))};
     if (a >= 0x1000f000 && a < 0x1000f100) {
         return HardwareRegister{"INTC", align == 0x1000f000 ? "I_STAT" : align == 0x1000f010 ? "I_MASK" : ""};
     }
@@ -137,14 +141,16 @@ std::optional<HardwareRegister> hardware_register(u32 address) {
                                         {0x30, "SB_SMFLG"}, {0x40, "SB_CTRL"}};
         return HardwareRegister{"SIF", std::string(find_named(sif, align - 0x1000f200))};
     }
-    if (a >= 0x1000f500 && a < 0x1000f600) return HardwareRegister{"DMAC", std::string(find_named(kDmac, align - 0x10000000))};
+    if (a >= 0x1000f500 && a < 0x1000f600)
+        return HardwareRegister{"DMAC", std::string(find_named(kDmac, align - 0x10000000))};
     if (a >= 0x1000f000 && a < 0x10010000) return HardwareRegister{"MISC", ""};
     if (a >= 0x11000000 && a < 0x11001000) return HardwareRegister{"VU0", "VU0_MICRO"};
     if (a >= 0x11004000 && a < 0x11005000) return HardwareRegister{"VU0", "VU0_MEM"};
     if (a >= 0x11008000 && a < 0x1100c000) return HardwareRegister{"VU1", "VU1_MICRO"};
     if (a >= 0x1100c000 && a < 0x11010000) return HardwareRegister{"VU1", "VU1_MEM"};
     if (a >= 0x11000000 && a < 0x11010000) return HardwareRegister{"VU", ""};
-    if (a >= 0x12000000 && a < 0x12002000) return HardwareRegister{"GS", std::string(find_named(kGs, align - 0x12000000))};
+    if (a >= 0x12000000 && a < 0x12002000)
+        return HardwareRegister{"GS", std::string(find_named(kGs, align - 0x12000000))};
     if (a >= 0x1f800000 && a < 0x1f900000) return HardwareRegister{"IOP_IO", ""};
     return std::nullopt;
 }

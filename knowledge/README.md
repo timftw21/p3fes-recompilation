@@ -113,3 +113,87 @@ changed. Findings go in this README.
   files, 39 MPEG-1 and 3 MPEG-2 (P3CTOP, P3FCT003, STAFF_ROLL_F), 640x368 or
   640x448 at 29.97 fps with one to nine 48 kHz stereo ADX streams; one
   (SOUND/P3CT003.SFD) is 512x448 at 30 fps with no audio.
+
+## Findings from step 2 (2026-12-06)
+
+- **Generated code:** `p3fes-tool recompile --stage all` translates the 7,725
+  functions and 69 extra entry points (addresses inside a function that 83
+  branches from other functions land on) into 7,794 C++ functions in 68
+  shards: 43.2 MB of source, a 20.6 MB `p3fes_guest` library, about a minute
+  to build with three jobs. Generation is deterministic: run again, it
+  rewrites no file. Nothing is unsupported. The forms that stop by design are
+  the 68 `syscall` sites (until step 3 binds the kernel), 201 `bc0f` loops,
+  164 `break`, 5 `mtc0` and 1 `eret`.
+- **Control flow:** 176 jump tables become `switch` statements; 3,610 `jalr`
+  calls and 15 tail calls through pointers go through the sorted function
+  table. 7,238 returns check that `$ra` holds the caller's return address
+  (`P3FES_CHECK_RETURNS`). 7,540 loop back edges are safe points. 7 functions
+  fall through into the next one, which is called as a tail call. 870 loads
+  and stores whose address the analysis knows is a hardware register stop
+  with `hardware_access` when they run.
+- **Registers in locals:** each function keeps the registers it uses in
+  locals, loaded at entry and written back before calls, kernel calls, tail
+  calls, returns and a safe point's slow path. After a call it loads only
+  what the callee (with everything it calls) can change and later code uses;
+  a call through a register or a kernel call counts as changing everything.
+  Static context accesses fall from 517,528 loads and 370,968 stores to
+  425,850 and 353,674; in leaf functions from 26.7 loads and 16.2 stores per
+  function to 6.0 and 9.2. `cpu --bench` (fixed inputs, translated side
+  only) measured leaf functions at a median 0.74 of the unpromoted time and
+  all functions under 1 ms at 0.69 in total. A few long loops that call
+  functions are up to 1.5 times slower: every call in a loop stores the
+  registers the loop changed and reloads about ten.
+- **Flags nobody reads:** no reached instruction reads FCR31's cause or
+  sticky bits (no `cfc1 $31`; the start-up code has one `ctc1 $31`) or VU0's
+  MAC, status or clip flags (`cfc2` reads only Q, 6 sites, and registers 28
+  and 29, 8 sites, which stop). The default build therefore never computes
+  them: 13,144 FPU arithmetic sites, 1,669 VU0 FMAC sites and 25 VU0 divide
+  and square-root sites. FCR31's condition bit, read by 878 `bc1t`/`bc1f`
+  branches, is always computed. `--flags exact` computes everything; see
+  `fp_semantics.md` for what changes if a reader ever appears.
+- **Checks** (all pass in the default build and with `--promote off --flags
+  exact`):
+
+  | Check | Cases | Mismatches |
+  |---|---|---|
+  | `cpu --unicorn`: 350 instruction forms and 52 branch and delay-slot groups against Unicorn | 35,013 and 3,402 | 0 |
+  | `cpu --unicorn-functions`: all 1,468 leaf functions Unicorn can run, from the original bytes | 5,826 | 0 (5 explained by F-INT-EA) |
+  | `cpu --model`: every FPU and VU0 fast path against the exact model | 4,745,494 | 0 |
+  | `cpu --mmi`: 178 MMI forms against a separate scalar implementation | 17,800 | 0 |
+  | 52 quadword, COP1/COP2 memory, SA, EI/DI, MFC0 and no-op forms against their definitions | 5,200 | 0 |
+
+  Every reached instruction form is now checked by one of these except MFSA
+  and MTSA (not reached; they stop) and the `bc0f`/`bc0t`/`bc2f`/`bc2t`
+  conditions (they stop through a hook). The checks found no error in the
+  translated instruction semantics. They found one generator error (an
+  unbraced conditional call for `bltzal`), fixed.
+- **Unverified rules:** `fp_semantics.md` records 37 rules for the float,
+  VU0 flag and integer behaviour; 31 are UNVERIFIED (recalled from manuals
+  not at hand, derived from emulators' documented results, or chosen where
+  nothing says). The whole-function comparisons confirmed two of the
+  R5900's own choices against MIPS64 behaviour: LWR's upper bits (F-INT-LWR)
+  and 32-bit address wrap (F-INT-EA).
+- **Headless run:** `run --headless` starts at 0x00100008 and stops at the
+  first kernel call: `syscall` 60 (`SetupThread`) at 0x001001C8. Step 3
+  starts there.
+- **What step 3 must keep true:**
+  - Whatever runs at a safe point or inside a kernel call (an interrupt
+    handler, another guest thread) leaves the thread's context as it found
+    it (`src/cpu/runtime.h`): each guest thread has its own context, and an
+    interrupt handler saves and restores what it uses.
+  - A native binding that replaces a guest function must be marked as
+    changing every register (or must declare what it changes) where the
+    generator computes what a call changes; a call site reloads only what
+    the original function's translated code could write.
+  - A stop raised inside a helper (an address error, a memory fault, an
+    unknown call target) reports the registers as of the last write-back;
+    `recompile --promote off` gives the exact registers when debugging.
+  - The compiler may remove a load whose value is never used, so a bad
+    address there is not reported, and may report a later misaligned access
+    before an earlier faulting load (46 functions on random inputs). Loads
+    and stores at known hardware addresses keep their explicit check.
+  - Open questions carried from step 1 and the translation: the `SetSyscall`
+    and `FindAddress` kernel scans, the 201 `bc0f` wait loops, VU0 control
+    registers 28 and 29, COP0 Status writes, the display mode and its
+    update rate, and confirming at run time that the development leftovers
+    above are never reached.

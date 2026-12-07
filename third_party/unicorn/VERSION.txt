@@ -1,0 +1,14 @@
+Unicorn 2.1.4 (MIPS only), the independent MIPS reference for p3fes-tool's CPU checks
+Source: https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz
+Size: 4,252,854 bytes
+SHA-256: ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4
+Tag commit: 8028ec436f2d9376525352dd38ed9ed6b9f6be10
+Licence: GPL-2.0 (COPYING in the tarball)
+Use: p3fes-tool only, never p3fes. The tarball is not in the repository: save it as
+data/local/downloads/unicorn-2.1.4.tar.gz, and build.cmd checks its SHA-256, extracts it into
+data/local/unicorn/src/ and builds a Release MIPS-only shared library, data/local/unicorn/unicorn.dll (3 jobs,
+clang-cl). p3fes-tool loads that library with LoadLibraryW by full path when a cpu --unicorn check runs. Unicorn is
+not linked into any executable or library of this project, its headers are not included (src/cpu/unicorn_api.h
+declares the few functions used), and it is not shipped with p3fes.
+Models used (MIPS64, little-endian): R4000 for the MIPS III instructions, MIPS64R2-generic for the few the R4000
+lacks (MOVZ, MOVN, MADD, MADDU, PREF); see src/cpu/unicorn_api.h.

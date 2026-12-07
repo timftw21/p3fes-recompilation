@@ -1,5 +1,6 @@
 #pragma once
-// A small JSON reader for the files people edit by hand (the reference catalogue, input scripts): RFC 8259 text into a tree. Numbers are doubles; the order of an object's members is kept.
+// A small JSON reader for the files people edit by hand (the reference catalogue, input scripts): RFC 8259 text
+// into a tree. Numbers are doubles; the order of an object's members is kept.
 
 #include <string>
 #include <string_view>
@@ -29,7 +30,8 @@ struct JsonValue {
     bool bool_or(std::string_view name, bool fallback) const;
 };
 
-// Parses `text` (one value, optionally surrounded by white space). False with a message that names the line and column when it is not valid JSON.
+// Parses `text` (one value, optionally surrounded by white space). False with a message that names the line and
+// column when it is not valid JSON.
 bool json_parse(std::string_view text, JsonValue& out, std::string& error);
 
 }  // namespace p3fes

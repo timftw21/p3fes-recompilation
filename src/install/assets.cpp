@@ -64,7 +64,8 @@ std::optional<Tmx> parse_tmx(std::span<const u8> b, u64 at) {
     t.height = load<u16>(b, at + 0x14);
     t.pixel_psm = b[at + 0x16];
     t.mipmaps = b[at + 0x17];
-    if (!valid_psm(t.pixel_psm) || t.width == 0 || t.height == 0 || t.width > 4096 || t.height > 4096) return std::nullopt;
+    if (!valid_psm(t.pixel_psm) || t.width == 0 || t.height == 0 || t.width > 4096 || t.height > 4096)
+        return std::nullopt;
     return t;
 }
 
@@ -123,8 +124,8 @@ std::string_view rw_chunk_name(u32 type) {
 
 std::string rw_version_text(u32 stamp) {
     const u32 version = (((stamp >> 14) & 0x3ff00) + 0x30000) | ((stamp >> 16) & 0x3f);
-    return std::format("{}.{}.{}.{} build 0x{:x}", version >> 16, (version >> 12) & 15, (version >> 8) & 15, version & 0xff,
-                       stamp & 0xffff);
+    return std::format("{}.{}.{}.{} build 0x{:x}", version >> 16, (version >> 12) & 15, (version >> 8) & 15,
+                       version & 0xff, stamp & 0xffff);
 }
 
 struct Movie {
@@ -171,7 +172,8 @@ Movie probe_movie(const IsoVolume& v, const IsoEntry& e) {
         }
     }
     if (adx)
-        m.audio = std::format("{} stream(s), ADX v{} {} ch {} Hz", audio_streams.size(), adx->version, adx->channels, adx->rate);
+        m.audio = std::format("{} stream(s), ADX v{} {} ch {} Hz", audio_streams.size(), adx->version, adx->channels,
+                              adx->rate);
     else
         m.audio = std::format("{} stream(s)", audio_streams.size());
     // The last GOP's time code, near the end.
@@ -233,7 +235,8 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
         s.with_mipmaps += t.mipmaps > 0;
     };
     const auto add_adx = [&](std::string_view container, std::string_view kind, const Adx& a) {
-        AudioStat& s = audio[{std::string(container), std::string(kind), a.version, a.encoding, a.channels, a.flags, a.rate}];
+        AudioStat& s =
+            audio[{std::string(container), std::string(kind), a.version, a.encoding, a.channels, a.flags, a.rate}];
         ++s.count;
         s.seconds += a.rate ? static_cast<double>(a.samples) / a.rate : 0;
     };
@@ -304,7 +307,8 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
                     }
                 }
             }
-            const std::vector<u8> head = media ? buffer : std::vector<u8>(buffer.begin(), buffer.begin() + std::min<size_t>(buffer.size(), 16));
+            const std::vector<u8> head =
+                media ? buffer : std::vector<u8>(buffer.begin(), buffer.begin() + std::min<size_t>(buffer.size(), 16));
             const std::span<const u8> hs(head);
             std::string magic_hex, text;
             if (hs.size() >= 4) {
@@ -333,22 +337,23 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
         write_text(knowledge / "asset_magics.tsv", t);
         t = "source\tpixel_format\tpalette_format\tcount\tmin_size\tmax_size\twith_mipmaps\n";
         for (const auto& [k, s] : textures)
-            t += std::format("{}\t{}\t{}\t{}\t{}x{}\t{}x{}\t{}\n", k.source, k.pixel, k.palette, s.count, s.min_w, s.min_h,
-                             s.max_w, s.max_h, s.with_mipmaps);
+            t += std::format("{}\t{}\t{}\t{}\t{}x{}\t{}x{}\t{}\n", k.source, k.pixel, k.palette, s.count, s.min_w,
+                             s.min_h, s.max_w, s.max_h, s.with_mipmaps);
         write_text(knowledge / "texture_formats.tsv", t);
         t = "container\tkind\tadx_version\tencoding\tchannels\tsample_rate\tflags\tcount\tseconds\n";
         for (const auto& [k, s] : audio)
-            t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t0x{:02x}\t{}\t{:.0f}\n", k.container, k.kind, k.version, k.encoding,
-                             k.channels, k.rate, k.flags, s.count, s.seconds);
+            t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t0x{:02x}\t{}\t{:.0f}\n", k.container, k.kind, k.version,
+                             k.encoding, k.channels, k.rate, k.flags, s.count, s.seconds);
         write_text(knowledge / "audio_streams.tsv", t);
         t = "path\tsize\tvideo\twidth\theight\tframe_rate\taspect_code\taudio\tlast_gop_time\n";
         for (const Movie& m : movies)
             t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", m.path, m.size, m.video, m.width, m.height,
-                             m.frame_rate_code < std::size(kFrameRates) ? kFrameRates[m.frame_rate_code] : "?", m.aspect_code,
-                             m.audio, m.last_gop_time);
+                             m.frame_rate_code < std::size(kFrameRates) ? kFrameRates[m.frame_rate_code] : "?",
+                             m.aspect_code, m.audio, m.last_gop_time);
         write_text(knowledge / "movies.tsv", t);
         t = "type\tname\tlibrary_version\tcount\n";
-        for (const auto& [k, n] : rw_chunks) t += std::format("0x{:x}\t{}\t{}\t{}\n", k.first, rw_chunk_name(k.first), k.second, n);
+        for (const auto& [k, n] : rw_chunks)
+            t += std::format("0x{:x}\t{}\t{}\t{}\n", k.first, rw_chunk_name(k.first), k.second, n);
         write_text(knowledge / "renderware_chunks.tsv", t);
     }
 
@@ -358,7 +363,11 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
     for (const CvmArchive& cvm : disc.cvms()) {
         u64 bytes = 0;
         for (const IsoEntry& e : cvm.volume->files()) bytes += e.size;
-        out.begin_object().field("name", cvm.name).field("files", cvm.volume->files().size()).field("bytes", bytes).end_object();
+        out.begin_object()
+            .field("name", cvm.name)
+            .field("files", cvm.volume->files().size())
+            .field("bytes", bytes)
+            .end_object();
     }
     out.end_array();
     u64 tex = 0, tex_files = 0;

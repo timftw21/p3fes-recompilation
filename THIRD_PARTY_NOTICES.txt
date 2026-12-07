@@ -1,9 +1,18 @@
 Third-party software
 
-The project uses no third-party code yet. DESIGN.txt section 9 lists the
-dependencies later steps add (SDL3, Dear ImGui, stb_image, Unicorn and
+The project's own code is licensed under the GNU General Public License,
+version 3 or (at your option) any later version (LICENSE). DESIGN.txt section
+9 lists the dependencies later steps add (SDL3, Dear ImGui, stb_image and
 FFmpeg); each is pinned to an exact version and listed here with its licence
 when it arrives.
+
+Unicorn 2.1.4 (MIPS only; built locally, not in the repository and not redistributed)
+  Pin:      third_party/unicorn/VERSION.txt (source URL, size, SHA-256, tag commit)
+  Build:    third_party/unicorn/build.cmd, into data/local/unicorn/
+  Licence:  GPL-2.0
+  Used by:  p3fes-tool only, loaded at run time as the reference for the cpu --unicorn checks.
+            Never linked into or shipped with p3fes or p3fes-tool: each developer builds and loads their own
+            copy, so it is never combined with or distributed alongside the project's GPL-3.0 code.
 
 Facts used by the code, with their sources:
 

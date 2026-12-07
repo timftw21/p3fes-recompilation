@@ -1,0 +1,554 @@
+#include <algorithm>
+#include <array>
+
+#include "recompiler/emit_internal.h"
+
+// Control flow. A guest function becomes one C++ function whose instructions follow in address order, with a
+// label at every address a branch reaches. A delay slot is emitted inside its branch, after the condition and
+// the registers the branch reads are fixed, and again at its own address when something jumps there.
+
+namespace p3fes::ee {
+
+namespace {
+
+enum class Reach { Start, Inside, Unknown };
+
+class FunctionEmitter {
+public:
+    FunctionEmitter(const ProgramInfo& info, ProgramState& state, const Function& f, u32 entry, const EmitContext& ctx)
+        : info_(info), analysis_(info.analysis), image_(info.analysis.image()), state_(state), f_(f), entry_(entry),
+          primary_(entry == f.start), ctx_(ctx), spell_(ctx) {}
+
+    GeneratedFunction run();
+    // After run(): the 128-bit registers the function mostly uses as two halves (EmitContext::split).
+    const RegSet& split_choice() const { return split_; }
+    FunctionSummary summary() const {
+        return {writes_, split_, std::vector<u32>(callees_.begin(), callees_.end()), opaque_};
+    }
+
+private:
+    // ---- addresses ----
+    bool in_body(u32 a) const { return a >= f_.start && a < f_.end && (a & 3) == 0 && analysis_.is_code(a); }
+    // A branch or jump to `target` stays in this C++ function. A J to the function's own start is a tail call.
+    bool internal_goto(u32 target, bool as_jump) const { return in_body(target) && !(as_jump && target == f_.start); }
+    Insn insn_at(u32 a) const { return decode(image_.word(a)); }
+    bool is_slot(u32 a) const {
+        return a != f_.start && analysis_.is_code(a - 4) && has_delay_slot(insn_at(a - 4).op);
+    }
+    const ConstantRef* mem_ref(u32 pc) const {
+        const auto it = info_.mem_refs.find(pc);
+        return it == info_.mem_refs.end() ? nullptr : it->second;
+    }
+    std::vector<u32> internal_targets(u32 pc, const Insn& in) const;
+    Reach reach(u32 target, u32 from);
+
+    // ---- statements ----
+    std::string go(u32 target, u32 from, bool as_jump);
+    std::string tail_call(u32 target, u32 from);
+    std::string flow_to(u32 succ, u32 from, size_t index);
+    std::string insn_statement(u32 pc, const Insn& in, bool count, bool top_level = false);
+    std::string branch_group(u32 pc, const Insn& in, bool& falls);
+    std::string jump_register_group(u32 pc, const Insn& in, const std::string& slot, const Insn& slot_insn);
+    void tally(const Insn& in, u32 pc, bool supported);
+
+    // ---- registers in locals (emit_state.h) ----
+    // A statement group (an instruction, or a branch with its delay slot) is a node of the function's flow graph;
+    // `fx` is what its text reads and writes, `edges` the addresses control goes to inside the function.
+    struct Node {
+        Effects fx;
+        std::vector<u32> edges;
+        // Control goes on after an unconditional call: every register was written back before and loaded after.
+        bool clears = false;
+        // What the node calls: the functions called directly, or opaque for a call through a register or a system
+        // call (anything may change). The registers loaded again after a call are the ones the callee can change.
+        std::vector<u32> call_targets;
+        bool opaque = false;
+        std::string text;
+    };
+    void edge(u32 target) { node_.edges.push_back(target); }
+    // The register locals' declarations, and the statements of the whole body (labels included) with the register
+    // tokens turned into names and the write-backs and reloads in place.
+    struct Assembled {
+        std::string declarations, body;
+    };
+    Assembled assemble(const std::vector<Node>& nodes);
+
+    const ProgramInfo& info_;
+    const Analysis& analysis_;
+    const EeImage& image_;
+    ProgramState& state_;
+    const Function& f_;
+    u32 entry_;
+    bool primary_;
+
+    std::vector<u32> code_;     // the code words of the body, in address order
+    std::set<u32> targets_;     // addresses some branch or jump in the body goes to
+    std::set<u32> slot_copies_; // delay slots that also exist as ordinary instructions
+    std::vector<u32> emitted_;  // the addresses that get a statement, in order
+    std::set<u32> used_;        // labels the statements refer to
+    bool uses_ra0_ = false;
+    bool fall_through_noted_ = false;
+    const EmitContext& ctx_;
+    RegSet split_;
+    std::set<u32> callees_;  // the functions this one calls or tail-calls directly
+    bool opaque_ = false;    // it calls through a register or makes a system call
+    RegSet writes_;          // every register its text writes
+    Spell spell_;  // names the registers of the text being written; its effects belong to `node_`
+    Node node_;    // the node being written
+};
+
+std::string join(const std::vector<std::string>& lines) {
+    std::string out;
+    for (const std::string& line : lines) {
+        if (line.empty()) continue;
+        out += line;
+        out += '\n';
+    }
+    return out;
+}
+
+std::vector<u32> FunctionEmitter::internal_targets(u32 pc, const Insn& in) const {
+    std::vector<u32> out;
+    if (in.op == Op::J) {
+        const u32 t = jump_target(in, pc);
+        if (internal_goto(t, true)) out.push_back(t);
+    } else if (in.op == Op::JR) {
+        if (in.rs != 31) {
+            if (const auto it = info_.tables.find(pc); it != info_.tables.end())
+                for (const u32 t : it->second->targets)
+                    if (internal_goto(t, false)) out.push_back(t);
+        }
+    } else if (is_conditional_branch(in.op) && !is_link(in.op)) {
+        const u32 t = branch_target(in, pc);
+        if (internal_goto(t, false)) out.push_back(t);
+    }
+    return out;
+}
+
+// A target outside this C++ function must be a function start or an address that gets a function of its own.
+Reach FunctionEmitter::reach(u32 target, u32 from) {
+    if (info_.starts.contains(target)) return Reach::Start;
+    const Function* owner = analysis_.function_containing(target);
+    if (!owner || !analysis_.is_code(target)) {
+        if (primary_) state_.report.unknown_targets.push_back(target);
+        return Reach::Unknown;
+    }
+    if (primary_ && state_.landing_seen.emplace(from, target).second)
+        state_.report.landings.push_back({from, target, owner->start});
+    state_.extras.emplace(target, ExtraRef{owner->start, from});
+    return Reach::Inside;
+}
+
+std::string FunctionEmitter::tail_call(u32 target, u32 from) {
+    if (reach(target, from) == Reach::Unknown)
+        return std::format("stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(from), hex32(target));
+    // The callee reads the context: the registers are written back first, and nothing is left to load after.
+    callees_.insert(target);
+    return std::format("{}[[clang::musttail]] return {}(c);", kWriteBack, function_name(target));
+}
+
+// The statements that continue at `target` after the instruction at `from`.
+std::string FunctionEmitter::go(u32 target, u32 from, bool as_jump) {
+    if (!internal_goto(target, as_jump)) return tail_call(target, from);
+    used_.insert(target);
+    edge(target);
+    std::string text;
+    if (target <= from) {  // a back-edge is a safe point and keeps loads from being cached across iterations
+        // The runtime reads the context only on the slow path, so only that path writes the registers back
+        // (the runtime puts the context back as it found it: runtime.h).
+        text =
+            ctx_.promoted
+                ? std::format("barrier(); if (__builtin_expect(c.pending_event != 0, 0)) {{ {}safe_point(c, {}); }} ",
+                              kWriteBack, hex32(from))
+                : std::format("poll_loop(c, {}); ", hex32(from));
+        if (primary_) ++state_.report.back_edges;
+    }
+    return text + std::format("goto {};", label_name(target));
+}
+
+// Where the flow goes after the group at emitted_[index] when it does not branch away.
+std::string FunctionEmitter::flow_to(u32 succ, u32 from, size_t index) {
+    if (in_body(succ)) {
+        edge(succ);
+        if (index + 1 < emitted_.size() && emitted_[index + 1] == succ) return {};
+        used_.insert(succ);
+        return std::format("goto {};", label_name(succ));
+    }
+    if (analysis_.is_code(succ) && primary_ && !fall_through_noted_) {
+        fall_through_noted_ = true;
+        state_.report.fall_throughs.push_back({f_.start, succ, info_.starts.contains(succ)});
+    }
+    if (!analysis_.is_code(succ))
+        return std::format("stop_unsupported({}, 0, \"the code runs past the end of the reached code\");", hex32(from));
+    return tail_call(succ, from);
+}
+
+void FunctionEmitter::tally(const Insn& in, u32 pc, bool supported) {
+    auto& table = supported ? state_.by_design : state_.unsupported;
+    if (supported && !stop_by_design(in.op)) return;
+    FormCount& form = table[mnemonic(in)];
+    if (form.count++ == 0) {
+        form.mnemonic = mnemonic(in);
+        form.first_pc = pc;
+    }
+}
+
+std::string FunctionEmitter::insn_statement(u32 pc, const Insn& in, bool count, bool top_level) {
+    if (in.word == 0) return {};
+    const auto result = emit_insn(ctx_, in, pc, mem_ref(pc));
+    if (count && primary_) {
+        tally(in, pc, result.has_value());
+        if (result && result->hardware) ++state_.report.hardware_sites;
+    }
+    if (result) {
+        spell_.fx.merge(result->fx);
+        // A system call as an instruction of its own: control goes on after it with the registers just loaded.
+        if (top_level && result->unconditional_sync) node_.clears = true;
+        // A system call: the handler may change any register.
+        if (result->unconditional_sync) node_.opaque = opaque_ = true;
+    }
+    if (!result)
+        return std::format("stop_unsupported({}, {}, \"no translation for {}\");", hex32(pc), hex32(in.word),
+                           mnemonic(in));
+    if (result->text.empty()) return {};
+    return result->text + "  // " + disassemble(in, pc);
+}
+
+// JR through a register that is not $ra: a jump table, a pointer, or a register nothing resolved.
+std::string FunctionEmitter::jump_register_group(u32 pc, const Insn& in, const std::string& slot,
+                                                 const Insn& slot_insn) {
+    const std::string target = std::format("static_cast<u32>({})", spell_.gpr(in.rs));
+    // A system call may change any register once it is bound.
+    const bool independent =
+        (gpr_dest(slot_insn) != static_cast<int>(in.rs) || in.rs == 0) && slot_insn.op != Op::SYSCALL;
+    std::vector<std::string> lines;
+    // The register is read before the slot runs; when the slot cannot change it, reading it after is the same.
+    if (!independent || slot.empty()) {
+        lines.push_back(std::format("const u32 t = {};", target));
+        lines.push_back(slot);
+    } else {
+        lines.push_back(slot);
+    }
+    const std::string t = independent && !slot.empty() ? target : "t";
+    const auto table = info_.tables.find(pc);
+    if (table != info_.tables.end()) {
+        if (primary_) ++state_.report.jump_table_switches;
+        std::vector<u32> targets = table->second->targets;
+        std::ranges::sort(targets);
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        lines.push_back(std::format("switch ({}) {{", t));
+        for (const u32 target_address : targets)
+            lines.push_back(std::format("case {}: {}", hex32(target_address), go(target_address, pc, false)));
+        lines.push_back(std::format("default: stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(pc), t));
+        lines.push_back("}");
+    } else {
+        if (primary_) ++state_.report.indirect_dispatches;
+        opaque_ = true;  // a tail call through a register: it can end up anywhere
+        lines.push_back(
+            std::format("{}[[clang::musttail]] return resolve_function({}, {})(c);", kWriteBack, t, hex32(pc)));
+    }
+    return "{\n" + join(lines) + "}\n";
+}
+
+std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
+    const u32 slot_pc = pc + 4;
+    const Insn slot_insn = insn_at(slot_pc);
+    std::string slot = has_delay_slot(slot_insn.op)
+                           ? std::format("stop_unsupported({}, {}, \"a jump in a delay slot\");", hex32(slot_pc),
+                                         hex32(slot_insn.word))
+                           : insn_statement(slot_pc, slot_insn, true);
+    falls = false;
+    if (primary_) tally(in, pc, true);
+    const std::string comment = "  // " + disassemble(in, pc);
+    const auto ra = [&] { return spell_.put_gpr(31, hex64(pc + 8)); };  // the link register, for the forms that link
+
+    switch (in.op) {
+        case Op::J: return join({"// " + disassemble(in, pc), slot, go(jump_target(in, pc), pc, true)});
+
+        case Op::JAL: {
+            const u32 target = jump_target(in, pc);
+            falls = true;
+            const std::string call =
+                reach(target, pc) == Reach::Unknown
+                    ? std::format("stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(pc), hex32(target))
+                    : std::format("{}{}(c);{}", kWriteBack, function_name(target), kReload);
+            node_.clears = true;
+            node_.call_targets.push_back(target);
+            callees_.insert(target);
+            return join({ra() + comment, slot, call});
+        }
+
+        case Op::JALR: {
+            if (primary_) {
+                ++state_.report.indirect_calls;
+                if (in.rd != 31) ++state_.report.link_register_calls;
+            }
+            std::vector<std::string> lines{
+                std::format("{{ const u32 t = static_cast<u32>({});{}", spell_.gpr(in.rs), comment)};
+            if (in.rd != 0) lines.push_back(spell_.put_gpr(in.rd, hex64(pc + 8)));
+            lines.push_back(slot);
+            node_.opaque = opaque_ = true;
+            if (in.rd == 31) {
+                falls = true;
+                node_.clears = true;
+                lines.push_back(std::format("{}resolve_function(t, {})(c);{} }}", kWriteBack, hex32(pc), kReload));
+            } else {
+                // A link register other than $ra: the callee returns through $ra, to this function's caller.
+                lines.push_back(std::format("{}[[clang::musttail]] return resolve_function(t, {})(c); }}", kWriteBack,
+                                            hex32(pc)));
+            }
+            return join(lines);
+        }
+
+        case Op::JR: {
+            if (in.rs == 31) {
+                uses_ra0_ = true;
+                if (primary_) ++state_.report.return_sites;
+                if (gpr_dest(slot_insn) == 31)
+                    return join({std::format("{{ const u64 t = {};", spell_.gpr(31)) + comment, slot,
+                                 std::format("P3FES_CHECK_RETURN({}, t);", hex32(pc)),
+                                 std::string(kWriteBack) + "return; }"});
+                return join({"// " + disassemble(in, pc), slot,
+                             std::format("P3FES_CHECK_RETURN({}, {});", hex32(pc), spell_.gpr(31)),
+                             std::string(kWriteBack) + "return;"});
+            }
+            return "// " + disassemble(in, pc) + "\n" + jump_register_group(pc, in, slot, slot_insn);
+        }
+
+        default: break;
+    }
+
+    // Conditional branches, with and without a link and in their likely forms.
+    const Condition cond = branch_condition(in, pc, spell_);
+    const u32 target = branch_target(in, pc);
+    const bool likely = is_likely(in.op);
+    if (is_link(in.op)) {
+        falls = true;
+        const std::string call =
+            reach(target, pc) == Reach::Unknown
+                ? std::format("stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(pc), hex32(target))
+                : std::format("{}{}(c);{}", kWriteBack, function_name(target), kReload);
+        node_.call_targets.push_back(target);
+        callees_.insert(target);
+        // The link register is written whether or not the branch is taken; the condition is read first.
+        if (likely)
+            return join({std::format("{{ const bool t = {};{}", cond.expr, comment), ra(),
+                         "if (t) {", slot, call, "} }"});
+        // The call is several statements once registers are written back and loaded again.
+        return join({std::format("{{ const bool t = {};{}", cond.expr, comment), ra(), slot,
+                     ctx_.promoted ? "if (t) { " + call + " } }" : "if (t) " + call + " }"});
+    }
+    falls = true;
+    const bool always = (in.op == Op::BEQ || in.op == Op::BEQL) && in.rs == 0 && in.rt == 0;
+    if (always) {
+        falls = false;
+        return join({"// " + disassemble(in, pc), slot, go(target, pc, false)});
+    }
+    if (likely) {  // the slot runs only when the branch is taken
+        return join({std::format("if ({}) {{{}", cond.expr, comment), slot, go(target, pc, false), "}"});
+    }
+    if (slot.empty()) return join({std::format("if ({}) {{{}", cond.expr, comment), go(target, pc, false), "}"});
+    const int slot_writes = gpr_dest(slot_insn);
+    bool conflict = cond.through_hook || slot_insn.op == Op::SYSCALL ||
+                    (cond.reads_fp_condition && writes_fp_condition(slot_insn));
+    for (const unsigned r : cond.reads)
+        if (r != 0 && slot_writes == static_cast<int>(r)) conflict = true;
+    if (!conflict)
+        return join(
+            {"// " + disassemble(in, pc), slot, std::format("if ({}) {{", cond.expr), go(target, pc, false), "}"});
+    return join({std::format("{{ const bool t = {};{}", cond.expr, comment), slot, "if (t) {", go(target, pc, false),
+                 "} }"});
+}
+
+GeneratedFunction FunctionEmitter::run() {
+    for (u32 a = f_.start; a < f_.end; a += 4)
+        if (analysis_.is_code(a)) code_.push_back(a);
+
+    // Which addresses do branches reach? A delay slot reached that way also exists as an ordinary instruction.
+    for (const u32 a : code_) {
+        const Insn in = insn_at(a);
+        if (has_delay_slot(in.op))
+            for (const u32 t : internal_targets(a, in)) targets_.insert(t);
+    }
+    if (!primary_) targets_.insert(entry_);
+    for (const u32 a : code_)
+        if (is_slot(a) && targets_.contains(a)) slot_copies_.insert(a);
+    for (const u32 a : code_)
+        if (!is_slot(a) || slot_copies_.contains(a)) emitted_.push_back(a);
+
+    std::vector<Node> nodes(emitted_.size());
+    for (size_t i = 0; i < emitted_.size(); ++i) {
+        const u32 a = emitted_[i];
+        const Insn in = insn_at(a);
+        node_ = Node{};
+        spell_.fx = Effects{};
+        std::string text;
+        if (!has_delay_slot(in.op)) {
+            text = insn_statement(a, in, !is_slot(a), true);
+            if (in.op != Op::BREAK && in.op != Op::ERET) text += flow_to(a + 4, a, i);
+        } else {
+            bool falls = false;
+            text = branch_group(a, in, falls);
+            if (falls) text += flow_to(a + 8, a, i);
+        }
+        if (!text.empty() && text.back() != '\n') text += '\n';
+        node_.text = std::move(text);
+        node_.fx = spell_.fx;
+        writes_ |= node_.fx.writes;
+        nodes[i] = std::move(node_);
+    }
+    if (!primary_) used_.insert(entry_);
+
+    const Assembled assembled = assemble(nodes);
+    GeneratedFunction out;
+    out.address = entry_;
+    out.container = f_.start;
+    out.instructions = static_cast<u32>(code_.size());
+    std::string& text = out.text;
+    text = std::format("// guest function 0x{:08x}{}, {} instructions\n", f_.start,
+                       primary_ ? std::string() : std::format(" entered at 0x{:08x}", entry_), code_.size());
+    text += std::format("void {}(Context& c) {{\n", function_name(entry_));
+    if (uses_ra0_) text += "P3FES_RA0(c);\n";
+    // The safe point comes before the registers are loaded: nothing is written back yet.
+    text += std::format("poll(c, {});\n", hex32(entry_));
+    text += assembled.declarations;
+    if (!primary_) {
+        text += std::format("goto {};\n", label_name(entry_));
+    }
+    text += assembled.body;
+    text += "}\n";
+    for (const u32 label : used_)
+        if (!std::ranges::binary_search(emitted_, label))
+            fail("internal error: function 0x{:08x} jumps to 0x{:08x}, which has no statement", f_.start, label);
+    return out;
+}
+
+FunctionEmitter::Assembled FunctionEmitter::assemble(const std::vector<Node>& nodes) {
+    Assembled out;
+    std::map<u32, size_t> index;  // the node of each address
+    for (size_t i = 0; i < emitted_.size(); ++i) index.emplace(emitted_[i], i);
+
+    if (!ctx_.promoted) {
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (used_.contains(emitted_[i])) out.body += std::format("{}:;\n", label_name(emitted_[i]));
+            out.body += resolve_tokens(nodes[i].text, Layout{});
+        }
+        return out;
+    }
+
+    // The registers the function uses get a local each, loaded when the function starts.
+    RegSet used;
+    Layout layout;
+    layout.split = ctx_.split;
+    for (const Node& n : nodes) {
+        used |= n.fx.reads | n.fx.writes;
+        layout.wide |= n.fx.wide;
+    }
+    // A register that needs both halves is cheaper as two locals when the code mostly uses one half at a time.
+    std::array<u32, kResCount> halves{}, wholes{};
+    for (const Node& n : nodes) count_register_uses(n.text, halves, wholes);
+    for (unsigned res = 0; res < kResFpr; ++res)
+        if (layout.wide.test(res) && halves[res] > wholes[res]) split_.set(res);
+    for (unsigned res = 0; res < kResCount; ++res)
+        if (used.test(res)) out.declarations += declare_local(res, layout) + "\n";
+    // Which registers may have been written since the function started or since the last write-back, at the start
+    // of each node: a forward may-analysis over the flow graph. Writing back more than that is harmless (a local
+    // always holds the register's value), writing back less would lose a store.
+    std::vector<RegSet> dirty(nodes.size());
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const RegSet after = nodes[i].clears ? RegSet{} : dirty[i] | nodes[i].fx.writes;
+            for (const u32 target : nodes[i].edges) {
+                const auto it = index.find(target);
+                if (it == index.end()) fail("internal error: an edge to 0x{:08x}, which has no statement", target);
+                const RegSet merged = dirty[it->second] | after;
+                if (merged != dirty[it->second]) {
+                    dirty[it->second] = merged;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // What a node's sync points write back: everything the node or an earlier one may have written.
+    std::vector<RegSet> at_sync(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) at_sync[i] = dirty[i] | nodes[i].fx.writes;
+
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (used_.contains(emitted_[i])) out.body += std::format("{}:;\n", label_name(emitted_[i]));
+        std::string writeback, reload;
+        for (unsigned res = 0; res < kResCount; ++res)
+            if (at_sync[i].test(res) && res != kResVf) writeback += writeback_local(res, layout) + " ";
+        if (nodes[i].text.contains(kReload)) {
+            // After a call, load again the registers the code that can follow uses or writes back: those some
+            // reachable node reads or writes, and those it may write back because an earlier write left them
+            // dirty. Any other register is not touched again, so its local may stay stale (a write-back of a
+            // register the reload skipped would store the stale value, which is why the second kind is in).
+            RegSet needed = nodes[i].fx.reads | nodes[i].fx.writes | at_sync[i];  // the node's own text goes on too
+            std::vector<bool> seen(nodes.size(), false);
+            std::vector<size_t> pending;
+            const auto visit = [&](size_t node) {
+                if (!seen[node]) {
+                    seen[node] = true;
+                    pending.push_back(node);
+                }
+            };
+            for (const u32 target : nodes[i].edges) visit(index.at(target));
+            // Only what the callee can change needs loading again: every other register still holds, in the
+            // context, the value the local was just written back with (or never changed).
+            RegSet changed;
+            if (nodes[i].opaque) changed.set();
+            for (const u32 target : nodes[i].call_targets) changed |= info_.writes_of_call(target);
+            while (!pending.empty()) {
+                const size_t node = pending.back();
+                pending.pop_back();
+                needed |= nodes[node].fx.reads | nodes[node].fx.writes | at_sync[node];
+                for (const u32 target : nodes[node].edges) visit(index.at(target));
+            }
+            if (nodes[i].call_targets.empty() && !nodes[i].opaque) changed.set();  // not a call we know
+            needed &= changed;
+            for (unsigned res = 0; res < kResCount; ++res)
+                if (needed.test(res)) reload += reload_local(res, layout) + " ";
+        }
+        out.body += resolve_tokens(nodes[i].text, layout, writeback, reload);
+    }
+    return out;
+}
+
+}  // namespace
+
+void summarize_functions(ProgramInfo& info) {
+    // A first pass over every function, its text and report discarded, finds out what each does to the
+    // registers and which 128-bit ones it uses by halves.
+    for (const auto& [start, f] : info.analysis.functions()) {
+        ProgramState discarded;
+        FunctionEmitter first(info, discarded, f, start, info.ctx);
+        first.run();
+        info.summaries.emplace(start, first.summary());
+    }
+    // What a call to a function can change: what it writes and what its callees write, whatever they call.
+    RegSet all;
+    all.set();
+    for (const auto& [start, summary] : info.summaries)
+        info.callee_writes[start] = summary.opaque ? all : summary.writes;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto& [start, summary] : info.summaries) {
+            RegSet writes = info.callee_writes[start];
+            for (const u32 callee : summary.callees) writes |= info.writes_of_call(callee);
+            if (writes != info.callee_writes[start]) {
+                info.callee_writes[start] = writes;
+                changed = true;
+            }
+        }
+    }
+}
+
+GeneratedFunction emit_function(const ProgramInfo& info, ProgramState& state, const Function& f, u32 entry) {
+    EmitContext ctx = info.ctx;
+    if (ctx.promoted) ctx.split = info.summaries.at(f.start).split;
+    return FunctionEmitter(info, state, f, entry, ctx).run();
+}
+
+}  // namespace p3fes::ee

@@ -12,6 +12,10 @@
 #include "common/file.h"
 #include "common/json.h"
 #include "common/sha256.h"
+#include "cpu/selftest.h"
+#include "cpu/stop.h"
+#include "diagnostics/cpu_command.h"
+#include "diagnostics/run.h"
 #include "install/assets.h"
 #include "install/disc.h"
 #include "install/install.h"
@@ -20,6 +24,7 @@
 #include "recompiler/elf.h"
 #include "recompiler/ps2_tables.h"
 #include "recompiler/r5900.h"
+#include "recompiler/recompile.h"
 #include "recompiler/vu.h"
 
 using namespace p3fes;
@@ -41,6 +46,25 @@ commands:
              --function <hex>                disassemble a whole function
              --vu <hex> [--count <n>]        disassemble VU microcode
              --file <container>:<path>       a file's place, size and first bytes
+  recompile  --stage analysis|generate|all|tests   analysis (default): find the code and report what the
+             generator would emit; generate (or all): also write the C++ guest library to data/local/generated;
+             tests: write the generated CPU check functions to data/local/generated_tests
+               --shard-kib <n>               guest code per shard (default 32)
+               --promote on|off              keep each function's registers in locals (default on) or in the context
+               --flags lazy|exact            compute only the arithmetic flags reached code reads (default lazy) or
+                                             all of them
+  cpu        --unicorn                       run each shared MIPS form and branch group in the translated code and
+                                             in Unicorn and compare (--cases <n>, default 100)
+             --unicorn-functions             compare whole translated leaf functions with Unicorn running the
+                                             original bytes (--sample <n>, default 200; --only <hex address>)
+             --model                         compare the float fast paths with the exact model, and the MMI
+                                             helpers with a scalar reference (--cases <n>)
+             --bench                         time the translated functions with fixed inputs (--iterations <n>,
+                                             --repeat <n>, --leaf-only, --detail for every function)
+             --signatures                    run every function once from fixed inputs and hash what it leaves
+                                             behind, to compare two builds of the generated code
+  run        --headless [--seconds <n>]      run the generated code from the entry point and report how it ended
+             --selftest fault                prove that a host fault in the guest window becomes a stop report
 
 options for every command:
   --iso <file>   the disc image (default: the one .iso in "Shin Megami Tensei - Persona 3 FES/")
@@ -163,10 +187,21 @@ int selftest(JsonWriter& out) {
     all &= check(out, "syscall names", ps2::syscall_name(2) == "SetGsCrt" && ps2::syscall_name(-67) == "iSignalSema");
     {
         const auto r = ps2::hardware_register(0x10009000);
-        all &= check(out, "hardware register names", r && r->name == "D1_CHCR" && ps2::hardware_register(0x12001000)->name == "CSR");
+        all &= check(out, "hardware register names",
+                     r && r->name == "D1_CHCR" && ps2::hardware_register(0x12001000)->name == "CSR");
     }
     // Disc helpers.
-    all &= check(out, "SYSTEM.CNF boot line", boot_executable("BOOT2 = cdrom0:\\SLUS_216.21;1\r\nVER = 1.00\r\n") == "SLUS_216.21");
+    all &= check(out, "SYSTEM.CNF boot line",
+                 boot_executable("BOOT2 = cdrom0:\\SLUS_216.21;1\r\nVER = 1.00\r\n") == "SLUS_216.21");
+
+    // The guest window, memory and integer helpers, MMI, and the exact float model (src/cpu/). With the
+    // extracted executable present it also loads it into the window.
+    {
+        const Paths paths = default_paths();
+        all &= cpu::selftest(
+            [&](std::string_view name, bool ok, std::string_view detail) { return check(out, name, ok, detail); },
+            fs::exists(paths.executable()) ? paths.executable() : fs::path());
+    }
 
     out.end_array();
     out.field("ok", all);
@@ -198,7 +233,8 @@ std::vector<std::string_view> strings_with(std::span<const u8> bytes, std::span<
 int census(const Args& args, JsonWriter& out) {
     Paths paths = paths_for(args);
     if (paths.iso.empty()) paths.iso = find_iso(paths.root);
-    if (!fs::exists(paths.executable())) fail("{} is missing: run p3fes-tool extract first", display(paths.executable()));
+    if (!fs::exists(paths.executable()))
+        fail("{} is missing: run p3fes-tool extract first", display(paths.executable()));
     std::vector<u8> elf_bytes = read_file(paths.executable());
     if (hex(Sha256::of(elf_bytes)) != supported::kElfSha256)
         fail("{} is not the supported executable: run p3fes-tool extract again", display(paths.executable()));
@@ -230,7 +266,9 @@ int census(const Args& args, JsonWriter& out) {
         j.key("iop_output_examples").begin_array();
         for (size_t i = 0; i < std::min<size_t>(iop_output.size(), 6); ++i) j.value(iop_output[i]);
         j.end_array();
-        j.field("decoder_side", !ee_decoder.empty() && iop_decoder.empty() ? "EE" : iop_decoder.empty() ? "unknown" : "IOP");
+        j.field("decoder_side", !ee_decoder.empty() && iop_decoder.empty() ? "EE"
+                                : iop_decoder.empty()                      ? "unknown"
+                                                                           : "IOP");
         j.end_object();
     }
 
@@ -268,7 +306,8 @@ int inspect(const Args& args, JsonWriter& out) {
         out.end_object();
         return 0;
     }
-    if (!fs::exists(paths.executable())) fail("{} is missing: run p3fes-tool extract first", display(paths.executable()));
+    if (!fs::exists(paths.executable()))
+        fail("{} is missing: run p3fes-tool extract first", display(paths.executable()));
     const EeImage elf(read_file(paths.executable()));
     if (args.has("vu")) {
         const u32 start = parse_hex32(args.get("vu")) & ~7u;
@@ -302,9 +341,13 @@ int inspect(const Args& args, JsonWriter& out) {
     if (const ee::Function* f = analysis.function_containing(from)) {
         out.key("function").begin_object();
         out.field("start", std::format("0x{:08x}", f->start)).field("end", std::format("0x{:08x}", f->end));
-        out.field("instructions", f->instructions).field("seed", ee::seed_name(f->seed)).field("from_entry", f->from_entry);
+        out.field("instructions", f->instructions)
+            .field("seed", ee::seed_name(f->seed))
+            .field("from_entry", f->from_entry);
         if (auto it = named.find(f->start); it != named.end())
-            out.field("name", it->second.name).field("library", it->second.library).field("evidence", it->second.evidence);
+            out.field("name", it->second.name)
+                .field("library", it->second.library)
+                .field("evidence", it->second.evidence);
         out.end_object();
     }
     out.key("lines").begin_array();
@@ -353,7 +396,8 @@ int main(int argc, char** argv) {
             if (args.has("file")) {
                 const std::string spec = args.get("file");
                 const size_t colon = spec.find(':');
-                if (colon == std::string::npos || !args.has("to")) throw UsageError("extract --file <container>:<path> --to <file>");
+                if (colon == std::string::npos || !args.has("to"))
+                    throw UsageError("extract --file <container>:<path> --to <file>");
                 extract_one(paths_for(args), spec.substr(0, colon), spec.substr(colon + 1), utf8_path(args.get("to")));
                 out.begin_object().field("ok", true).field("written", args.get("to")).end_object();
             } else {
@@ -363,6 +407,24 @@ int main(int argc, char** argv) {
             code = census(args, out);
         } else if (args.command == "inspect") {
             code = inspect(args, out);
+        } else if (args.command == "recompile") {
+            const std::string stage = args.get("stage", "analysis");
+            if (stage != "analysis" && stage != "generate" && stage != "all" && stage != "tests")
+                throw UsageError("recompile --stage wants analysis, generate, all or tests");
+            RecompileOptions options;
+            options.generate = stage == "generate" || stage == "all";
+            options.tests = stage == "tests";
+            options.shard_kib = static_cast<u32>(std::stoul(args.get("shard-kib", "32")));
+            const std::string promote = args.get("promote", "on"), flags = args.get("flags", "lazy");
+            if (promote != "on" && promote != "off") throw UsageError("recompile --promote wants on or off");
+            if (flags != "lazy" && flags != "exact") throw UsageError("recompile --flags wants lazy or exact");
+            options.promote = promote == "on";
+            options.exact_flags = flags == "exact";
+            code = recompile_command(paths_for(args), options, out);
+        } else if (args.command == "run") {
+            code = run_command(paths_for(args), args.options, out);
+        } else if (args.command == "cpu") {
+            code = cpu_command(paths_for(args), args.options, out);
         } else if (args.command == "help" || args.command == "--help") {
             std::print("{}", kUsage);
             return 0;
@@ -372,6 +434,14 @@ int main(int argc, char** argv) {
     } catch (const UsageError& e) {
         std::println(stderr, "{}\n\n{}", e.what(), kUsage);
         return 2;
+    } catch (const cpu::GuestStop& e) {
+        // A guest stop unwinds out of translated code to here (src/cpu/stop.h).
+        out = JsonWriter();
+        const std::string report = cpu::stop_report_json(e);
+        out.begin_object().field("ok", false).key("stop").json(std::string_view(report).substr(0, report.size() - 1));
+        out.end_object();
+        std::println(stderr, "guest stop: {} at 0x{:08x}", cpu::stop_reason_name(e.reason), e.pc);
+        code = 1;
     } catch (const Failure& e) {
         out = JsonWriter();
         out.begin_object().field("ok", false).field("error", e.what()).end_object();

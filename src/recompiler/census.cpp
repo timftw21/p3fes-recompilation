@@ -55,7 +55,8 @@ std::string name_from_message(std::string_view s) {
     while (at < s.size() && s[at] == ' ') ++at;
     if (at < s.size() && s[at] == '[') {
         const auto id = read_ident(s, at + 1);
-        if (at + 1 + id.size() < s.size() && s[at + 1 + id.size()] == ']' && looks_like_function(id)) return std::string(id);
+        if (at + 1 + id.size() < s.size() && s[at + 1 + id.size()] == ']' && looks_like_function(id))
+            return std::string(id);
     }
     // CRI error codes: E followed by digits (and sometimes a letter), then ':' or a space.
     if (at + 2 < s.size() && s[at] == 'E' && s[at + 1] >= '0' && s[at + 1] <= '9') {
@@ -68,7 +69,8 @@ std::string name_from_message(std::string_view s) {
         const auto id = read_ident(s, at);
         size_t p = at + id.size();
         while (p < s.size() && s[p] == ' ') ++p;
-        if (p < s.size() && (s[p] == ':' || s[p] == ';' || s[p] == '(') && looks_like_function(id)) return std::string(id);
+        if (p < s.size() && (s[p] == ':' || s[p] == ';' || s[p] == '(') && looks_like_function(id))
+            return std::string(id);
     }
     // Trailing forms.
     std::string_view t = s;
@@ -136,7 +138,9 @@ std::vector<std::pair<u32, std::string_view>> all_strings(const EeImage& image, 
     size_t i = 0;
     while (i < img.size()) {
         size_t j = i;
-        while (j < img.size() && ((img[j] >= 0x20 && img[j] < 0x7f) || img[j] == '\n' || img[j] == '\r' || img[j] == '\t')) ++j;
+        while (j < img.size() &&
+               ((img[j] >= 0x20 && img[j] < 0x7f) || img[j] == '\n' || img[j] == '\r' || img[j] == '\t'))
+            ++j;
         if (j < img.size() && img[j] == 0 && j - i >= min)
             out.emplace_back(image.base() + static_cast<u32>(i),
                              std::string_view(reinterpret_cast<const char*>(img.data() + i), j - i));
@@ -372,8 +376,9 @@ void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter&
         for (const auto& [va, f] : a.functions()) {
             const auto it = named.find(va);
             t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", hex32(f.start), hex32(f.end), f.instructions,
-                             ee::seed_name(f.seed), f.from_entry ? "yes" : "no", it != named.end() ? it->second.name : "",
-                             it != named.end() ? it->second.library : "", it != named.end() ? it->second.evidence : "");
+                             ee::seed_name(f.seed), f.from_entry ? "yes" : "no",
+                             it != named.end() ? it->second.name : "", it != named.end() ? it->second.library : "",
+                             it != named.end() ? it->second.evidence : "");
         }
         write_text(knowledge / "functions.tsv", t);
     }
@@ -404,7 +409,8 @@ void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter&
         });
         std::string t = "mnemonic\tclass\tcount\tfunctions\n";
         for (const auto& [m, info] : rows)
-            t += std::format("{}\t{}\t{}\t{}\n", m, ee::class_name(info.first), info.second, mnemonic_functions[m].size());
+            t += std::format("{}\t{}\t{}\t{}\n", m, ee::class_name(info.first), info.second,
+                             mnemonic_functions[m].size());
         write_text(knowledge / "instruction_mnemonics.tsv", t);
     }
 
@@ -429,7 +435,9 @@ void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter&
         for (const ee::ConstantRef& c : a.constants()) {
             const auto reg = ps2::hardware_register(c.value);
             if (!reg) continue;
-            const std::string_view kind = c.kind == ee::RefKind::Load ? "load" : c.kind == ee::RefKind::Store ? "store" : "address";
+            const std::string_view kind = c.kind == ee::RefKind::Load    ? "load"
+                                          : c.kind == ee::RefKind::Store ? "store"
+                                                                         : "address";
             t += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", hex32(c.pc), kind, c.size ? std::to_string(c.size) : "",
                              hex32(c.value), reg->unit, reg->name, fn_label(c.pc));
             ++hardware_units[reg->unit];
@@ -449,9 +457,10 @@ void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter&
                              j.bounded ? "yes" : "no", fn_label(j.jr_pc));
         }
         for (const ee::PointerJump& p : a.pointer_jumps())
-            t += std::format("{}\ttail_call_through_pointer\t\t\t\t{}\t{}\n", hex32(p.pc),
-                             p.variable ? "the pointer variable at " + hex32(p.variable) : "the structure member " + p.member,
-                             fn_label(p.pc));
+            t += std::format(
+                "{}\ttail_call_through_pointer\t\t\t\t{}\t{}\n", hex32(p.pc),
+                p.variable ? "the pointer variable at " + hex32(p.variable) : "the structure member " + p.member,
+                fn_label(p.pc));
         for (const ee::UnresolvedJump& u : a.unresolved_jumps())
             t += std::format("{}\tunresolved\t\t\t\t{}\t{}\n", hex32(u.pc), u.reason, fn_label(u.pc));
         write_text(knowledge / "indirect_jumps.tsv", t);
@@ -468,11 +477,13 @@ void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter&
     std::map<std::string, u64> vu_upper, vu_lower;
     u64 vu_instructions = 0, vu_distinct_instructions = 0, vu_e = 0, vu_xgkick = 0, vu_invalid = 0;
     {
-        std::string t = "header\tchunks\tdma_tags\tinstructions\tload_address\tload_end\tsha256\tduplicate_of\tupper_nops\te_bits\txgkicks\tloi\tinvalid\n";
+        std::string t = "header\tchunks\tdma_tags\tinstructions\tload_address\tload_end\tsha256\tduplicate_of\tupper_"
+                        "nops\te_bits\txgkicks\tloi\tinvalid\n";
         for (const VuUpload& u : vu_uploads) {
-            t += std::format("{}\t{}\t{}\t{}\t0x{:x}\t0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", hex32(u.header), u.chunks, u.dma_ids,
-                             u.instructions, u.load_start * 8, u.load_end * 8, u.sha256,
-                             u.duplicate_of ? hex32(*u.duplicate_of) : "", u.nops, u.e_bits, u.xgkicks, u.loi, u.invalid);
+            t += std::format("{}\t{}\t{}\t{}\t0x{:x}\t0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", hex32(u.header), u.chunks,
+                             u.dma_ids, u.instructions, u.load_start * 8, u.load_end * 8, u.sha256,
+                             u.duplicate_of ? hex32(*u.duplicate_of) : "", u.nops, u.e_bits, u.xgkicks, u.loi,
+                             u.invalid);
             vu_instructions += u.instructions;
             vu_e += u.e_bits;
             vu_xgkick += u.xgkicks;
@@ -491,7 +502,9 @@ void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter&
         std::string m = "slot\tmnemonic\tcount\n";
         const auto emit = [&](std::string_view slot, const std::map<std::string, u64>& counts) {
             std::vector<std::pair<std::string, u64>> rows(counts.begin(), counts.end());
-            std::ranges::sort(rows, [](const auto& x, const auto& y) { return x.second != y.second ? x.second > y.second : x.first < y.first; });
+            std::ranges::sort(rows, [](const auto& x, const auto& y) {
+                return x.second != y.second ? x.second > y.second : x.first < y.first;
+            });
             for (const auto& [name, n] : rows) m += std::format("{}\t{}\t{}\n", slot, name, n);
         };
         emit("upper", vu_upper);
@@ -639,8 +652,8 @@ void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter&
     out.end_object();
     out.key("vcallms_sites").begin_array();
     for (const auto& [pc, target] : vcallms)
-        out.value(std::format("{} -> {} in {}", hex32(pc), target == ~0u ? std::string("CMSAR0") : std::format("0x{:x}", target),
-                              fn_label(pc)));
+        out.value(std::format("{} -> {} in {}", hex32(pc),
+                              target == ~0u ? std::string("CMSAR0") : std::format("0x{:x}", target), fn_label(pc)));
     out.end_array();
     out.end_object();
 
@@ -649,7 +662,9 @@ void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter&
     out.field("distinct_uploads", std::ranges::count_if(vu_uploads, [](const VuUpload& u) { return !u.duplicate_of; }));
     out.field("instructions", vu_instructions).field("distinct_instructions", vu_distinct_instructions);
     out.field("e_bits", vu_e).field("xgkicks", vu_xgkick).field("undecodable_pairs", vu_invalid);
-    if (!vu_uploads.empty()) out.field("first_header", hex32(vu_uploads.front().header)).field("last_header", hex32(vu_uploads.back().header));
+    if (!vu_uploads.empty())
+        out.field("first_header", hex32(vu_uploads.front().header))
+            .field("last_header", hex32(vu_uploads.back().header));
     out.end_object();
 
     out.key("library_stamps").begin_array();

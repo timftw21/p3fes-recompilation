@@ -293,7 +293,8 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
             if (find_def(sum_pc - 4, r, d) && d.op == Op::SLL && d.sa == 2) scaled = true;
         }
         if (!scaled) {
-            pointer_jumps_.push_back({jr_pc, 0, std::format("{}({}+{})", load.imm, gpr_name(sum.rs), gpr_name(sum.rt))});
+            pointer_jumps_.push_back(
+                {jr_pc, 0, std::format("{}({}+{})", load.imm, gpr_name(sum.rs), gpr_name(sum.rt))});
             return;
         }
         unresolved_.push_back({jr_pc, std::format("jr {}: table base not found", gpr_name(jr.rs))});

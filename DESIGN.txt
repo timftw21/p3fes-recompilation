@@ -169,8 +169,11 @@ Preserve guest addresses, memory layouts and CPU behaviour:
 - Registers: the 32 128-bit GPRs, HI/LO with HI1/LO1, SA, the FPU registers
   with ACC and FCR31, and VU0's VF0-VF31, VI0-VI15, ACC, Q, P, I, R and its
   MAC, status and clip flags live in a per-thread context. Each function
-  promotes them to locals (the upper 64 bits of a GPR only where live) and
-  computes flags only where they are consumed.
+  keeps the registers it uses in locals (a GPR's upper 64 bits only where
+  it uses them) and writes the changed ones back before a call, a kernel
+  call, a tail call, a return and a safe point's slow path; whatever runs
+  there leaves the thread's context as it found it. A flag is computed only
+  if some reached instruction can read it.
 - Integer: 32-bit operations sign-extend into 64 bits. Match the R5900's
   three-operand MULT/MULTU and MADD/MADDU, the MMI instructions with their
   saturation and SA-based funnel shifts (QFSRV), shift masking, and the
@@ -182,16 +185,20 @@ Preserve guest addresses, memory layouts and CPU behaviour:
   (exponent 255 is an ordinary number), overflow saturates to +/-max with the
   flags set, and rounding is toward zero, with the adder's and multiplier's
   own guard-bit behaviour. Every operation produces the hardware's bits.
-  src/cpu/ holds a bit-exact model of FPU and VU arithmetic; generated code
-  uses host SSE in round-toward-zero with flush-to-zero and
-  denormals-are-zero plus the clamping the hardware needs, and calls the
-  exact model for any operation whose host result can differ from it. The
+  src/cpu/ holds a bit-exact model of FPU and VU arithmetic. Generated code
+  never changes MXCSR (runtime and binding code share the thread): it widens
+  floats to doubles by bit operations (denormals read as zero, exponent 255
+  as a number), computes in double precision, where products and aligned
+  sums are exact and quotients and roots provably cannot round across a
+  float boundary, and truncates back by dropping the low 29 mantissa bits,
+  then saturates or flushes with the flags (src/cpu/fpfast.h gives the
+  proofs; p3fes-tool cpu --model checks every form against the model). The
   model follows the documentation (section 6); where that is silent or
   ambiguous, knowledge/fp_semantics.md records the question, the behaviour
   chosen and its evidence. MADD.S, MSUB.S and the VU's multiply-add
   forms round the product before the add: never fuse. CVT.W.S saturates;
-  DIV, SQRT and RSQRT by zero follow the hardware. VU0 macro instructions use
-  Clang vector extensions with destination masks and broadcast fields.
+  DIV, SQRT and RSQRT by zero follow the hardware. VU0 macro instructions run
+  four lanes at once with AVX2, with destination masks and broadcast fields.
   Hosts need x86-64-v3 (AVX2, BMI2).
 - Interrupts and atomicity: the R5900 has no LL/SC; the game and libraries
   protect shared state with DI/EI and by running in interrupt handlers.
@@ -466,9 +473,13 @@ references in ps2tek and PS2SDK, and the MIPS III and IV architecture
 manuals) is written down as the bit-exact model in src/cpu/, each rule citing
 its source. Unicorn (loaded at run time by p3fes-tool only, never by p3fes)
 independently checks the integer instructions the R5900 shares with MIPS
-III. Neither runs game code. Use generated edge cases. Headless runs can also
-capture function cases (registers plus touched memory) and replay them
-through the model and the translated code.
+III (its R4000 model) and the few later forms it has (MOVZ, MOVN, PREF,
+MADD, MADDU, through its MIPS64R2 model): single instructions, branch
+groups and whole leaf functions run from the original bytes. MMI
+instructions are checked against a second, scalar implementation written
+from their definitions. None of these runs game code. Use generated edge
+cases. Headless runs can also capture function cases (registers plus
+touched memory) and replay them through the model and the translated code.
 
 Where the documentation is silent or ambiguous (FPU and VU rounding corner
 cases, MMI saturation details, VU pipeline timing), record the question in
