@@ -5,13 +5,8 @@
 #include "cpu/arena.h"
 #include "cpu/guest.h"
 
-// Sources named in the comments:
-//   ps2tek      https://psi-rockin.github.io/ps2tek/ (EE COP1 floating point format, VU registers)
-//   EE manual   EE Core User's Manual and EE Core Instruction Set Manual (MMI, COP1), as recalled
-//   MIPS III    the MIPS III / R4000 architecture manual (unaligned loads and stores, integer arithmetic), as recalled
-//   knowledge/fp_semantics.md   the rule IDs (F-...) name rules the documentation does not settle
-// The manuals could not be read when these cases were written: a case that cites them pins the model's
-// behaviour, and fp_semantics.md says which of those behaviours are unverified.
+// EE Core Instruction Set Manual and VU User's Manual describe the instruction cases below.
+// knowledge/fp_semantics.md links the real-console captures used for hardware-specific expected values.
 
 namespace p3fes::cpu {
 
@@ -90,7 +85,7 @@ void test_arena(Cases& t, const fs::path& executable) {
       a.accessible(0x7000'0000, 0x4000) && !a.accessible(0x7000'3FFF, 2) && !a.accessible(0x6FFF'FFFF, 1) &&
           !a.accessible(0x7000'4000, 1));
     t("arena: the top of the address space and the BIOS ROM are inaccessible",
-      !a.accessible(0xFFFF'FFFF, 1) && !a.accessible(0xBFC0'0000, 1) && !a.accessible(0x7000'0000, u64{1} << 32));
+      !a.accessible(0xFFFF'FFFF, ~u64{0}) && !a.accessible(0xFFFF'FFFF, 1) && !a.accessible(0xBFC0'0000, 1) && !a.accessible(0x7000'0000, u64{1} << 32));
     poke<u32>(0x7000'0000, 0x1234'5678);
     poke<u32>(0x1100'4000, 0x9ABC'DEF0);
     t("arena: the scratchpad and VU0 data memory hold data separately from RAM",
@@ -146,6 +141,23 @@ void test_arena(Cases& t, const fs::path& executable) {
           ld(0x1008, 0);
       }));
 
+    // A four-byte LOAD with a BSS tail, followed by a separate zero-fill LOAD.
+    std::vector<u8> elf(120);
+    const auto put = [&]<class T>(size_t at, T value) { std::memcpy(elf.data() + at, &value, sizeof value); };
+    std::memcpy(elf.data(), "\x7F" "ELF\1\1", 6);
+    put(16, u16{2}); put(18, u16{8}); put(28, u32{52}); put(42, u16{32}); put(44, u16{2});
+    put(52, u32{1}); put(56, u32{116}); put(60, u32{0x4000}); put(68, u32{4}); put(72, u32{8});
+    put(84, u32{1}); put(92, u32{0x5000}); put(104, u32{4}); put(116, u32{0xABCD});
+    poke<u64>(0x4000, ~u64{0}); poke<u64>(0x5000, ~u64{0});
+    arena->load_image(EeImage(elf));
+    t("arena: LOAD clears its BSS tail and separate zero-fill segments",
+      peek<u64>(0x4000) == 0xABCD && peek<u64>(0x5000) == 0xFFFFFFFF00000000ull);
+    put(92, u32{0x01FFFFFE});
+    poke<u32>(0x4000, 0x1234);
+    bool rejected = false;
+    try { arena->load_image(EeImage(elf)); } catch (const Failure&) { rejected = true; }
+    t("arena: an invalid final LOAD leaves the first segment untouched", rejected && peek<u32>(0x4000) == 0x1234);
+
     if (!executable.empty()) {
         try {
             const EeImage image(read_file(executable));
@@ -154,7 +166,6 @@ void test_arena(Cases& t, const fs::path& executable) {
             const bool same_bytes =
                 std::memcmp(host(0xA000'0000 + image.base()), image.image().data(), image.image().size()) == 0;
             t("arena: the executable's image loads at 0x00100000 and shows through the mirrors", same_bytes);
-            t("arena: the memory after the image is zero", peek<u64>(image.end()) == 0);
         } catch (const Failure& e) {
             t("arena: the executable's image loads at 0x00100000 and shows through the mirrors", false, e.what());
         }
@@ -191,7 +202,7 @@ void test_integer(Cases& t) {
     const LoHi mau = maddu32(0xFFFF'FFFF'FFFF'FFFFull, 0, 1, 1);
     t("integer: maddu carries into HI", mau.lo == 0 && mau.hi == 1, std::format("{:x} {:x}", mau.lo, mau.hi));
     // DIV and DIVU: results with no host trap. 7 / 2 is exact arithmetic; the zero and INT_MIN / -1 results are
-    // F-INT-DIV (UNVERIFIED, emulator-derived).
+    // F-INT-DIV, including the zero-divisor results seen in the EE multiply/divide captures.
     const LoHi d1 = div32(7, 2);
     t("integer: div 7 / 2", d1.lo == 3 && d1.hi == 1);
     const LoHi d2 = div32(sx32(0xFFFF'FFF9), 2);
@@ -207,14 +218,15 @@ void test_integer(Cases& t) {
     const LoHi d7 = divu32(0xFFFF'FFFF, 2);
     t("integer: divu 0xffffffff / 2", d7.lo == 0x7FFF'FFFF && d7.hi == 1);
     // Traps and BREAK stop the run.
-    t("integer: teq fires on equal operands", stopped([] { teq(3, 3, 0x0010'0020); })->reason == StopReason::Trap);
+    const auto trap = stopped([] { teq(3, 3, 0x0010'0020); });
+    t("integer: teq fires on equal operands", trap && trap->reason == StopReason::Trap);
     t("integer: tne does not fire on equal operands", !stopped([] { tne(3, 3, 0); }));
     t("integer: tge is signed, tgeu unsigned",
       stopped([] { tge(1, ~0ull, 0); }).has_value() && !stopped([] { tgeu(1, ~0ull, 0); }));
     const auto b = stopped([] { brk(0x0010'0030, 7); });
     t("integer: break stops with its code", b && b->reason == StopReason::Break && b->arg0 == 7);
-    t.equal<u32>("integer: mtsab takes the byte count in bits", mtsab(0x13, 0x01), (0x3 ^ 0x1) << 3);
-    t.equal<u32>("integer: mtsah takes the halfword count in bits", mtsah(0x5, 0x0), 5 << 4);
+    t.equal<u32>("integer: mtsab takes the byte count", mtsab(0x13, 0x01), 0x3 ^ 0x1);
+    t.equal<u32>("integer: mtsah takes the halfword count in bytes", mtsah(0x5, 0x0), 5 * 2);
 }
 
 // ---- multimedia instructions (EE manual, MMI) ----
@@ -278,9 +290,9 @@ void test_mmi(Cases& t) {
     const V128 lo_bytes = as<V128>(U8x16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
     const V128 hi_bytes = as<V128>(U8x16{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31});
     check_vector(t, "mmi: qfsrv by 0 is rt", qfsrv(hi_bytes, lo_bytes, 0), lo_bytes);
-    check_vector(t, "mmi: qfsrv by 8 bits", qfsrv(hi_bytes, lo_bytes, 8),
+    check_vector(t, "mmi: qfsrv by 8 bits", qfsrv(hi_bytes, lo_bytes, 1),
                  as<V128>(U8x16{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}));
-    check_vector(t, "mmi: qfsrv by 64 bits", qfsrv(hi_bytes, lo_bytes, 64),
+    check_vector(t, "mmi: qfsrv by 64 bits", qfsrv(hi_bytes, lo_bytes, 8),
                  as<V128>(U8x16{8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}));
     t.equal<u64>("mmi: plzcw counts sign bits", plzcw(words(1, 0xFFFF'FFF0, 7, 7)), 30ull | (27ull << 32));
     t.equal<u64>("mmi: plzcw of zero and minus one", plzcw(words(0, 0xFFFF'FFFF, 0, 0)), 31ull | (31ull << 32));
@@ -304,8 +316,10 @@ void test_mmi(Cases& t) {
     check_vector(t, "mmi: pmaddh HI", r.hi, words(6, 8, 14, 16));
     r = phmadh(words(0, 0, 0, 0), words(0, 0, 0, 0), halves(1, 2, 3, 4, 5, 6, 7, 8), halves(1, 1, 1, 1, 1, 1, 1, 1));
     check_vector(t, "mmi: phmadh adds pairs", r.rd, words(3, 7, 11, 15));
+    check_vector(t, "mmi: phmadh writes odd products in LO", r.lo, words(3, 2, 11, 6));
     r = phmsbh(words(0, 0, 0, 0), words(0, 0, 0, 0), halves(1, 2, 3, 4, 5, 6, 7, 8), halves(1, 1, 1, 1, 1, 1, 1, 1));
     check_vector(t, "mmi: phmsbh subtracts pairs", r.rd, words(1, 1, 1, 1));
+    check_vector(t, "mmi: phmsbh complements odd products in HI", r.hi, words(1, ~4u, 1, ~8u));
     HiLo q = pdivw(words(7, 0, 0xFFFF'FFF8, 0), words(2, 0, 3, 0));
     t("mmi: pdivw",
       q.lo[0] == 3 && q.hi[0] == 1 && q.lo[1] == 0xFFFF'FFFF'FFFF'FFFEull && q.hi[1] == 0xFFFF'FFFF'FFFF'FFFEull);
@@ -332,7 +346,7 @@ void test_mmi(Cases& t) {
 
 // ---- the float model ----
 
-constexpr u32 kOne = 0x3F80'0000, kTwo = 0x4000'0000, kHalf = 0x3F00'0000, kMinusOne = 0xBF80'0000, kMax = 0x7F7F'FFFF;
+constexpr u32 kOne = 0x3F80'0000, kTwo = 0x4000'0000, kHalf = 0x3F00'0000, kMinusOne = 0xBF80'0000, kMax = 0x7FFF'FFFF;
 
 u32 run(u32 (*op)(u32, u32, u8&), u32 a, u32 b, u8* raised = nullptr) {
     u8 r = 0;
@@ -361,7 +375,7 @@ void test_float(Cases& t) {
     t.equal<u32>("float: overflow sets O and SO", st & (fpu::fcr31::O | fpu::fcr31::SO),
                  fpu::fcr31::O | fpu::fcr31::SO);
     st = 0;
-    t.equal<u32>("float: max * -2 saturates negative", fpu::mul_s(kMax, 0xC000'0000, st), 0xFF7F'FFFF);
+    t.equal<u32>("float: max * -2 saturates negative", fpu::mul_s(kMax, 0xC000'0000, st), 0xFFFF'FFFF);
     t.equal<u32>("float: the overflow flag clears on the next operation but SO stays",
                 (fpu::add_s(kOne, kOne, st), st & (fpu::fcr31::O | fpu::fcr31::SO)), fpu::fcr31::SO);
     st = 0;
@@ -370,7 +384,16 @@ void test_float(Cases& t) {
     // ps2tek: rounding is always toward zero. 1.5 * (1 + 2^-23) = 1.5 + 1.5 ulp: round-to-nearest gives
     // 0x3FC00002, truncation 0x3FC00001.
     t.equal<u32>("float: an inexact product is truncated", run(ps2f::mul, 0x3FC0'0000, 0x3F80'0001), 0x3FC0'0001);
-    t.equal<u32>("float: 1.0 / 3.0 is truncated", run(ps2f::div, kOne, 0x4040'0000), 0x3EAA'AAAA);
+    t.equal<u32>("float: hardware quotient just above 0.5", run(ps2f::div, kOne, 0x3FFF'FFFF), 0x3F00'0001);
+    t.equal<u32>("float: 1 times 129.5 loses the multiplier carry", fpu::mul_v(kOne, 0x4301'8000), 0x4301'7FFF);
+    t.equal<u32>("float: 129.5 times 1 retains the carry", fpu::mul_v(0x4301'8000, kOne), 0x4301'8000);
+    t.equal<u32>("float: adder underflow retains its low bits", fpu::sub_s(0x0080'008B, 0x0080'00EA, st), 0x803E'0000);
+    t.equal<u32>("float: sqrt(3) hardware result", fpu::sqrt_s(0x4040'0000, st), 0x3FDD'B3D7);
+    t.equal<u32>("float: rsqrt(1,25) hardware result", fpu::rsqrt_s(kOne, 0x41C8'0000, st), 0x3E4C'CCCD);
+    u8 ov = 0;
+    const u32 acc = fpu::acc_op<fastf::mul, true>(ov, nullptr, kMax, kTwo);
+    t("float: an overflowing ACC controls the following multiply-add with flags disabled",
+      ov && fpu::acc_op<fastf::madd, false>(ov, nullptr, acc, kMax, kMinusOne) == kMax);
     t.equal<u32>("float: 1 + 2^-24 truncates to 1", run(ps2f::add, kOne, 0x3380'0000), kOne);
     t.equal<u32>("float: 1 - 2^-24 is exact", run(ps2f::sub, kOne, 0x3380'0000), 0x3F7F'FFFF);
     t.equal<u32>("float: -1.5 * 1.5 is negative and truncated", run(ps2f::mul, 0xBFC0'0000, 0x3FC0'0000), 0xC010'0000);
@@ -399,14 +422,21 @@ void test_float(Cases& t) {
     st = 0;
     t.equal<u32>("float: 1 / 0 = +max", fpu::div_s(kOne, 0, st), kMax);
     t.equal<u32>("float: 1 / 0 sets D and SD", st, fpu::fcr31::D | fpu::fcr31::SD);
-    t.equal<u32>("float: -1 / 0 = -max", fpu::div_s(kMinusOne, 0, st), 0xFF7F'FFFF);
-    t.equal<u32>("float: 1 / -0 = -max", fpu::div_s(kOne, 0x8000'0000, st), 0xFF7F'FFFF);
+    t.equal<u32>("float: -1 / 0 = -max", fpu::div_s(kMinusOne, 0, st), 0xFFFF'FFFF);
+    t.equal<u32>("float: 1 / -0 = -max", fpu::div_s(kOne, 0x8000'0000, st), 0xFFFF'FFFF);
     st = 0;
     t.equal<u32>("float: 0 / 0 = +max", fpu::div_s(0, 0, st), kMax);
     t.equal<u32>("float: 0 / 0 sets I and SI, not D", st, fpu::fcr31::I | fpu::fcr31::SI);
     st = 0;
     t.equal<u32>("float: sqrt(-4) = 2", fpu::sqrt_s(0xC080'0000, st), kTwo);
     t.equal<u32>("float: sqrt(-4) sets I and SI", st, fpu::fcr31::I | fpu::fcr31::SI);
+    st = 0;
+    t("float: rsqrt of two exponent-zero operands raises invalid",
+      fpu::rsqrt_s(0x007FFFFF, 0x007FFFFF, st) == kMax && st == (fpu::fcr31::I | fpu::fcr31::SI));
+    st = 0;
+    t("float: rsqrt with a negative-zero divisor raises invalid and divide by zero",
+      fpu::rsqrt_s(kOne, 0x80000000, st) == kMax &&
+      st == (fpu::fcr31::I | fpu::fcr31::SI | fpu::fcr31::D | fpu::fcr31::SD));
     // Comparisons use the numeric order of flushed values.
     t("float: c.eq treats -0 and +0 as equal", fpu::c_eq_s(0x8000'0000, 0) && fpu::c_eq_s(0x0000'0001, 0));
     t("float: c.lt and c.le", fpu::c_lt_s(kMinusOne, kOne) && !fpu::c_lt_s(kOne, kOne) && fpu::c_le_s(kOne, kOne) &&
@@ -417,8 +447,10 @@ void test_float(Cases& t) {
     t.equal<u32>("float: cfc1 fcr31 reads the flush and rounding bits", fpu::cfc1(31, 0), 0x0100'0001);
     t.equal<u32>("float: ctc1 fcr31 keeps C, the flags and the sticky bits", fpu::ctc1_status(0xFFFF'FFFF),
                  0x0083'C078);
-    t.equal<u32>("float: cfc1 fcr0 is the revision", fpu::cfc1(0, 0), 0x2E00);
-    // F-ADD-ALIGN (UNVERIFIED): an operand 25 or more binades below the other does not take part.
+    t.equal<u32>("float: cfc1 fcr0 is the revision", fpu::cfc1(0, 0), 0x2E30);
+    t("float: CFC1 aliases select the revision or the status by index bit 4",
+      fpu::cfc1(15, 0) == 0x2E30 && fpu::cfc1(16, fpu::fcr31::C) == 0x01800001);
+    // F-ADD-ALIGN: an operand 25 or more binades below the other does not take part.
     t.equal<u32>("float: 1 - 2^-25 (F-ADD-ALIGN)", run(ps2f::sub, kOne, 0x3300'0000), kOne);
 }
 
@@ -436,7 +468,7 @@ void test_vu0(Cases& t) {
     t("vu0: vadd", out[0] == kTwo && out[1] == 0x4040'0000 && out[2] == 0x4080'0000 && out[3] == 0x40A0'0000);
     t("vu0: a plain result sets no flags", c.vu_mac == 0 && c.vu_status == 0);
 
-    // ps2tek, VU registers: overflow when the exponent field is 0xFF; the status flag's O bit follows the
+    // A result beyond the finite exponent range sets lane overflow. STATUS follows the
     // MAC flags and the sticky bit (bit 9) keeps it.
     context_reset(c);
     const u32 big[4] = {kMax, kMax, kMax, kMax};
@@ -518,10 +550,15 @@ void test_vu0(Cases& t) {
     vu0::ctc2(c, 0, 9, 0);
     t("vu0: ctc2 writes I and a 16-bit VI, ignores VI0",
       vu0::cfc2(c, 21, 0) == 0x3F80'0000 && vu0::cfc2(c, 5, 0) == 0x2345 && vu0::cfc2(c, 0, 0) == 0);
-    // FBRST (28) and VPU_STAT (29): no microprogram runs on VU0 or VU1, so reads give 0 and a write has nothing to
-    // break or reset (K-VU-CONTROL). The registers that start a microprogram (TPC 26, CMSAR1 31) still stop.
-    t("vu0: cfc2 of VPU_STAT and FBRST reads 0, ctc2 of FBRST is accepted",
-      vu0::cfc2(c, 29, 0x0010'0040) == 0 && vu0::cfc2(c, 28, 0x0010'0040) == 0 && !stopped([&] { vu0::ctc2(c, 28, 1, 0); }));
+    vu0::ctc2(c, 16, ~0u, 0);
+    vu0::ctc2(c, 17, ~0u, 0);
+    vu0::ctc2(c, 20, ~0u, 0);
+    t("vu0: STATUS sticky bits and R mantissa are writable, MAC is read-only",
+      vu0::cfc2(c, 16, 0) == 0xFC0 && vu0::cfc2(c, 17, 0) == 0 && vu0::cfc2(c, 20, 0) == 0x7FFFFF);
+    vu0::ctc2(c, 28, 0x0C0C, 0);
+    t("vu0: FBRST retains D/T enables while VPU_STAT stays idle", vu0::cfc2(c, 28, 0) == 0x0C0C && !vu0::cfc2(c, 29, 0));
+    vu0::ctc2(c, 28, ~0u, 0);
+    t("vu0: resetting both units clears FBRST", !vu0::cfc2(c, 28, 0));
     const auto cmsar1 = stopped([&] { vu0::ctc2(c, 31, 1, 0x0010'0044); });
     t("vu0: ctc2 of CMSAR1 (which would start a VU1 microprogram) stops at the instruction",
       cmsar1 && cmsar1->reason == StopReason::UnsupportedInstruction && cmsar1->pc == 0x0010'0044);
@@ -553,6 +590,8 @@ void noop_function(Context&) {}
 void test_runtime(Cases& t) {
     static const FunctionEntry table[] = {
         {0x0010'0000, noop_function}, {0x0010'0010, noop_function}, {0x0020'0000, noop_function}};
+    size_t prior_count;
+    const auto* prior_table = function_table(prior_count);
     set_function_table(table, 3);
     t("runtime: the function table finds its entries",
       lookup_function(0x0010'0000) && lookup_function(0x0010'0010) && lookup_function(0x0020'0000));
@@ -563,6 +602,8 @@ void test_runtime(Cases& t) {
       miss && miss->reason == StopReason::UnknownIndirectTarget && miss->arg0 == 0x0010'0004 &&
           miss->pc == 0x0010'0020);
     set_function_table(nullptr, 0);
+    t("runtime: an empty function table rejects every address", !lookup_function(0) && !function_containing(1));
+    set_function_table(prior_table, prior_count);
 
     Context c;
     context_reset(c);
@@ -575,10 +616,18 @@ void test_runtime(Cases& t) {
     t("runtime: a hardware access stops naming the register",
       hardware && hardware->reason == StopReason::HardwareReached && hardware->arg0 == 0x1000'F000 &&
           hardware->text[0] != 0);
+    const auto reserved = stopped([&] { mfc0(c, 31, 0x100040, 0x4002F800); });
+    t("runtime: an unsupported COP0 read reports its register, PC and instruction",
+      reserved && reserved->reason == StopReason::UnsupportedInstruction && reserved->pc == 0x100040 &&
+      reserved->arg0 == 0x4002F800 && reserved->arg1 == 31);
     const u32 first = mfc0(c, cop0reg::Count);
     t("runtime: COP0 Count advances between reads", mfc0(c, cop0reg::Count) != first);
-    t("runtime: BC0 and BC2 conditions stop until bound",
-      stopped([&] { cop0_condition(c, 0); }).has_value() && stopped([&] { vu0_condition(c, 0); }).has_value());
+    t("runtime: BC0 needs a system binding", stopped([&] { cop0_condition(c, 0); }).has_value());
+    t("runtime: BC2 sees the idle native VU1", !vu1_busy());
+    request_stop();
+    const auto interrupted = stopped([&] { safe_point(c, 0x100); });
+    clear_stop_request();
+    t("runtime: a stop request reaches the next safe point", interrupted && interrupted->reason == StopReason::TimeLimit);
 }
 
 // ---- the context and the stop report ----

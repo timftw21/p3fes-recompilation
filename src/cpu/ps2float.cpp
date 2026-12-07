@@ -6,8 +6,6 @@ namespace p3fes::cpu::ps2f {
 
 namespace {
 
-using u128 = unsigned __int128;
-
 // A float split into its parts. `man` includes the hidden bit; it is 0 for a zero (exponent field 0, whatever
 // the fraction holds), and then `exp` is 0 too.
 struct Num {
@@ -25,7 +23,7 @@ u32 sign_of(bool neg) { return neg ? kSignBit : 0; }
 
 // Packs a normalised result (man has bit 23 set) with a biased exponent that may be out of range.
 u32 finish(bool neg, int exp, u32 man, u8& raised) {
-    if (exp >= 255) {
+    if (exp > 255) {
         raised |= kOverflow;
         return sign_of(neg) | kMaxFloat;
     }
@@ -41,34 +39,54 @@ int msb(u64 v) { return 63 - std::countl_zero(v); }
 // The top 24 bits of v, truncated; v has its most significant bit at index p.
 u32 top24(u64 v, int p) { return static_cast<u32>(p >= 23 ? v >> (p - 23) : v << (23 - p)); }
 
-// floor(sqrt(n)).
-u64 isqrt(u128 n) {
-    u128 root = 0, bit = u128{1} << 126;
-    while (bit > n) bit >>= 2;
-    while (bit) {
-        if (n >= root + bit) {
-            n -= root + bit;
-            root = (root >> 1) + bit;
-        } else {
-            root >>= 1;
-        }
-        bit >>= 2;
-    }
-    return static_cast<u64>(root);
+// Carry-save form. Each bit column emits its parity and a carry to the next column.
+struct Columns {
+    u32 sum, carry;
+};
+Columns compress(u32 a, u32 b, u32 c) {
+    return {a ^ b ^ c, ((a & b) | (b & c) | (a & c)) << 1};
 }
 
-// floor(n / d) by binary long division: clang-cl would call a compiler-rt routine for 128-bit division.
-u128 divide(u128 n, u64 d) {
-    u128 quotient = 0, rest = 0;
-    for (int i = 127; i >= 0; --i) {
-        rest = (rest << 1) | ((n >> i) & 1);
-        quotient <<= 1;
-        if (rest >= d) {
-            rest -= d;
-            quotient |= 1;
-        }
+// The multiplier drops the carry across column 15 in its radix-four Booth array.
+// Only the bottom eight multiplier digits can affect that column. Higher columns
+// and the final normalization are identical to an ordinary unsigned product.
+u64 significand_product(u32 a, u32 b) {
+    const u64 product = static_cast<u64>(a) * b;
+    if ((product & 0x7FFFFF) >= 0x8000 || !(b & 0xFFFF)) return product;
+    u32 row[8], correction[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned position = 2 * i;
+        const unsigned group = ((b << 1) >> position) & 7;
+        // Booth digits in order are 0, +1, +1, +2, -2, -1, -1, 0.
+        const int digit = static_cast<int>(group & 1) + static_cast<int>((group >> 1) & 1)
+                          - static_cast<int>((group >> 2) * 2);
+        const u32 magnitude = a * static_cast<u32>(digit < 0 ? -digit : digit);
+        row[i] = (digit < 0 ? ~magnitude : magnitude) << position;
+        correction[i] = digit < 0 ? 1u << position : 0;
     }
-    return quotient;
+    const Columns low = compress(row[1], row[2], row[3]);
+    Columns high = compress(row[4] & ~0x7FFu, row[5] & ~0xFFFu, row[6]);
+    high.carry |= correction[6] | (row[5] & 0x800);
+    row[7] |= correction[5] + (row[5] & 0x400);
+    const Columns left = compress(row[0], low.sum, low.carry);
+    const Columns right = compress(row[7], high.sum, high.carry);
+    const Columns middle = compress(left.carry, right.sum, right.carry);
+    const Columns last = compress(left.sum, middle.sum, middle.carry);
+    const u32 retained = last.sum ^ (last.carry + correction[7]);
+    return product - ((product ^ retained) & 0x8000);
+}
+
+// The FDIV unit emits 25 signed radix-two digits. The trial digit sees the high
+// remainder columns and the OR of the low columns, before carry propagation.
+// This last-digit decision differs from both IEEE rounding and exact truncation.
+int advance_remainder(Columns& rem, u32 term, int digit) {
+    const u32 addend = digit > 0 ? ~term : digit < 0 ? term : 0;
+    const Columns next = compress(rem.sum, rem.carry + (digit > 0), addend);
+    const Columns select = digit ? next : rem;
+    const s32 estimate = static_cast<s32>(((select.sum & 0xFF000000) + select.carry) |
+                                          (select.sum & 0x00FFFFFF));
+    rem = {next.sum << 1, next.carry << 1};
+    return estimate >= (1 << 23) ? 1 : estimate < -(1 << 24) ? -1 : 0;
 }
 
 }  // namespace
@@ -82,13 +100,18 @@ u32 add(u32 a, u32 b, u8& raised) {
     // A smaller operand 25 or more binades below the larger one does not take part (F-ADD-ALIGN).
     const int shift = x.exp - y.exp;
     if (shift >= 25) return finish(x.neg, x.exp, x.man, raised);
-    // 26 extra bits hold every bit of the shifted operand, so the sum is exact; it is truncated below.
-    const u64 larger = static_cast<u64>(x.man) << 26;
-    const u64 smaller = (static_cast<u64>(y.man) << 26) >> shift;
-    const u64 sum = x.neg == y.neg ? larger + smaller : larger - smaller;
-    if (sum == 0) return 0;  // exact cancellation gives +0
+    const u32 larger = x.man << 1;
+    const u32 smaller = (y.man << 1) >> shift;  // one alignment guard bit
+    const u32 sum = x.neg == y.neg ? larger + smaller : larger - smaller;
+    if (!sum) return 0;
     const int p = msb(sum);
-    return finish(x.neg, x.exp + p - 49, top24(sum, p), raised);
+    const u32 man = top24(sum, p);
+    const int exp = x.exp + p - 24;
+    if (exp <= 0) {
+        raised |= kUnderflow;
+        return sign_of(x.neg) | (man & 0x7FFFFF);  // readable residue, zero on arithmetic input
+    }
+    return finish(x.neg, exp, man, raised);
 }
 
 u32 sub(u32 a, u32 b, u8& raised) { return add(a, b ^ kSignBit, raised); }
@@ -97,7 +120,7 @@ u32 mul(u32 a, u32 b, u8& raised) {
     const Num x = unpack(a), y = unpack(b);
     const bool neg = x.neg != y.neg;
     if (x.man == 0 || y.man == 0) return sign_of(neg);
-    const u64 product = static_cast<u64>(x.man) * y.man;  // 2^46 <= product < 2^48
+    const u64 product = significand_product(x.man, y.man);
     int exp = x.exp + y.exp - 127;
     u32 man;
     if (product >> 47) {
@@ -117,66 +140,67 @@ u32 div(u32 a, u32 b, u8& raised) {
         return sign_of(neg) | kMaxFloat;
     }
     if (x.man == 0) return sign_of(neg);
-    const u64 q = (static_cast<u64>(x.man) << 30) / y.man;  // 2^29 < q < 2^31
-    int exp = x.exp - y.exp + 127;
-    u32 man;
-    if (q >> 30) {
-        man = static_cast<u32>(q >> 7);
-    } else {
-        man = static_cast<u32>(q >> 6);
-        exp -= 1;
+    Columns rem{x.man << 2, 0};
+    u32 q = 0;
+    int digit = 1;
+    for (int i = 0; i < 25; ++i) {
+        q = (q << 1) + static_cast<u32>(digit);
+        digit = advance_remainder(rem, y.man << 2, digit);
     }
-    return finish(neg, exp, man, raised);
+    const bool high = q >= 0x1000000;
+    return finish(neg, x.exp - y.exp + 126 + high, high ? q >> 1 : q, raised);
 }
 
 u32 sqrt(u32 v, u8& raised) {
     const Num x = unpack(v);
-    if (x.man == 0) return 0;
     if (x.neg) raised |= kInvalid;
-    // |v| = man * 2^u with u even, so the root is sqrt(man) * 2^(u/2).
-    u64 man = x.man;
-    int u = x.exp - 150;
-    if (u & 1) {
-        man <<= 1;
-        u -= 1;
+    if (!x.man) return 0;
+    Columns rem{x.man << (x.exp & 1 ? 1 : 2), 0};
+    u32 root = 0;
+    int digit = 1;
+    for (u32 place = 1u << 24; place; place >>= 1) {
+        const u32 change = static_cast<u32>(digit) * place;
+        const u32 trial = root + change;
+        root += change * 2;
+        digit = advance_remainder(rem, trial, digit);
     }
-    constexpr int kScale = 20;
-    const u64 root = isqrt(u128{man} << (2 * kScale));  // floor(sqrt(man) * 2^kScale)
-    const int p = msb(root);
-    return finish(false, p + u / 2 - kScale + 127, top24(root, p), raised);
+    return finish(false, (x.exp + 127) / 2, root >> 2, raised);
 }
 
 u32 rsqrt(u32 a, u32 b, u8& raised) {
-    const Num x = unpack(a), y = unpack(b);
-    if (y.man == 0) {
-        raised |= x.man == 0 ? kInvalid : kDivZero;
-        return sign_of(x.neg) | kMaxFloat;
-    }
-    if (y.neg) raised |= kInvalid;
-    if (x.man == 0) return sign_of(x.neg);
-    // a / sqrt(mb * 2^u) with u even: floor(ma * 2^kScale / sqrt(mb)) = isqrt(floor(ma^2 * 2^(2 kScale) / mb)).
-    u64 mb = y.man;
-    int u = y.exp - 150;
-    if (u & 1) {
-        mb <<= 1;
-        u -= 1;
-    }
-    constexpr int kScale = 30;
-    const u128 numerator = (u128{x.man} * x.man) << (2 * kScale);
-    const u64 q = isqrt(divide(numerator, mb));
-    const int p = msb(q);
-    return finish(x.neg, p + (x.exp - 150) - kScale - u / 2 + 127, top24(q, p), raised);
+    const u32 root = sqrt(b, raised);
+    return div(a, root, raised);
 }
 
-// The product is rounded to a float before the add; its own flags are not reported (F-MADD-STAGES).
-u32 madd(u32 acc, u32 a, u32 b, u8& raised) {
-    u8 product_flags = 0;
-    return add(acc, mul(a, b, product_flags), raised);
+u32 accumulate(u32 acc, bool acc_overflow, u32 product, u8 product_flags, bool subtract, u8& raised) {
+    const u32 magnitude = product & ~kSignBit;
+    const bool negative_product = (product & kSignBit) != 0;
+    if (subtract) product ^= kSignBit;
+    if (product_flags & kUnderflow) raised |= kProductUnderflow;
+    u32 result;
+    if (product_flags & kOverflow || acc_overflow) {
+        raised |= kOverflow;
+        result = product_flags & kOverflow ? product : acc;
+    } else {
+        result = add(acc, product, raised);
+    }
+    if (acc_overflow || (!(product_flags & kOverflow) && (raised & (kOverflow | kUnderflow)))) {
+        if (!magnitude) raised |= kProductZero;
+        if (negative_product) raised |= kProductNegative;
+    }
+    return result;
 }
 
-u32 msub(u32 acc, u32 a, u32 b, u8& raised) {
-    u8 product_flags = 0;
-    return sub(acc, mul(a, b, product_flags), raised);
+u32 madd(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow) {
+    u8 flags = 0;
+    const u32 product = mul(a, b, flags);
+    return accumulate(acc, acc_overflow, product, flags, false, raised);
+}
+
+u32 msub(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow) {
+    u8 flags = 0;
+    const u32 product = mul(a, b, flags);
+    return accumulate(acc, acc_overflow, product, flags, true, raised);
 }
 
 }  // namespace p3fes::cpu::ps2f
@@ -191,6 +215,7 @@ constexpr u32 kCauseID = fcr31::I | fcr31::D;
 // Clears the cause bits the operation owns, then sets what it raised together with the sticky copies.
 void update(u32& status, u32 cleared, u8 raised) {
     status &= ~cleared;
+    if (raised & ps2f::kProductUnderflow) status |= fcr31::SU;
     if (raised & ps2f::kOverflow) status |= fcr31::O | fcr31::SO;
     if (raised & ps2f::kUnderflow) status |= fcr31::U | fcr31::SU;
     if (raised & ps2f::kInvalid) status |= fcr31::I | fcr31::SI;
@@ -223,7 +248,7 @@ u32 mul_s(u32 fs, u32 ft, u32& status) {
 u32 div_s(u32 fs, u32 ft, u32& status) {
     u8 raised = 0;
     const u32 r = ps2f::div(fs, ft, raised);
-    update(status, kCauseOU | kCauseID, raised);
+    update(status, kCauseID, raised & (ps2f::kInvalid | ps2f::kDivZero));
     return r;
 }
 
@@ -237,20 +262,20 @@ u32 sqrt_s(u32 ft, u32& status) {
 u32 rsqrt_s(u32 fs, u32 ft, u32& status) {
     u8 raised = 0;
     const u32 r = ps2f::rsqrt(fs, ft, raised);
-    update(status, kCauseOU | kCauseID, raised);
+    update(status, kCauseID, raised & (ps2f::kInvalid | ps2f::kDivZero));
     return r;
 }
 
-u32 madd_s(u32 acc, u32 fs, u32 ft, u32& status) {
+u32 madd_s(u32 acc, u32 fs, u32 ft, u32& status, bool acc_overflow) {
     u8 raised = 0;
-    const u32 r = ps2f::madd(acc, fs, ft, raised);
+    const u32 r = ps2f::madd(acc, fs, ft, raised, acc_overflow);
     update(status, kCauseOU, raised);
     return r;
 }
 
-u32 msub_s(u32 acc, u32 fs, u32 ft, u32& status) {
+u32 msub_s(u32 acc, u32 fs, u32 ft, u32& status, bool acc_overflow) {
     u8 raised = 0;
-    const u32 r = ps2f::msub(acc, fs, ft, raised);
+    const u32 r = ps2f::msub(acc, fs, ft, raised, acc_overflow);
     update(status, kCauseOU, raised);
     return r;
 }

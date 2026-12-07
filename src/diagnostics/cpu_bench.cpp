@@ -62,7 +62,7 @@ void nothing(Context&) {}
 // Ends a run that does not return (a loop on these inputs) through the runtime's time limit.
 class Watchdog {
 public:
-    explicit Watchdog(Context& c) : context_(c), thread_([this](std::stop_token token) { watch(token); }) {}
+    Watchdog() : thread_([this](std::stop_token token) { watch(token); }) {}
     void arm(std::chrono::milliseconds limit) {
         std::lock_guard lock(mutex_);
         deadline_ = Clock::now() + limit;
@@ -71,7 +71,7 @@ public:
     void disarm() {
         std::lock_guard lock(mutex_);
         armed_ = false;
-        __atomic_store_n(&context_.pending_event, u8{0}, __ATOMIC_RELAXED);
+        clear_stop_request();
     }
 
 private:
@@ -81,11 +81,10 @@ private:
             std::lock_guard lock(mutex_);
             if (armed_ && Clock::now() > deadline_) {
                 armed_ = false;
-                request_stop(context_);
+                request_stop();
             }
         }
     }
-    Context& context_;
     std::mutex mutex_;
     Clock::time_point deadline_;
     bool armed_ = false;
@@ -207,7 +206,7 @@ u64 run_bench(const Paths& paths, const CpuOptions& options, JsonWriter& out) {
     const std::vector<u8> pristine(layout::host_address(0), layout::host_address(0) + layout::kRamSize);
     Context c;
     context_reset(c);
-    Watchdog watchdog(c);
+    Watchdog watchdog;
 
     // The cost of the driver's own loop, taken off every measurement.
     g_job = {};
@@ -297,7 +296,7 @@ u64 run_signatures(const Paths& paths, const CpuOptions& options, JsonWriter& ou
     set_function_table(guest::kFunctionTable, guest::kFunctionTableSize);
     const std::vector<u8> pristine(layout::host_address(0), layout::host_address(0) + layout::kRamSize);
     Context c;
-    Watchdog watchdog(c);
+    Watchdog watchdog;
 
     out.field("note", "per function: address, how it ended, a hash of the registers (when it returned) and of the "
                       "memory it changed");

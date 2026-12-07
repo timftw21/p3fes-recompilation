@@ -223,16 +223,21 @@ translated.
 
 ## VU control registers
 
-- **K-VU-CONTROL** `cfc2` of FBRST (VU control register 28) and VPU_STAT (29)
-  reads 0, and `ctc2` of FBRST is accepted and changes nothing. VU0 runs only
-  in macro mode (no microprogram is ever started) and VU1's programs are
-  replaced by native drawing, so neither unit is ever busy and there is
-  nothing to force to break or to reset; the game's VIF and VU reset function
-  (0x004d6b10) reads FBRST, sets bits and writes it back. The registers that
-  would start a microprogram (TPC, CMSAR1) still stop. Source: ps2tek (the
-  VU0 control registers); the values are **own choice**. UNVERIFIED.
+- **K-VU-CONTROL** The game's reset routine at 0x004d6b10 reads and writes FBRST (28).
+  The D/T enable bits survive a readback. Break and reset commands read back as zero.
+  An all-ones write resets both units and reads back as zero on the recorded console.
+  Mixed enable/reset combinations for a single unit are **unverified**.
+  VPU_STAT (29) and the BC2 operating condition see an idle VU1 because drawing runs natively.
+  TPC is read-only. Writing CMSAR1 still stops at the attempted microprogram start.
+  [Sony VU User's Manual, sections 5.1.3 and 5.5.1](https://docs.alexrp.com/mips/ee_vu.pdf#page=201) · [Hardware control-register readback](https://github.com/unknownbrackets/ps2autotests/blob/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu/vu0_macro/transfer.expected)
 
 ## COP0
+
+- **K-COP0-READ** The reached MFC0 forms read Status (12) and TagLo (28).
+  Status comes from the running thread. The native guest window is coherent and
+  has no dirty cache lines, so the reset TagLo value is zero. Count (9) reads the
+  guest clock with the kernel installed. Other reads stop with the register,
+  instruction and PC until their native semantics are established.
 
 - **K-COP0-STATUS** `mtc0 Status` that changes only the coprocessor-usable bits
   (CU0 to CU3, bits 28-31) is stored: the game sets CU2 at 0x004e01d0 before it

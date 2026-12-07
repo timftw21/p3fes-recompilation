@@ -11,7 +11,6 @@ namespace {
 
 const FunctionEntry* g_table = nullptr;
 size_t g_table_size = 0;
-std::atomic<bool> g_stop_requested{false};
 SyscallHandler g_syscall_handler = nullptr;
 SafePointHandler g_safe_point_handler = nullptr;
 CountHandler g_count_handler = nullptr;
@@ -23,6 +22,7 @@ Cop0ConditionHandler g_cop0_condition = nullptr;
 
 }  // namespace
 
+std::atomic<bool> g_stop_requested{false};
 CallTraceHandler g_call_trace = nullptr;
 void set_call_trace(CallTraceHandler handler) { g_call_trace = handler; }
 
@@ -37,6 +37,7 @@ const FunctionEntry* function_table(size_t& count) {
 }
 
 GuestFn lookup_function(u32 address) {
+    if (!g_table_size) return nullptr;
     const FunctionEntry* end = g_table + g_table_size;
     const FunctionEntry* it = std::lower_bound(g_table, end, address,
                                                [](const FunctionEntry& e, u32 a) { return e.address < a; });
@@ -44,6 +45,7 @@ GuestFn lookup_function(u32 address) {
 }
 
 u32 function_containing(u32 pc) {
+    if (!g_table_size) return 0;
     const FunctionEntry* end = g_table + g_table_size;
     const FunctionEntry* it = std::upper_bound(g_table, end, pc,
                                                [](u32 a, const FunctionEntry& e) { return a < e.address; });
@@ -62,19 +64,12 @@ void safe_point(Context& c, u32 pc) {
         return;
     }
     // No kernel: only a requested stop matters, and nothing else needs the budget.
-    c.pending_event = 0;
     c.budget = kUnlimitedBudget;
     if (g_stop_requested.load(std::memory_order_relaxed)) stop(StopReason::TimeLimit, pc);
 }
 
-void request_stop(Context& c) {
-    g_stop_requested.store(true, std::memory_order_relaxed);
-    __atomic_store_n(&c.pending_event, u8{1}, __ATOMIC_RELAXED);
-}
-
 void request_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
 
-bool stop_requested() { return g_stop_requested.load(std::memory_order_relaxed); }
 void clear_stop_request() { g_stop_requested.store(false, std::memory_order_relaxed); }
 
 void set_syscall_handler(SyscallHandler handler) { g_syscall_handler = handler; }
@@ -146,16 +141,18 @@ void unbound_function(Context& c, u32 address, const char* name) {
 
 void set_count_handler(CountHandler handler) { g_count_handler = handler; }
 
-u32 mfc0(Context& c, unsigned reg) {
+u32 mfc0(Context& c, unsigned reg, u32 pc, u32 word) {
     if (reg == cop0reg::Count) {
         if (g_count_handler) return g_count_handler(c);
         // No guest clock: count up on every read so that code waiting for it to advance finishes.
         c.cop0[reg] += 0x100;
+    } else if (reg != cop0reg::Status && reg != cop0reg::TagLo) {
+        stop(StopReason::UnsupportedInstruction, pc, word, reg, std::format("mfc0 register {} outside the kernel binding", reg));
     }
-    return c.cop0[reg & 31];
+    return c.cop0[reg];
 }
 
-void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value) {
+void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value, u32 word) {
     constexpr u32 kCoprocessorUsable = 0xF000'0000u;
     if (reg == cop0reg::Status) {
         const u32 old = c.cop0[cop0reg::Status];
@@ -163,9 +160,10 @@ void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value) {
             c.cop0[cop0reg::Status] = value;
             return;
         }
-        stop(StopReason::UnsupportedInstruction, pc, value, old, "mtc0 Status changes more than CU0-CU3");
+        stop(StopReason::UnsupportedInstruction, pc, word, reg,
+             std::format("mtc0 Status from 0x{:08x} to 0x{:08x} changes more than CU0-CU3", old, value));
     }
-    stop(StopReason::UnsupportedInstruction, pc, value, reg, "mtc0 outside the kernel binding");
+    stop(StopReason::UnsupportedInstruction, pc, word, reg, std::format("mtc0 register {} outside the kernel binding", reg));
 }
 
 void set_cop0_condition_handler(Cop0ConditionHandler handler) { g_cop0_condition = handler; }
@@ -174,7 +172,6 @@ bool cop0_condition(Context& c, u32 pc) {
     if (g_cop0_condition) return g_cop0_condition(c, pc);
     stop(StopReason::UnsupportedInstruction, pc, 0, 0, "bc0 (CPCOND0)");
 }
-bool vu0_condition(Context&, u32 pc) { stop(StopReason::UnsupportedInstruction, pc, 0, 0, "bc2 (VU0 busy)"); }
 
 void stop_unsupported(u32 pc, u32 word, const char* name) {
     stop(StopReason::UnsupportedInstruction, pc, word, 0, name);

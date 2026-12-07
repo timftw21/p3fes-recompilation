@@ -59,21 +59,19 @@ void make_inaccessible(u32 guest, u64 size) {
 // Gives back everything inside the window: views of the RAM section, the private blocks and the remaining
 // placeholders are all ours.
 void release_window(HANDLE ram) {
-    struct Allocation {
-        void* base;
-        bool mapped;
-    };
-    std::vector<Allocation> allocations;
+    // Private blocks can contain several protection regions. Find the entire allocation's end
+    // while we still own it, so cleanup never queries freed space or needs a heap allocation.
     for (u64 at = kBase; at < kBase + layout::kWindowSize;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info) == 0) break;
-        if (info.State != MEM_FREE && (allocations.empty() || allocations.back().base != info.AllocationBase))
-            allocations.push_back({info.AllocationBase, info.Type == MEM_MAPPED});
-        at = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
-    }
-    for (const Allocation& a : allocations) {
-        if (a.mapped) UnmapViewOfFile2(GetCurrentProcess(), a.base, 0);
-        else VirtualFree(a.base, 0, MEM_RELEASE);
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info)) break;
+        const auto base = info.AllocationBase;
+        const bool mapped = info.Type == MEM_MAPPED;
+        do {
+            at = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
+        } while (at < kBase + layout::kWindowSize &&
+                 VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info) && info.AllocationBase == base);
+        if (mapped) UnmapViewOfFile2(GetCurrentProcess(), base, 0);
+        else if (base) VirtualFree(base, 0, MEM_RELEASE);
     }
     if (ram) CloseHandle(ram);
 }
@@ -82,10 +80,12 @@ void release_window(HANDLE ram) {
 
 Arena::Arena() {
     if (!VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(kBase), layout::kWindowSize,
-                       MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0))
+                       MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0)) {
+        const DWORD error = GetLastError();
         fail("cannot reserve the guest window at 0x{:x} ({} GiB): the address range is taken or unavailable "
              "(Windows error {}); {}",
-             kBase, layout::kWindowSize >> 30, GetLastError(), first_occupant());
+             kBase, layout::kWindowSize >> 30, error, first_occupant());
+    }
     try {
         // One pagefile-backed section is main RAM; every mirror maps all of it, so aliases are the same pages.
         HANDLE section =
@@ -124,7 +124,7 @@ Arena::Arena() {
 Arena::~Arena() { release_window(static_cast<HANDLE>(ram_)); }
 
 bool Arena::accessible(u32 guest, u64 size) const {
-    if (guest + size > layout::kWindowSize) return false;
+    if (size > layout::kWindowSize - guest) return false;
     const u64 end = kBase + guest + size;
     for (u64 at = kBase + guest; at < end;) {
         MEMORY_BASIC_INFORMATION info{};
@@ -137,17 +137,23 @@ bool Arena::accessible(u32 guest, u64 size) const {
 
 void Arena::write(u32 guest, std::span<const u8> bytes) {
     if (!accessible(guest, bytes.size())) fail("guest memory 0x{:08x}+0x{:x} is not accessible", guest, bytes.size());
-    std::memcpy(host(guest), bytes.data(), bytes.size());
+    if (!bytes.empty()) std::memcpy(host(guest), bytes.data(), bytes.size());
 }
 
 void Arena::load_image(const EeImage& image) {
-    write(image.base(), image.image());
-    for (const ElfSegment& s : image.segments())
-        if (s.type == 1 && s.vaddr == image.base() && s.memsz > s.filesz) {
-            if (!accessible(s.vaddr + s.filesz, s.memsz - s.filesz))
-                fail("the executable's memory 0x{:08x}+0x{:x} does not fit main RAM", s.vaddr, s.memsz);
-            std::memset(host(s.vaddr + s.filesz), 0, s.memsz - s.filesz);
-        }
+    // Validate every LOAD range before modifying RAM, including segments that only reserve zeroed memory.
+    for (const ElfSegment& s : image.segments()) {
+        if (s.type != 1) continue;
+        u32 offset;
+        if (s.filesz > s.memsz || (s.memsz && (!layout::ram_offset(s.vaddr, offset) ||
+                                                s.memsz > layout::kRamSize - offset)))
+            fail("the executable's segment 0x{:08x}+0x{:x} does not fit main RAM", s.vaddr, s.memsz);
+    }
+    for (const ElfSegment& s : image.segments()) {
+        if (s.type != 1 || !s.memsz) continue;
+        if (s.filesz) write(s.vaddr, image.image());
+        if (s.memsz > s.filesz) std::memset(host(s.vaddr) + s.filesz, 0, s.memsz - s.filesz);
+    }
 }
 
 }  // namespace p3fes::cpu

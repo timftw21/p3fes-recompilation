@@ -6,9 +6,8 @@
 // machine state, applies the definition to a copy of the state, and compares the two whole contexts and the
 // memory around the access.
 //
-// The definitions: a quadword access ignores the low four address bits (EE Core Instruction Set Manual, as
-// recalled; knowledge/fp_semantics.md rule F-INT-UPPER for the register halves), LWC1 and SWC1 need a word-aligned
-// address (a misaligned one is an address error), MTSAB and MTSAH are rule F-INT-SA, an address is the low 32 bits
+// Integer LQ/SQ round down to a quadword boundary. LQC2/SQC2 require quadword alignment (VU User's Manual);
+// LWC1/SWC1 require word alignment. MTSAB and MTSAH follow F-INT-SA. Addresses use the low 32 bits
 // of base + offset (F-INT-EA), and EI and DI change Status.EIE only in kernel mode or at exception or error level
 // or with EDI set (ps2tek, $12 COP0.Status).
 
@@ -47,7 +46,7 @@ void randomize(Context& c, Rng& rng) {
     }
     c.hi = {rng.next(), rng.next()};
     c.lo = {rng.next(), rng.next()};
-    c.sa = rng.below(128);
+    c.sa = rng.below(16);
     c.fcr31 = static_cast<u32>(rng.next()) & fpu::fcr31::kWritable;
     c.fpu_acc = static_cast<u32>(rng.next());
     for (u32& f : c.fpr) f = static_cast<u32>(rng.next());
@@ -144,11 +143,13 @@ bool define(const ee::Insn& in, const Context& before, const std::vector<u8>& me
             return true;
         }
         case Op::LQC2:
+            if (address & 15) { e.stop = StopReason::AddressError; return true; }
             if (!in_memory(aligned, 16)) return false;
             if (in.rt)
                 for (unsigned k = 0; k < 4; ++k) e.after.vf[in.rt][k] = word_at(aligned + 4 * k);
             return true;
         case Op::SQC2: {
+            if (address & 15) { e.stop = StopReason::AddressError; return true; }
             if (!in_memory(aligned, 16)) return false;
             for (unsigned k = 0; k < 4; ++k) {
                 // VF0 reads as (0, 0, 0, 1.0).
@@ -168,10 +169,10 @@ bool define(const ee::Insn& in, const Context& before, const std::vector<u8>& me
             else put_word(address, before.fpr[in.rt]);
             return true;
         case Op::MTSAB:  // $zero is zero in the context
-            e.after.sa = ((static_cast<u32>(before.gpr[in.rs].lo) & 15) ^ (in.uimm & 15)) * 8;
+            e.after.sa = ((static_cast<u32>(before.gpr[in.rs].lo) & 15) ^ (in.uimm & 15));
             return true;
         case Op::MTSAH:
-            e.after.sa = ((static_cast<u32>(before.gpr[in.rs].lo) & 7) ^ (in.uimm & 7)) * 16;
+            e.after.sa = ((static_cast<u32>(before.gpr[in.rs].lo) & 7) ^ (in.uimm & 7)) * 2;
             return true;
         case Op::EI:
         case Op::DI: {
@@ -188,12 +189,28 @@ bool define(const ee::Insn& in, const Context& before, const std::vector<u8>& me
             // The registers the game reads are plain; Count is a stub clock that runs 0x100 ahead on each read
             // (runtime.cpp) until the guest clock exists.
             if (in.rd == cop0reg::Count) e.after.cop0[in.rd] = before.cop0[in.rd] + 0x100;
+            else if (in.rd != cop0reg::Status && in.rd != cop0reg::TagLo) {
+                e.stop = StopReason::UnsupportedInstruction;
+                return true;
+            }
             if (in.rt) e.after.gpr[in.rt].lo = sign_extend32(e.after.cop0[in.rd]);
             return true;
         }
         case Op::CACHE: case Op::SYNC: case Op::SYNC_P: case Op::PREF: return true;  // no architectural effect here
-        case Op::MTC0: case Op::ERET: case Op::TLBR: case Op::TLBWI: case Op::TLBWR: case Op::TLBP: case Op::MFSA:
-        case Op::MTSA: case Op::VCALLMS: case Op::VCALLMSR: case Op::VILWR: case Op::VISWR: case Op::VLQI:
+        case Op::MFSA:
+            if (in.rd) e.after.gpr[in.rd].lo = before.sa;
+            return true;
+        case Op::MTSA: e.after.sa = before.gpr[in.rs].lo & 15; return true;
+        case Op::MTC0: {
+            const u32 value = static_cast<u32>(before.gpr[in.rt].lo);
+            if (in.rd == cop0reg::Status && ((before.cop0[in.rd] ^ value) & 0x0FFF'FFFF) == 0)
+                e.after.cop0[in.rd] = value;
+            else
+                e.stop = StopReason::UnsupportedInstruction;
+            return true;
+        }
+        case Op::ERET: case Op::TLBR: case Op::TLBWI: case Op::TLBWR: case Op::TLBP:
+        case Op::VCALLMS: case Op::VCALLMSR: case Op::VILWR: case Op::VISWR: case Op::VLQI:
         case Op::VSQI: case Op::VLQD: case Op::VSQD: case Op::VRNEXT: case Op::VRGET: case Op::VRINIT: case Op::VRXOR:
             e.stop = StopReason::UnsupportedInstruction;  // no binding yet: the run stops, nothing changes
             return true;
@@ -253,7 +270,7 @@ u64 run_r5900_checks(const CpuOptions& options, JsonWriter& out) {
             input.memory_before.resize(kMemorySize);
             for (u8& b : input.memory_before) b = static_cast<u8>(rng.next());
             if (aims_at_memory(in.op)) {
-                // Mostly aligned, some misaligned (a quadword access ignores the low bits; a word access stops).
+                // Mostly aligned, some misaligned (integer quadwords align silently, coprocessor transfers stop).
                 const u32 offset = 0x100 + rng.below(0x600);
                 aim(input.before, in, kMemory + (n % 4 == 3 ? offset : offset & ~3u), rng);
             }
@@ -267,6 +284,10 @@ u64 run_r5900_checks(const CpuOptions& options, JsonWriter& out) {
                 if (rng.below(2)) status |= 1u << 16;            // EIE
                 if (rng.below(3) == 0) status |= 1u << 17;       // EDI
                 input.before.cop0[cop0reg::Status] = status;
+            }
+            if (in.op == Op::MTC0 && in.rd == cop0reg::Status && n % 2 == 0) {
+                // Exercise permitted CU changes and identical writes as well as rejected Status writes.
+                input.before.cop0[in.rd] = static_cast<u32>(input.before.gpr[in.rt].lo) ^ ((n / 2 % 16) << 28);
             }
             Expected expected;
             if (!define(in, input.before, input.memory_before, expected))
@@ -311,7 +332,7 @@ u64 run_r5900_checks(const CpuOptions& options, JsonWriter& out) {
                     const u64 half = k < 64 ? actual.gpr[r].lo : actual.gpr[r].hi;
                     return r ? (half >> (k % 64)) & 1 : u64{0};
                 };
-                const unsigned sa = expected.after.sa;
+                const unsigned sa = expected.after.sa * 8;
                 u64 want_lo = 0, want_hi = 0;
                 for (unsigned j = 0; j < 128; ++j) {
                     const unsigned k = sa + j;

@@ -36,7 +36,8 @@ std::string memory_access(Spell& s, const Insn& in, u32 pc, const ConstantRef* r
                           const std::function<std::string(const std::string&)>& body,
                           const std::function<std::string(const std::string&)>& timer = nullptr,
                           const std::function<std::string(const std::string&)>& hooked = nullptr) {
-    if (ref) {
+    // An unaligned prediction must still use the instruction-specific alignment and fault rules.
+    if (ref && !(ref->value & (access_size(in.op) - 1))) {
         if (const auto reg = ps2::hardware_register(ref->value)) {
             if (timer && reg->unit == "TIMER" && !reg->name.empty())
                 return std::format("{{ const u32 a = {}; if (a == {}) {{ {} }} else {{ {} }} }}", address(s, in),
@@ -141,7 +142,7 @@ std::optional<std::string> emit_vu(Spell& s, const Insn& in, u32 pc) {
             }
         }
         const bool reads_acc = op == "Madd" || op == "Msub";
-        const std::string acc = reads_acc ? s.vector(kResVuAcc) : "nullptr";
+        const std::string acc = arith->accumulator ? out : reads_acc ? s.vector(kResVuAcc) : "nullptr";
         const std::string source = s.vector(kResVf + fs);
         std::string t;  // the second operand: a vector for 'v', a scalar otherwise
         switch (arith->operand) {
@@ -157,7 +158,7 @@ std::optional<std::string> emit_vu(Spell& s, const Insn& in, u32 pc) {
         }
         const bool flags = ctx.vu_mac_status();
         return std::format("vu0::fmac{}{}({}vu0::Fmac::{}, {}, {}, {}, {}, {});", scalar ? "_scalar" : "",
-                           flags ? "_flags" : "", flags ? "c, " : "", op, out, acc, source, t, dest);
+                           flags ? "_flags" : "", flags ? "c, " : "c.vu_acc_overflow, ", op, out, acc, source, t, dest);
     }
     const u32 fsf = (in.word >> 21) & 3, ftf = (in.word >> 23) & 3;
     const auto convert = [&](const char* helper, unsigned bits) {
@@ -173,14 +174,14 @@ std::optional<std::string> emit_vu(Spell& s, const Insn& in, u32 pc) {
             const std::string source = s.vector(kResVf + fs), t = s.vector(kResVf + ft);
             if (context_form(s)) return std::format("vu0::opmula(c, {}, {});", source, t);
             return ctx.vu_mac_status() ? std::format("vu0::opmula_flags(c, {}, {}, {});", acc, source, t)
-                                       : std::format("vu0::opmula({}, {}, {});", acc, source, t);
+                                       : std::format("vu0::opmula(c.vu_acc_overflow, {}, {}, {});", acc, source, t);
         }
         case Op::VOPMSUB: {
             const std::string out = s.vector_out(kResVf + fd), acc = s.vector(kResVuAcc);
             const std::string source = s.vector(kResVf + fs), t = s.vector(kResVf + ft);
             if (context_form(s)) return std::format("vu0::opmsub(c, {}, {}, {});", out, source, t);
             return ctx.vu_mac_status() ? std::format("vu0::opmsub_flags(c, {}, {}, {}, {});", out, acc, source, t)
-                                       : std::format("vu0::opmsub({}, {}, {}, {});", out, acc, source, t);
+                                       : std::format("vu0::opmsub(c.vu_acc_overflow, {}, {}, {}, {});", out, acc, source, t);
         }
         case Op::VITOF0: return convert("vitof", 0);
         case Op::VITOF4: return convert("vitof", 4);
@@ -327,8 +328,8 @@ bool writes_fp_condition(const Insn& in) {
 bool stop_by_design(Op op) {
     switch (op) {
         case Op::SYSCALL: case Op::BREAK: case Op::ERET: case Op::TLBR: case Op::TLBWI: case Op::TLBWR: case Op::TLBP:
-        case Op::MFSA: case Op::MTSA: case Op::BC0F: case Op::BC0T: case Op::BC0FL: case Op::BC0TL:
-        case Op::BC2F: case Op::BC2T: case Op::BC2FL: case Op::BC2TL: case Op::VCALLMS: case Op::VCALLMSR:
+        case Op::BC0F: case Op::BC0T: case Op::BC0FL: case Op::BC0TL:
+        case Op::VCALLMS: case Op::VCALLMSR:
         case Op::VILWR: case Op::VISWR: case Op::VLQI: case Op::VSQI: case Op::VLQD: case Op::VSQD: case Op::VRNEXT:
         case Op::VRGET: case Op::VRINIT: case Op::VRXOR:
             return true;
@@ -376,13 +377,11 @@ Condition branch_condition(const Insn& in, u32 pc, Spell& s) {
             break;
         case Op::BC2F:
         case Op::BC2FL:
-            c.through_hook = true;
-            c.expr = std::format("!vu0_condition(c, {})", pc_text(pc));
+            c.expr = "!vu1_busy()";
             break;
         case Op::BC2T:
         case Op::BC2TL:
-            c.through_hook = true;
-            c.expr = std::format("vu0_condition(c, {})", pc_text(pc));
+            c.expr = "vu1_busy()";
             break;
         default: c.expr = "false"; break;
     }
@@ -460,6 +459,15 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             return std::format("fpu::{}_s({}{}{})", name, arguments, arguments.empty() ? "" : ", ", s.scalar(kResFcr));
         }
         return std::format("fpu::{}_v({})", name, arguments);
+    };
+
+    const auto acc_op = [&](const char* name, bool write_acc, const std::string& arguments) {
+        std::string status = "nullptr";
+        if (ctx.fpu_flags()) {
+            s.fx.writes.set(kResFcr);
+            status = "&" + s.scalar(kResFcr);
+        }
+        return std::format("fpu::acc_op<fastf::{}, {}>(c.fpu_acc_overflow, {}, {})", name, write_acc, status, arguments);
     };
 
     switch (in.op) {
@@ -611,24 +619,24 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             }));
         case Op::LQC2:
             return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
-                return rt ? std::format("write_vf({}, lq({}));", s.vector_out(kResVf + rt), a)
-                          : std::format("(void)lq({});", a);
+                return rt ? std::format("write_vf({}, lqc2({}, {}));", s.vector_out(kResVf + rt), a, P)
+                          : std::format("(void)lqc2({}, {});", a, P);
             }));
         case Op::SQC2:
             return done(memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
-                return std::format("sq({}, read_vf({}));", a, s.vector(kResVf + rt));
+                return std::format("sqc2({}, read_vf({}), {});", a, s.vector(kResVf + rt), P);
             }));
 
         // ---- COP0 ----
-        case Op::MFC0: return done(s.put_gpr(rt, std::format("sx32(mfc0(c, {}))", rd), true));
-        case Op::MTC0: return done(std::format("mtc0_write(c, {}, {}, static_cast<u32>({}));", P, rd, RT()));
+        case Op::MFC0: return done(s.put_gpr(rt, std::format("sx32(mfc0(c, {}, {}, {}))", rd, P, hex32(in.word)), true));
+        case Op::MTC0: return done(std::format("mtc0_write(c, {}, {}, static_cast<u32>({}), {});", P, rd, RT(), hex32(in.word)));
         case Op::EI: return done("ei(c);");
         case Op::DI: return done("di(c);");
         case Op::ERET: return done(std::format("stop_unsupported({}, {}, \"eret\");", P, hex32(in.word)));
         case Op::TLBR: case Op::TLBWI: case Op::TLBWR: case Op::TLBP:
             return done(std::format("stop_unsupported({}, {}, \"{}\");", P, hex32(in.word), op_name(in.op)));
-        case Op::MFSA: case Op::MTSA:
-            return done(std::format("stop_unsupported({}, {}, \"{}\");", P, hex32(in.word), op_name(in.op)));
+        case Op::MFSA: return done(s.put_gpr(rd, "c.sa"));
+        case Op::MTSA: return done(std::format("c.sa = static_cast<u32>({}) & 15;", RS()));
 
         // ---- COP1 ----
         case Op::MFC1: return done(s.put_gpr(rt, std::format("sx32({})", fpr(fs))));
@@ -648,19 +656,19 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case Op::MOV_S: return done(put_fpr(fd, fpr(fs)));
         case Op::MAX_S: return done(put_fpr(fd, fpu_op("max", fpr(fs) + ", " + fpr(ft))));
         case Op::MIN_S: return done(put_fpr(fd, fpu_op("min", fpr(fs) + ", " + fpr(ft))));
-        case Op::ADDA_S: return done(s.put_scalar(kResFpuAcc, fpu_op("add", fpr(fs) + ", " + fpr(ft))));
-        case Op::SUBA_S: return done(s.put_scalar(kResFpuAcc, fpu_op("sub", fpr(fs) + ", " + fpr(ft))));
-        case Op::MULA_S: return done(s.put_scalar(kResFpuAcc, fpu_op("mul", fpr(fs) + ", " + fpr(ft))));
+        case Op::ADDA_S: return done(s.put_scalar(kResFpuAcc, acc_op("add", true, fpr(fs) + ", " + fpr(ft))));
+        case Op::SUBA_S: return done(s.put_scalar(kResFpuAcc, acc_op("sub", true, fpr(fs) + ", " + fpr(ft))));
+        case Op::MULA_S: return done(s.put_scalar(kResFpuAcc, acc_op("mul", true, fpr(fs) + ", " + fpr(ft))));
         case Op::MADD_S:
-            return done(put_fpr(fd, fpu_op("madd", s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
+            return done(put_fpr(fd, acc_op("madd", false, s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
         case Op::MSUB_S:
-            return done(put_fpr(fd, fpu_op("msub", s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
+            return done(put_fpr(fd, acc_op("msub", false, s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
         case Op::MADDA_S:
             return done(
-                s.put_scalar(kResFpuAcc, fpu_op("madd", s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
+                s.put_scalar(kResFpuAcc, acc_op("madd", true, s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
         case Op::MSUBA_S:
             return done(
-                s.put_scalar(kResFpuAcc, fpu_op("msub", s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
+                s.put_scalar(kResFpuAcc, acc_op("msub", true, s.scalar(kResFpuAcc) + ", " + fpr(fs) + ", " + fpr(ft))));
         case Op::CVT_W_S: return done(put_fpr(fd, std::format("fpu::cvt_w_s({})", fpr(fs))));
         case Op::CVT_S_W: return done(put_fpr(fd, std::format("fpu::cvt_s_w({})", fpr(fs))));
         case Op::C_F_S:

@@ -206,7 +206,7 @@ void count_register_uses(std::string_view text, std::array<u32, kResCount>& halv
 
 void count_context_accesses(std::string_view text, u64& loads, u64& stores) {
     static constexpr std::string_view kFields[] = {"gpr", "hi", "lo", "fpr", "fpu_acc", "fcr31", "vf", "vu_",
-                                                   "vi", "sa", "cop0", "pending_event", "budget"};
+                                                   "vi", "sa", "cop0", "budget"};
     const auto identifier = [](char ch) {
         return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '.';
     };

@@ -204,9 +204,6 @@ public:
 
     // ---- for bindings ----
     const KernelOptions& options() const { return options_; }
-    // The context of the guest code that is running (a thread's or a handler's), for a watchdog on another host
-    // thread to request a stop of; null while the scheduler itself runs.
-    cpu::Context* running_context() const { return running_context_.load(); }
     // Virtual time in EE cycles, including what the running context has counted so far.
     u64 now() const;
     Thread* current() { return current_; }

@@ -6,6 +6,7 @@
 
 #include "cpu/fault.h"
 #include "cpu/layout.h"
+#include "cpu/vu0.h"
 #include "recompiler/ps2_tables.h"
 #include "system/console_clock.h"
 #include "system/guest_memory.h"
@@ -66,6 +67,7 @@ Kernel::~Kernel() {
         cpu::set_timer_handlers(nullptr, nullptr);
         cpu::set_execution_point({});
         g_kernel = nullptr;
+        cpu::clear_stop_request();
     }
 }
 
@@ -372,12 +374,12 @@ void Kernel::scheduler_loop() {
 
 RunResult Kernel::run(cpu::GuestFn main_function) {
     g_kernel = this;
+    cpu::vu0::reset_control();
     main_function_ = main_function;
     cpu::set_syscall_handler(&Kernel::on_syscall);
     cpu::set_safe_point_handler(&Kernel::on_safe_point);
     cpu::set_count_handler(&Kernel::on_count);
     cpu::set_timer_handlers(&Kernel::on_timer_load, &Kernel::on_timer_store);
-    cpu::clear_stop_request();
     fiber_adopt_current(scheduler_);
     cpu::context_reset(handler_context_);
 
@@ -800,7 +802,6 @@ void Kernel::on_safe_point(cpu::Context& c, u32 pc) {
     Kernel& k = *g_kernel;
     ++k.slow_;
     k.sync_time(c);
-    c.pending_event = 0;
     if (k.current_ && &c == k.current_->context.get()) k.current_->last_pc = pc;
     k.check_stop_conditions(pc);
     k.finish_entry(c, pc);

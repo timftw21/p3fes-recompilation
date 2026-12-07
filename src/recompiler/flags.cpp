@@ -69,7 +69,7 @@ FlagConsumers find_flag_consumers(const Analysis& a) {
             };
             switch (in.op) {
                 case Op::CFC1:
-                    if (in.rd == 31) out.fcr31_reads.push_back(with_use(site));
+                    if (in.rd >= 16) out.fcr31_reads.push_back(with_use(site));
                     break;
                 case Op::CTC1:
                     if (in.rd == 31) out.fcr31_writes.push_back(site);
@@ -92,7 +92,7 @@ FlagConsumers find_flag_consumers(const Analysis& a) {
                     break;
                 case Op::CTC2:
                     ++out.ctc2_by_register[in.rd];
-                    if (in.rd >= 16 && in.rd <= 18) out.vu_status_writes.push_back(site);
+                    if (in.rd == 16 || in.rd == 18 || in.rd == 28) out.vu_status_writes.push_back(site);
                     break;
                 case Op::VCLIPw: ++out.vu_clip_sites; break;
                 case Op::VDIV: case Op::VSQRT: case Op::VRSQRT: ++out.vu_division_sites; break;

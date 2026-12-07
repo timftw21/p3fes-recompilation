@@ -25,6 +25,7 @@ const char* stop_reason_name(StopReason reason) {
         case StopReason::LoadExecPS2: return "load_exec_ps2";
         case StopReason::Deadlock: return "deadlock";
         case StopReason::KernelError: return "kernel_error";
+        case StopReason::HostError: return "host_error";
         case StopReason::Frames: return "frames";
         case StopReason::OpaqueTransfer: return "opaque_transfer";
     }
@@ -59,6 +60,7 @@ const char* stop_reason_text(StopReason reason) {
         case StopReason::LoadExecPS2: return "the program asked the kernel to load and run another executable";
         case StopReason::Deadlock: return "every thread waits and nothing is left that could wake one";
         case StopReason::KernelError: return "the guest made a kernel call the real kernel would not survive";
+        case StopReason::HostError: return "native code raised an exception while the guest was running";
         case StopReason::Frames: return "the run presented the number of frames it was asked for";
         case StopReason::OpaqueTransfer: return "a transfer of GS packets whose builder is not bound";
     }
@@ -76,7 +78,7 @@ GuestStop::GuestStop(StopReason r, u32 p, u64 a0, u64 a1, std::string_view t)
     : reason(r), pc(p), arg0(a0), arg1(a1), text{}, thread(g_point.thread), where(g_point.where),
       detail(g_point.detail) {
     const size_t n = std::min(t.size(), sizeof(text) - 1);
-    std::memcpy(text, t.data(), n);
+    if (n) std::memcpy(text, t.data(), n);
 }
 
 void stop(StopReason reason, u32 pc, u64 arg0, u64 arg1, std::string_view text) {
@@ -96,7 +98,8 @@ std::string hex32(u64 v) { return std::format("0x{:08x}", static_cast<u32>(v)); 
 std::string hex64(u64 v) { return std::format("0x{:016x}", v); }
 
 void access_fields(JsonWriter& j, const GuestStop& s) {
-    j.field("address", hex32(s.arg0)).field("size", static_cast<u32>(s.arg1 & 0xFF));
+    j.field("address", hex32(s.arg0));
+    if (s.arg1 & 0xFF) j.field("size", static_cast<u32>(s.arg1 & 0xFF));
     j.field("access", (s.arg1 & 0x100) ? "store" : "load");
 }
 
@@ -145,7 +148,8 @@ std::string stop_report_json(const GuestStop& s, const Context* context) {
         case StopReason::TimeLimit:
         case StopReason::Deadlock:
         case StopReason::KernelError:
-        case StopReason::Frames: break;
+        case StopReason::HostError: break;
+        case StopReason::Frames: j.field("presents", s.arg0).field("frame_limit", s.arg1); break;
         case StopReason::OpaqueTransfer:
             j.field("packets_address", hex32(static_cast<u32>(s.arg0))).field("quadwords", static_cast<u32>(s.arg1));
             j.field("path", (s.arg1 >> 32) & 1 ? "GIF" : "VIF1");

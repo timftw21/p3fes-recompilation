@@ -29,7 +29,7 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
     ProgramOutcome outcome;
     {
         Services services(kernel, options.services);
-        Watchdog watchdog(kernel, options.real_seconds);
+        Watchdog watchdog(options.real_seconds);
         outcome.result = kernel.run(entry);
         // A diagnostic: P3FES_DUMP_ON_STOP="<hex address>:<hex bytes>;..." prints those guest bytes to stderr when the
         // run ends (the guest window is still mapped here).

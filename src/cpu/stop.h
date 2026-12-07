@@ -17,7 +17,7 @@
 namespace p3fes::cpu {
 
 enum class StopReason : u8 {
-    AddressError,            // misaligned LH/LW/LD/SH/SW/SD/LWC1/SWC1
+    AddressError,            // a misaligned scalar or coprocessor memory transfer
     IntegerOverflow,         // ADD, ADDI, SUB, DADD, DADDI or DSUB overflowed
     Trap,                    // TEQ, TGE and the other conditional traps
     Break,                   // BREAK
@@ -37,6 +37,7 @@ enum class StopReason : u8 {
     KernelError,             // a kernel call the real kernel would not survive (a blocking call in a handler, ...)
     Frames,                  // the run presented as many frames as it was asked to (run --frames)
     OpaqueTransfer,          // a transfer of GS packets whose builder is not bound, with run --stop-on-opaque
+    HostError,               // a native exception trapped at a guest stack boundary
 };
 
 const char* stop_reason_name(StopReason reason);  // snake_case, for JSON
@@ -72,7 +73,8 @@ const ExecutionPoint& execution_point();
 //   Deadlock, KernelError  0; 0
 //   Frames                 the presents so far; the frame limit
 //   OpaqueTransfer         the address of the packets; the quadwords (0: a chain), plus 0x100000000
-//                          for a transfer on the GIF path (the VIF1 path otherwise), plus 0x200000000 when the stop is\n//                          at a packet builder (the packet is being built, nothing is sent yet); pc is the function
+//                          for a transfer on the GIF path (the VIF1 path otherwise), plus 0x200000000 when the stop is
+//                          at a packet builder (the packet is being built, nothing is sent yet); pc is the function
 // `text` is a short name for the thing involved (a register, kernel call or function), when there is one.
 // `function` is the guest function that was running when it is known, `caller` the address its caller will
 // return to (the link register as of the last write-back) when the reason has one.

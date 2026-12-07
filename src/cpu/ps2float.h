@@ -3,42 +3,38 @@
 // and the FMAC and FDIV arithmetic VU0 shares with it. It works on raw bit patterns with integer
 // arithmetic only, so it is exact whatever the host's rounding mode, flush modes or fused multiply-add are.
 //
-// The numbers are not IEEE 754 (ps2tek, EE COP1 floating point format): exponent 0 is zero, with denormals
-// flushed to a zero that keeps its sign, in the inputs and in the results; exponent 255 is an ordinary
-// finite value; there are no infinities or NaNs; every result is truncated toward zero; a result whose
-// exponent would reach 255 saturates to +/-0x7F7FFFFF and one whose exponent would fall to 0 becomes a
-// signed zero, each raising a flag. knowledge/fp_semantics.md gives the source of every rule and marks the
-// ones no documentation settles.
-//
-// This header is the model. fpfast.h has the functions generated code calls (host double arithmetic with the
-// results truncated by bit operations); `p3fes-tool cpu --model` compares the two.
+// Exponent zero reads as signed zero for arithmetic. Exponent 255 is finite. The adder
+// has one alignment guard bit, and the multiplier and FDIV unit have observable low-bit
+// behavior. Overflow saturates to a signed all-ones magnitude. An underflowing add can
+// leave a readable fraction below the minimum normal exponent. See knowledge/fp_semantics.md.
 
 #include "common/bytes.h"
 
 namespace p3fes::cpu::ps2f {
 
 // What an operation raised. The FPU maps these to FCR31 bits and VU0 to MAC and status bits.
-inline constexpr u8 kOverflow = 1, kUnderflow = 2, kInvalid = 4, kDivZero = 8;
+inline constexpr u8 kOverflow = 1, kUnderflow = 2, kInvalid = 4, kDivZero = 8, kProductUnderflow = 16,
+                    kProductZero = 32, kProductNegative = 64;
 
 inline constexpr u32 kSignBit = 0x8000'0000;
-inline constexpr u32 kMaxFloat = 0x7F7F'FFFF;  // the saturated magnitude
+inline constexpr u32 kMaxFloat = 0x7FFF'FFFF;  // the saturated magnitude
 
 // A denormal becomes a zero with the same sign.
 inline u32 flush(u32 v) { return ((v >> 23) & 0xFF) == 0 ? v & kSignBit : v; }
 
-// a + b, a - b, a * b and a / b, truncated toward zero. `raised` is ORed with what happened.
+// EE arithmetic on raw operands. Each operation ORs its exceptions into `raised`.
 u32 add(u32 a, u32 b, u8& raised);
 u32 sub(u32 a, u32 b, u8& raised);
 u32 mul(u32 a, u32 b, u8& raised);
 // A zero divisor gives +/-max (sign from both operands), raising kInvalid for 0/0 and kDivZero otherwise.
 u32 div(u32 a, u32 b, u8& raised);
-// sqrt(|x|); kInvalid when x is negative and not zero.
+// sqrt(|x|); the operand sign drives the invalid flag.
 u32 sqrt(u32 x, u8& raised);
 // a / sqrt(|b|); a zero b behaves like div's zero divisor, and kInvalid is raised when b is negative.
 u32 rsqrt(u32 a, u32 b, u8& raised);
 // acc + a * b and acc - a * b with the product truncated to a float first: never fused.
-u32 madd(u32 acc, u32 a, u32 b, u8& raised);
-u32 msub(u32 acc, u32 a, u32 b, u8& raised);
+u32 madd(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false);
+u32 msub(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false);
 
 // Float to a signed fixed-point integer with `fraction_bits` fraction bits, truncated toward zero and
 // saturated to 0x7FFFFFFF or 0x80000000 (CVT.W.S, VU FTOI0/4/12/15).
@@ -72,20 +68,19 @@ inline s64 value_key(u32 v) {
 inline bool equal(u32 a, u32 b) { return value_key(a) == value_key(b); }
 inline bool less(u32 a, u32 b) { return value_key(a) < value_key(b); }
 inline bool less_equal(u32 a, u32 b) { return value_key(a) <= value_key(b); }
-// MAX and MIN order -0 below +0 and return the flushed operand.
+// MAX and MIN select an input bit pattern, including denormal encodings and signed zeros.
 inline s64 total_key(u32 v) {
-    const s64 mag = ((v >> 23) & 0xFF) == 0 ? 0 : static_cast<s64>(v & 0x7FFF'FFFF);
+    const s64 mag = v & 0x7FFF'FFFF;
     return (v >> 31) ? -mag - 1 : mag;
 }
-inline u32 max(u32 a, u32 b) { return total_key(a) >= total_key(b) ? flush(a) : flush(b); }
-inline u32 min(u32 a, u32 b) { return total_key(a) <= total_key(b) ? flush(a) : flush(b); }
+inline u32 max(u32 a, u32 b) { return total_key(a) >= total_key(b) ? a : b; }
+inline u32 min(u32 a, u32 b) { return total_key(a) <= total_key(b) ? a : b; }
 
 }  // namespace p3fes::cpu::ps2f
 
 namespace p3fes::cpu::fpu {
 
-// FCR31 as the R5900 implements it. ps2tek names the register without a bit table; the layout is recalled from
-// the EE Core User's Manual (knowledge/fp_semantics.md, F-FCR31-LAYOUT).
+// EE control register bits and hardware readback (knowledge/fp_semantics.md, F-FCR31-LAYOUT).
 namespace fcr31 {
 inline constexpr u32 C = 1u << 23;                // condition, set by C.cond.S
 inline constexpr u32 I = 1u << 17, D = 1u << 16;  // invalid, divide by zero
@@ -94,12 +89,12 @@ inline constexpr u32 SI = 1u << 6, SD = 1u << 5;  // sticky copies, cleared only
 inline constexpr u32 SO = 1u << 4, SU = 1u << 3;
 inline constexpr u32 kWritable = C | I | D | O | U | SI | SD | SO | SU;
 inline constexpr u32 kReadOr = 0x0100'0001;  // CFC1 reports flush-to-zero (bit 24) and round toward zero (bit 0)
-inline constexpr u32 kRevision = 0x2E00;     // FCR0
+inline constexpr u32 kRevision = 0x2E30;     // FCR0
 }  // namespace fcr31
 
-// CFC1 and CTC1 on the control registers: 0 is the revision, 31 the status, the others read as zero.
+// CFC1 decodes the high register-index bit to select revision or status.
 inline u32 cfc1(unsigned reg, u32 status) {
-    return reg == 0 ? fcr31::kRevision : reg == 31 ? (status & fcr31::kWritable) | fcr31::kReadOr : 0;
+    return reg < 16 ? fcr31::kRevision : (status & fcr31::kWritable) | fcr31::kReadOr;
 }
 inline u32 ctc1_status(u32 value) { return value & fcr31::kWritable; }
 
@@ -124,8 +119,8 @@ u32 mul_s(u32 fs, u32 ft, u32& status);
 u32 div_s(u32 fs, u32 ft, u32& status);
 u32 sqrt_s(u32 ft, u32& status);
 u32 rsqrt_s(u32 fs, u32 ft, u32& status);
-u32 madd_s(u32 acc, u32 fs, u32 ft, u32& status);  // acc + fs * ft
-u32 msub_s(u32 acc, u32 fs, u32 ft, u32& status);  // acc - fs * ft
+u32 madd_s(u32 acc, u32 fs, u32 ft, u32& status, bool acc_overflow = false);  // acc + fs * ft
+u32 msub_s(u32 acc, u32 fs, u32 ft, u32& status, bool acc_overflow = false);  // acc - fs * ft
 u32 abs_s(u32 fs, u32& status);
 u32 neg_s(u32 fs, u32& status);
 u32 max_s(u32 fs, u32 ft, u32& status);

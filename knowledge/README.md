@@ -745,3 +745,31 @@ nothing new reads a packet, a VIF code or a microprogram.
   fixed the legs' shadow lies at the protagonist's feet and fades upward, as in the
   reference; the other students have none there either.
 - **Checks** (all pass): `selftest`; `run --selftest` threads 25, services 71, audio 52, cards 26, input 21, play 20, graphics 92 (new: six Im3D checks and the destination alpha test), fault 6, render 85 (new: a camera texture read at its own size); `cpu --unicorn`, `cpu --unicorn-functions --sample 2000` and `cpu --model` with 0 mismatches; `recompile --stage all` writes nothing new; `extract` and `census` leave `knowledge/` unchanged; two runs to the school lobby give identical screenshots and audio (the pictures differ from before by the shadow, the audio is the same file); the Journey script reaches the lobby with 4,635 Im3D draws and none skipped; `p3fes --smoke-test 30` holds 59.94 blanks a host second with no hitch.
+
+## CPU correctness audit, 2026-12-07
+
+The review covered all 19 files in `src/cpu`. The ISO comparison used five 128-byte reads from the indexed game executable and the corresponding extracted bytes. They matched. Its loadable image starts at guest address `0x00100000`, contains 9,096,320 bytes and has a second, empty LOAD entry. The generator translated 13,016 reachable functions.
+
+| Files reviewed | Findings and repairs |
+|---|---|
+| `arena.cpp`, `arena.h`, `layout.h`, `context.h`, `guest.h` | Fixed a wraparound in accessible-range checks and cleanup of allocations split into differently protected regions. The loader now validates all LOAD ranges before writing and handles zero-filled segments. Guest reads whose results are discarded still fault. Partial stores write only their selected bytes. COP2 quadword transfers check alignment. Return checks use the 32-bit guest address. Corrected the shift-amount register and the secondary HI/LO results of packed halfword multiplies. |
+| `ps2float.cpp`, `ps2float.h`, `fpfast.h`, `vu0.cpp`, `vu0.h` | Corrected finite exponent-255 results, adder alignment and underflow, operand-dependent multiplier rounding, division and square root, and accumulator overflow and exception flags. Register promotion and flag elision now preserve the overflow history that later instructions read. Fixed control-register reads and writes and the VU1 condition used by COP2 branches. [Arithmetic rules and hardware evidence](fp_semantics.md) · [VU control-register evidence](kernel_semantics.md) |
+| `runtime.cpp`, `runtime.h`, `fault.cpp`, `fault.h`, `stop.cpp`, `stop.h` | Stop requests now survive guest thread switches and startup without a cross-thread pointer to a guest context. Fixed empty function-table lookups, incorrect fault attribution, mistaken host-exception reports, and details lost from frame-limit and unsupported-instruction reports. COP0 reads outside the implemented registers now report the attempted instruction. Ambiguous host instruction addresses have an unknown guest PC. |
+| `selftest.cpp`, `selftest.h`, `unicorn_api.h` | Checked the existing test coverage and the declarations against the pinned Unicorn headers. Added regression cases to the existing suites for memory faults, ELF loading, integer lanes, floating-point results and flags. Corrected the diagnostic comparisons that had accepted the same errors as the implementation. |
+
+Direct comparisons matched 901 floating-point results from public EE hardware fixtures, 36 independently published floating-point result and flag combinations on an SCPH-75001, and 2,445 packed-integer cases across 90 instruction forms. The packed cases check destination registers and HI/LO where the capture supplies them. [EE and multimedia hardware captures](https://github.com/unknownbrackets/ps2autotests/tree/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu) · [SCPH-75001 capture](https://github.com/PCSX2/pcsx2/pull/15228)
+
+Both release configurations passed `selftest` (270 checks), the fault (9), thread (25) and service (71) suites, and the 1,700-present New Game script. One configuration stored guest registers in the context and computed every flag. The default promoted registers to locals and omitted unread flags.
+
+| CPU comparison | Cases per configuration | Mismatches |
+|---|---:|---:|
+| Floating-point model and generated code | 4,496,681 | 0 |
+| Packed-integer reference | 18,000 | 0 |
+| R5900-specific instruction reference | 5,200 | 0 |
+| Instruction cases against Unicorn | 35,619 | 0 |
+| Branch cases against Unicorn | 3,402 | 0 |
+| Whole functions against Unicorn | 9,234 across all 2,322 eligible leaf functions | 0 |
+
+Unicorn covers the shared integer instruction set. Its whole-function report separately identifies 54 inputs that looped in the original and six effective-address cases where MIPS64 and the EE differ. The hardware captures cover specific inputs and console revisions. Exhaustive low-bit floating-point agreement, writes to undocumented FPU control aliases and mixed-unit VU reset sequencing remain unverified.
+
+The optimized build reached the requested 36,500 presents in both campaign scripts. The Journey recorded 10,722 movie frames and 4,635 immediate-mode 3D draws. The Answer recorded 7,772 movie frames and 3,556,692 mesh draws. Both stopped at the frame limit. In a separate startup run, a 50 ms watchdog produced the expected time-limit report. These runs cover the campaign openings. Full playthroughs and direct measurements on a local PS2 were outside the verification.

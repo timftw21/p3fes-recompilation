@@ -3,24 +3,10 @@
 // arithmetic and bit operations, without touching MXCSR (the runtime and the bindings share the thread, so the
 // host's rounding and flush modes stay what they are).
 //
-// Why doubles give the model's bits:
-//  - A float widens to a double exactly. A denormal input is read as a signed zero and exponent 255 as an
-//    ordinary exponent by building the double's bits by hand (cvtss2sd would make a NaN or an infinity).
-//  - A float product has at most 48 significant bits, so the double product is exact.
-//  - A float sum whose operands' exponents differ by at most 24 has at most 49 significant bits, so the double
-//    sum is exact; when the exponents differ by 25 or more the model drops the smaller operand (F-ADD-ALIGN), so
-//    the result is the larger one.
-//  - The exact double result is truncated toward zero to a float by dropping its low 29 mantissa bits, then
-//    saturated or flushed on the exponent: that is the model's round-toward-zero, overflow and underflow.
-//  - A double quotient is rounded to nearest, so it could land on a float boundary F that the true quotient q is
-//    below, and truncating it would give F instead of the float under it. It cannot. Write F = M * 2^k and
-//    q = A / B * 2^s with 24-bit integers M, A and B; q is within a factor of two of F, so s - k is 22 or more
-//    and B * M - A * 2^(s-k) is a positive integer. Then F - q >= 2^k / B > F * 2^-48, much more than the double's
-//    rounding error of at most F * 2^-53, so the double quotient stays below F (`cpu --model` measures it on
-//    quotients next to every boundary it generates).
-//  - sqrt of a float in double cannot cross a float boundary unless it is exactly on it (the squares of two
-//    distinct floats differ by at least 2^(2e) at granularity 2^(2e-4)), so it needs no correction either.
-//  - RSQRT keeps the model: nothing reached by the game uses it.
+// Widening builds a double from the sign, exponent and fraction, including exponent 255.
+// ADD drops low bits below the alignment guard before widening, so the sum is exactly
+// representable. MUL uses the exact double product except when the discarded Booth carry
+// could change the output. DIV, SQRT and RSQRT use the FDIV recurrence in ps2float.cpp.
 
 #include <immintrin.h>
 
@@ -41,59 +27,62 @@ P3FES_FAST double widen(u32 f) {
 }
 
 // An exact (or already truncated) double as the model's float: truncate, then saturate or flush.
-P3FES_FAST u32 narrow(double d, u8& raised) {
+P3FES_FAST u32 narrow(double d, u8& raised, bool adder = false) {
     const u64 bits = std::bit_cast<u64>(d);
     const u32 sign = static_cast<u32>(bits >> 32) & 0x8000'0000u;
     if ((bits << 1) == 0) return sign;
     const s32 exponent = static_cast<s32>((bits >> 52) & 0x7FF) - 896;
-    if (exponent >= 255) {
+    if (exponent > 255) {
         raised |= ps2f::kOverflow;
         return sign | ps2f::kMaxFloat;
     }
     if (exponent <= 0) {
         raised |= ps2f::kUnderflow;
-        return sign;
+        return sign | (adder ? static_cast<u32>((bits >> 29) & 0x7FFFFF) : 0);
     }
     return sign | (static_cast<u32>(exponent) << 23) | static_cast<u32>((bits >> 29) & 0x7F'FFFF);
 }
 
 P3FES_FAST u32 add(u32 a, u32 b, u8& raised) {
     const u32 ea = (a >> 23) & 0xFF, eb = (b >> 23) & 0xFF;
-    if (ea && eb && (ea > eb ? ea - eb : eb - ea) >= 25) return narrow(widen(ea > eb ? a : b), raised);
-    return narrow(widen(a) + widen(b), raised);
+    if (ea != eb) {
+        const unsigned distance = ea > eb ? ea - eb : eb - ea;
+        u32& smaller = ea > eb ? b : a;
+        if (distance >= 25) smaller &= ps2f::kSignBit;
+        else smaller &= ~((1u << (distance - 1)) - 1);
+    }
+    const double sum = widen(a) + widen(b);
+    if (sum == 0.0) return (a & b) & ps2f::kSignBit;
+    return narrow(sum, raised, true);
 }
 
 P3FES_FAST u32 sub(u32 a, u32 b, u8& raised) { return add(a, b ^ ps2f::kSignBit, raised); }
 
-P3FES_FAST u32 mul(u32 a, u32 b, u8& raised) { return narrow(widen(a) * widen(b), raised); }
-
-P3FES_FAST u32 madd(u32 acc, u32 a, u32 b, u8& raised) {
-    u8 product_flags = 0;
-    return add(acc, mul(a, b, product_flags), raised);
+P3FES_FAST u32 mul(u32 a, u32 b, u8& raised) {
+    if ((b & 0xFFFF) && ((a * b) & 0x7FFFFF) < 0x8000) return ps2f::mul(a, b, raised);
+    return narrow(widen(a) * widen(b), raised);
 }
 
-P3FES_FAST u32 msub(u32 acc, u32 a, u32 b, u8& raised) {
-    u8 product_flags = 0;
-    return sub(acc, mul(a, b, product_flags), raised);
-}
-
-P3FES_FAST u32 div(u32 a, u32 b, u8& raised) {
-    const bool negative = ((a ^ b) & ps2f::kSignBit) != 0;
-    const u32 sign = negative ? ps2f::kSignBit : 0;
-    if (((b >> 23) & 0xFF) == 0) {  // a zero divisor
-        raised |= ((a >> 23) & 0xFF) == 0 ? ps2f::kInvalid : ps2f::kDivZero;
-        return sign | ps2f::kMaxFloat;
+template <bool Subtract>
+P3FES_FAST u32 accumulate(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow) {
+    u8 flags = 0;
+    const u32 product = mul(a, b, flags) ^ (Subtract ? ps2f::kSignBit : 0);
+    if (flags & ps2f::kUnderflow) raised |= ps2f::kProductUnderflow;
+    if (flags & ps2f::kOverflow || acc_overflow) {
+        raised |= ps2f::kOverflow;
+        return flags & ps2f::kOverflow ? product : acc;
     }
-    if (((a >> 23) & 0xFF) == 0) return sign;
-    return narrow(widen(a) / widen(b), raised);
+    return add(acc, product, raised);
+}
+P3FES_FAST u32 madd(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false) {
+    return accumulate<false>(acc, a, b, raised, acc_overflow);
+}
+P3FES_FAST u32 msub(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false) {
+    return accumulate<true>(acc, a, b, raised, acc_overflow);
 }
 
-P3FES_FAST u32 sqrt(u32 x, u8& raised) {
-    if (((x >> 23) & 0xFF) == 0) return 0;
-    if (x >> 31) raised |= ps2f::kInvalid;
-    const double root = _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(widen(x & 0x7FFF'FFFFu))));
-    return narrow(root, raised);
-}
+using ps2f::div;
+using ps2f::sqrt;
 
 }  // namespace p3fes::cpu::fastf
 
@@ -106,12 +95,25 @@ constexpr u32 kCauseID = fcr31::I | fcr31::D;
 // Clears the cause bits the operation owns, then sets what it raised together with the sticky copies.
 P3FES_FAST void update(u32& status, u32 cleared, u8 raised) {
     status &= ~cleared;
+    if (raised & ps2f::kProductUnderflow) status |= fcr31::SU;
     if (raised & ps2f::kOverflow) status |= fcr31::O | fcr31::SO;
     if (raised & ps2f::kUnderflow) status |= fcr31::U | fcr31::SU;
     if (raised & ps2f::kInvalid) status |= fcr31::I | fcr31::SI;
     if (raised & ps2f::kDivZero) status |= fcr31::D | fcr31::SD;
 }
 }  // namespace detail
+
+// Accumulator overflow is architectural input to the next multiply-add, even when FCR31 is unread.
+template <auto Operation, bool WriteAcc, class... Operands>
+P3FES_FAST u32 acc_op(u8& overflow, u32* status, Operands... operands) {
+    u8 raised = 0;
+    u32 value;
+    if constexpr (sizeof...(operands) == 3) value = Operation(operands..., raised, overflow != 0);
+    else value = Operation(operands..., raised);
+    if constexpr (WriteAcc) overflow = (raised & ps2f::kOverflow) != 0;
+    if (status) detail::update(*status, detail::kCauseOU, raised);
+    return value;
+}
 
 // The COP1 operations generated code calls, with the semantics of fpu::exact (ps2float.h).
 P3FES_FAST u32 add_s(u32 fs, u32 ft, u32& status) {
@@ -135,7 +137,7 @@ P3FES_FAST u32 mul_s(u32 fs, u32 ft, u32& status) {
 P3FES_FAST u32 div_s(u32 fs, u32 ft, u32& status) {
     u8 raised = 0;
     const u32 r = fastf::div(fs, ft, raised);
-    detail::update(status, detail::kCauseOU | detail::kCauseID, raised);
+    detail::update(status, detail::kCauseID, raised & (ps2f::kInvalid | ps2f::kDivZero));
     return r;
 }
 P3FES_FAST u32 sqrt_s(u32 ft, u32& status) {
@@ -147,7 +149,7 @@ P3FES_FAST u32 sqrt_s(u32 ft, u32& status) {
 P3FES_FAST u32 rsqrt_s(u32 fs, u32 ft, u32& status) {
     u8 raised = 0;
     const u32 r = ps2f::rsqrt(fs, ft, raised);
-    detail::update(status, detail::kCauseOU | detail::kCauseID, raised);
+    detail::update(status, detail::kCauseID, raised & (ps2f::kInvalid | ps2f::kDivZero));
     return r;
 }
 P3FES_FAST u32 madd_s(u32 acc, u32 fs, u32 ft, u32& status) {

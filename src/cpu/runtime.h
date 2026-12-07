@@ -4,6 +4,8 @@
 // calls, hardware registers, COP0). The kernel binding (src/system/kernel.cpp) installs the handlers; a hook
 // with none stops the run with a named reason. Nothing here decodes or interprets guest instructions.
 
+#include <atomic>
+
 #include "cpu/context.h"
 #include "cpu/stop.h"
 
@@ -48,9 +50,9 @@ inline GuestFn resolve_function(u32 target, u32 pc) {
 // identically on every run.
 inline constexpr u32 kCyclesPerBackEdge = 16;
 
-// Called at function entries when Context::pending_event is set and at loop back-edges when the budget runs out
-// or pending_event is set. The kernel's handler advances the virtual clock, runs due events, delivers
-// interrupts and preempts the thread. Without one it only ends the run when a stop was requested.
+// Called at function entries on a stop request and at loop back-edges on a request or an expired budget.
+// The kernel handler advances the clock, runs due events, delivers interrupts and preempts the thread.
+// Without a handler, a stop request ends the run.
 //
 // Translated functions keep their registers in locals (emit_state.h). A safe point reached in the middle of a
 // function writes back the registers it changed before the call and does not load any after it, so whatever
@@ -59,12 +61,10 @@ inline constexpr u32 kCyclesPerBackEdge = 16;
 using SafePointHandler = void (*)(Context& c, u32 pc);
 void set_safe_point_handler(SafePointHandler handler);
 __attribute__((cold, noinline)) void safe_point(Context& c, u32 pc);
-// Asks the running thread to stop at its next safe point (from another thread: a watchdog).
-void request_stop(Context& c);
-// The request alone, for when there is no context to flag: the kernel looks at it at every safe point's slow
-// path (which every loop reaches within one budget) and each time its scheduler runs.
+// A watchdog can stop the EE at a safe point even while the scheduler is changing contexts.
+extern std::atomic<bool> g_stop_requested;
 void request_stop();
-bool stop_requested();
+inline bool stop_requested() { return g_stop_requested.load(std::memory_order_relaxed); }
 // Clears a request (a watchdog that is disarmed).
 void clear_stop_request();
 
@@ -106,22 +106,21 @@ void hw_store64(Context& c, u32 pc, u32 address, u64 value);
 [[noreturn]] __attribute__((cold, noinline)) void unbound_function(Context& c, u32 address, const char* name);
 
 // MFC0 reads the COP0 registers the game can see; Count comes from the guest clock when the kernel provides
-// one (otherwise it counts up on every read). MTC0 is stop_unsupported: COP0 writes belong to the kernel binding.
+// one (otherwise it counts up on every read).
 using CountHandler = u32 (*)(Context& c);
 void set_count_handler(CountHandler handler);
-u32 mfc0(Context& c, unsigned reg);
+u32 mfc0(Context& c, unsigned reg, u32 pc = 0, u32 word = 0);
 // MTC0: a write that only changes the coprocessor-usable bits of Status (CU0-CU3, bits 28-31: the game enables VU0's
 // macro mode that way) is stored; any other change to Status, and every other COP0 register, is the kernel's and stops
 // the run (UnsupportedInstruction naming the register). knowledge/kernel_semantics.md K-COP0-STATUS.
-void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value);
+void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value, u32 word = 0);
 
-// BC0F/BC0T test CPCOND0 (every DMA channel D_PCR selects is idle) and BC2F/BC2T VU0's busy state; both belong to the
-// system bindings. The graphics service answers CPCOND0 (no transfer is ever in flight, so true); without it, and for
-// VU0, they stop.
+// BC0 tests CPCOND0. The graphics service supplies it while a game is running.
 using Cop0ConditionHandler = bool (*)(Context& c, u32 pc);
 void set_cop0_condition_handler(Cop0ConditionHandler handler);
 bool cop0_condition(Context& c, u32 pc);
-bool vu0_condition(Context& c, u32 pc);
+// BC2 reads whether VU1 is executing a microprogram. Its work runs as native draws.
+inline constexpr bool vu1_busy() { return false; }
 
 // Instructions with no defined behaviour here: ERET, the TLB instructions, VCALLMS, VCALLMSR and the VU0
 // forms nothing reaches.

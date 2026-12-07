@@ -33,9 +33,9 @@ namespace p3fes::cpu {
 #define P3FES_CHECK_RETURNS 1
 #endif
 #if P3FES_CHECK_RETURNS
-#define P3FES_RA0(c) const u64 ra0 = (c).gpr[31].lo
+#define P3FES_RA0(c) const u32 ra0 = static_cast<u32>((c).gpr[31].lo)
 #define P3FES_CHECK_RETURN(pc, target) \
-    if (__builtin_expect((target) != ra0, 0)) stop_return_mismatch(pc, static_cast<u32>(ra0), static_cast<u32>(target))
+    if (__builtin_expect(static_cast<u32>(target) != ra0, 0)) stop_return_mismatch(pc, static_cast<u32>(ra0), static_cast<u32>(target))
 #else
 #define P3FES_RA0(c)
 #define P3FES_CHECK_RETURN(pc, target)
@@ -62,13 +62,15 @@ P3FES_INLINE u8* host(u32 a) { return layout::host_address(a); }
 
 template <class T>
 P3FES_INLINE T peek(u32 a) {
-    T v;
-    __builtin_memcpy(&v, host(a), sizeof(T));
-    return v;
+    // Even a discarded or overwritten load can fault. All instruction helpers supply a naturally
+    // aligned address. The alias attribute allows different guest widths to access the same bytes.
+    using Alias [[gnu::may_alias, gnu::aligned(1)]] = T;
+    return *reinterpret_cast<const volatile Alias*>(host(a));
 }
 template <class T>
 P3FES_INLINE void poke(u32 a, T v) {
-    __builtin_memcpy(host(a), &v, sizeof(T));
+    using Alias [[gnu::may_alias, gnu::aligned(1)]] = T;
+    *reinterpret_cast<volatile Alias*>(host(a)) = v;
 }
 
 P3FES_INLINE u64 sx32(u32 v) { return static_cast<u64>(static_cast<s64>(static_cast<s32>(v))); }
@@ -101,8 +103,12 @@ P3FES_INLINE u64 ld(u32 a, u32 pc) {
     require_aligned(a, 8, pc, false);
     return peek<u64>(a);
 }
-// LQ and SQ (and LQC2 and SQC2) ignore the low four bits of the address.
+// Integer LQ and SQ silently align. COP2 transfers signal an address error (VU manual).
 P3FES_INLINE V128 lq(u32 a) { return peek<V128>(a & ~15u); }
+P3FES_INLINE V128 lqc2(u32 a, u32 pc) {
+    require_aligned(a, 16, pc, false);
+    return peek<V128>(a);
+}
 P3FES_INLINE u32 lwc1(u32 a, u32 pc) {
     require_aligned(a, 4, pc, false);
     return peek<u32>(a);
@@ -122,6 +128,10 @@ P3FES_INLINE void sd(u32 a, u64 v, u32 pc) {
     poke<u64>(a, v);
 }
 P3FES_INLINE void sq(u32 a, V128 v) { poke<V128>(a & ~15u, v); }
+P3FES_INLINE void sqc2(u32 a, V128 v, u32 pc) {
+    require_aligned(a, 16, pc, true);
+    poke<V128>(a, v);
+}
 P3FES_INLINE void swc1(u32 a, u32 v, u32 pc) {
     require_aligned(a, 4, pc, true);
     poke<u32>(a, v);
@@ -152,26 +162,24 @@ P3FES_INLINE u64 ldr(u64 rt, u32 a) {
     const unsigned shift = (a & 7) * 8;
     return (rt & ~(~0ull >> shift)) | (dword >> shift);
 }
-P3FES_INLINE void swl(u32 a, u64 rt) {
-    const u32 word = peek<u32>(a & ~3u);
-    const unsigned shift = (~a & 3) * 8;
-    poke<u32>(a & ~3u, (word & ~(0xFFFF'FFFFu >> shift)) | (static_cast<u32>(rt) >> shift));
+// The store pairs write only their selected bytes. In particular an inaccessible destination must
+// fault on a write, and a write must never replace neighbouring bytes with a stale read.
+template <class Word>
+P3FES_INLINE void store_left(u32 a, Word value) {
+    const u32 start = a & ~static_cast<u32>(sizeof(Word) - 1);
+    const unsigned count = a - start + 1;
+    value >>= 8 * (sizeof(Word) - count);
+    for (unsigned i = 0; i < count; ++i) poke<u8>(start + i, static_cast<u8>(value >> (8 * i)));
 }
-P3FES_INLINE void swr(u32 a, u64 rt) {
-    const u32 word = peek<u32>(a & ~3u);
-    const unsigned shift = (a & 3) * 8;
-    poke<u32>(a & ~3u, (word & ~(0xFFFF'FFFFu << shift)) | (static_cast<u32>(rt) << shift));
+template <class Word>
+P3FES_INLINE void store_right(u32 a, Word value) {
+    const unsigned count = sizeof(Word) - (a & (sizeof(Word) - 1));
+    for (unsigned i = 0; i < count; ++i) poke<u8>(a + i, static_cast<u8>(value >> (8 * i)));
 }
-P3FES_INLINE void sdl(u32 a, u64 rt) {
-    const u64 dword = peek<u64>(a & ~7u);
-    const unsigned shift = (~a & 7) * 8;
-    poke<u64>(a & ~7u, (dword & ~(~0ull >> shift)) | (rt >> shift));
-}
-P3FES_INLINE void sdr(u32 a, u64 rt) {
-    const u64 dword = peek<u64>(a & ~7u);
-    const unsigned shift = (a & 7) * 8;
-    poke<u64>(a & ~7u, (dword & ~(~0ull << shift)) | (rt << shift));
-}
+P3FES_INLINE void swl(u32 a, u64 rt) { store_left(a, static_cast<u32>(rt)); }
+P3FES_INLINE void swr(u32 a, u64 rt) { store_right(a, static_cast<u32>(rt)); }
+P3FES_INLINE void sdl(u32 a, u64 rt) { store_left(a, rt); }
+P3FES_INLINE void sdr(u32 a, u64 rt) { store_right(a, rt); }
 
 // SYNC, SYNC.P and the CACHE instructions: the native bindings read guest memory coherently, so only the
 // compiler needs to keep its order. Loop back-edges carry this too, so polling loops keep their loads.
@@ -285,10 +293,10 @@ P3FES_INLINE LoHi divu32(u64 rs, u64 rt) {
     return {sx32(q.lo), sx32(q.hi)};
 }
 
-// MTSAB and MTSAH: the funnel shift amount SA in bits, from a byte (0-15) or halfword (0-7) count
+// MTSAB and MTSAH: the funnel shift amount SA in bytes, from a byte (0-15) or halfword (0-7) count
 // (F-INT-SA).
-P3FES_INLINE u32 mtsab(u64 rs, u32 imm) { return ((static_cast<u32>(rs) ^ imm) & 15) << 3; }
-P3FES_INLINE u32 mtsah(u64 rs, u32 imm) { return ((static_cast<u32>(rs) ^ imm) & 7) << 4; }
+P3FES_INLINE u32 mtsab(u64 rs, u32 imm) { return (static_cast<u32>(rs) ^ imm) & 15; }
+P3FES_INLINE u32 mtsah(u64 rs, u32 imm) { return ((static_cast<u32>(rs) ^ imm) & 7) << 1; }
 
 // ---------------------------------------------------------------------------------------------------------
 // Multimedia instructions (MMI). Operands are whole 128-bit registers; lane 0 is the lowest. Results that
@@ -467,9 +475,9 @@ P3FES_INLINE V128 ppac5(V128 rt) {
     return as<V128>(((v >> 3) & 0x001F) | ((v >> 6) & 0x03E0) | ((v >> 9) & 0x7C00) | ((v >> 16) & 0x8000));
 }
 
-// QFSRV: the 256-bit value rs:rt shifted right by SA bits, low 128 bits.
+// QFSRV: the 256-bit value rs:rt shifted right by SA bytes, low 128 bits.
 P3FES_INLINE V128 qfsrv(V128 rs, V128 rt, u32 sa) {
-    sa &= 127;
+    sa = (sa & 15) * 8;
     if (sa == 0) return rt;
     const unsigned __int128 hi = as<unsigned __int128>(rs), lo = as<unsigned __int128>(rt);
     return as<V128>((lo >> sa) | (hi << (128 - sa)));
@@ -537,7 +545,7 @@ P3FES_INLINE MmiMul pmaddh(V128 hi, V128 lo, V128 rs, V128 rt) { return mmi_mulh
 P3FES_INLINE MmiMul pmsubh(V128 hi, V128 lo, V128 rs, V128 rt) { return mmi_mulh<-1>(hi, lo, rs, rt); }
 
 // PHMADH and PHMSBH: pairs of halfword products added or subtracted (high of the pair minus low for PHMSBH)
-// into LO0, HI0, LO2 and HI2; rd receives them. The other words of HI and LO keep their values (F-MMI-HMULH).
+// into LO0, HI0, LO2 and HI2; rd receives them. The odd words hold the odd product (its complement for PHMSBH).
 template <bool Sub>
 P3FES_INLINE MmiMul mmi_hmulh(V128 hi, V128 lo, V128 rs, V128 rt) {
     const S16x8 s = as<S16x8>(rs), t = as<S16x8>(rt);
@@ -548,6 +556,8 @@ P3FES_INLINE MmiMul mmi_hmulh(V128 hi, V128 lo, V128 rs, V128 rt) {
             p[j] = static_cast<u32>(static_cast<s32>(s[4 * g + j]) * static_cast<s32>(t[4 * g + j]));
         l[2 * g] = Sub ? p[1] - p[0] : p[1] + p[0];
         h[2 * g] = Sub ? p[3] - p[2] : p[3] + p[2];
+        l[2 * g + 1] = Sub ? ~p[1] : p[1];
+        h[2 * g + 1] = Sub ? ~p[3] : p[3];
     }
     return {as<V128>(U32x4{l[0], h[0], l[2], h[2]}), as<V128>(h), as<V128>(l)};
 }
@@ -662,11 +672,11 @@ P3FES_INLINE void copy_vector(u32* P3FES_NOESCAPE dst, const u32* src) { __built
 // advances the clock, runs due events, delivers interrupts and lets a higher-priority thread run. Back-edges
 // also keep the compiler from caching loads across iterations.
 P3FES_INLINE void poll(Context& c, u32 pc) {
-    if (__builtin_expect(c.pending_event != 0, 0)) safe_point(c, pc);
+    if (__builtin_expect(stop_requested(), 0)) safe_point(c, pc);
 }
 P3FES_INLINE void poll_loop(Context& c, u32 pc) {
     barrier();
-    if (__builtin_expect(--c.budget < 0 || c.pending_event != 0, 0)) safe_point(c, pc);
+    if (__builtin_expect(--c.budget < 0 || stop_requested(), 0)) safe_point(c, pc);
 }
 
 }  // namespace p3fes::cpu

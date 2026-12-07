@@ -2,8 +2,6 @@
 
 #include <windows.h>
 
-#include <algorithm>
-
 #include "cpu/layout.h"
 #include "cpu/runtime.h"
 #include "recompiler/ps2_tables.h"
@@ -34,11 +32,15 @@ int claim_fault(EXCEPTION_POINTERS* info, Fault* fault) {
     const EXCEPTION_RECORD& record = *info->ExceptionRecord;
     const bool access = record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION;
     const bool guard = record.ExceptionCode == EXCEPTION_GUARD_PAGE || record.ExceptionCode == EXCEPTION_STACK_OVERFLOW;
-    if ((!access && !guard) || record.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-    const u64 address = record.ExceptionInformation[1];
+    if (!access && !guard) return EXCEPTION_CONTINUE_SEARCH;
+    const bool has_address = record.NumberParameters >= 2;
+    if (!has_address && record.ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    // Guest loads and stores cannot produce an execute access violation.
+    if (access && record.ExceptionInformation[0] > 1) return EXCEPTION_CONTINUE_SEARCH;
+    const u64 address = has_address ? record.ExceptionInformation[1] : info->ContextRecord->Rsp;
     fault->address = address;
     fault->rip = reinterpret_cast<u64>(record.ExceptionAddress);
-    fault->write = record.ExceptionInformation[0] == 1;
+    fault->write = has_address && record.ExceptionInformation[0] == 1;
     u64 bytes = 0;
     if (g_stack_classifier && g_stack_classifier(address, &bytes)) {
         fault->stack_overflow = true;
@@ -67,19 +69,22 @@ void set_stack_fault_classifier(StackFaultClassifier classifier) { g_stack_class
 void run_guest(Context& c, GuestFn entry) {
     Fault fault;
     if (call_guarded(entry, &c, &fault)) return;
-    // The guest function whose generated code holds the host address: the table entry with the highest host
-    // address at or below it. Generated code contains nothing but these functions, so the nearest entry below
-    // is the one.
+    // A native binding may also touch the window. Only attribute a PC when unwind metadata
+    // identifies a registered function, or when the PC equals its entry (including leaf functions).
+    DWORD64 image_base = 0;
+    const auto* unwind = RtlLookupFunctionEntry(fault.rip, &image_base, nullptr);
+    const u64 start = unwind ? image_base + unwind->BeginAddress : fault.rip;
     u32 guest_function = 0;
-    {
-        size_t count = 0;
-        const FunctionEntry* table = function_table(count);
-        const FunctionEntry* best = nullptr;
-        for (size_t i = 0; i < count; ++i) {
-            const u64 host = reinterpret_cast<u64>(table[i].function);
-            if (host <= fault.rip && (!best || host > reinterpret_cast<u64>(best->function))) best = &table[i];
+    size_t count = 0;
+    const auto* table = function_table(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (reinterpret_cast<u64>(table[i].function) != start) continue;
+        // Identical code folding can give multiple guest addresses the same host entry.
+        if (guest_function) {
+            guest_function = 0;
+            break;
         }
-        if (best) guest_function = best->address;
+        guest_function = table[i].address;
     }
     if (fault.stack_overflow) {
         GuestStop s(StopReason::StackOverflow, guest_function, fault.address, fault.stack_bytes, {});
@@ -111,8 +116,9 @@ std::optional<GuestStop> run_guest_catching(Context& c, GuestFn entry) noexcept 
     } catch (const GuestStop& s) {
         return s;
     } catch (const std::exception& e) {
-        // Not a stop: a bug in the host side. Report it as a kernel error rather than lose it across stacks.
-        return GuestStop(StopReason::KernelError, 0, 0, 0, e.what());
+        return GuestStop(StopReason::HostError, 0, 0, 0, e.what());
+    } catch (...) {
+        return GuestStop(StopReason::HostError, 0, 0, 0, "unknown host exception");
     }
 }
 

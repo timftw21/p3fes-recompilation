@@ -35,34 +35,34 @@ using ee::Op;
 const std::map<std::string, std::string>& rule_status() {
     static const std::map<std::string, std::string> status = {
         {"F-FMT", "documented"},
-        {"F-FLUSH-IN", "documented for arithmetic; UNVERIFIED (own choice) for ABS, NEG, MOV"},
+        {"F-FLUSH-IN", "documented and hardware examples"},
         {"F-EXP255", "documented"},
-        {"F-EXP255-OPERANDS", "UNVERIFIED (own choice)"},
+        {"F-EXP255-OPERANDS", "hardware examples"},
         {"F-RZ", "documented"},
-        {"F-RZ-EXACT", "UNVERIFIED"},
-        {"F-ADD-ALIGN", "UNVERIFIED (emulator-derived)"},
-        {"F-MUL", "UNVERIFIED"},
-        {"F-DIV", "UNVERIFIED"},
-        {"F-SQRT", "UNVERIFIED (emulator-derived)"},
-        {"F-OVF", "documented for the saturation; UNVERIFIED for pass-through"},
-        {"F-UNF", "documented"},
-        {"F-ZERO-SIGN", "UNVERIFIED (own choice)"},
-        {"F-DIV-ZERO", "UNVERIFIED (emulator-derived)"},
-        {"F-MADD-STAGES", "UNVERIFIED (own choice)"},
-        {"F-CVTWS", "documented for saturation; UNVERIFIED (own choice) for the flags"},
-        {"F-CVTSW", "UNVERIFIED (own choice)"},
-        {"F-CMP", "recalled"},
-        {"F-MAXMIN", "UNVERIFIED (own choice)"},
-        {"F-FCR31-LAYOUT", "UNVERIFIED (recalled)"},
-        {"F-FCR31-CAUSE", "UNVERIFIED (emulator-derived)"},
-        {"F-VU-MAC", "layout and Z/S/O documented; U with Z and S of a zero UNVERIFIED (emulator-derived)"},
-        {"F-VU-MAC-MASK", "UNVERIFIED (emulator-derived)"},
-        {"F-VU-STATUS", "documented except that FMAC operations leave I and D alone (UNVERIFIED)"},
-        {"F-VU-NOFLAGS", "UNVERIFIED (recalled)"},
-        {"F-VU-FDIV", "partly documented; UNVERIFIED (emulator-derived)"},
-        {"F-VU-OPM", "recalled"},
-        {"F-VU-CLIP", "layout documented; comparison UNVERIFIED (recalled)"},
-        {"F-VU-CTRL", "UNVERIFIED (recalled)"},
+        {"F-RZ-EXACT", "hardware exceptions to exact truncation"},
+        {"F-ADD-ALIGN", "one guard bit, hardware examples"},
+        {"F-MUL", "hardware examples; UNVERIFIED for all mantissas"},
+        {"F-DIV", "hardware examples; UNVERIFIED for all last digits"},
+        {"F-SQRT", "hardware examples; UNVERIFIED for all last digits"},
+        {"F-OVF", "documented and hardware examples"},
+        {"F-UNF", "hardware examples"},
+        {"F-ZERO-SIGN", "hardware examples"},
+        {"F-DIV-ZERO", "hardware examples"},
+        {"F-MADD-STAGES", "VU manual and hardware examples"},
+        {"F-CVTWS", "documented and hardware examples"},
+        {"F-CVTSW", "documented and hardware examples"},
+        {"F-CMP", "hardware examples"},
+        {"F-MAXMIN", "hardware examples"},
+        {"F-FCR31-LAYOUT", "hardware examples; UNVERIFIED for writes to aliases"},
+        {"F-FCR31-CAUSE", "documented and hardware examples"},
+        {"F-VU-MAC", "documented"},
+        {"F-VU-MAC-MASK", "documented"},
+        {"F-VU-STATUS", "documented"},
+        {"F-VU-NOFLAGS", "documented"},
+        {"F-VU-FDIV", "documented; UNVERIFIED for exceptional VU results without a capture"},
+        {"F-VU-OPM", "documented"},
+        {"F-VU-CLIP", "documented"},
+        {"F-VU-CTRL", "documented and hardware examples; UNVERIFIED for reserved registers"},
     };
     return status;
 }
@@ -87,9 +87,9 @@ Rules rules_for(Op op) {
             return with({"F-MUL", "F-ADD-ALIGN", "F-MADD-STAGES", "F-FCR31-LAYOUT", "F-FCR31-CAUSE"});
         case Op::DIV_S: return with({"F-DIV", "F-DIV-ZERO", "F-FCR31-LAYOUT", "F-FCR31-CAUSE"});
         case Op::SQRT_S: case Op::RSQRT_S: return with({"F-SQRT", "F-DIV-ZERO", "F-FCR31-LAYOUT", "F-FCR31-CAUSE"});
-        case Op::ABS_S: case Op::NEG_S: return {"F-FLUSH-IN", "F-FCR31-LAYOUT", "F-FCR31-CAUSE"};
-        case Op::MOV_S: return {"F-FLUSH-IN"};
-        case Op::MAX_S: case Op::MIN_S: return {"F-FLUSH-IN", "F-MAXMIN", "F-FCR31-CAUSE"};
+        case Op::ABS_S: case Op::NEG_S: return {"F-FMT", "F-FCR31-LAYOUT", "F-FCR31-CAUSE"};
+        case Op::MOV_S: return {"F-FMT"};
+        case Op::MAX_S: case Op::MIN_S: return {"F-FMT", "F-MAXMIN", "F-FCR31-CAUSE"};
         case Op::C_F_S:
         case Op::C_EQ_S:
         case Op::C_LT_S:
@@ -98,7 +98,7 @@ Rules rules_for(Op op) {
         case Op::CVT_S_W: return {"F-CVTSW"};
         case Op::CFC1: case Op::CTC1: case Op::MFC1: case Op::MTC1: return {"F-FCR31-LAYOUT"};
         case Op::VMAX: case Op::VMAXbc: case Op::VMAXi: case Op::VMINI: case Op::VMINIbc: case Op::VMINIi:
-            return {"F-FLUSH-IN", "F-MAXMIN", "F-VU-NOFLAGS"};
+            return {"F-FMT", "F-MAXMIN", "F-VU-NOFLAGS"};
         case Op::VABS: return {"F-VU-NOFLAGS"};
         case Op::VITOF0: case Op::VITOF4: case Op::VITOF12: case Op::VITOF15: return {"F-CVTSW", "F-VU-NOFLAGS"};
         case Op::VFTOI0: case Op::VFTOI4: case Op::VFTOI12: case Op::VFTOI15:
@@ -204,7 +204,13 @@ void randomize_vu(Context& c, FloatSource& src) {
     context_reset(c);
     for (unsigned r = 1; r < 32; ++r)
         for (unsigned l = 0; l < 4; ++l) c.vf[r][l] = src.any();
-    for (unsigned l = 0; l < 4; ++l) c.vu_acc[l] = src.any();
+    for (unsigned l = 0; l < 4; ++l) {
+        c.vu_acc[l] = src.any();
+        if (src.rng().below(8) == 0) {
+            c.vu_acc[l] |= ps2f::kMaxFloat;
+            c.vu_acc_overflow |= vu0::kX >> l;
+        }
+    }
     c.vu_q = src.any();
     c.vu_i = src.any();
     c.vu_mac = static_cast<u32>(src.rng().next()) & 0xFFFF;
@@ -223,6 +229,7 @@ std::string vu_difference(const Context& a, const Context& b, bool flags = true)
     for (unsigned l = 0; l < 4; ++l)
         if (a.vu_acc[l] != b.vu_acc[l])
             return std::format("ACC.{}: {} vs {}", "xyzw"[l], f(a.vu_acc[l]), f(b.vu_acc[l]));
+    if (a.vu_acc_overflow != b.vu_acc_overflow) return "VU accumulator overflow latch differs";
     if (a.vu_q != b.vu_q) return std::format("Q: {} vs {}", f(a.vu_q), f(b.vu_q));
     if (flags && a.vu_mac != b.vu_mac) return std::format("MAC: 0x{:04x} vs 0x{:04x}", a.vu_mac, b.vu_mac);
     if (flags && a.vu_status != b.vu_status)
@@ -279,7 +286,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
     const u32 rounds = std::max(options.cases, 1u) * 2000;
     Findings findings;
     std::vector<CheckRow> rows;
-    u64 division_cases = 0, division_boundary = 0, division_rounded_up = 0;
+    u64 division_cases = 0, division_differs = 0;
 
     // ---- the COP1 functions generated code calls, against the exact model ----
     const std::vector<ScalarOp> scalar_ops = {
@@ -319,17 +326,17 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
             const u32 exact = op.exact(a, b, c, exact_status);
             ++row.cases;
             if (is_division && ((a >> 23) & 0xFF) != 0 && ((b >> 23) & 0xFF) != 0) {
-                // The proof in fpfast.h says a double quotient never reaches a float boundary from below.
-                ++division_cases;
-                const double x = fastf::widen(a), y = fastf::widen(b), q = x / y;
-                if ((std::bit_cast<u64>(q) & 0x1FFF'FFFFu) == 0) {
-                    ++division_boundary;
-                    const double remainder = __builtin_fma(-q, y, x);  // x - q * y, exactly
-                    if (remainder != 0.0 && (remainder < 0.0) != (y < 0.0)) {
-                        ++division_rounded_up;
+                // The host quotient provides an independent scale and sign check for FDIV's last digit.
+                const double q = fastf::widen(a) / fastf::widen(b);
+                u8 flags = 0;
+                const u32 truncated = fastf::narrow(q, flags);
+                if (!flags && (truncated & 0x7FFFFFFF) > 0x00800000 && (truncated & 0x7FFFFFFF) < 0x7FFFFFFF) {
+                    ++division_cases;
+                    division_differs += truncated != fast;
+                    if ((truncated ^ fast) >> 31 || std::abs(s64{fast} - truncated) > 1) {
                         ++row.mismatches;
-                        findings.add({op.name, std::format("a={} b={}", f(a), f(b)),
-                                      "quotient rounded up to a float boundary", "never"});
+                        findings.add({op.name, std::format("a={} b={}", f(a), f(b)), f(fast),
+                                      "within one representable value of " + f(truncated)});
                     }
                 }
             }
@@ -420,7 +427,8 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                 t[l] = op == vu0::Fmac::Mul ? src.product_partner(s[l]) : src.partner(s[l]);
             }
             if (i % 3 == 0)  // the accumulator close to the product for the cancellation cases
-                for (unsigned l = 0; l < 4; ++l) fast_c.vu_acc[l] = src.partner(s[l]);
+                for (unsigned l = 0; l < 4; ++l)
+                    if (!(fast_c.vu_acc_overflow & (vu0::kX >> l))) fast_c.vu_acc[l] = src.partner(s[l]);
             exact_c = fast_c;
             Context value_c = fast_c;  // the same operation through the form without flags
             const u8 dest = static_cast<u8>(src.rng().below(16));
@@ -433,11 +441,11 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
             if (scalar) {
                 vu0::fmac_scalar(fast_c, op, fast_out, s, t[0], dest);
                 vu0::exact::fmac_scalar(exact_c, op, exact_out, s, t[0], dest);
-                vu0::fmac_scalar(op, value_out, value_c.vu_acc, s, t[0], dest);
+                vu0::fmac_scalar(value_c.vu_acc_overflow, op, value_out, value_c.vu_acc, s, t[0], dest);
             } else {
                 vu0::fmac(fast_c, op, fast_out, s, t, dest);
                 vu0::exact::fmac(exact_c, op, exact_out, s, t, dest);
-                vu0::fmac(op, value_out, value_c.vu_acc, s, t, dest);
+                vu0::fmac(value_c.vu_acc_overflow, op, value_out, value_c.vu_acc, s, t, dest);
             }
             ++row.cases;
             std::string diff = vu_difference(fast_c, exact_c);
@@ -454,7 +462,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
     }
 
     // ---- the model against the host's SSE unit in round-toward-zero mode ----
-    CheckRow host{"model against host SSE (round toward zero, flush-to-zero, denormals-are-zero)",
+    CheckRow host{"host SSE normal results: exact aligned sums and one-ULP product, quotient and root bounds",
                   {"F-RZ", "F-FLUSH-IN", "F-UNF"}};
     {
         const unsigned old_csr = _mm_getcsr();
@@ -464,25 +472,27 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
             const u32 a = src.normal(1, 254) ^ (i % 5 == 0 ? static_cast<u32>(src.rng().below(3)) : 0),
                       b = src.partner(a);
             if (((a >> 23) & 0xFF) == 0xFF || ((b >> 23) & 0xFF) == 0xFF) continue;
-            const auto host_op = [&](const char* name, float h, u32 model, u32 x, u32 y) {
-                if (!finite(h)) return;
+            const auto host_op = [&](const char* name, float h, u32 model, u32 x, u32 y, int tolerance) {
+                const u32 reference = std::bit_cast<u32>(h);
+                const u32 exponent = (reference >> 23) & 0xFF;
+                if (!finite(h) || exponent == 0 || (reference & 0x7FFFFFFF) == 0x7F7FFFFF) return;
                 ++host.cases;
-                if (std::bit_cast<u32>(h) != model) {
+                if (((reference ^ model) >> 31) || std::abs(s64{reference} - model) > tolerance) {
                     ++host.mismatches;
                     findings.add({name, std::format("a={} b={}", f(x), f(y)), f(model), f(std::bit_cast<u32>(h))});
                 }
             };
             const float fa = std::bit_cast<float>(a), fb = std::bit_cast<float>(b);
             u8 flags = 0;
-            host_op("mul", fa * fb, ps2f::mul(a, b, flags), a, b);
+            host_op("mul", fa * fb, ps2f::mul(a, b, flags), a, b, 1);
             const int ea = static_cast<int>((a >> 23) & 0xFF), eb = static_cast<int>((b >> 23) & 0xFF);
-            if (ea != 0 && eb != 0 && std::abs(ea - eb) < 25) {  // F-ADD-ALIGN is the one place the model differs
-                host_op("add", fa + fb, ps2f::add(a, b, flags), a, b);
-                host_op("sub", fa - fb, ps2f::sub(a, b, flags), a, b);
+            if (ea != 0 && eb != 0 && std::abs(ea - eb) <= 1) {  // the entire smaller operand fits in the alignment guard
+                host_op("add", fa + fb, ps2f::add(a, b, flags), a, b, 0);
+                host_op("sub", fa - fb, ps2f::sub(a, b, flags), a, b, 0);
             }
-            if (eb != 0) host_op("div", fa / fb, ps2f::div(a, b, flags), a, b);
+            if (eb != 0) host_op("div", fa / fb, ps2f::div(a, b, flags), a, b, 1);
             host_op("sqrt", std::sqrt(std::bit_cast<float>(a & 0x7FFF'FFFFu)), ps2f::sqrt(a & 0x7FFF'FFFFu, flags),
-                    a & 0x7FFF'FFFFu, 0);
+                    a & 0x7FFF'FFFFu, 0, 1);
         }
         _mm_setcsr(old_csr);
     }
@@ -506,6 +516,8 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                 randomize_vu(actual, src);
                 for (unsigned r = 0; r < 32; ++r) actual.fpr[r] = src.any();
                 actual.fpu_acc = src.any();
+                actual.fpu_acc_overflow = src.rng().below(8) == 0;
+                if (actual.fpu_acc_overflow) actual.fpu_acc |= ps2f::kMaxFloat;
                 actual.fcr31 = static_cast<u32>(src.rng().next()) & fpu::fcr31::kWritable;
                 for (unsigned r = 1; r < 32; ++r) actual.gpr[r].lo = src.rng().next();
                 if (n % 3 == 0) {  // operands near each other so cancellation and alignment are exercised
@@ -547,16 +559,16 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                         expected.fpu_acc = fpu::exact::mul_s(expected.fpr[fs], expected.fpr[ft], st);
                         break;
                     case Op::MADD_S:
-                        expected.fpr[fd] = fpu::exact::madd_s(expected.fpu_acc, expected.fpr[fs], expected.fpr[ft], st);
+                        expected.fpr[fd] = fpu::exact::madd_s(expected.fpu_acc, expected.fpr[fs], expected.fpr[ft], st, expected.fpu_acc_overflow);
                         break;
                     case Op::MSUB_S:
-                        expected.fpr[fd] = fpu::exact::msub_s(expected.fpu_acc, expected.fpr[fs], expected.fpr[ft], st);
+                        expected.fpr[fd] = fpu::exact::msub_s(expected.fpu_acc, expected.fpr[fs], expected.fpr[ft], st, expected.fpu_acc_overflow);
                         break;
                     case Op::MADDA_S:
-                        expected.fpu_acc = fpu::exact::madd_s(expected.fpu_acc, expected.fpr[fs], expected.fpr[ft], st);
+                        expected.fpu_acc = fpu::exact::madd_s(expected.fpu_acc, expected.fpr[fs], expected.fpr[ft], st, expected.fpu_acc_overflow);
                         break;
                     case Op::MSUBA_S:
-                        expected.fpu_acc = fpu::exact::msub_s(expected.fpu_acc, expected.fpr[fs], expected.fpr[ft], st);
+                        expected.fpu_acc = fpu::exact::msub_s(expected.fpu_acc, expected.fpr[fs], expected.fpr[ft], st, expected.fpu_acc_overflow);
                         break;
                     case Op::CVT_W_S: expected.fpr[fd] = ps2f::to_int(expected.fpr[fs], 0); break;
                     case Op::CVT_S_W: expected.fpr[fd] = ps2f::from_int(expected.fpr[fs]); break;
@@ -616,6 +628,9 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                         break;
                     default: known = false; break;
                 }
+                if (in.op == Op::ADDA_S || in.op == Op::SUBA_S || in.op == Op::MULA_S ||
+                    in.op == Op::MADDA_S || in.op == Op::MSUBA_S)
+                    expected.fpu_acc_overflow = (st & fpu::fcr31::O) != 0;
                 expected.fcr31 = st;
                 if (!known && cls == ee::Class::Vu0Macro) {
                     // VU0 arithmetic, read from the mnemonic's text rather than the Op: vmaddax is "madd",
@@ -671,7 +686,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                         };
                         switch (in.op) {
                             case Op::VMOVE: write_ft([&](unsigned l) { return expected.vf[fs][l]; }); break;
-                            case Op::VMR32: write_ft([&](unsigned l) { return expected.vf[fs][(l + 1) & 3]; }); break;
+                            case Op::VMR32: write_ft([&](unsigned l) { return actual.vf[fs][(l + 1) & 3]; }); break;
                             case Op::VABS:
                                 write_ft([&](unsigned l) { return expected.vf[fs][l] & 0x7FFF'FFFFu; });
                                 break;
@@ -747,6 +762,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                     for (unsigned r = 0; r < 32 && diff.empty(); ++r)
                         if (actual.fpr[r] != expected.fpr[r])
                             diff = std::format("$f{}: {} vs {}", r, f(actual.fpr[r]), f(expected.fpr[r]));
+                if (diff.empty() && actual.fpu_acc_overflow != expected.fpu_acc_overflow) diff = "FPU accumulator overflow latch differs";
                 if (diff.empty() && actual.fpu_acc != expected.fpu_acc)
                     diff = std::format("FPU ACC: {} vs {}", f(actual.fpu_acc), f(expected.fpu_acc));
                 // Without exact flags only the condition bit is kept: nothing reads the cause and sticky bits.
@@ -797,12 +813,8 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
     }
     out.end_array();
     out.field("cases", total_cases);
-    out.key("division_fast_path").begin_object();
-    out.field("quotients", division_cases).field("on_a_float_boundary", division_boundary);
-    out.field("rounded_up_from_below", division_rounded_up);
-    out.field("note",
-              "the fast division has no fallback to the model: a double quotient cannot reach a float boundary from "
-              "below (proof in fpfast.h), and none did here");
+    out.key("division_rounding").begin_object();
+    out.field("in_range_quotients", division_cases).field("differ_from_truncation", division_differs);
     out.end_object();
     out.key("rule_status").begin_object();
     for (const auto& [rule, status] : rule_status()) out.field(rule, status);

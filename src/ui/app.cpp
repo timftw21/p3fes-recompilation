@@ -415,8 +415,6 @@ void App::save_settings_if_changed() {
 void App::stop_game() {
     if (!ee_.joinable()) return;
     cpu::request_stop();
-    if (system::Kernel* k = system::running_kernel())
-        if (cpu::Context* c = k->running_context()) cpu::request_stop(*c);
     pacer_.shutdown();
     ee_.join();
 }
@@ -486,6 +484,7 @@ void App::ee_main() {
 }
 
 void App::start_game() {
+    cpu::clear_stop_request();
     ee_running_.store(true);
     ee_ = std::thread([this] { ee_main(); });
 }

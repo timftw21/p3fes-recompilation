@@ -31,6 +31,8 @@ void probe_ram(Context& c) { c.gpr[2].lo = lw(0x1000, 0x0020'0000); }
 void probe_hardware_load(Context& c) { c.gpr[2].lo = lw(0x1000'F000u, 0x0020'0010); }
 void probe_gs_store(Context&) { sw(0x1200'1000u, 7, 0x0020'0020); }
 void probe_unmapped_load(Context& c) { c.gpr[2].lo = lbu(0x0400'0000u); }
+void probe_discarded_load(Context&) { (void)lq(0x0400'0008); }
+void probe_partial_store(Context&) { swr(0x0400'0001, 42); }
 void probe_misaligned(Context& c) { c.gpr[2].lo = lw(0x1002, 0x0020'0040); }
 
 std::optional<GuestStop> run_probe(GuestFn probe) {
@@ -83,10 +85,20 @@ int fault_selftest(JsonWriter& out) {
           unmapped && unmapped->reason == StopReason::MemoryFault && unmapped->arg0 == 0x0400'0000 &&
               !(unmapped->arg1 & 0x100));
 
+    const auto discarded = run_probe(probe_discarded_load);
+    check("a discarded quadword load still faults", discarded && discarded->reason == StopReason::MemoryFault);
+    const auto partial = run_probe(probe_partial_store);
+    check("a partial store faults as a write at the first addressed byte",
+          partial && partial->reason == StopReason::MemoryFault && partial->arg0 == 0x0400'0001 && (partial->arg1 & 0x100));
+
     const auto misaligned = run_probe(probe_misaligned);
     check("a stop thrown by guest code passes through unchanged",
           misaligned && misaligned->reason == StopReason::AddressError && misaligned->pc == 0x0020'0040);
 
+    Context context{};
+    const auto error = run_guest_catching(context, [](Context&) { throw std::runtime_error("native failure"); });
+    check("a native exception retains its message and internal-error classification",
+          error && error->reason == StopReason::HostError && std::string_view(error->text) == "native failure");
     check("the window works after the faults", !run_probe(probe_ram));
     out.end_array().field("ok", all).end_object();
     return all ? 0 : 1;
@@ -242,6 +254,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
         }
     }
     out.end_object();
+    if (r.stop && r.stop->reason == StopReason::HostError) return 3;
     return clean ? 0 : 1;
 }
 

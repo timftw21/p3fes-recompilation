@@ -8,6 +8,9 @@ namespace p3fes::cpu::vu0 {
 
 namespace {
 
+// The debug enables apply to both units across guest thread switches. Only the EE thread accesses them.
+u16 fbrst = 0;
+
 // MAC flag bits of lane i (x = 0 ... w = 3): the x lane takes the high bit of each nibble.
 constexpr u32 zero_bit(int i) { return 0x8u >> i; }
 constexpr u32 sign_bit(int i) { return 0x80u >> i; }
@@ -46,27 +49,39 @@ void write_lanes(u32* out, const u32* result, u8 dest) {
         if (dest & (kX >> i)) out[i] = result[i];
 }
 
-}  // namespace
-
-namespace exact {
-
-void fmac(Context& c, Fmac op, u32* out, const u32* s, const u32* t, u8 dest) {
+void scalar_fmac(Context* flags, u8& acc_overflow, Fmac op, u32* out, const u32* acc,
+                 const u32* s, const u32* t, u8 dest) {
     u32 result[4] = {};
     u32 mac = 0;
     for (int i = 0; i < 4; ++i) {
         if (!(dest & (kX >> i))) continue;
         u8 raised = 0;
+        const u8 lane = kX >> i;
+        const bool latched = (acc_overflow & lane) != 0;
         switch (op) {
             case Fmac::Add: result[i] = ps2f::add(s[i], t[i], raised); break;
             case Fmac::Sub: result[i] = ps2f::sub(s[i], t[i], raised); break;
             case Fmac::Mul: result[i] = ps2f::mul(s[i], t[i], raised); break;
-            case Fmac::Madd: result[i] = ps2f::madd(c.vu_acc[i], s[i], t[i], raised); break;
-            case Fmac::Msub: result[i] = ps2f::msub(c.vu_acc[i], s[i], t[i], raised); break;
+            case Fmac::Madd: result[i] = ps2f::madd(acc[i], s[i], t[i], raised, latched); break;
+            case Fmac::Msub: result[i] = ps2f::msub(acc[i], s[i], t[i], raised, latched); break;
         }
-        mac |= lane_flags(result[i], raised, i);
+        if (out && out == acc)
+            acc_overflow = (acc_overflow & ~lane) | ((raised & ps2f::kOverflow) ? lane : 0);
+        if (flags) {
+            mac |= lane_flags(result[i], raised, i);
+            if (raised & ps2f::kProductUnderflow) flags->vu_status |= 1u << 8;
+            if (raised & ps2f::kProductZero) flags->vu_status |= 1u << 6;
+            if (raised & ps2f::kProductNegative) flags->vu_status |= 1u << 7;
+        }
     }
     write_lanes(out, result, dest);
-    update_status(c, mac);
+    if (flags) update_status(*flags, mac);
+}
+}  // namespace
+
+namespace exact {
+void fmac(Context& c, Fmac op, u32* out, const u32* s, const u32* t, u8 dest) {
+    scalar_fmac(&c, c.vu_acc_overflow, op, out, c.vu_acc, s, t, dest);
 }
 
 void fmac_scalar(Context& c, Fmac op, u32* out, const u32* s, u32 t, u8 dest) {
@@ -121,36 +136,59 @@ __m128i narrow_lanes(__m256i x) {
     return _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)));
 }
 
-Packed pack4(__m256d d) {
+Packed pack4(__m256d d, bool adder = false) {
     const __m256i b = _mm256_castpd_si256(d);
     const __m256i sign = _mm256_and_si256(_mm256_srli_epi64(b, 32), _mm256_set1_epi64x(0x8000'0000));
     const __m256i zero = _mm256_cmpeq_epi64(_mm256_slli_epi64(b, 1), _mm256_setzero_si256());
     const __m256i exponent = _mm256_sub_epi64(_mm256_and_si256(_mm256_srli_epi64(b, 52), _mm256_set1_epi64x(0x7FF)),
                                               _mm256_set1_epi64x(896));
     const __m256i mantissa = _mm256_and_si256(_mm256_srli_epi64(b, 29), _mm256_set1_epi64x(0x7F'FFFF));
-    const __m256i overflow = _mm256_andnot_si256(zero, _mm256_cmpgt_epi64(exponent, _mm256_set1_epi64x(254)));
+    const __m256i overflow = _mm256_andnot_si256(zero, _mm256_cmpgt_epi64(exponent, _mm256_set1_epi64x(255)));
     const __m256i underflow = _mm256_andnot_si256(zero, _mm256_cmpgt_epi64(_mm256_set1_epi64x(1), exponent));
     __m256i result = _mm256_or_si256(sign, _mm256_or_si256(_mm256_slli_epi64(exponent, 23), mantissa));
-    result = _mm256_blendv_epi8(result, _mm256_or_si256(sign, _mm256_set1_epi64x(0x7F7F'FFFF)), overflow);
-    result = _mm256_blendv_epi8(result, sign, _mm256_or_si256(underflow, zero));
+    result = _mm256_blendv_epi8(result, _mm256_or_si256(sign, _mm256_set1_epi64x(ps2f::kMaxFloat)), overflow);
+    result = _mm256_blendv_epi8(result, adder ? _mm256_or_si256(sign, mantissa) : sign, underflow);
+    result = _mm256_blendv_epi8(result, sign, zero);
     return {narrow_lanes(result), narrow_lanes(overflow), narrow_lanes(underflow)};
 }
 
-Packed mul4(__m128i a, __m128i b) { return pack4(_mm256_mul_pd(widen4(a), widen4(b))); }
+// A discarded Booth carry can change the result only immediately above a truncation
+// boundary. Evaluate those four-lane groups with the integer multiplier.
+Packed mul4(__m128i a, __m128i b) {
+    const __m128i low = _mm_and_si128(_mm_mullo_epi32(a, b), _mm_set1_epi32(0x7FFFFF));
+    const __m128i candidate = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(b, _mm_set1_epi32(0xFFFF)),
+                                                              _mm_setzero_si128()),
+                                               _mm_cmpgt_epi32(_mm_set1_epi32(0x8000), low));
+    if (!_mm_testz_si128(candidate, candidate)) {
+        using Words = u32 __attribute__((vector_size(16)));
+        const Words x = std::bit_cast<Words>(a), y = std::bit_cast<Words>(b);
+        Words bits{}, over{}, under{};
+        for (int i = 0; i < 4; ++i) {
+            u8 flags = 0;
+            bits[i] = ps2f::mul(x[i], y[i], flags);
+            over[i] = flags & ps2f::kOverflow ? ~0u : 0;
+            under[i] = flags & ps2f::kUnderflow ? ~0u : 0;
+        }
+        return {std::bit_cast<__m128i>(bits), std::bit_cast<__m128i>(over), std::bit_cast<__m128i>(under)};
+    }
+    return pack4(_mm256_mul_pd(widen4(a), widen4(b)));
+}
 
-// a + b on flushed floats, with the model's rule for exponents 25 or more apart (F-ADD-ALIGN).
 Packed add4(__m128i a, __m128i b) {
-    const __m128i ea = _mm_and_si128(_mm_srli_epi32(a, 23), _mm_set1_epi32(0xFF));
-    const __m128i eb = _mm_and_si128(_mm_srli_epi32(b, 23), _mm_set1_epi32(0xFF));
-    const __m128i both = _mm_andnot_si128(_mm_or_si128(_mm_cmpeq_epi32(ea, _mm_setzero_si128()),
-                                                       _mm_cmpeq_epi32(eb, _mm_setzero_si128())),
-                                          _mm_set1_epi32(-1));
-    const __m128i far = _mm_and_si128(both, _mm_cmpgt_epi32(_mm_abs_epi32(_mm_sub_epi32(ea, eb)), _mm_set1_epi32(24)));
-    const __m256d da = widen4(a), db = widen4(b);
-    const __m256d larger =
-        _mm256_blendv_pd(db, da, _mm256_castsi256_pd(_mm256_cvtepi32_epi64(_mm_cmpgt_epi32(ea, eb))));
+    const auto exponent = [](__m128i v) { return _mm_and_si128(_mm_srli_epi32(v, 23), _mm_set1_epi32(255)); };
+    const auto align = [](__m128i v, __m128i distance) {
+        const __m128i lost = _mm_max_epi32(_mm_sub_epi32(distance, _mm_set1_epi32(1)), _mm_setzero_si128());
+        const __m128i aligned = _mm_and_si128(v, _mm_sllv_epi32(_mm_set1_epi32(-1), lost));
+        const __m128i sign = _mm_and_si128(v, _mm_set1_epi32(INT32_MIN));
+        return _mm_blendv_epi8(aligned, sign, _mm_cmpgt_epi32(distance, _mm_set1_epi32(24)));
+    };
+    const __m128i distance = _mm_sub_epi32(exponent(a), exponent(b));
+    const __m256d da = widen4(align(a, _mm_sub_epi32(_mm_setzero_si128(), distance)));
+    const __m256d db = widen4(align(b, distance));
     const __m256d sum = _mm256_add_pd(da, db);
-    return pack4(_mm256_blendv_pd(sum, larger, _mm256_castsi256_pd(_mm256_cvtepi32_epi64(far))));
+    // Cancellation is +0 under every host rounding mode. Two negative zeros retain their sign.
+    const __m256d signed_zero = _mm256_and_pd(_mm256_and_pd(da, db), _mm256_set1_pd(-0.0));
+    return pack4(_mm256_blendv_pd(sum, signed_zero, _mm256_cmp_pd(sum, _mm256_setzero_pd(), _CMP_EQ_OQ)), true);
 }
 
 // Bit i of a movemask is lane i, the x lane; a MAC nibble has x in its high bit.
@@ -166,23 +204,6 @@ __m128i lane_mask(int lanes) {
     return _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(lanes), bit), bit);
 }
 
-// The four results of an FMAC operation. `acc` is read by MADD and MSUB only.
-Packed fmac_result(Fmac op, const u32* acc, __m128i s, __m128i t) {
-    s = flush4(s);
-    t = flush4(t);
-    const __m128i sign = _mm_set1_epi32(static_cast<int>(0x8000'0000u));
-    switch (op) {
-        case Fmac::Add: return add4(s, t);
-        case Fmac::Sub: return add4(s, _mm_xor_si128(t, sign));
-        case Fmac::Mul: return mul4(s, t);
-        case Fmac::Madd: return add4(flush4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(acc))), mul4(s, t).bits);
-        case Fmac::Msub:
-            return add4(flush4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(acc))),
-                        _mm_xor_si128(mul4(s, t).bits, sign));
-    }
-    return {};
-}
-
 // The MAC flags (F-VU-MAC): O for a saturated lane, U and Z for a flushed one, Z for a zero, S from the sign.
 u32 mac_flags(const Packed& r, u8 dest) {
     const int selected = selected_lanes(dest);
@@ -192,7 +213,7 @@ u32 mac_flags(const Packed& r, u8 dest) {
     const int zero =
         lanes_of(_mm_cmpeq_epi32(_mm_and_si128(r.bits, _mm_set1_epi32(0x7FFF'FFFF)), _mm_setzero_si128())) & selected;
     return (static_cast<u32>(kReverse4[overflow]) << 12) | (static_cast<u32>(kReverse4[underflow]) << 8) |
-           (static_cast<u32>(kReverse4[negative]) << 4) | kReverse4[zero];
+           (static_cast<u32>(kReverse4[negative]) << 4) | kReverse4[zero | underflow];
 }
 
 // Writes the lanes of `dest`; a null `out` is a destination of VF0.
@@ -204,37 +225,55 @@ void store_lanes(u32* out, const Packed& r, u8 dest) {
 
 __m128i load4(const u32* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); }
 
-void fmac_value_lanes(Fmac op, u32* out, const u32* acc, __m128i s, __m128i t, u8 dest) {
-    if (out) store_lanes(out, fmac_result(op, acc, s, t), dest);
-}
-
-void fmac_flags_lanes(Context& c, Fmac op, u32* out, const u32* acc, __m128i s, __m128i t, u8 dest) {
-    const Packed r = fmac_result(op, acc, s, t);
-    const u32 mac = mac_flags(r, dest);
-    store_lanes(out, r, dest);
-    update_status(c, mac);
+void run_fmac(Context* flags, u8& acc_overflow, Fmac op, u32* out, const u32* acc, __m128i s, __m128i t, u8 dest) {
+    if (!flags && !out) return;
+    const __m128i a = flush4(s), b = flush4(t), sign = _mm_set1_epi32(INT32_MIN);
+    Packed result;
+    if (op == Fmac::Add || op == Fmac::Sub) {
+        result = add4(a, op == Fmac::Sub ? _mm_xor_si128(b, sign) : b);
+    } else {
+        result = mul4(a, b);
+        if (op != Fmac::Mul) {
+            const Packed product = result;
+            result = add4(flush4(load4(acc)), op == Fmac::Msub ? _mm_xor_si128(product.bits, sign) : product.bits);
+            // Exceptions in either stage have precedence and sticky rules of their own.
+            __m128i exceptional = product.overflow;
+            if (flags) exceptional = _mm_or_si128(exceptional, _mm_or_si128(product.underflow,
+                                                    _mm_or_si128(result.overflow, result.underflow)));
+            if ((acc_overflow & dest) || (lanes_of(exceptional) & selected_lanes(dest))) {
+                alignas(16) u32 x[4], y[4];
+                _mm_store_si128(reinterpret_cast<__m128i*>(x), s);
+                _mm_store_si128(reinterpret_cast<__m128i*>(y), t);
+                scalar_fmac(flags, acc_overflow, op, out, acc, x, y, dest);
+                return;
+            }
+        }
+    }
+    if (out && out == acc) acc_overflow = (acc_overflow & ~dest) | (kReverse4[lanes_of(result.overflow)] & dest);
+    store_lanes(out, result, dest);
+    if (flags) update_status(*flags, mac_flags(result, dest));
 }
 
 }  // namespace
 
-void fmac(Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
+void fmac(u8& acc_overflow, Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
           const u32* P3FES_NOESCAPE t, u8 dest) {
-    fmac_value_lanes(op, out, acc, load4(s), load4(t), dest);
+    run_fmac(nullptr, acc_overflow, op, out, acc, load4(s), load4(t), dest);
 }
 
-void fmac_scalar(Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, u32 t,
+void fmac_scalar(u8& acc_overflow, Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, u32 t,
                  u8 dest) {
-    fmac_value_lanes(op, out, acc, load4(s), _mm_set1_epi32(static_cast<int>(t)), dest);
+    run_fmac(nullptr, acc_overflow, op, out, acc, load4(s), _mm_set1_epi32(static_cast<int>(t)), dest);
 }
 
 void fmac_flags(Context& c, Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc,
                 const u32* P3FES_NOESCAPE s, const u32* P3FES_NOESCAPE t, u8 dest) {
-    fmac_flags_lanes(c, op, out, acc, load4(s), load4(t), dest);
+    run_fmac(&c, c.vu_acc_overflow, op, out, acc, load4(s), load4(t), dest);
 }
 
 void fmac_scalar_flags(Context& c, Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc,
                        const u32* P3FES_NOESCAPE s, u32 t, u8 dest) {
-    fmac_flags_lanes(c, op, out, acc, load4(s), _mm_set1_epi32(static_cast<int>(t)), dest);
+    run_fmac(&c, c.vu_acc_overflow, op, out, acc, load4(s), _mm_set1_epi32(static_cast<int>(t)), dest);
 }
 
 void fmac(Context& c, Fmac op, u32* out, const u32* s, const u32* t, u8 dest) {
@@ -245,15 +284,15 @@ void fmac_scalar(Context& c, Fmac op, u32* out, const u32* s, u32 t, u8 dest) {
     fmac_scalar_flags(c, op, out, c.vu_acc, s, t, dest);
 }
 
-void opmula(u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, const u32* P3FES_NOESCAPE t) {
+void opmula(u8& acc_overflow, u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, const u32* P3FES_NOESCAPE t) {
     const u32 a[4] = {s[1], s[2], s[0], 0}, b[4] = {t[2], t[0], t[1], 0};
-    fmac(Fmac::Mul, acc, acc, a, b, kX | kY | kZ);
+    fmac(acc_overflow, Fmac::Mul, acc, acc, a, b, kX | kY | kZ);
 }
 
-void opmsub(u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
+void opmsub(u8& acc_overflow, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
             const u32* P3FES_NOESCAPE t) {
     const u32 a[4] = {s[1], s[2], s[0], 0}, b[4] = {t[2], t[0], t[1], 0};
-    fmac(Fmac::Msub, out, acc, a, b, kX | kY | kZ);
+    fmac(acc_overflow, Fmac::Msub, out, acc, a, b, kX | kY | kZ);
 }
 
 void opmula_flags(Context& c, u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, const u32* P3FES_NOESCAPE t) {
@@ -384,6 +423,8 @@ void vdiv(Context& c, u32 fs, u32 ft) { c.vu_q = vdiv_flags(c, fs, ft); }
 void vsqrt(Context& c, u32 ft) { c.vu_q = vsqrt_flags(c, ft); }
 void vrsqrt(Context& c, u32 fs, u32 ft) { c.vu_q = vrsqrt_flags(c, fs, ft); }
 
+void reset_control() { fbrst = 0; }
+
 u32 cfc2(const Context& c, unsigned reg, u32 pc) {
     switch (reg) {
         case 16: return c.vu_status;
@@ -393,11 +434,9 @@ u32 cfc2(const Context& c, unsigned reg, u32 pc) {
         case 21: return c.vu_i;
         case 22: return c.vu_q;
         case 27: return c.vu_cmsar0;
-        // FBRST (28) and VPU_STAT (29): no microprogram ever runs on VU0 (macro mode only) or on VU1 (replaced by native
-        // drawing), so neither unit is busy and there is nothing to break or reset; both read 0. UNVERIFIED
-        // (knowledge/kernel_semantics.md K-VU-CONTROL).
-        case 28:
-        case 29: return 0;
+        case 26: return 0;  // no microprogram has advanced TPC
+        case 28: return fbrst;
+        case 29: return 0;  // VPU_STAT: neither unit runs a microprogram
         default:
             if (reg < 16) return c.vi[reg];
             stop(StopReason::UnsupportedInstruction, pc, 0, reg, "cfc2");
@@ -406,14 +445,22 @@ u32 cfc2(const Context& c, unsigned reg, u32 pc) {
 
 void ctc2(Context& c, unsigned reg, u32 value, u32 pc) {
     switch (reg) {
-        case 16: c.vu_status = value & 0xFFF; break;
-        case 17: c.vu_mac = value & 0xFFFF; break;
+        case 16: c.vu_status = (c.vu_status & 0x3F) | (value & 0xFC0); break;
+        case 17: break;  // MAC is read-only.
         case 18: c.vu_clip = value & 0xFF'FFFF; break;
-        case 20: c.vu_r = 0x3F80'0000 | (value & 0x7F'FFFF); break;  // a float in [1, 2)
+        case 20: c.vu_r = value & 0x7F'FFFF; break;
         case 21: c.vu_i = value; break;
         case 22: c.vu_q = value; break;
         case 27: c.vu_cmsar0 = value & 0xFFFF; break;
-        case 28: break;  // FBRST: force break and reset of units that never run a microprogram (K-VU-CONTROL)
+        case 26: case 29: break;  // TPC and VPU_STAT are read-only.
+        case 28:
+            // Break and reset are commands. Only the D/T enables read back; a reset clears its unit.
+            if (value & 0x2) {
+                c.vu_mac = c.vu_status = c.vu_clip = 0;
+                c.vu_acc_overflow = 0;
+            }
+            fbrst = ((value & 0x2) ? 0 : value & 0xC) | ((value & 0x200) ? 0 : value & 0xC00);
+            break;
         default:
             if (reg == 0) break;  // VI0 reads as zero
             if (reg < 16) {

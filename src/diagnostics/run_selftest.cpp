@@ -121,7 +121,7 @@ void run_scenario(Scenario& s) {
     const auto started = std::chrono::steady_clock::now();
     {
         Kernel kernel(s.options);
-        Watchdog watchdog(kernel, s.real_seconds);
+        Watchdog watchdog(s.real_seconds);
         s.result = kernel.run(s.main);
         watchdog.finish();
         s.watchdog_fired = watchdog.fired();

@@ -55,7 +55,7 @@ u64 sign_extend32(u64 v) { return static_cast<u64>(static_cast<s64>(static_cast<
 struct Inputs {
     Q rs, rt, hi, lo, rd;  // rd is the register's old value, for instructions that write only part of it
     u32 sa_field = 0;      // the instruction's sa field
-    u32 sa_register = 0;   // the SA register, in bits
+    u32 sa_register = 0;   // the SA register, in bytes
 };
 
 struct Result {
@@ -237,7 +237,7 @@ std::optional<Result> reference(Op op, const Inputs& in) {
             break;
         case Op::QFSRV: {
             out.writes_rd = true;
-            const u32 shift = in.sa_register & 127;
+            const u32 shift = (in.sa_register & 15) * 8;
             Q result;
             for (u32 j = 0; j < 128; ++j) {
                 const u32 k = shift + j;
@@ -339,6 +339,8 @@ std::optional<Result> reference(Op op, const Inputs& in) {
             for (int g = 0; g < 2; ++g) {
                 u64 p[4];
                 for (int j = 0; j < 4; ++j) p[j] = static_cast<u64>(sget(rs, 16, 4 * g + j) * sget(rt, 16, 4 * g + j));
+                put(out.lo, 32, 2 * g + 1, op == Op::PHMADH ? p[1] : ~p[1]);
+                put(out.hi, 32, 2 * g + 1, op == Op::PHMADH ? p[3] : ~p[3]);
                 put(out.lo, 32, 2 * g, op == Op::PHMADH ? p[1] + p[0] : p[1] - p[0]);
                 put(out.hi, 32, 2 * g, op == Op::PHMADH ? p[3] + p[2] : p[3] - p[2]);
             }
@@ -469,7 +471,7 @@ u64 run_mmi_checks(const CpuOptions& options, JsonWriter& out) {
             x.lo = random_quad(rng, n + 3);
             x.rd = random_quad(rng, n + 4);
             x.sa_field = in.sa;
-            x.sa_register = (n % 2) ? 8 * rng.below(16) : rng.below(128);
+            x.sa_register = rng.below(16);
             Context c;
             context_reset(c);
             for (unsigned r = 1; r < 32; ++r) {

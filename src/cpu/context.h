@@ -41,7 +41,7 @@ struct alignas(16) Context {
     Gpr gpr[32];  // $zero is never written; HI/LO live below
     Gpr hi;       // .lo is HI, .hi is HI1
     Gpr lo;       // .lo is LO, .hi is LO1
-    u32 sa;       // the QFSRV shift amount, in bits (MTSAB and MTSAH set it)
+    u32 sa;       // the QFSRV shift amount, in bytes (MTSAB and MTSAH set it)
     u32 fcr31;    // COP1 control/status; only the bits ps2float.h's fcr31 namespace lists are kept
     u32 fpu_acc;  // COP1 accumulator, raw float bits
     u32 pc;       // the guest address the running code last reported, for stop reports
@@ -61,7 +61,8 @@ struct alignas(16) Context {
 
     u32 cop0[32];  // the COP0 registers the game can read; Status holds the interrupt-enable state
 
-    u8 pending_event;  // non-zero when a safe point must run the runtime (an asynchronous request: a stop)
+    u8 fpu_acc_overflow;  // overflow of the operation that last wrote the FPU accumulator
+    u8 vu_acc_overflow;   // one latched overflow bit per ACC lane, x in bit 3
     // Loop back-edges count down this budget; at zero the safe point's slow path runs and advances the virtual
     // clock by what was used (runtime.h, system/kernel.cpp). One unit stands for kCyclesPerBackEdge EE cycles.
     s32 budget;
@@ -87,7 +88,7 @@ static_assert(offsetof(Context, vu_mac) == 1232 && offsetof(Context, vu_status) 
 static_assert(offsetof(Context, vu_clip) == 1240 && offsetof(Context, vu_cmsar0) == 1244);
 static_assert(offsetof(Context, vi) == 1248);
 static_assert(offsetof(Context, cop0) == 1280);
-static_assert(offsetof(Context, pending_event) == 1408);
+static_assert(offsetof(Context, fpu_acc_overflow) == 1408);
 static_assert(offsetof(Context, budget) == 1412 && offsetof(Context, thread_id) == 1416);
 
 // A budget no run uses up: contexts that no kernel drives (the CPU checks) never reach the slow path.

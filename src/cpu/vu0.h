@@ -24,18 +24,17 @@ enum class Fmac : u8 {
     Msub,  // ACC - s * t
 };
 
-// ADD, SUB, MUL, MADD and MSUB in every form: the AVX2 versions generated code calls, the four lanes at once in
-// doubles with the results truncated by bit operations (see fpfast.h for why that is exact). `acc` is the
-// accumulator MADD and MSUB read (it may be `out`). Generated code keeps vectors in locals whose address does
-// not outlive the call, so none of these may keep a pointer (noescape).
+// Generated code uses the AVX2 operations and the integer model for cases that need the EE rounding circuit.
+// MADD and MSUB read `acc`. Passing the same register for `out` and `acc` updates its overflow latch in the
+// selected lanes. Generated register locals live for the duration of the call (noescape).
 //
 // The `_flags` forms also set the MAC flags of the lanes in `dest` (the other lanes' flags are cleared) and the
-// status flag's Z, S, U and O bits and their sticky copies in the context; the plain forms compute no flags and
-// are what generated code calls when nothing reads them (flags.h).
+// status flag's Z, S, U and O bits and their sticky copies. The plain forms still maintain the accumulator
+// overflow latch when the destination is ACC because later operations depend on it.
 #define P3FES_NOESCAPE __attribute__((noescape))
-void fmac(Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
+void fmac(u8& acc_overflow, Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
           const u32* P3FES_NOESCAPE t, u8 dest);
-void fmac_scalar(Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, u32 t,
+void fmac_scalar(u8& acc_overflow, Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, u32 t,
                  u8 dest);
 void fmac_flags(Context& c, Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc,
                 const u32* P3FES_NOESCAPE s, const u32* P3FES_NOESCAPE t, u8 dest);
@@ -45,8 +44,8 @@ void fmac_scalar_flags(Context& c, Fmac op, u32* P3FES_NOESCAPE out, const u32* 
 void fmac(Context& c, Fmac op, u32* out, const u32* s, const u32* t, u8 dest);
 void fmac_scalar(Context& c, Fmac op, u32* out, const u32* s, u32 t, u8 dest);
 // OPMULA (ACC.xyz = s.yzx * t.zxy) and OPMSUB (out.xyz = ACC.xyz - s.yzx * t.zxy).
-void opmula(u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, const u32* P3FES_NOESCAPE t);
-void opmsub(u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
+void opmula(u8& acc_overflow, u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, const u32* P3FES_NOESCAPE t);
+void opmsub(u8& acc_overflow, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
             const u32* P3FES_NOESCAPE t);
 void opmula_flags(Context& c, u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s, const u32* P3FES_NOESCAPE t);
 void opmsub_flags(Context& c, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
@@ -94,8 +93,9 @@ void vsqrt(Context& c, u32 ft);
 void vrsqrt(Context& c, u32 fs, u32 ft);
 
 // CFC2 and CTC2 on VU0's control registers: 0-15 the integer registers, 16 status, 17 MAC, 18 clip, 20 R,
-// 21 I, 22 Q, 27 CMSAR0. Other registers (FBRST and VPU_STAT among them) stop with UnsupportedInstruction at
+// 21 I, 22 Q, 27 CMSAR0. FBRST and VPU_STAT have native idle-unit semantics. Unsupported registers stop at
 // `pc`.
+void reset_control();  // start a new machine with both units idle and debug interrupts disabled
 u32 cfc2(const Context& c, unsigned reg, u32 pc);
 void ctc2(Context& c, unsigned reg, u32 value, u32 pc);
 

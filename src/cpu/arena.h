@@ -26,7 +26,7 @@ public:
     // Copies bytes into guest memory. Fails when the range is not accessible.
     void write(u32 guest, std::span<const u8> bytes);
 
-    // Loads the executable's LOAD segment at its address and zeroes the rest of its memory size.
+    // Validates all LOAD ranges, loads the executable and zeroes every segment's BSS.
     void load_image(const EeImage& image);
 
 private:
