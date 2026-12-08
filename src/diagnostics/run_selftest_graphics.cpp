@@ -436,7 +436,7 @@ void camera(Context& c) {
     natives::rw_camera_clear(c);
     g_trace.commands = g.list.commands;
     g_trace.targets = g.targets;
-    // A palette raster's unlock uploads its entries as they are (alpha is already the GS's 0 to 0x80; 255 reads as 0x80).
+    // A palette raster's unlock uploads its entries, including alpha above 0x80, as they are.
     const u32 pal_raster = kA + 0x400, palette = kA + 0x500;
     wr32(pal_raster + 0x0C, 4), wr32(pal_raster + 0x10, 4), wr32(pal_raster + 0x14, 8);
     wr32(pal_raster + 0x08, palette);
@@ -1069,8 +1069,8 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
             expect(page0 == 1 && page1 == 1,
                    "the display camera clears the back buffer its flip parity selects (pages 140 and 0)",
                    std::format("{} {}", page0, page1));
-            expect(t.counters[5] == 1 && t.values[0] == 0x80 && t.values[1] == 0x6F,
-                   "a palette unlock creates the raster's palette and uploads its entries verbatim (alpha 0x6f stays, 255 reads as 0x80)",
+            expect(t.counters[5] == 1 && t.values[0] == 0xFF && t.values[1] == 0x6F,
+                   "a palette unlock creates the raster's palette and uploads its entries verbatim (alpha 0x6f and 0xff both survive)",
                    std::format("{} palettes, alphas {:#x} {:#x}", t.counters[5], t.values[0], t.values[1]));
             flush();
         }

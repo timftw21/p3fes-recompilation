@@ -528,14 +528,11 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         run_scene(sc, f);
         const model::Rgba a = model::unpack(at(f, 8, 0, 0)), b = model::unpack(at(f, 8, 1, 0)),
                           c = model::unpack(at(f, 8, 2, 0));
-        // F = 0x40: (0x40 * 100 + 0xC0 * 200) >> 8 = 175, (0x40 * 100 + 0xC0 * 100) >> 8 = 100, (0x40 * 100) >> 8 = 25
-        expect(a.r == 175 && a.g == 100 && a.b == 25, "fog: C = (F * Cv + (0x100 - F) * FOGCOL) >> 8 at F = 0x40",
+        expect(a.r == 175 && a.g == 100 && a.b == 25, "fog interpolates with weights 64 and 192",
                std::format("{} {} {}", a.r, a.g, a.b));
-        expect(b.r == 200 && b.g == 100 && b.b == 0, "fog: F = 0 is the fog colour",
+        expect(b.r == 200 && b.g == 100 && b.b == 0, "zero fog coefficient returns the distant colour",
                std::format("{} {} {}", b.r, b.g, b.b));
-        // F = 255: (255 * 100 + 1 * FOGCOL) >> 8 = 100 (25700), 100 (25600) and 99 (25500)
-        expect(c.r == 100 && c.g == 100 && c.b == 99,
-               "fog: F = 255 keeps 255/256 of the colour plus 1/256 of the fog colour",
+        expect(c.r == 100 && c.g == 100 && c.b == 99, "maximum fog coefficient leaves one part in 256 of the distant colour",
                std::format("{} {} {}", c.r, c.g, c.b));
     }
 
@@ -582,6 +579,156 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         run_scene(sc, f);
         expect(at(f, 8, 3, 0) == 0 && at(f, 8, 4, 0) == word(9, 9, 9, 0x10),
                "the destination alpha test (DATM 1) draws only where the buffer's alpha MSB is set");
+    }
+
+    {
+        Scene sc(4, 2, psm::CT24, psm::Z24);
+        sc.fill(1, 0xa0000000);
+        sc.fill(2, 0xee000001);
+        s = sc.base();
+        s.dest_alpha_test = true;
+        s.depth_test = true, s.depth_method = 3, s.depth_mask = false;
+        for (u32 x = 0; x < 2; ++x) {
+            s.dest_alpha_method = u8(x);
+            sc.set(s);
+            sc.sprite(float(x), 0, float(x + 1), 1, 17, 34, 51, 255, 2);
+        }
+        const u8 rgb[] = {1, 2, 3};
+        sc.upload(Kind::Target, 1, 2, 0, 1, 1, psm::CT24, rgb, sizeof(rgb));
+        std::vector<u32> f, d;
+        expect(run_scene(sc, f, &d) && f[0] == 0xa0332211 && f[1] == f[0] && f[2] == 0xa0030201 &&
+               d[0] == 0xee000002 && d[1] == d[0], "24-bit colour and depth preserve the high byte, and both DATE modes pass");
+    }
+    {
+        Scene sc(4, 2, psm::CT16);
+        s = sc.base();
+        s.alpha_test = true, s.alpha_method = 0, s.alpha_fail = 3;
+        s.dither = true, s.dimx = 0x24; // offsets -4, +2
+        sc.set(s);
+        sc.sprite(0, 0, 2, 1, 7, 7, 7, 128);
+        std::vector<u32> f;
+        expect(run_scene(sc, f) && f[0] == 0x80000000u && f[1] == 0x80080808u,
+               "16-bit RGB_ONLY writes the alpha bit and dithering precedes quantisation");
+    }
+    {
+        Scene sc(8, 4);
+        const u16 opaque_black = 0x8000;
+        sc.texture(1, 1, 1, psm::CT16, &opaque_black, 2);
+        const u32 white = ~0u;
+        sc.texture(2, 1, 1, psm::CT32, &white, 4);
+        s = sc.base();
+        s.textured = true, s.texture = 1, s.function = 1, s.aem = true, s.ta1 = 67;
+        sc.set(s);
+        sc.sprite(0, 0, 1, 1, 255, 255, 255, 255);
+        s.texture = 2, s.function = 0, s.colour_clamp = false;
+        sc.set(s);
+        sc.sprite(1, 0, 2, 1, 255, 255, 255, 255);
+        s = sc.base();
+        s.scissor[1] = s.scissor[3] = 0;
+        sc.set(s);
+        sc.sprite(0, 0, 7, 4, 1, 2, 3, 4);
+        s = sc.base();
+        s.textured = true, s.texture = 1, s.function = 1, s.aem = true, s.ta1 = 67;
+        sc.set(s);
+        sc.sprite(2, 0, 3, 1, 128, 128, 128, 128);
+        s = sc.base();
+        sc.set(s);
+        sc.sprite(3.25f, 0.25f, 4.25f, 1.25f, 9, 8, 7, 6);
+        Vertex point;
+        point.x = 5.75f, point.y = 1.75f, point.r = 50;
+        sc.list.draw(Prim::Point, &point, 1);
+        std::vector<u32> f;
+        const bool ok = run_scene(sc, f);
+        expect(ok && f[0] == word(1,2,3,4) && f[1] == white && f[2] == word(0,0,0,67),
+               "one-pixel scissor, texture saturation with COLCLAMP clear, and opaque black TEXA");
+        expect(ok && at(f,8,4,1) == word(9,8,7,6) && at(f,8,3,0) == 0 && at(f,8,6,2) == 50,
+               "fractional sprite edges and points use integer pixel centres");
+    }
+    {
+        Scene sc(4, 1);
+        sc.fill(1, 0x87654321);
+        Command clear;
+        clear.op = Cmd::Clear;
+        clear.b = 2, clear.c = 0xfedcba98, clear.d = 2;
+        sc.list.add(clear);
+        std::vector<u32> f, d;
+        expect(run_scene(sc, f, &d) && d[3] == clear.c && f[0] == 0x87654321,
+               "a depth-only clear preserves all 32 depth bits without a colour target");
+        expect(!g_renderer->read_target(1, UINT32_MAX, 0, 2, 1, f), "readback rejects an overflowing source rectangle");
+    }
+
+    {
+        Scene sc(8, 2);
+        const u32 texels[] = {0, 255, 31, 96};
+        sc.texture(1, 2, 2, psm::CT32, texels, sizeof(texels));
+        s = sc.base();
+        s.textured = true, s.texture = 1, s.function = 1, s.bilinear = true;
+        sc.set(s);
+        sc.sprite(0, 0, 1, 1, 128,128,128,128, 0, 0.36f,0.43f,0.36f,0.43f);
+        s.bilinear = false;
+        sc.set(s);
+        sc.sprite(1, 0, 2, 1, 128,128,128,128, 0, 0.4995f,0,0.4995f,0);
+        std::vector<u32> f;
+        // U = 11/16 and V = 13/16 before the half-texel offset. Horizontal results are 47 and 43.
+        expect(run_scene(sc, f) && f[0] == 45 && f[1] == 0,
+               "bilinear truncates each interpolation and point filtering respects a coordinate below the texel boundary");
+    }
+    {
+        Scene sc(8, 1);
+        sc.fill(1, 0xab000000);
+        std::vector<u32> pal(256);
+        for (u32 i = 0; i < pal.size(); ++i) pal[i] = i;
+        sc.palette(1, 256, psm::CT32, pal.data(), pal.size() * 4);
+        s = sc.base();
+        s.textured = true, s.texture = 1, s.texture_is_target = true, s.palette = 1, s.function = 1;
+        const u32 modes[] = {psm::T8H, psm::T4HL, psm::T4HH};
+        for (u32 i = 0; i < 3; ++i) {
+            s.target_texture_psm = modes[i];
+            sc.set(s);
+            sc.sprite(float(i), 0, float(i + 1), 1, 128,128,128,128, 0, 0.875f,0,0.875f,0);
+        }
+        std::vector<u32> f;
+        expect(run_scene(sc, f) && f[0] == 0xab && f[1] == 0xb && f[2] == 0xa,
+               "target feedback looks up high-byte and high-nibble indexes in the palette");
+    }
+
+    {
+        Scene sc(8, 8);
+        s = sc.base();
+        s.gouraud = false;
+        sc.set(s);
+        graphics::MeshTransform t;
+        t.projection = 2, t.raster_w = t.raster_h = 8, t.near_plane = 1, t.far_plane = 10;
+        t.lit = 1, t.ambient[3] = 1, t.light_direction[0][2] = 1, t.light_colour[0][0] = 1;
+        Vertex tri[3];
+        tri[1].x = 1, tri[2].y = 1;
+        for (auto& v : tri) v.z = 2;
+        const float normals[] = {0,0,1, 0,0,1, 0,0,-1};
+        sc.list.draw_mesh(tri, 3, t, normals);
+        std::vector<u32> f;
+        expect(run_scene(sc, f) && f[0] == 128 && at(f,8,2,2) == 128,
+               "flat mesh shading takes the last vertex colour after directional lighting");
+    }
+
+    {
+        Scene sc(2, 1, psm::CT32, psm::Z16);
+        sc.fill(2, 0x801f);
+        s = sc.base();
+        s.depth = 0, s.textured = true, s.texture = 2, s.texture_is_target = true, s.function = 1;
+        s.ta1 = 90;
+        sc.set(s);
+        sc.sprite(0, 0, 2, 1, 128,128,128,128);
+        std::vector<u32> f;
+        expect(run_scene(sc, f) && f[0] == word(248,0,0,90), "16-bit depth sampled as colour expands the packed word");
+        Scene clamp(2, 1, psm::CT32, psm::Z16);
+        s = clamp.base();
+        s.depth_test = true, s.depth_method = 3, s.depth_mask = false;
+        clamp.set(s);
+        clamp.sprite(0,0,2,1, 1,0,0,0, 65536);
+        clamp.sprite(0,0,2,1, 2,0,0,0, 65537);
+        std::vector<u32> d;
+        expect(run_scene(clamp, f, &d) && f[0] == 1 && d[0] == 65535,
+               "incoming depth saturates to the target precision before a strict greater-than test");
     }
 
     // ---- a sweep of random states against the exact model (the GPU against src/render/gs.h) ----
@@ -1167,7 +1314,7 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             u32 agree = 0, total = 0;
             for (u32 y = 0; y < 16; ++y)
                 for (u32 x = 0; x < 16; ++x) {
-                    const float cx = x + 0.5f, cy = y + 0.5f;
+                    const float cx = float(x), cy = float(y);
                     // Pixels on an edge (within half a pixel) are left out: the rasteriser's tie rule decides them.
                     bool near_edge = false;
                     for (float dx : {-0.5f, 0.5f})

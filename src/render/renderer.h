@@ -17,7 +17,7 @@ namespace p3fes::render {
 
 class Renderer;
 
-// What a window needs of the render thread (src/ui/presenter.cpp). Every call is on the render thread, so the
+// What a window needs of the render thread (src/ui/presenter.cpp). Drawing and idle callbacks run on the render thread. The
 // immediate context is the sink's to use inside it; none may block for long. The renderer has no window of its own.
 class FrameSink {
 public:
@@ -52,7 +52,7 @@ struct DeviceInfo {
 // What the renderer did for one list (one frame): the statistics next to the step 3 summary (DESIGN.txt section 7).
 struct FrameStats {
     u64 frame = 0;
-    u32 commands = 0, draws = 0, vertices = 0, state_changes = 0, texture_uploads = 0, texture_cache_hits = 0,
+    u64 commands = 0, draws = 0, vertices = 0, state_changes = 0, texture_uploads = 0, texture_cache_hits = 0,
         palette_uploads = 0, target_switches = 0, clears = 0, uploads = 0, readbacks = 0, targets_made = 0,
         skipped_draws = 0, mesh_draws = 0, skinned_draws = 0, bone_uploads = 0;
     double gpu_ms = -1; // -1: not measured
@@ -70,8 +70,8 @@ struct ScreenshotRecord {
 
 class Renderer {
 public:
-    // Makes the device, the shaders and the states (everything is created here: nothing is compiled or created lazily).
-    // Returns null and sets `error` when no device can draw (no rasterizer-ordered views, no adapter).
+    // Creates the device, shaders and fixed pipeline states. Draw-list resources are allocated on use.
+    // Tries WARP when hardware lacks rasterizer-ordered views. Returns null with an error if initialization fails.
     static std::unique_ptr<Renderer> create(const RendererOptions& options, std::string& error);
     ~Renderer();
     Renderer(const Renderer&) = delete;

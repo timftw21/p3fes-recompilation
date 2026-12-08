@@ -155,9 +155,10 @@ void rw_bridge_4a2790(Context& c) {
 } // namespace natives
 
 namespace natives {
+void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r);
 graphics::GsState rw_draw_state(GraphicsState& g); // system/graphics.cpp
 GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster); // system/graphics.cpp (G-RW-ADOPT)
-graphics::Handle raster_texture_handle(GraphicsState& g, u32 raster, graphics::Handle own, u16 size[2]); // system/graphics.cpp (G-RW-CAMTEX)
+graphics::Handle raster_texture_handle(GraphicsState& g, u32 raster, graphics::Handle own, u16 size[2], std::optional<u32>& view_psm); // system/graphics.cpp (G-RW-CAMTEX)
 }
 
 namespace {
@@ -458,8 +459,14 @@ void ps2all_record(Context& c) {
         auto it = g.rasters.find(raster);
         if (it == g.rasters.end() && natives::adopt_raster(g, raster)) it = g.rasters.find(raster);
         if (it == g.rasters.end()) return false;
-        st.textured = true, st.palette = it->second.palette;
-        st.texture = natives::raster_texture_handle(g, raster, it->second.handle, st.target_texture_size);
+        auto& resource = it->second;
+        // The native bridge replaces the driver call that makes the material raster resident.
+        const bool indexed = resource.psm == 0x13 || resource.psm == 0x14;
+        if (!resource.is_target && ((!resource.uploaded && !resource.pixel_hash) || (indexed && !resource.palette))) {
+            natives::record_raster_residency(g, resource);
+        }
+        st.textured = true, st.palette = resource.palette;
+        st.texture = natives::raster_texture_handle(g, raster, it->second.handle, st.target_texture_size, st.target_texture_psm);
         st.texture_is_target = it->second.is_target;
         const u32 modes = rd32(texture + 0x50);
         st.wrap_s = ((modes >> 8) & 0xF) == 3 ? 1 : 0, st.wrap_t = ((modes >> 12) & 0xF) == 3 ? 1 : 0;

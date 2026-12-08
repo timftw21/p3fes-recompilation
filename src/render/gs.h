@@ -33,10 +33,11 @@ namespace flag {
 constexpr u32 Textured = 1u << 0, Tcc = 1u << 1, Bilinear = 1u << 2, Blend = 1u << 3, AlphaTest = 1u << 4,
               DestAlphaTest = 1u << 5, DestAlphaOne = 1u << 6, DepthTest = 1u << 7, DepthWrite = 1u << 8,
               Clamp = 1u << 9, PerPixelAlpha = 1u << 10, ForceAlpha = 1u << 11, HasDepth = 1u << 12, Indexed = 1u << 13,
-              Palette4 = 1u << 14, Fog = 1u << 15;
+              Palette4 = 1u << 14, Fog = 1u << 15, ExactDepth = 1u << 16,
+              FlatMesh = 1u << 17, Packed16 = 1u << 18;
 }
 
-// The constant buffer of a draw (cbuffer Draw in gs.hlsl): 28 words.
+// The constant buffer of a draw (cbuffer Draw in both vertex shaders and the pixel shader).
 struct DrawConstants {
     u32 flags = 0, tfx = 0, wms = 0, wmt = 0;
     u32 amethod = 1, afail = 0, aref = 0, zmethod = 1;
@@ -45,14 +46,16 @@ struct DrawConstants {
     u32 ta0 = 0x80, ta1 = 0x80, aem = 0, cluto = 0;
     u32 minu = 0, maxu = 0, minv = 0, maxv = 0;
     u32 targetw = 1, targeth = 1, zbits = 32, fbfmt = 0;
+    u32 constant_depth = 0, dimx_lo = 0, dimx_hi = 0, index_shift = 0;
 };
-static_assert(sizeof(DrawConstants) == 112);
+static_assert(sizeof(DrawConstants) == 128);
 
 // What the renderer knows about the texture and palette a draw samples.
 struct TextureInfo {
     u32 width = 0, height = 0;
     u32 format = 0; // 0 PSMCT32, 1 PSMCT24, 2 PSMCT16 (the alpha rule of the texels, or of the palette's entries)
-    bool indexed = false, palette4 = false;
+    bool indexed = false, palette4 = false, packed16 = false;
+    u32 index_shift = 0; // high-byte and high-nibble views of word targets
 };
 
 inline DrawConstants make_constants(const graphics::GsState& s, const TextureInfo* texture, u32 palette_format,
@@ -65,9 +68,11 @@ inline DrawConstants make_constants(const graphics::GsState& s, const TextureInf
         if (s.bilinear) f |= flag::Bilinear;
         if (texture->indexed) f |= flag::Indexed;
         if (texture->palette4) f |= flag::Palette4;
+        if (texture->packed16) f |= flag::Packed16;
         k.texw = texture->width, k.texh = texture->height;
         k.texfmt = texture->format;
         k.palfmt = palette_format;
+        k.index_shift = texture->index_shift;
     }
     if (s.blend) f |= flag::Blend;
     if (s.alpha_test) f |= flag::AlphaTest;
@@ -80,6 +85,14 @@ inline DrawConstants make_constants(const graphics::GsState& s, const TextureInf
     if (s.fba) f |= flag::ForceAlpha;
     if (has_depth) f |= flag::HasDepth;
     if (s.fog) f |= flag::Fog;
+    if (s.exact_depth) {
+        f |= flag::ExactDepth;
+        k.constant_depth = *s.exact_depth;
+    }
+    if (s.dither && psm::class_of(frame_psm) == 2) {
+        k.dimx_lo = u32(s.dimx);
+        k.dimx_hi = u32(s.dimx >> 32);
+    }
     k.flags = f;
     k.tfx = s.function;
     k.wms = s.wrap_s, k.wmt = s.wrap_t;
@@ -126,36 +139,38 @@ inline int limit(const DrawConstants& k, int v) { return (k.flags & flag::Clamp)
 
 // Texture coordinate wrapping (CLAMP.WMS and WMT: REPEAT 0, CLAMP 1, REGION_CLAMP 2, REGION_REPEAT 3).
 inline int address(int v, int size, u32 mode, u32 mn, u32 mx) {
+    if (size <= 0) return 0;
     if (mode == 0) {
         v %= size;
         return v < 0 ? v + size : v;
     }
     if (mode == 1) return std::clamp(v, 0, size - 1);
-    if (mode == 2) return std::clamp(v, int(mn), int(mx));
+    if (mode == 2) return v < int(mn) ? int(mn) : std::min(v, int(mx));
     return int((u32(v) & mn) | mx);
 }
 
 // The texture function: the texel `t` and the vertex colour `cf` give the fragment's colour (TFX and TCC).
 inline Rgba texture_function(const DrawConstants& k, Rgba ct, Rgba cf) {
+    const auto saturate = [](int v) { return std::min(v, 255); };
     Rgba c = cf;
     const bool tcc = (k.flags & flag::Tcc) != 0;
     switch (k.tfx) {
     case 0:
-        c.r = limit(k, (ct.r * cf.r) >> 7), c.g = limit(k, (ct.g * cf.g) >> 7), c.b = limit(k, (ct.b * cf.b) >> 7);
-        c.a = tcc ? limit(k, (ct.a * cf.a) >> 7) : cf.a;
+        c.r = saturate((ct.r * cf.r) >> 7), c.g = saturate((ct.g * cf.g) >> 7), c.b = saturate((ct.b * cf.b) >> 7);
+        c.a = tcc ? saturate((ct.a * cf.a) >> 7) : cf.a;
         break;
     case 1:
         c.r = ct.r, c.g = ct.g, c.b = ct.b;
         c.a = tcc ? ct.a : cf.a;
         break;
     case 2:
-        c.r = limit(k, ((ct.r * cf.r) >> 7) + cf.a), c.g = limit(k, ((ct.g * cf.g) >> 7) + cf.a),
-        c.b = limit(k, ((ct.b * cf.b) >> 7) + cf.a);
-        c.a = tcc ? limit(k, ct.a + cf.a) : cf.a;
+        c.r = saturate(((ct.r * cf.r) >> 7) + cf.a), c.g = saturate(((ct.g * cf.g) >> 7) + cf.a),
+        c.b = saturate(((ct.b * cf.b) >> 7) + cf.a);
+        c.a = tcc ? saturate(ct.a + cf.a) : cf.a;
         break;
     default:
-        c.r = limit(k, ((ct.r * cf.r) >> 7) + cf.a), c.g = limit(k, ((ct.g * cf.g) >> 7) + cf.a),
-        c.b = limit(k, ((ct.b * cf.b) >> 7) + cf.a);
+        c.r = saturate(((ct.r * cf.r) >> 7) + cf.a), c.g = saturate(((ct.g * cf.g) >> 7) + cf.a),
+        c.b = saturate(((ct.b * cf.b) >> 7) + cf.a);
         c.a = tcc ? ct.a : cf.a;
         break;
     }
@@ -177,21 +192,22 @@ struct Result {
 
 // The pixel stage after the texture function and fog: alpha test, destination alpha test, depth test, blend, clamp,
 // mask and write, for the fragment colour `c` and depth `z` on the buffer words `old_fb` and `old_z`.
-inline Result pixel(const DrawConstants& k, Rgba c, u32 z, u32 old_fb, u32 old_z) {
+inline Result pixel(const DrawConstants& k, Rgba c, u32 z, u32 old_fb, u32 old_z, u32 x = 0, u32 y = 0) {
     Result r;
     r.fb = old_fb, r.z = old_z;
     const bool has_z = (k.flags & flag::HasDepth) != 0;
+    const u32 zmask = k.zbits >= 32 ? ~0u : (1u << k.zbits) - 1;
+    z = std::min((k.flags & flag::ExactDepth) ? k.constant_depth : z, zmask);
     bool write_rgb = true, write_a = true, write_z = true;
     if ((k.flags & flag::AlphaTest) && !compare(k.amethod, c.a, int(k.aref))) {
         if (k.afail == 0) return r;
         write_rgb = k.afail == 1 || k.afail == 3;
-        write_a = k.afail == 1;
+        write_a = k.afail == 1 || (k.afail == 3 && k.fbfmt != 0);
         write_z = k.afail == 2;
     }
-    if (k.flags & flag::DestAlphaTest) {
+    if ((k.flags & flag::DestAlphaTest) && k.fbfmt != 1) {
         u32 ad = (old_fb >> 31) & 1;
         const u32 want = (k.flags & flag::DestAlphaOne) ? 1 : 0;
-        if (k.fbfmt == 1) ad = 1;
         if (ad != want) return r;
     }
     if (has_z && (k.flags & flag::DepthTest)) {
@@ -201,9 +217,9 @@ inline Result pixel(const DrawConstants& k, Rgba c, u32 z, u32 old_fb, u32 old_z
         else if (k.zmethod == 1)
             pass = true;
         else if (k.zmethod == 2)
-            pass = z >= old_z;
+            pass = z >= (old_z & zmask);
         else
-            pass = z > old_z;
+            pass = z > (old_z & zmask);
         if (!pass) return r;
     }
     if ((k.flags & flag::Blend) && write_rgb && (!(k.flags & flag::PerPixelAlpha) || (c.a & 128))) {
@@ -214,23 +230,24 @@ inline Result pixel(const DrawConstants& k, Rgba c, u32 z, u32 old_fb, u32 old_z
         const auto select = [&](u32 which, int i) { return which == 0 ? cs[i] : which == 1 ? cd[i] : 0; };
         const int cc = sc == 0 ? c.a : sc == 1 ? d.a : int(k.fix);
         int out[3];
-        for (int i = 0; i < 3; ++i) out[i] = limit(k, (((select(sa, i) - select(sb, i)) * cc) >> 7) + select(sd, i));
+        for (int i = 0; i < 3; ++i) out[i] = (((select(sa, i) - select(sb, i)) * cc) >> 7) + select(sd, i);
         c.r = out[0], c.g = out[1], c.b = out[2];
-    } else if (write_rgb) {
-        c.r = limit(k, c.r), c.g = limit(k, c.g), c.b = limit(k, c.b);
     }
+    const u32 row_pair = (y & 2) ? k.dimx_hi : k.dimx_lo;
+    const u32 entry = (row_pair >> (16 * (y & 1) + 4 * (x & 3))) & 7;
+    const int dither = int(entry ^ 4) - 4;
+    c.r = limit(k, c.r + dither), c.g = limit(k, c.g + dither), c.b = limit(k, c.b + dither);
     if (k.flags & flag::ForceAlpha) c.a |= 128;
     if (k.fbfmt == 2) {
         c.r &= 0xF8, c.g &= 0xF8, c.b &= 0xF8;
         c.a &= 0x80;
     }
     u32 word = pack(c);
-    if (!write_a) word = (word & 0x00FFFFFFu) | (old_fb & 0xFF000000u);
+    if (!write_a || k.fbfmt == 1) word = (word & 0x00FFFFFFu) | (old_fb & 0xFF000000u);
     word = (word & ~k.fbmask) | (old_fb & k.fbmask);
     if (write_rgb || write_a) r.fb = word, r.wrote_fb = true;
     if (has_z && write_z && (k.flags & flag::DepthWrite)) {
-        const u32 mask = k.zbits >= 32 ? 0xFFFFFFFFu : ((1u << k.zbits) - 1);
-        r.z = z & mask;
+        r.z = (z & zmask) | (k.zbits == 24 ? old_z & ~zmask : 0u);
         r.wrote_z = true;
     }
     return r;

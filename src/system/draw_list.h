@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
+#include <stdexcept>
 #include <atomic>
 #include <vector>
 
@@ -114,6 +116,7 @@ struct GsState {
     // A render target read as a texture: the texture's size (TEX0's TW and TH, a camera texture raster's own size, read
     // from the target's top left corner); 0: the target's whole size.
     u16 target_texture_size[2] = {0, 0};
+    std::optional<u32> target_texture_psm; // absent when sampling the native target format
     bool textured = false;
     u8 function = 0;           // TEX0.TFX: MODULATE 0, DECAL 1, HIGHLIGHT 2, HIGHLIGHT2 3
     bool tcc = true;           // texture colour component: RGBA (1) or RGB (0)
@@ -127,9 +130,11 @@ struct GsState {
     bool aem = false;    // TEXA.AEM: a black texel's alpha is 0
     u8 clut_offset = 0;  // the palette entry a 4-bit texture's index 0 is (CSA * 16)
     bool gouraud = true; // SHADE: the colour is interpolated (false: the last vertex's colour)
-    s32 scissor[4] = {0, 0, 0, 0};      // x0, x1, y0, y1 in window pixels (inclusive)
+    s32 scissor[4] = {0, -1, 0, -1};    // inclusive x0, x1, y0, y1; negative upper bounds use the whole target
     s32 offset[2] = {0, 0};             // XYOFFSET in 1/16 pixel (informational: vertex positions are in window pixels)
     bool colour_clamp = true;           // COLCLAMP
+    std::optional<u32> exact_depth;     // integer Z of a clear sprite, before any conversion to float
+    u64 dimx = 0;                       // four signed 3-bit offsets per row, one nibble per pixel
     bool dither = false;                // DTHE
     bool alpha_blend_per_pixel = false; // PABE
     bool fba = false;                   // FBA: force the alpha MSB
@@ -189,6 +194,7 @@ public:
     std::vector<float> bones;
     inline static std::atomic<u64> generations{0};
     u64 generation = ++generations;
+    std::vector<u32> upload_ends; // one end offset per copied upload
     std::vector<u8> pool; // upload data, copied when the call was made (the guest may overwrite it afterwards)
 
     // The state the next draw uses; appended as a SetState command only when it differs from the current one.
@@ -212,9 +218,12 @@ public:
 
     // Copies `bytes` into the pool and returns their offset.
     u32 add_pixels(const void* data, size_t bytes) {
+        if (!bytes) return UINT32_MAX;
+        if (bytes > UINT32_MAX - pool.size()) throw std::length_error("draw list pixel data exceeds 4 GiB");
         const u32 offset = static_cast<u32>(pool.size());
         const auto* p = static_cast<const u8*>(data);
         pool.insert(pool.end(), p, p + bytes);
+        upload_ends.push_back(static_cast<u32>(pool.size()));
         return offset;
     }
 
@@ -276,6 +285,7 @@ public:
         states.clear();
         vertices.clear();
         pool.clear();
+        upload_ends.clear();
         draws = state_changes = 0;
     }
 

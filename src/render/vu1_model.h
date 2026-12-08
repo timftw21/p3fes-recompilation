@@ -29,7 +29,8 @@ inline ScreenVertex ps2all_transform(const graphics::MeshTransform& t, float px,
     // RenderWare's view matrix maps the view window to x / z and y / z from 0 to 1 (V-PS2ALL-TRANSFORM); a parallel
     // camera has no divide and a linear depth.
     const bool parallel = t.projection == 2.0f;
-    const float zc = parallel ? 1.0f : std::max(z, 1.0e-4f);
+    const float zc = parallel ? 1.0f : z;
+    if (zc == 0.0f) return o; // no screen projection on the eye plane
     o.x = x / zc * t.raster_w;
     o.y = y / zc * t.raster_h;
     o.z = std::clamp(parallel ? t.z_scale * z + t.z_shift : t.z_scale / zc + t.z_shift, 0.0f, 65535.0f);
@@ -37,7 +38,7 @@ inline ScreenVertex ps2all_transform(const graphics::MeshTransform& t, float px,
     return o;
 }
 
-// One vertex through RenderWare's skin (V-PS2ALL-SKIN), done on the CPU before the DrawMesh is recorded: the weighted sum of
+// One vertex through RenderWare's skin (V-PS2ALL-SKIN), modelled here for comparison with VSMeshSkin: the weighted sum of
 // the bind-pose position (and normal) through up to four bone matrices. `bones` holds each bone's matrix from the skin
 // matrix cache as 12 floats (the right, up, at and pos rows, x y z each: p' = p.x right + p.y up + p.z at + pos);
 // `indices` packs the four bone numbers a byte each (the first in the low byte, RpSkin's vertexBoneIndices) and
@@ -94,8 +95,8 @@ inline void ps2all_colour(const graphics::MeshTransform& t, float nx, float ny, 
     }
     // The environment map pass multiplies the colour by the coefficient before the clamp (V-PS2ALL-ENVMAP).
     const float env = t.env[12] != 0.0f ? t.env[13] : 1.0f;
-    for (int k = 0; k < 3; ++k) out[k] = std::min(c[k] * t.colour_scale[k] * t.colour_unit[0] * env, 255.0f);
-    out[3] = colour[3] * t.colour_scale[3];
+    for (int k = 0; k < 3; ++k) out[k] = std::clamp(c[k] * t.colour_scale[k] * t.colour_unit[0] * env, 0.0f, 255.0f);
+    out[3] = std::clamp(colour[3] * t.colour_scale[3], 0.0f, 255.0f);
 }
 
 // The texture coordinates of the environment map pass (V-PS2ALL-ENVMAP), before the perspective divisor: the model-space

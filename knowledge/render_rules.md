@@ -9,17 +9,12 @@ record the list, `vu1_programs.md` the microprograms' place.
 
 ## What was read
 
-- **The GS's documentation as recalled**: ps2tek's GS pages (registers,
-  pixel pipeline, texture functions, blending, the frame and depth buffer
-  formats) and Sony's GS manual's equations. Nothing was re-read in this
-  step: a statement from there is marked **recalled** and is UNVERIFIED
-  where the game or a reference video has not confirmed it.
-- **librw** for RenderWare's raster formats; **no emulator source**.
-- Anything else is **own choice**, UNVERIFIED.
-
-There is no PS2 and no reference footage on this machine yet, so every rule
-that no known answer settles stays UNVERIFIED until the first reference set
-(DESIGN.txt section 6) is compared.
+- Sony's GS User's Manual v6.0, sections 2.4.4 and 3.3 through 3.9, documents pixel centres,
+  texture functions, alpha expansion, pixel tests and write masks. [GS User's Manual](https://www.scribd.com/document/784545197/GS-Users-Manual)
+- James Lee's sprite measurements distinguish integer pixel centres from half-integer texel centres.
+  [How to draw pixel perfect sprites on the PS2](https://lukasz.dk/files/gs-perfect-sprite.pdf)
+- The verified SLUS-21621 disc supplies the font layout, raster upload dimensions and environment
+  mapping constants. The checks below use both the Direct3D device and WARP. Physical-console parity is unverified.
 
 ## How the draw list becomes pixels
 
@@ -43,14 +38,11 @@ that no known answer settles stays UNVERIFIED until the first reference set
   against). Textures are `R32_UINT` (one RGBA8 word per texel) or `R8_UINT`
   (a palette index per texel, 4-bit indexes unpacked); a palette is a 256 x 1
   `R32_UINT` texture, looked up in the pixel shader.
-- **R-ROV** Rasterizer-ordered views make overlapping draws blend and test
-  in submission order inside one draw. The renderer refuses a device that
-  lacks them; the copy-of-the-target fallback of DESIGN.txt section 4 is
-  PENDING (no such device was available to design it against).
+- **R-ROV** Rasterizer-ordered views serialize fragment updates within a draw. WARP is selected
+  if the hardware device lacks this feature. The hardware copy fallback in DESIGN.txt is pending.
 - **R-VERTEX** The draw list's vertex: x and y in window pixels (XYOFFSET
   already applied by the binding), depth as the GS's Z in a float (exact up
-  to 2^24: a 32-bit Z loses its low bits, UNVERIFIED whether any draw needs
-  them), s, t and q (the shader divides: a perspective texture stores s and
+  to 2^24), with an integer override for camera clears and draw-environment clear sprites, s, t and q (the shader divides: a perspective texture stores s and
   t multiplied by q, an affine one q = 1), colour in the GS's 0 to 255 units
   with alpha 0x80 = 1.0, fog 0 to 255. Everything is interpolated in screen
   space (`noperspective`). When the three vertices of a triangle share one
@@ -58,19 +50,17 @@ that no known answer settles stays UNVERIFIED until the first reference set
   exact (found by the sweep against the model: a depth above 2^23 came out
   one too high). The depth is rounded, never offset by 0.5: adding 0.5 to a
   float above 2^23 rounds half the time up.
-- **R-COVERAGE** A pixel is drawn when its centre (x + 0.5, y + 0.5) is
-  inside the primitive and, on an edge, by D3D11's top-left rule. A sprite
-  from (x0, y0) to (x1, y1) covers the pixels x0 <= x < x1, y0 <= y < y1.
-  Source: recalled (the GS samples at pixel centres; ps2tek). UNVERIFIED for
-  fractional coordinates and for edges: D3D11 snaps to 1/256, the GS to 1/16.
+- **R-COVERAGE** GS pixel centres are integers. The 2D vertex shader snaps positions to sixteenths
+  of a pixel and offsets them by half a D3D pixel. The mesh projection uses the same centre convention.
+  Sprites and triangles include top and left edges and exclude bottom and right edges. Section 3.3
+  of the GS manual gives the coverage rules. Mesh edge precision still depends on the D3D rasterizer.
 - **R-SPRITE** A sprite is two vertices, opposite corners; the colour,
   depth and fog of the second vertex hold for the whole sprite and the
   texture coordinates interpolate linearly (affine) across it.
 - **R-FLAT** A flat-shaded triangle takes the colour of its last vertex
   (the GS's provoking vertex), so the renderer copies it into the other two.
-- **R-POINT-LINE** A point covers the pixel containing it and a line is a
-  one-pixel-wide quad around it. UNVERIFIED and not exercised by a draw the
-  game makes yet.
+- **R-POINT-LINE** A point covers the nearest pixel centre. Lines use D3D's aliased line
+  rasterizer with the GS pixel-centre offset. Exact diagonal line ties remain unverified.
 - **R-COLOUR-ROUND** An interpolated colour, alpha and fog value is rounded
   to the nearest integer. The GS probably truncates its 9.4 fixed-point
   interpolants: a gradient can be one level off. UNVERIFIED.
@@ -87,13 +77,11 @@ rest.
 - **R-TFX** MODULATE: C = Ct * Cf >> 7 and A = At * Af >> 7 (with TCC; the
   vertex alpha without); DECAL: C = Ct and A = At (Af without TCC);
   HIGHLIGHT: C = (Ct * Cf >> 7) + Af and A = At + Af (Af without TCC);
-  HIGHLIGHT2: the same colour and A = At. Colour and alpha are clamped to 255
-  (COLCLAMP set) or masked with 255 (clear). Source: recalled (GS manual's
-  texture function table). UNVERIFIED: the clamp of the texture function's
-  result follows COLCLAMP.
+  HIGHLIGHT2 uses the same colour and A = At. Each texture function saturates its result to 255.
+  COLCLAMP controls the final framebuffer write. See section 3.4.9 of the GS manual.
 - **R-TEXA** A PSMCT32 texel has its own alpha. A PSMCT24 texel's alpha is
   TEXA.TA0; a PSMCT16 texel's alpha is TA1 when its alpha bit is set and TA0
-  when clear; with TEXA.AEM a texel whose colour is black has alpha 0. The
+  when clear. AEM makes a zero RGB24 texel or an all-zero RGBA16 word transparent. A black RGBA16 texel with its alpha bit set still uses TA1. The
   same applies to the entries of a PSMCT16 palette. TA0, TA1 and AEM are part
   of the draw state; the defaults are the driver's start-up values (TA0 0,
   TA1 0x80, AEM off: read from the register packet it sends, see
@@ -106,46 +94,41 @@ rest.
   uploaded in CSM1 order (the order the GS stores it in: entries 8 to 15
   swapped with 16 to 23 in every group of 32) carries the flag
   `graphics::kCsm1` and is un-swizzled at upload. PSMT8H, PSMT4HL and PSMT4HH
-  (an index kept in the high bits of a 32-bit buffer) are PENDING: no draw
-  needs them yet.
-- **R-SAMPLING** Point sampling reads texel floor(s / q * width + 1/512);
-  the bias makes a coordinate that lands on a texel boundary belong to the
-  texel after it, as it does in the GS's fixed point, and is far below its
-  1/16 texel precision. Bilinear reads the four texels around
-  (s / q * width - 0.5) and blends them in float with the fractional part as
-  the weight, rounding to the nearest integer. The GS's weights have 4 bits:
-  UNVERIFIED. Mipmapping (TEX1's L, K, MXL) is PENDING: no TMX or raster the
-  census found carries mipmaps and `mip_levels` is 1.
+  use the high byte or its low or high nibble when a 32-bit target supplies palette indexes.
+- **R-SAMPLING** Texel coordinates use four fractional bits. Bilinear filtering subtracts a half texel
+  and truncates each horizontal interpolation and the vertical interpolation. Point sampling uses the
+  integer part. Perspective division precision at extreme STQ values remains unverified.
+  The census found single-level rasters. Mipmap LOD selection is pending.
+  [Filter reconstruction and comparisons](https://github.com/ran-j/PS2Recomp/issues/425)
 - **R-ADDRESS** CLAMP.WMS and WMT: REPEAT wraps the integer texel coordinate
   by the texture's size (any size, not only powers of two); CLAMP clamps it to
   0 .. size - 1; REGION_CLAMP clamps it to MINU .. MAXU (MINV .. MAXV);
   REGION_REPEAT is (u & MINU) | MAXU.
-- **R-FOG** C = (F * C + (0x100 - F) * FOGCOL) >> 8 with F the fog value 0 to
-  255 (F = 255 keeps 255/256 of the colour). Source: recalled (ps2tek writes
-  0x100 - F). UNVERIFIED: 0xFF - F would make F = 255 exact.
+- **R-FOG** The fragment weight is F and the distant-colour weight is 256 minus F. The sum
+  is shifted right by eight. This preserves a constant colour. Section 3.5 of the manual gives
+  a conflicting equation. The 256 denominator agrees with the reconstructed GS behavioural model
+  and the published hardware comparison. Precision of the interpolated fog value remains unverified.
+  [GS model](https://github.com/aap/libgpu2/blob/master/src/txm.c) · [Fog comparison](https://github.com/PCSX2/pcsx2/pull/13844)
 - **R-ATEST** TEST.ATE compares the fragment's alpha (after the texture
   function) with AREF by ATST (NEVER, ALWAYS, LESS, LEQUAL, EQUAL, GEQUAL,
   GREATER, NOTEQUAL). On a failure AFAIL decides what is still written: KEEP
-  nothing, FB_ONLY colour and alpha but no depth, ZB_ONLY depth only,
-  RGB_ONLY colour without alpha and no depth. Source: recalled (GS manual).
-  UNVERIFIED: whether the destination alpha test and the depth test still
-  apply to the pixels AFAIL writes (they do here).
-- **R-DATE** TEST.DATE passes where the frame buffer's alpha MSB equals DATM;
-  a failure draws nothing. A PSMCT24 frame buffer reads alpha 0x80
-  (UNVERIFIED), so DATM 1 passes and DATM 0 fails there.
+  nothing, FB_ONLY colour and alpha, ZB_ONLY depth. RGB_ONLY preserves destination alpha on CT32
+  and acts as FB_ONLY on CT16. The surviving writes are subject to destination-alpha and depth testing.
+- **R-DATE** A CT32 or CT16 fragment passes when the stored alpha MSB matches DATM.
+  Every CT24 fragment passes the destination-alpha test. A CT24 write preserves the high byte of its word.
 - **R-ZTEST** ZTST: NEVER, ALWAYS, GEQUAL (z >= buffer), GREATER (z > buffer).
   TEST.ZTE = 0 is treated as ALWAYS (UNVERIFIED: the GS manual says a clear
   ZTE must not be used, and the library's own environments never clear it).
-  ZBUF.ZMSK stops the depth write. A 24-bit or 16-bit depth buffer keeps the
-  low bits of the depth it writes (`z & mask`); the comparison uses the
-  fragment's full depth against the stored value. A draw with no depth
-  target (`depth` = 0) tests and writes no depth.
+  ZBUF.ZMSK stops the depth write. A 16- or 24-bit depth buffer saturates incoming Z to its
+  maximum before comparison and write. A Z24 read ignores the high byte and a Z24 write preserves it.
+  A draw with no depth target (`depth` = 0) skips the depth test and depth write.
+  [Depth test in the reconstructed GS model](https://github.com/aap/libgpu2/blob/master/src/memif.c)
 - **R-BLEND** With ABE the colour is (((A - B) * C) >> 7) + D per channel,
   with A, B and D each Cs, Cd or 0 and C each As, Ad or FIX, in signed
   integer arithmetic with an arithmetic shift, then clamped to 0..255 (COLCLAMP
   1) or masked with 255 (COLCLAMP 0). The alpha written is the fragment's
   (after the texture function), never the blend's. A frame buffer without
-  alpha (PSMCT24) reads Ad = 0x80 (UNVERIFIED). PABE: only fragments whose
+  alpha (PSMCT24) reads Ad = 0x80. PABE: only fragments whose
   alpha MSB is set blend; the others are written as they are.
 - **R-FBA** FBA ORs 0x80 into the alpha written. **R-FBMASK** FRAME.FBMSK
   keeps the old bits where it has 1 bits, of the 32-bit word (so also the
@@ -153,9 +136,9 @@ rest.
 - **R-FB16** A PSMCT16 (or PSMCT16S) frame buffer keeps the high five bits of
   each colour and the alpha MSB; the value read back is that quantised
   colour in the 8-bit range (c & 0xF8) and alpha 0 or 0x80. The GS packs the
-  five-bit values in 16 bits; the renderer keeps the 32-bit word. Dithering
-  (TEST/DTHE with DIMX) is PENDING: it applies to 16-bit buffers only and
-  the game's frame buffers are 32-bit.
+  five-bit values in 16 bits. The renderer stores the expanded values. With DTHE enabled the pixel
+  selects a signed DIMX offset by its window coordinates before clamping and quantisation.
+  No game call that sets a nonzero matrix has been verified.
 - **R-DEPTH-BITS** PSMZ32 keeps 32 bits, PSMZ24 24 and PSMZ16(S) 16; the
   depth word is stored as an integer in the frame's `R32_UINT` texture.
 
@@ -199,19 +182,17 @@ rest.
   render`), and the dialogue text is legible. T8 has no raw user yet: its
   column layout (words by row parity, halves swapped by row bit 1 xor column
   parity) is recalled from ps2tek and only checked as a one-to-one mapping:
-  UNVERIFIED. Rasters smaller than a GS block are padded as the driver pads.
-- Palette and channel tricks (a frame buffer used as a palette, PSMT8H and
-  PSMT4H* reads of the alpha and high bytes): PENDING; none has been seen,
-  because no draw after the first movie has run yet. Any draw whose texture
-  is a target with a PSMT format, or whose palette is one, will need the
-  function and draw named in the report.
+  UNVERIFIED. The level-zero upload at 0x004efd70 (T4) or 0x004f01d8 (T8) passes
+  raster width and height shifted right by one to the transfer builder at 0x004ef540.
+  A texel outside that rectangle reads as zero. The conversion bounds each source row.
+- A high-byte or high-nibble target view uses the draw's palette. A frame buffer used as the palette
+  itself is pending.
 
-## Not built, and why
+## Remaining implementation work
 
-- Fixed-function mapping of draws (R-FORMATS), the copy fallback without
-  rasterizer-ordered views (R-ROV), mipmaps, dithering, the high-bit indexed
-  formats, the DXGI swap chain and window (step 5) and the C++ checks of the
-  VU1 programs (`vu1_programs.md`).
+Fixed-function mapping, a hardware fallback on adapters without ROVs, mipmapping and the
+individual VU1 program equivalents remain open. The window and swap chain are in `src/ui/`.
+[RenderWare and Atlus microprogram status](vu1_programs.md)
 
 ## Step 5 (RenderWare 3D)
 
@@ -224,10 +205,8 @@ rest.
   colour and depth with it. D3D11 clips the homogeneous position (z' as w), so
   a triangle that crosses the camera plane is clipped in the guard band, as
   the microprogram's clipper would clip it (UNVERIFIED: the program's own clip
-  and cull are not read). The depth range of the rasteriser is not used (depth
-  clip is off; the pixel shader tests the GS's own depth).
-- **R-MESH-FLAT** A mesh's `zconst` hint is off: a triangle's depth is
-  interpolated in screen space from its vertices' (`z_scale / z + z_shift`, which
-  is affine in window space only for constant z' = no perspective: UNVERIFIED
-  whether the GS's interpolation of the same values matches: it interpolates
-  the depth linearly in screen space, as here).
+  and cull are not read). Meshes enable near and far clipping. The pixel shader tests GS depth.
+- **R-MESH-FLAT** Flat lighting uses the final transformed colour of the last guest vertex.
+  The leading vertex of each D3D triangle carries this colour and the matching skin attributes.
+  Mesh UV and camera depth are perspective-correct interpolants. Perspective GS depth is
+  reconstructed after clipping, and parallel cameras use linear depth.

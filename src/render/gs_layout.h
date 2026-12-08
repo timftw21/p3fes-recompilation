@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 #include "common/bytes.h"
@@ -56,7 +57,8 @@ inline u32 t8_byte(u32 x, u32 y, u32 pages_per_row) {
 
 // The pixel (x, y) of an image uploaded as PSMCT16 (`width` pixels wide) and the byte of it that holds byte address A.
 inline size_t ct16_offset(u32 address, u32 width) {
-    const u32 pages_per_row = (width + 63) / 64;
+    if (!width) return std::numeric_limits<size_t>::max();
+    const u32 pages_per_row = 1 + (width - 1) / 64;
     const u32 page = address / 8192, in_page = address % 8192;
     const u32 block = in_page / 256, in_block = in_page % 256, column = in_block / 64, in_column = in_block % 64;
     const u32 half_word = in_column / 2, word = half_word / 2;
@@ -67,12 +69,14 @@ inline size_t ct16_offset(u32 address, u32 width) {
             if (kBlocks16[r][c] == block) bx = c, by = r;
     const u32 px = (page % pages_per_row) * 64 + bx * 16 + xx;
     const u32 py = (page / pages_per_row) * 64 + by * 8 + column * 2 + yy;
+    if (px >= width) return std::numeric_limits<size_t>::max();
     return (size_t{py} * width + px) * 2 + (address & 1);
 }
 
 // The same for PSMCT32 (page 64 x 32).
 inline size_t ct32_offset(u32 address, u32 width) {
-    const u32 pages_per_row = (width + 63) / 64;
+    if (!width) return std::numeric_limits<size_t>::max();
+    const u32 pages_per_row = 1 + (width - 1) / 64;
     const u32 page = address / 8192, in_page = address % 8192;
     const u32 block = in_page / 256, in_block = in_page % 256, column = in_block / 64, in_column = in_block % 64;
     const u32 word = in_column / 4;
@@ -83,17 +87,18 @@ inline size_t ct32_offset(u32 address, u32 width) {
             if (kBlocks32[r][c] == block) bx = c, by = r;
     const u32 px = (page % pages_per_row) * 64 + bx * 8 + xx;
     const u32 py = (page / pages_per_row) * 32 + by * 8 + column * 2 + yy;
+    if (px >= width) return std::numeric_limits<size_t>::max();
     return (size_t{py} * width + px) * 4 + (address & 3);
 }
 
 // R-REINTERPRET-T4 and -T8. `src` holds the raster's pixels as the driver uploads them: a PSMCT16 (psm 0x14) or PSMCT32
-// (psm 0x13) image of half the padded width and height (the padding is the GS's block: 32 x 16 texels of PSMT4, 16 x 16
-// of PSMT8), rows packed. `out` receives the linear texels the renderer samples: width x height, a nibble per PSMT4
-// texel (the even texel in the low nibble) and a byte per PSMT8 texel. Texels beyond `src_bytes` read as 0.
+// (psm 0x13) image. The level-zero transfer at 0x004efd70 or 0x004f01d8 halves both raster dimensions.
+// The output holds the linear texels. An index outside the uploaded rectangle reads as zero.
 inline void unswizzle(u32 psm, u32 width, u32 height, const u8* src, size_t src_bytes, std::vector<u8>& out) {
     const bool t4 = psm == 0x14;
-    const u32 padded_w = std::max(width, t4 ? 32u : 16u);
-    const u32 upload_w = padded_w / 2, pages_per_row = (padded_w + 127) / 128;
+    const u32 upload_w = width / 2;
+    const u32 pages_per_row = width ? 1 + (width - 1) / 128 : 0;
+    src_bytes = std::min(src_bytes, size_t(upload_w) * (height / 2) * (t4 ? 2 : 4));
     out.assign(t4 ? (size_t{width} * height + 1) / 2 : size_t{width} * height, 0);
     for (u32 y = 0; y < height; ++y) {
         for (u32 x = 0; x < width; ++x) {

@@ -978,9 +978,8 @@ bool gs_ordered(const GraphicsState::RasterRecord& r) {
 size_t raster_bytes(const GraphicsState::RasterRecord& r, bool swizzled) {
     if (!r.width || !r.height) return 0;
     if (swizzled) {
-        // The driver transfers at least one full GS block.
-        const u32 w = std::max(r.width, r.psm == 0x14 ? 32u : 16u), h = std::max(r.height, 16u);
-        return size_t{w / 2} * (h / 2) * (r.psm == 0x14 ? 2 : 4);
+        // The level-zero upload at 0x004efd70 / 0x004f01d8 halves the raster width and height.
+        return size_t{r.width / 2} * (r.height / 2) * (r.psm == 0x14 ? 2 : 4);
     }
     const u32 bits = r.psm == 0x14 ? 4 : r.psm == 0x13 ? 8 : r.psm == 1 ? 24 : r.psm == 2 ? 16 : 32;
     return (size_t{r.width} * r.height * bits + 7) / 8;
@@ -1031,7 +1030,7 @@ void rw_raster_unlock(Context& c) {
 // RasterLockPalette(&palette, raster, mode) (0x004def10, standard 23) and RasterUnlockPalette(0, raster, 0)
 // (0x004defd0, standard 24): a PAL8 or PAL4 raster's palette is RwRGBA entries (the pointer at +8), 256 or 16 of them;
 // the unlock uploads them as the raster's CLUT. The driver copies the entries verbatim (0x004f0c70 moves the bytes from the
-// pointer at +8 into its packet), so an entry's alpha is already the GS's 0 to 0x80 (G-RW-PALETTE); only 0xFF is read as 0x80.
+// pointer at +8 into its packet), including alpha values above the GS factor 1.0 (0x80).
 void rw_raster_lock_palette(Context&) {}
 
 namespace {
@@ -1057,11 +1056,7 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_re
     }
     const u32 layout = at_residency && entries == 256 && gs_ordered(*r) ? graphics::kCsm1 : 0;
     std::vector<u32> words(entries);
-    for (u32 i = 0; i < entries; ++i) {
-        const u32 rgba = rd32(palette + 4 * i);
-        const u32 a = rgba >> 24;
-        words[i] = (rgba & 0x00FF'FFFFu) | (a == 255 ? 0x80u : a) << 24; // verbatim: the driver copies the entries (G-RW-PALETTE)
-    }
+    std::memcpy(words.data(), guest_ptr(palette), words.size() * sizeof(u32));
     {
         u64 h = 0xCBF29CE484222325ull ^ layout;
         for (const u32 w : words) h = (h ^ w) * 0x100000001B3ull;
@@ -1098,15 +1093,7 @@ u64 fnv(const u8* p, size_t n) {
 // GS memory here: the native records an Upload of the raster's pixels (and its palette) when they changed since the last one
 // (a hash of the bytes; G-RW-RESIDENT, UNVERIFIED that no guest write bypasses the residency call).
 
-void rw_raster_resident(Context& c) {
-    GraphicsState& g = gfx();
-    set_result(c, 1);
-    auto it = g.rasters.find(arg32(c, 0));
-    if (it == g.rasters.end()) {
-        if (!adopt_raster(g, arg32(c, 0))) return;
-        it = g.rasters.find(arg32(c, 0));
-    }
-    GraphicsState::RasterRecord& r = it->second;
+void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r) {
     if (r.is_target) return;
     const u32 pixels = rd32(r.address + kRasterPixels);
     if (!r.uploaded && pixels) {
@@ -1133,6 +1120,15 @@ void rw_raster_resident(Context& c) {
 }
 
 
+void rw_raster_resident(Context& c) {
+    GraphicsState& g = gfx();
+    set_result(c, 1);
+    const u32 raster = arg32(c, 0);
+    const auto it = g.rasters.find(raster);
+    auto* r = it != g.rasters.end() ? &it->second : adopt_raster(g, raster);
+    if (r) record_raster_residency(g, *r);
+}
+
 // The state a RenderWare draw uses: the draw environment's (frame, scissor, tests) with RenderWare's render states
 // (texture, addressing, filter, blend, fog, depth test and write) on top, drawn into the camera's targets.
 graphics::GsState rw_draw_state(GraphicsState& g) {
@@ -1143,6 +1139,7 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
         s.depth = g.camera.depth;
     }
     s.textured = r.textured, s.texture = r.texture, s.palette = r.palette, s.texture_is_target = r.texture_is_target;
+    s.target_texture_psm = r.target_texture_psm;
     s.target_texture_size[0] = r.target_texture_size[0], s.target_texture_size[1] = r.target_texture_size[1];
     s.wrap_s = r.wrap_s, s.wrap_t = r.wrap_t, s.bilinear = r.bilinear;
     s.blend = r.blend, s.blend_a = r.blend_a, s.blend_b = r.blend_b, s.blend_c = r.blend_c, s.blend_d = r.blend_d;
@@ -1299,7 +1296,7 @@ void rw_packet_open(Context& c) {
 void rw_queue_enqueue(Context& c) { ++gfx().enqueue_by_caller[sender_of(c)]; }
 // The render state setter of the device (0x004d6b90, RwDevice.fpRenderStateSet(state, value)): RenderWare 3's states
 // are kept as the GS state the next draw would use. A state or a blend pair the table below does not map is counted.
-Handle raster_texture_handle(GraphicsState& g, u32 raster, Handle own, u16 size[2]); // below (G-RW-CAMTEX)
+Handle raster_texture_handle(GraphicsState& g, u32 raster, Handle own, u16 size[2], std::optional<u32>& view_psm); // below (G-RW-CAMTEX)
 
 void rw_render_state_set(Context& c) {
     GraphicsState& g = gfx();
@@ -1330,11 +1327,12 @@ void rw_render_state_set(Context& c) {
         s.textured = value != 0;
         s.texture = 0;
         s.texture_is_target = false;
+        s.target_texture_psm.reset();
         s.palette = 0;
         s.target_texture_size[0] = s.target_texture_size[1] = 0;
         if (auto it = g.rasters.find(value); it != g.rasters.end() || adopt_raster(g, value)) {
             if (it == g.rasters.end()) it = g.rasters.find(value);
-            s.texture = raster_texture_handle(g, value, it->second.handle, s.target_texture_size);
+            s.texture = raster_texture_handle(g, value, it->second.handle, s.target_texture_size, s.target_texture_psm);
             s.palette = it->second.palette;
             s.texture_is_target = it->second.is_target;
         } else if (value) {
@@ -1423,11 +1421,16 @@ Handle raster_render_target(GraphicsState& g, u32 raster, bool depth) {
 // of its page, the one a camera drawing into it writes (raster_render_target), not the handle RasterCreate gave it, and
 // its texture is the raster's own size (at the next powers of two, as TEX0's TW and TH) at the target's top left corner,
 // not the whole target; any other raster is its own handle and size (0).
-Handle raster_texture_handle(GraphicsState& g, u32 raster, Handle own, u16 size[2]) {
+Handle raster_texture_handle(GraphicsState& g, u32 raster, Handle own, u16 size[2], std::optional<u32>& view_psm) {
     size[0] = size[1] = 0;
+    view_psm.reset();
     if (raster && (rd8(raster + 0x20) & 7) == 5) {
         const Handle h = raster_render_target(g, raster, false);
         if (h) {
+            const u32 parent = rd32(raster);
+            const u32 ext = (parent ? parent : raster) + rd32(kRasterExtOffset);
+            const u32 tex0 = rd32(ext + 8);
+            if (tex0) view_psm = (tex0 >> 20) & 0x3f;
             size[0] = static_cast<u16>(std::bit_ceil(std::clamp<u32>(rd32(raster + kRasterWidth), 1, 1024)));
             size[1] = static_cast<u16>(std::bit_ceil(std::clamp<u32>(rd32(raster + kRasterHeight), 1, 1024)));
             return h;
@@ -1514,7 +1517,8 @@ bool draw_env_clear(GraphicsState& g, u32 entries, u32 count) {
     };
     xy(a, v[0].x, v[0].y);
     xy(b, v[1].x, v[1].y);
-    v[1].z = static_cast<float>(b >> 32);
+    s.exact_depth = static_cast<u32>(b >> 32);
+    v[1].z = static_cast<float>(*s.exact_depth);
     v[1].r = static_cast<float>(rgbaq & 255), v[1].g = static_cast<float>((rgbaq >> 8) & 255);
     v[1].b = static_cast<float>((rgbaq >> 16) & 255), v[1].a = static_cast<float>((rgbaq >> 24) & 255);
     g.list.set_state(s);

@@ -292,8 +292,8 @@ rules); this section is what the bindings record for it.
   palette once and uploads its entries (RwRGBA words from the pointer at +8,
   256 for PAL8 and 16 for PAL4) verbatim: the driver copies the bytes
   (0x004f0c70), and the game's palettes already carry the GS's 0 to 0x80
-  alpha (most top out at 0x80; the dialogue glyphs ramp to 0x6f). Only 0xFF
-  is read as 0x80 (UNVERIFIED: real hardware would double it). Step 5's first
+  alpha (most top out at 0x80 and the dialogue glyphs ramp to 0x6f). Values up to 0xFF
+  survive the upload and can provide blend factors above one. Step 5's first
   rule halved the alpha and dimmed every blended indexed texture. The raster's render state
   texture selects the palette with the texture.
 - **G-QUEUE-CLOSE** 0x004d4df0, the driver's packet close and enqueue, is

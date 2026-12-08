@@ -1,6 +1,6 @@
 // The Direct3D 11 renderer (see renderer.h). Everything runs on the render thread's immediate context: resources are
-// made from the draw list's create commands, uploads are converted to the storage formats below, draws are expanded to
-// triangle lists and drawn with the pixel shader of src/render/shaders/gs.hlsl on rasterizer-ordered views.
+// made from the draw list's create commands, uploads are converted to the storage formats below, primitives are expanded to
+// line or triangle lists and drawn with the pixel shader of src/render/shaders/gs.hlsl on rasterizer-ordered views.
 //
 // Storage formats: a frame buffer or depth buffer is a R32_UINT texture holding the GS's 32-bit words; a texture is
 // R32_UINT (one RGBA8 word per texel, 16- and 24-bit texels expanded, the alpha rule applied by the shader from
@@ -17,7 +17,7 @@
 #include <cstring>
 #include <condition_variable>
 #include <deque>
-#include <map>
+#include <limits>
 #include <chrono>
 #include <mutex>
 #include <set>
@@ -77,7 +77,9 @@ struct Target {
 struct GpuTexture {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11ShaderResourceView> srv;
-    u64 bytes = 0;
+    u32 width = 0, height = 0;
+    bool indexed = false;
+    std::vector<u8> pixels;
 };
 
 struct TextureRes {
@@ -146,7 +148,7 @@ struct Renderer::Impl {
     std::unordered_map<Handle, Target> targets;
     std::unordered_map<Handle, TextureRes> textures;
     std::unordered_map<Handle, PaletteRes> palettes;
-    std::unordered_map<u64, std::shared_ptr<GpuTexture>> cache;
+    std::unordered_multimap<u64, std::shared_ptr<GpuTexture>> cache;
     u64 cache_bytes = 0;
     static constexpr u64 kCacheLimit = 512ull << 20;
 
@@ -158,6 +160,7 @@ struct Renderer::Impl {
     // The render thread.
     std::thread thread;
     std::mutex mutex;
+    std::recursive_mutex context_mutex; // immediate context and results, including calls made by the frame sink
     std::condition_variable wake, idle;
     std::deque<DrawList> queue;
     bool busy = false, stopping = false;
@@ -179,6 +182,7 @@ struct Renderer::Impl {
     struct Timing {
         ComPtr<ID3D11Query> disjoint, begin, end;
         size_t stats_index = 0;
+        bool active = false;
     };
     std::deque<Timing> timings;
 
@@ -210,9 +214,9 @@ struct Renderer::Impl {
                 SIZE_T best_memory = 0;
                 for (UINT i = 0;; ++i) {
                     ComPtr<IDXGIAdapter1> a;
-                    if (factory->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND) break;
+                    if (FAILED(factory->EnumAdapters1(i, &a))) break;
                     DXGI_ADAPTER_DESC1 d{};
-                    a->GetDesc1(&d);
+                    if (FAILED(a->GetDesc1(&d))) continue;
                     if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
                     if (!best || d.DedicatedVideoMemory > best_memory) best = a, best_memory = d.DedicatedVideoMemory;
                 }
@@ -228,7 +232,12 @@ struct Renderer::Impl {
                                        D3D11_SDK_VERSION, &dev, &got, &ctx);
             }
         }
-        if (FAILED(hr) || !dev) {
+        D3D11_FEATURE_DATA_D3D11_OPTIONS2 hw_options{};
+        if (FAILED(hr) || !dev ||
+            FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &hw_options, sizeof(hw_options))) ||
+            !hw_options.ROVsSupported) {
+            ctx.Reset();
+            dev.Reset();
             info.warp = true;
             hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, 2, D3D11_SDK_VERSION, &dev,
                                    &got, &ctx);
@@ -249,7 +258,7 @@ struct Renderer::Impl {
             DXGI_ADAPTER_DESC d{};
             if (SUCCEEDED(dev.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&d))) {
                 char name[256] = {};
-                for (size_t i = 0; i < 255 && d.Description[i]; ++i)
+                for (size_t i = 0; i < std::size(d.Description) && d.Description[i]; ++i)
                     name[i] = char(d.Description[i] < 128 ? d.Description[i] : '?');
                 info.adapter = name;
                 info.video_memory = d.DedicatedVideoMemory;
@@ -347,7 +356,9 @@ struct Renderer::Impl {
                        "CreateUnorderedAccessView(null)"))
                 return false;
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (!check(dev->CreateTexture2D(&td, nullptr, &dummy_tex), "CreateTexture2D(dummy)")) return false;
+            const u32 zero = 0;
+            const D3D11_SUBRESOURCE_DATA empty{&zero, sizeof(zero), 0};
+            if (!check(dev->CreateTexture2D(&td, &empty, &dummy_tex), "CreateTexture2D(dummy)")) return false;
             if (!check(dev->CreateShaderResourceView(dummy_tex.Get(), nullptr, &dummy_srv),
                        "CreateShaderResourceView(dummy)"))
                 return false;
@@ -380,7 +391,7 @@ struct Renderer::Impl {
         ctx->RSSetViewports(1, &vp);
         const D3D11_RECT r{0, 0, 8, 8};
         ctx->RSSetScissorRects(1, &r);
-        ensure_vertex_buffer(3);
+        if (!ensure_vertex_buffer(3)) { unbind_uavs(); return; }
         const GpuVertex v[3] = {{{0, 0}, 1}, {{8, 0}, 1}, {{0, 8}, 1}};
         upload_vertices(v, 3);
         const UINT stride = sizeof(GpuVertex), offset = 0;
@@ -391,10 +402,12 @@ struct Renderer::Impl {
         ctx->Flush();
     }
 
-    void ensure_vertex_buffer(size_t count) {
-        if (vertex_buffer && vertex_capacity >= count) return;
+    bool ensure_vertex_buffer(size_t count) {
+        if (vertex_buffer && vertex_capacity >= count) return true;
+        constexpr size_t limit = UINT_MAX / sizeof(GpuVertex);
+        if (count > limit) return false;
         size_t cap = std::max<size_t>(count, 4096);
-        cap = std::max(cap, vertex_capacity * 2);
+        cap = std::max(cap, std::min(limit, vertex_capacity * 2));
         D3D11_BUFFER_DESC d{};
         d.ByteWidth = UINT(cap * sizeof(GpuVertex));
         d.Usage = D3D11_USAGE_DEFAULT;
@@ -404,13 +417,16 @@ struct Renderer::Impl {
             vertex_capacity = cap;
         else
             vertex_capacity = 0;
+        return vertex_capacity != 0;
     }
 
     // The bones of the skinned vertices (stream 1), as long as the expanded list up to its last skinned range.
-    void upload_skin() {
+    bool upload_skin() {
         const size_t count = expanded_skin.size();
         if (!skin_buffer || skin_capacity < count) {
-            const size_t cap = std::max({count, size_t{4096}, skin_capacity * 2});
+            constexpr size_t limit = UINT_MAX / sizeof(graphics::SkinVertex);
+            if (count > limit) return false;
+            const size_t cap = std::max({count, size_t{4096}, std::min(limit, skin_capacity * 2)});
             D3D11_BUFFER_DESC d{};
             d.ByteWidth = UINT(cap * sizeof(graphics::SkinVertex));
             d.Usage = D3D11_USAGE_DEFAULT;
@@ -418,9 +434,10 @@ struct Renderer::Impl {
             skin_buffer.Reset();
             skin_capacity = SUCCEEDED(dev->CreateBuffer(&d, nullptr, &skin_buffer)) ? cap : 0;
         }
-        if (!skin_buffer) return;
+        if (!skin_buffer) return false;
         const D3D11_BOX box{0, 0, 0, UINT(count * sizeof(graphics::SkinVertex)), 1, 1};
         ctx->UpdateSubresource(skin_buffer.Get(), 0, &box, expanded_skin.data(), 0, 0);
+        return true;
     }
 
     // A buffer's UpdateSubresource copies the whole box: the box limits it to the vertices given.
@@ -449,8 +466,8 @@ struct Renderer::Impl {
     // ---------------------------------------------------------------------------------------------------------
 
     bool allocate_target(Target& t, u32 w, u32 h) {
-        w = std::clamp<u32>(w, 1, 8192);
-        h = std::clamp<u32>(h, 1, 8192);
+        if (w > 8192 || h > 8192) return false;
+        w = std::max(w, 1u), h = std::max(h, 1u);
         if (t.tex && t.w >= w && t.h >= h) return true;
         w = std::max(w, t.w), h = std::max(h, t.h);
         D3D11_TEXTURE2D_DESC td{};
@@ -491,7 +508,7 @@ struct Renderer::Impl {
         if (cache_bytes <= kCacheLimit) return;
         for (auto it = cache.begin(); it != cache.end() && cache_bytes > kCacheLimit / 2;) {
             if (it->second.use_count() == 1)
-                cache_bytes -= it->second->bytes, it = cache.erase(it);
+                cache_bytes -= it->second->pixels.size() * 2, it = cache.erase(it);
             else
                 ++it;
         }
@@ -503,9 +520,14 @@ struct Renderer::Impl {
         if (t.shadow.empty()) t.shadow.assign(size_t(t.w) * t.h * (t.indexed ? 1 : 4), 0);
         u64 h = hash_bytes(t.shadow.data(), t.shadow.size());
         h = hash_bytes(&t.w, 4, h), h = hash_bytes(&t.h, 4, h), h = hash_bytes(&t.indexed, 1, h);
-        t.dirty = false;
-        if (const auto it = cache.find(h); it != cache.end()) {
-            t.gpu = it->second;
+        const auto [begin, end] = cache.equal_range(h);
+        for (auto it = begin; it != end; ++it) {
+            const auto& cached = it->second;
+            if (cached->width != t.w || cached->height != t.h || cached->indexed != t.indexed ||
+                cached->pixels != t.shadow) continue;
+            t.gpu = cached;
+            std::vector<u8>().swap(t.shadow);
+            t.dirty = false;
             ++cur.texture_cache_hits;
             return true;
         }
@@ -523,9 +545,11 @@ struct Renderer::Impl {
         if (FAILED(dev->CreateTexture2D(&td, &sd, &g->tex)) ||
             FAILED(dev->CreateShaderResourceView(g->tex.Get(), nullptr, &g->srv)))
             return false;
-        g->bytes = t.shadow.size();
-        cache_bytes += g->bytes;
-        cache[h] = g;
+        g->width = t.w, g->height = t.h, g->indexed = t.indexed;
+        cache.emplace(h, g);
+        g->pixels = std::move(t.shadow);
+        cache_bytes += g->pixels.size() * 2;
+        t.dirty = false;
         t.gpu = g;
         ++cur.texture_uploads;
         evict_cache();
@@ -533,7 +557,8 @@ struct Renderer::Impl {
     }
 
     bool sync_palette(PaletteRes& p) {
-        if (!p.tex) {
+        if (!p.srv) {
+            p.tex.Reset();
             D3D11_TEXTURE2D_DESC td{};
             td.Width = 256, td.Height = 1;
             td.MipLevels = td.ArraySize = 1;
@@ -555,18 +580,23 @@ struct Renderer::Impl {
     }
 
     // Converts `src` (w x h of pixel format `format`, rows packed) into `dst` words or indexes for a texture or target
-    // and writes it at (x, y). `indexed_dst` selects the byte storage.
-    static void convert_into(std::vector<u8>& dst, u32 dst_w, u32 dst_h, bool indexed_dst, u32 x, u32 y, u32 w, u32 h,
+    // and writes it at (x, y). The destination format selects byte or word storage.
+    static void convert_into(std::vector<u8>& dst, u32 dst_w, u32 dst_h, u32 dst_format, u32 x, u32 y, u32 w, u32 h,
                              u32 format, const u8* src, size_t src_size) {
+        if (x >= dst_w || y >= dst_h) return;
+        const bool indexed_dst = psm::indexed(dst_format);
         const size_t texel = indexed_dst ? 1 : 4;
-        for (u32 r = 0; r < h; ++r) {
-            if (y + r >= dst_h) break;
+        for (u32 r = 0; r < std::min(h, dst_h - y); ++r) {
             u8* row = dst.data() + (size_t(y + r) * dst_w + x) * texel;
-            const u32 columns = std::min(w, dst_w > x ? dst_w - x : 0);
+            const u32 columns = std::min(w, dst_w - x);
             for (u32 c = 0; c < columns; ++c) {
                 const size_t pixel = size_t(r) * w + c;
                 if (indexed_dst) {
-                    if (format == psm::T4 || format == psm::T4HL || format == psm::T4HH) {
+                    if (format == psm::CT32 &&
+                        (dst_format == psm::T8H || dst_format == psm::T4HL || dst_format == psm::T4HH)) {
+                        const u8 a = pixel < src_size / 4 ? src[pixel * 4 + 3] : 0;
+                        row[c] = dst_format == psm::T8H ? a : dst_format == psm::T4HH ? a >> 4 : a & 15;
+                    } else if (format == psm::T4 || format == psm::T4HL || format == psm::T4HH) {
                         const size_t at = pixel / 2;
                         const u8 b = at < src_size ? src[at] : 0;
                         row[c] = (pixel & 1) ? (b >> 4) : (b & 15);
@@ -594,21 +624,27 @@ struct Renderer::Impl {
 
     void do_upload(const DrawList& list, const Command& c) {
         ++cur.uploads;
+        if (c.c == 0 || c.d == 0) return;
+        if (c.address >= list.pool.size()) throw std::runtime_error("texture upload starts outside the draw list");
         const u8* src = list.pool.data() + c.address;
-        const size_t size = c.address <= list.pool.size() ? list.pool.size() - c.address : 0;
+        const auto end = std::upper_bound(list.upload_ends.begin(), list.upload_ends.end(), c.address);
+        const size_t size = (end == list.upload_ends.end() ? list.pool.size() : *end) - c.address;
         const Kind kind = static_cast<Kind>(c.prim);
         if (kind == Kind::Texture) {
             const auto it = textures.find(c.handle);
             if (it == textures.end()) return;
             TextureRes& t = it->second;
-            if (t.shadow.empty()) t.shadow.assign(size_t(t.w) * t.h * (t.indexed ? 1 : 4), 0);
-            convert_into(t.shadow, t.w, t.h, t.indexed, c.a, c.b, c.c, c.d, c.reserved, src, size);
+            if (t.shadow.empty()) {
+                if (t.gpu && (c.a || c.b || c.c < t.w || c.d < t.h)) t.shadow = t.gpu->pixels;
+                else t.shadow.resize(size_t(t.w) * t.h * (t.indexed ? 1 : 4));
+            }
+            convert_into(t.shadow, t.w, t.h, t.psm, c.a, c.b, c.c, c.d, c.reserved, src, size);
             t.dirty = true;
         } else if (kind == Kind::Palette) {
             const auto it = palettes.find(c.handle);
             if (it == palettes.end()) return;
             PaletteRes& p = it->second;
-            const u32 entries = std::min(c.c * c.d, 256u);
+            const u32 entries = u32(std::min<u64>(u64(c.c) * c.d, 256));
             const u32 format = c.reserved & 0xFFF;
             const bool csm1 = (c.reserved & graphics::kCsm1) != 0 && entries == 256 && c.a == 0;
             std::array<u32, 256> in{};
@@ -628,14 +664,34 @@ struct Renderer::Impl {
             for (u32 i = 0; i < entries; ++i) {
                 // CSM1: logical entry i is stored at (i & 0xE7) | (bit 3 and bit 4 exchanged).
                 const u32 from = csm1 ? ((i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1)) : i;
-                if (c.a + i < 256) p.words[c.a + i] = in[from];
+                if (c.a < 256 && i < 256 - c.a) p.words[c.a + i] = in[from];
             }
             p.dirty = true;
         } else {
+            if (u64(c.a) + c.c > 8192 || u64(c.b) + c.d > 8192)
+                throw std::runtime_error("target upload exceeds the supported extent");
             Target* t = use_target(c.handle, c.a + c.c, c.b + c.d);
-            if (!t) return;
+            if (!t) throw std::runtime_error("target upload has no available destination");
             std::vector<u8> words(size_t(c.c) * c.d * 4, 0);
-            convert_into(words, c.c, c.d, false, 0, 0, c.c, c.d, c.reserved, src, size);
+            convert_into(words, c.c, c.d, psm::CT32, 0, 0, c.c, c.d, c.reserved, src, size);
+            if (c.reserved == psm::CT24 || c.reserved == psm::Z24 || c.reserved == psm::T8H ||
+                c.reserved == psm::T4HL || c.reserved == psm::T4HH) {
+                std::vector<u32> old;
+                if (!read_words(*t, c.a, c.b, c.c, c.d, old)) throw std::runtime_error("partial-word target upload failed");
+                for (size_t i = 0; i < old.size(); ++i) {
+                    u8& alpha = words[i * 4 + 3];
+                    if (c.reserved == psm::CT24 || c.reserved == psm::Z24) {
+                        alpha = u8(old[i] >> 24);
+                    } else {
+                        std::memcpy(words.data() + i * 4, &old[i], 4);
+                        if (c.reserved == psm::T8H) alpha = i < size ? src[i] : 0;
+                        else {
+                            const u8 n = i / 2 < size ? u8(src[i / 2] >> (4 * (i & 1))) & 15 : 0;
+                            alpha = c.reserved == psm::T4HL ? u8((alpha & 0xf0) | n) : u8((alpha & 15) | (n << 4));
+                        }
+                    }
+                }
+            }
             const D3D11_BOX box{c.a, c.b, 0, c.a + c.c, c.b + c.d, 1};
             ctx->UpdateSubresource(t->tex.Get(), 0, &box, words.data(), c.c * 4, 0);
         }
@@ -689,7 +745,7 @@ struct Renderer::Impl {
         case Prim::Point:
             for (u32 i = 0; i < count; ++i) {
                 Vertex a = v[i], b = v[i], c = v[i], d = v[i];
-                const float x = std::floor(v[i].x), y = std::floor(v[i].y);
+                const float x = std::floor(v[i].x + 0.5f), y = std::floor(v[i].y + 0.5f);
                 a.x = c.x = x, b.x = d.x = x + 1, a.y = b.y = y, c.y = d.y = y + 1;
                 emit_quad(out, a, b, c, d);
             }
@@ -699,18 +755,12 @@ struct Renderer::Impl {
             const u32 step = prim == Prim::Line ? 2 : 1;
             for (u32 i = 0; i + 2 <= count; i += step) {
                 const Vertex &p = v[i], &q = v[i + 1];
-                float dx = q.x - p.x, dy = q.y - p.y;
-                const float len = std::sqrt(dx * dx + dy * dy);
-                if (len > 0)
-                    dx /= len, dy /= len;
-                else
-                    dx = 1, dy = 0;
-                const float nx = -dy * 0.5f, ny = dx * 0.5f;
-                Vertex a = p, b = p, c = q, d = q;
-                a.x = p.x + nx, a.y = p.y + ny, b.x = p.x - nx, b.y = p.y - ny;
-                c.x = q.x + nx, c.y = q.y + ny, d.x = q.x - nx, d.y = q.y - ny;
-                if (!s.gouraud) a.r = b.r = q.r, a.g = b.g = q.g, a.b = b.b = q.b, a.a = b.a = q.a;
-                emit_quad(out, a, b, c, d);
+                Vertex first = p;
+                if (!s.gouraud)
+                    first.r = q.r, first.g = q.g, first.b = q.b, first.a = q.a;
+                const float flat_z = first.z == q.z ? 1.0f : 0.0f;
+                out.push_back({first, flat_z});
+                out.push_back({q, flat_z});
             }
             break;
         }
@@ -723,6 +773,7 @@ struct Renderer::Impl {
 
     struct DrawRange {
         u32 first = 0, count = 0;
+        bool lines = false;
         const graphics::MeshTransform* mesh = nullptr; // a DrawMesh: drawn through the VU1 equivalent vertex shader
         const float* bones = nullptr;                  // a skinned DrawMesh: its bone matrices (12 floats a bone)
         u32 bone_count = 0;
@@ -750,12 +801,13 @@ struct Renderer::Impl {
     bool draw(const GsState& s, DrawRange range) {
         if (range.count == 0) return true;
         // A target made before its size was known (height 0) is as large as the scissor needs.
-        Target* fbt = s.frame ? use_target(s.frame, u32(std::max<s32>(s.scissor[1] + 1, 1)),
-                                           u32(std::max<s32>(s.scissor[3] + 1, 1)))
-                              : nullptr;
-        if (!fbt) return false;
-        Target* zt = s.depth ? use_target(s.depth, fbt->w, fbt->h) : nullptr;
-        if (zt && (zt->w < fbt->w || zt->h < fbt->h)) zt = nullptr;
+        const u32 min_w = u32(std::clamp(s.scissor[1], -1, 8191) + 1);
+        const u32 min_h = u32(std::clamp(s.scissor[3], -1, 8191) + 1);
+        Target* fbt = s.frame ? use_target(s.frame, min_w, min_h) : nullptr;
+        if (s.frame && !fbt) return false;
+        Target* zt = s.depth ? use_target(s.depth, fbt ? fbt->w : min_w, fbt ? fbt->h : min_h) : nullptr;
+        if ((s.depth && !zt) || (!fbt && !zt) || (fbt && fbt == zt)) return false;
+        const Target& viewport = fbt ? *fbt : *zt;
 
         // The texture and palette.
         const TextureInfo* texture_info = nullptr;
@@ -769,7 +821,12 @@ struct Renderer::Impl {
                 if (tt) {
                     ti.width = s.target_texture_size[0] ? s.target_texture_size[0] : tt->w;
                     ti.height = s.target_texture_size[1] ? s.target_texture_size[1] : tt->h;
-                    ti.format = psm::class_of(tt->psm);
+                    const u32 view = s.target_texture_psm.value_or(tt->psm);
+                    ti.format = psm::class_of(view);
+                    ti.packed16 = tt->depth && ti.format == 2;
+                    ti.indexed = view == psm::T8H || view == psm::T4HL || view == psm::T4HH;
+                    ti.palette4 = view == psm::T4HL || view == psm::T4HH;
+                    ti.index_shift = view == psm::T4HH ? 28u : 24u;
                     texture_info = &ti;
                     tex_srv = tt->srv.Get();
                     if (tt == fbt || tt == zt) {
@@ -784,37 +841,38 @@ struct Renderer::Impl {
                 ti.palette4 = t.palette4;
                 texture_info = &ti;
                 tex_srv = t.gpu->srv.Get();
-                if (t.indexed) {
-                    if (const auto pit = palettes.find(s.palette); pit != palettes.end()) {
-                        if (!sync_palette(pit->second)) return false;
-                        pal_srv = pit->second.srv.Get();
-                        palette_format = psm::class_of(pit->second.psm);
-                    }
-                }
             }
         }
+        if (ti.indexed) {
+            const auto pit = palettes.find(s.palette);
+            if (pit == palettes.end() || !sync_palette(pit->second)) return false;
+            pal_srv = pit->second.srv.Get();
+            palette_format = psm::class_of(pit->second.psm);
+        }
 
-        const DrawConstants k = make_constants(s, texture_info, palette_format, fbt->w, fbt->h, fbt->psm,
+        if (s.textured && s.texture && !texture_info) return false;
+        DrawConstants k = make_constants(s, texture_info, palette_format, viewport.w, viewport.h, fbt ? fbt->psm : psm::CT32,
                                                zt ? zt->psm : psm::Z32, zt != nullptr);
+        if (range.mesh && !s.gouraud) k.flags |= flag::FlatMesh;
         ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
         ++cur.state_changes;
 
         ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
         ctx->PSSetShaderResources(0, 2, none);
-        ID3D11UnorderedAccessView* uavs[2] = {fbt->uav.Get(), zt ? zt->uav.Get() : null_z_uav.Get()};
+        ID3D11UnorderedAccessView* uavs[2] = {fbt ? fbt->uav.Get() : nullptr, zt ? zt->uav.Get() : null_z_uav.Get()};
         ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 2, uavs, nullptr);
         ID3D11ShaderResourceView* srvs[2] = {tex_srv, pal_srv};
         ctx->PSSetShaderResources(0, 2, srvs);
         if (bound_frame != fbt) ++cur.target_switches;
         bound_frame = fbt;
 
-        const D3D11_VIEWPORT vp{0, 0, float(fbt->w), float(fbt->h), 0, 1};
+        const D3D11_VIEWPORT vp{0, 0, float(viewport.w), float(viewport.h), 0, 1};
         ctx->RSSetViewports(1, &vp);
-        s32 x0 = 0, y0 = 0, x1 = s32(fbt->w), y1 = s32(fbt->h);
-        if (s.scissor[1] != 0 || s.scissor[3] != 0 || s.scissor[0] != 0 || s.scissor[2] != 0) {
-            x0 = std::clamp(s.scissor[0], 0, s32(fbt->w)), y0 = std::clamp(s.scissor[2], 0, s32(fbt->h));
-            x1 = std::clamp(s.scissor[1] + 1, 0, s32(fbt->w)), y1 = std::clamp(s.scissor[3] + 1, 0, s32(fbt->h));
-        }
+        const s32 x0 = std::clamp(s.scissor[0], 0, s32(viewport.w));
+        const s32 y0 = std::clamp(s.scissor[2], 0, s32(viewport.h));
+        const s32 x1 = s.scissor[1] < 0 ? s32(viewport.w) : s32(std::min(min_w, viewport.w));
+        const s32 y1 = s.scissor[3] < 0 ? s32(viewport.h) : s32(std::min(min_h, viewport.h));
+        if (x1 <= x0 || y1 <= y0) return true;
         const D3D11_RECT rect{x0, y0, x1, y1};
         ctx->RSSetScissorRects(1, &rect);
         if (range.mesh) {
@@ -840,7 +898,9 @@ struct Renderer::Impl {
             }
             ++cur.mesh_draws;
         } else {
+            if (range.lines) ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
             ctx->Draw(range.count, range.first);
+            if (range.lines) ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
         ++cur.draws;
         return true;
@@ -849,8 +909,8 @@ struct Renderer::Impl {
     Target* bound_frame = nullptr;
 
     bool copy_to_scratch(Target& t) {
-        if (!scratch_tex || scratch_w < t.w || scratch_h < t.h) {
-            scratch_w = std::max(scratch_w, t.w), scratch_h = std::max(scratch_h, t.h);
+        if (!scratch_srv || scratch_w != t.w || scratch_h != t.h) {
+            scratch_w = t.w, scratch_h = t.h;
             D3D11_TEXTURE2D_DESC td{};
             td.Width = scratch_w, td.Height = scratch_h;
             td.MipLevels = td.ArraySize = 1;
@@ -892,13 +952,13 @@ struct Renderer::Impl {
     }
 
     bool read_words(Target& t, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
-        if (x + w > t.w || y + h > t.h) return false;
-        if (!ensure_staging(t.w, t.h, DXGI_FORMAT_R32_UINT)) return false;
+        if (!w || !h || x >= t.w || y >= t.h || w > t.w - x || h > t.h - y) return false;
+        if (!ensure_staging(w, h, DXGI_FORMAT_R32_UINT)) return false;
+        words.resize(size_t(w) * h);
         const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
         ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
         D3D11_MAPPED_SUBRESOURCE m{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
-        words.resize(size_t(w) * h);
         for (u32 r = 0; r < h; ++r)
             std::memcpy(words.data() + size_t(r) * w, static_cast<const u8*>(m.pData) + size_t(r) * m.RowPitch, w * 4);
         ctx->Unmap(staging.Get(), 0);
@@ -908,6 +968,8 @@ struct Renderer::Impl {
     // Draws the display area (x, y, w, h) of a target, stretched to out_w x out_h, into a render target view (the
     // presentation pass). Render thread only.
     bool draw_present(Target& t, u32 x, u32 y, u32 w, u32 h, ID3D11RenderTargetView* rtv, u32 out_w, u32 out_h) {
+        if (!rtv) return false;
+        bind_common();
         struct PresentConstants {
             u32 source[4];
             float output[4];
@@ -957,9 +1019,9 @@ struct Renderer::Impl {
         if (!ensure_staging(out_w, out_h, DXGI_FORMAT_R8G8B8A8_UNORM)) return false;
         const D3D11_BOX box{0, 0, 0, out_w, out_h, 1};
         ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, out.Get(), 0, &box);
+        rgba.resize(size_t(out_w) * out_h * 4);
         D3D11_MAPPED_SUBRESOURCE m{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
-        rgba.resize(size_t(out_w) * out_h * 4);
         for (u32 r = 0; r < out_h; ++r)
             std::memcpy(rgba.data() + size_t(r) * out_w * 4, static_cast<const u8*>(m.pData) + size_t(r) * m.RowPitch,
                         out_w * 4);
@@ -994,14 +1056,20 @@ struct Renderer::Impl {
         rec.path = options.screenshot_dir / std::format("frame_{:06d}.png", frame);
         rec.width = ow, rec.height = oh;
         rec.ok = write_png(rec.path, ow, oh, rgba.data(), rec.error);
-        shots.push_back(rec);
         // The native image too: the display area at 1x, no stretch.
         std::vector<u8> native;
         if (present_pass(it->second, p.x, p.y, p.w, p.h, p.w, p.h, native)) {
-            std::string ignored;
-            write_png(options.screenshot_dir / std::format("frame_{:06d}_native.png", frame), p.w, p.h, native.data(),
-                      ignored);
+            std::string why;
+            if (!write_png(options.screenshot_dir / std::format("frame_{:06d}_native.png", frame),
+                           p.w, p.h, native.data(), why)) {
+                rec.ok = false;
+                rec.error = why;
+            }
+        } else {
+            rec.ok = false;
+            rec.error = "native screenshot readback failed";
         }
+        shots.push_back(std::move(rec));
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -1018,11 +1086,13 @@ struct Renderer::Impl {
         if (t.disjoint && t.begin && t.end) {
             ctx->Begin(t.disjoint.Get());
             ctx->End(t.begin.Get());
+            t.active = true;
         }
     }
 
     void finish_timing(Timing& t) {
-        if (t.disjoint && t.begin && t.end) {
+        if (t.active) {
+            t.active = false;
             ctx->End(t.end.Get());
             ctx->End(t.disjoint.Get());
         }
@@ -1037,7 +1107,7 @@ struct Renderer::Impl {
             if (t.disjoint && t.begin && t.end) {
                 HRESULT hr = ctx->GetData(t.disjoint.Get(), &dj, sizeof(dj), 0);
                 if (hr != S_OK) {
-                    if (!block) return;
+                    if (!block && hr == S_FALSE) return;
                     ctx->Flush();
                     while ((hr = ctx->GetData(t.disjoint.Get(), &dj, sizeof(dj), 0)) == S_FALSE)
                         std::this_thread::yield();
@@ -1050,11 +1120,9 @@ struct Renderer::Impl {
         }
     }
 
-    void execute(DrawList& list, u64& frame_counter) {
+    void execute(DrawList& list, u64& frame_counter, Timing& timing) {
         cur = FrameStats{};
-        cur.commands = static_cast<u32>(list.commands.size());
-        Timing timing;
-        start_timing(timing);
+        cur.commands = list.commands.size();
 
         // Pass 1: the expanded triangle list of every draw and clear, in command order.
         std::vector<GpuVertex> expanded;
@@ -1070,6 +1138,9 @@ struct Renderer::Impl {
                 } else if (c.op == Cmd::Draw && state_index < list.states.size()) {
                     DrawRange r;
                     r.first = static_cast<u32>(expanded.size());
+                    r.lines = c.prim == u8(Prim::Line) || c.prim == u8(Prim::LineStrip);
+                    if (!c.count) continue;
+                    if (size_t(c.a) + c.count > list.vertices.size()) throw std::runtime_error("invalid draw vertex range");
                     expand(expanded, static_cast<Prim>(c.prim), list.vertices.data() + c.a, c.count,
                            list.states[state_index]);
                     r.count = static_cast<u32>(expanded.size()) - r.first;
@@ -1078,16 +1149,17 @@ struct Renderer::Impl {
                     // Model-space triangles: the vertex shader transforms them, so the flat-depth hint is off.
                     DrawRange r;
                     r.first = static_cast<u32>(expanded.size());
+                    if (!c.d) continue;
+                    if (size_t(c.a) + c.d > list.vertices.size()) throw std::runtime_error("invalid mesh vertex range");
                     const Vertex* v = list.vertices.data() + c.a;
                     const bool has_normals = c.c != graphics::DrawList::kNoNormals &&
                                              (size_t{c.c} + c.d) * 3 <= list.normals.size();
                     const float* n = has_normals ? list.normals.data() + size_t{c.c} * 3 : nullptr;
                     for (u32 k = 0; k + 3 <= c.d; k += 3) { // d: the 32-bit vertex count of a DrawMesh
                         for (u32 m = 0; m < 3; ++m) {
-                            GpuVertex g{v[k + m], 0.0f};
-                            if (!list.states[state_index].gouraud) // flat: the last vertex's colour
-                                g.v.r = v[k + 2].r, g.v.g = v[k + 2].g, g.v.b = v[k + 2].b, g.v.a = v[k + 2].a;
-                            if (n) g.normal[0] = n[3 * (k + m)], g.normal[1] = n[3 * (k + m) + 1], g.normal[2] = n[3 * (k + m) + 2];
+                            const u32 index = k + (m + 2) % 3; // D3D takes flat attributes from the leading vertex.
+                            GpuVertex g{v[index], 0.0f};
+                            if (n) std::copy_n(n + size_t(index) * 3, 3, g.normal);
                             expanded.push_back(g);
                         }
                     }
@@ -1097,8 +1169,12 @@ struct Renderer::Impl {
                     if (c.address != 0 && size_t{c.address} - 1 + r.count <= list.skin.size() &&
                         (size_t{c.reserved} + c.handle) * 12 <= list.bones.size()) {
                         expanded_skin.resize(r.first);
-                        expanded_skin.insert(expanded_skin.end(), list.skin.data() + c.address - 1,
-                                             list.skin.data() + c.address - 1 + r.count);
+                        const auto* skin = list.skin.data() + (c.address - 1);
+                        for (u32 k = 0; k < r.count; k += 3) {
+                            expanded_skin.push_back(skin[k + 2]);
+                            expanded_skin.push_back(skin[k]);
+                            expanded_skin.push_back(skin[k + 1]);
+                        }
                         r.bones = list.bones.data() + size_t{c.reserved} * 12, r.bone_count = c.handle;
                     }
                     ranges[i] = r;
@@ -1122,14 +1198,12 @@ struct Renderer::Impl {
                 }
             }
         }
-        cur.vertices = static_cast<u32>(expanded.size());
+        cur.vertices = expanded.size();
         if (!expanded.empty()) {
-            ensure_vertex_buffer(expanded.size());
-            if (vertex_buffer && vertex_capacity >= expanded.size()) {
-                upload_vertices(expanded.data(), expanded.size());
-            }
+            if (!ensure_vertex_buffer(expanded.size())) throw std::runtime_error("vertex buffer allocation failed");
+            upload_vertices(expanded.data(), expanded.size());
         }
-        if (!expanded_skin.empty()) upload_skin();
+        if (!expanded_skin.empty() && !upload_skin()) throw std::runtime_error("skin vertex buffer allocation failed");
         bones_bound = nullptr, bones_bound_count = 0;
         bind_common();
         {
@@ -1140,11 +1214,13 @@ struct Renderer::Impl {
         bound_frame = nullptr;
 
         // Pass 2: the commands.
+        start_timing(timing);
         u32 state_index = ~0u;
         for (size_t i = 0; i < list.commands.size(); ++i) {
             const Command& c = list.commands[i];
             switch (c.op) {
             case Cmd::CreateTarget: {
+                if (have_presented && presented.target == c.handle) have_presented = false;
                 Target t;
                 t.want_w = c.a, t.want_h = c.b;
                 t.depth = c.prim == 1;
@@ -1153,6 +1229,8 @@ struct Renderer::Impl {
                 break;
             }
             case Cmd::CreateTexture: {
+                if (c.a > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || c.b > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+                    throw std::runtime_error("texture exceeds the Direct3D dimension limit");
                 TextureRes t;
                 t.w = std::max(c.a, 1u), t.h = std::max(c.b, 1u), t.psm = c.c;
                 t.indexed = psm::indexed(c.c);
@@ -1168,7 +1246,10 @@ struct Renderer::Impl {
             }
             case Cmd::Destroy:
                 switch (static_cast<Kind>(c.prim)) {
-                case Kind::Target: targets.erase(c.handle); break;
+                case Kind::Target:
+                    if (have_presented && presented.target == c.handle) have_presented = false;
+                    targets.erase(c.handle);
+                    break;
                 case Kind::Texture: textures.erase(c.handle); break;
                 case Kind::Palette: palettes.erase(c.handle); break;
                 }
@@ -1180,20 +1261,22 @@ struct Renderer::Impl {
                 if (ranges[i].count) {
                     GsState s;
                     s.frame = c.handle, s.depth = c.d;
+                    s.exact_depth = c.c;
                     s.depth_test = false;
                     s.blend = false;
                     s.colour_clamp = true;
                     s.frame_mask = (c.b & 1) ? 0 : 0xFFFFFFFFu;
                     s.depth_mask = !(c.b & 2);
                     if (!(c.b & 1) && !(c.b & 2)) break;
-                    if (!c.handle || !targets.contains(c.handle)) {
+                    const Handle extent = c.handle ? c.handle : c.d;
+                    if (!extent || !targets.contains(extent)) {
                         ++cur.skipped_draws;
                         break;
                     }
                     // A clear's rectangle sizes a target nothing sized yet; the whole target is its allocated size.
                     const u32 rw = c.reserved & 0xFFFF, rh = c.reserved >> 16;
                     Target* ct =
-                        use_target(c.handle, rw ? (c.address & 0xFFFF) + rw : 0, rh ? (c.address >> 16) + rh : 0);
+                        use_target(extent, rw ? (c.address & 0xFFFF) + rw : 0, rh ? (c.address >> 16) + rh : 0);
                     const u32 tw = ct ? ct->w : 0, th = ct ? ct->h : 0;
                     if (tw == 0 || th == 0) {
                         ++cur.skipped_draws;
@@ -1215,15 +1298,18 @@ struct Renderer::Impl {
                 frame_counter = c.a;
                 cur.frame = c.a;
                 Presented p;
-                p.valid = true;
                 p.target = c.handle;
                 p.w = c.b, p.h = c.c, p.x = c.d & 0xFFFF, p.y = c.d >> 16;
-                if (Target* t = use_target(p.target, p.x + p.w, p.y + p.h)) {
-                    if (p.w == 0) p.w = t->w;
-                    if (p.h == 0) p.h = t->h;
+                if (u64(p.x) + p.w <= 8192 && u64(p.y) + p.h <= 8192) {
+                    if (Target* t = use_target(p.target, p.x + p.w, p.y + p.h)) {
+                        if (!p.w) p.w = t->w - p.x;
+                        if (!p.h) p.h = t->h - p.y;
+                        p.valid = p.w && p.h;
+                    }
                 }
                 presented = p;
-                have_presented = true;
+                have_presented = p.valid;
+                cur.present = p.valid;
                 if (!options.screenshot_dir.empty() &&
                     (shot_frames.contains(c.a) || (options.screenshot_every && c.a % options.screenshot_every == 0))) {
                     unbind_uavs();
@@ -1282,15 +1368,19 @@ struct Renderer::Impl {
     u64 frame_counter = 0;
 
     void run_list(DrawList& list) {
+        std::lock_guard context_lock(context_mutex);
         FrameSink* const sink = options.sink;
-        if (sink && owner) sink->before_list(*owner, list);
+        Timing timing;
         try {
-            execute(list, frame_counter);
+            if (sink && owner) sink->before_list(*owner, list);
+            execute(list, frame_counter, timing);
+            if (sink && owner) sink->after_list(*owner, list, cur.present);
         } catch (const std::exception& e) {
+            finish_timing(timing);
+            unbind_uavs();
             std::lock_guard lock(mutex);
             error = e.what();
         }
-        if (sink && owner) sink->after_list(*owner, list, !stats.empty() && stats.back().present);
     }
 
     void thread_main() {
@@ -1304,7 +1394,13 @@ struct Renderer::Impl {
                         const auto ready = [&] { return stopping || !queue.empty(); };
                         if (wake.wait_for(lock, std::chrono::milliseconds(8), ready)) break;
                         lock.unlock();
-                        options.sink->idle(*owner);
+                        try {
+                            std::lock_guard context_lock(context_mutex);
+                            options.sink->idle(*owner);
+                        } catch (const std::exception& e) {
+                            std::lock_guard error_lock(mutex);
+                            error = e.what();
+                        }
                         lock.lock();
                     }
                 } else {
@@ -1336,9 +1432,9 @@ Renderer::~Renderer() = default;
 std::unique_ptr<Renderer> Renderer::create(const RendererOptions& options, std::string& error) {
     std::unique_ptr<Renderer> r(new Renderer());
     r->impl_->options = options;
-    r->impl_->owner = r.get();
     for (const u64 f : options.screenshot_frames) r->impl_->shot_frames.insert(f);
     if (!r->impl_->init(error)) return nullptr;
+    r->impl_->owner = r.get();
     if (options.threaded) r->impl_->thread = std::thread([impl = r->impl_.get()] { impl->thread_main(); });
     return r;
 }
@@ -1364,12 +1460,14 @@ void Renderer::wait_idle() {
         std::unique_lock lock(m.mutex);
         m.idle.wait(lock, [&] { return m.queue.empty() && !m.busy; });
     }
+    std::lock_guard context_lock(m.context_mutex);
     m.resolve_timings(true);
 }
 
 bool Renderer::read_target(Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
     wait_idle();
     Impl& m = *impl_;
+    std::lock_guard context_lock(m.context_mutex);
     const auto it = m.targets.find(target);
     if (it == m.targets.end() || !it->second.tex) return false;
     return m.read_words(it->second, x, y, w, h, words);
@@ -1378,6 +1476,7 @@ bool Renderer::read_target(Handle target, u32 x, u32 y, u32 w, u32 h, std::vecto
 bool Renderer::present_image(Handle target, u32 x, u32 y, u32 w, u32 h, u32 out_w, u32 out_h, std::vector<u8>& rgba) {
     wait_idle();
     Impl& m = *impl_;
+    std::lock_guard context_lock(m.context_mutex);
     const auto it = m.targets.find(target);
     if (it == m.targets.end() || !it->second.tex) return false;
     return m.present_pass(it->second, x, y, w, h, out_w, out_h, rgba);
@@ -1386,6 +1485,7 @@ bool Renderer::present_image(Handle target, u32 x, u32 y, u32 w, u32 h, u32 out_
 bool Renderer::screenshot_last(const fs::path& path, std::string& error) {
     wait_idle();
     Impl& m = *impl_;
+    std::lock_guard context_lock(m.context_mutex);
     if (!m.have_presented) {
         error = "nothing was presented";
         return false;
@@ -1405,7 +1505,10 @@ bool Renderer::screenshot_last(const fs::path& path, std::string& error) {
     return write_png(path, ow, oh, rgba.data(), error);
 }
 
-bool Renderer::has_presented() const { return impl_->have_presented; }
+bool Renderer::has_presented() const {
+    std::lock_guard context_lock(impl_->context_mutex);
+    return impl_->have_presented;
+}
 
 // ---- for the frame sink (render thread only) ----
 
@@ -1446,9 +1549,15 @@ FrameStats Renderer::recent_stats(size_t lag) const {
     return lag < m.stats.size() ? m.stats[m.stats.size() - 1 - lag] : FrameStats{};
 }
 
-std::vector<FrameStats> Renderer::frame_stats() const { return impl_->stats; }
+std::vector<FrameStats> Renderer::frame_stats() const {
+    std::lock_guard context_lock(impl_->context_mutex);
+    return impl_->stats;
+}
 
-std::vector<ScreenshotRecord> Renderer::screenshots() const { return impl_->shots; }
+std::vector<ScreenshotRecord> Renderer::screenshots() const {
+    std::lock_guard context_lock(impl_->context_mutex);
+    return impl_->shots;
+}
 
 std::string Renderer::last_error() const {
     std::lock_guard lock(impl_->mutex);
@@ -1456,6 +1565,7 @@ std::string Renderer::last_error() const {
 }
 
 FrameStats Renderer::totals() const {
+    std::lock_guard context_lock(impl_->context_mutex);
     FrameStats t;
     for (const FrameStats& f : impl_->stats) {
         t.commands += f.commands, t.draws += f.draws, t.vertices += f.vertices, t.state_changes += f.state_changes;

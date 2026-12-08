@@ -842,3 +842,29 @@ pictures delivered in The Journey and 7,772 in The Answer. Neither run
 reported a movie picture that exceeded its player buffer. After checking the
 texture-filter table against the disc, the final build repeated both openings
 to 5,000 presents. Full-campaign and physical-console parity remain unverified.
+
+## Renderer correctness audit
+
+All eight source files under `src/render` were checked, including both HLSL shaders.
+
+- The disc's glyph-address table at `0x006a28f0` matched all 64 words in the renderer fixture.
+  It checks 1,024 texels. The raster upload paths at `0x004efd70` and `0x004f01d8` pass half
+  the raster width and height to the image transfer builder. A narrow upload can no longer
+  read a different row. The environment-map constants at `0x006b5150` also matched the mesh model.
+- GPU readback checks cover fractional sprite edges, flat lighting, fixed-point filtering,
+  palette views of a target, 16-bit depth sampled as colour, alpha tests and dither ordering.
+  Camera clears preserve all 32 depth bits. Both the RTX 5060 Ti and WARP passed all 96 renderer checks, including a draw whose
+  depth exceeded the 16-bit buffer maximum.
+  [Pixel rules and references](render_rules.md)
+- The Journey opening exposed 290 indexed mesh draws whose palette was unavailable at draw time.
+  The native bridge now makes the material raster resident before recording its first draw.
+  The same upload path serves the translated driver's residency call. Palette entries retain the
+  alpha byte stored by the game, including values above 128.
+- Readbacks, window idle callbacks and frame submission now serialize access to the D3D11 immediate
+  context. Uploads have individual bounds, the texture cache checks contents on a hash match,
+  and invalid reads and screenshot dimensions report failure.
+
+The release build passed 270 general checks and 423 runtime checks. Scripted runs reached
+36,500 presents in each campaign. The renderer recorded 4,958,858 draw calls in The Journey
+and 6,736,546 in The Answer, with zero skipped draws or renderer errors in either run.
+Full-campaign playthroughs and visual parity with a physical console remain unverified.

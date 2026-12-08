@@ -27,6 +27,7 @@ cbuffer Draw : register(b0)
     uint g_ta0, g_ta1, g_aem, g_cluto;
     uint g_minu, g_maxu, g_minv, g_maxv;
     uint g_targetw, g_targeth, g_zbits, g_fbfmt;
+    uint g_constant_depth, g_dimx_lo, g_dimx_hi, g_index_shift;
 };
 
 cbuffer Mesh : register(b1)
@@ -60,7 +61,9 @@ struct PSIn
     noperspective float4 zqf : TEXCOORD0; // z, q, fog
     noperspective float2 st : TEXCOORD1;
     noperspective float4 col : COLOR0;
-    nointerpolation float2 zflat : TEXCOORD2;
+    float3 mesh_uvz : TEXCOORD3; // perspective-correct UV and camera depth
+    nointerpolation float4 flat_col : COLOR1;
+    nointerpolation float3 zflat : TEXCOORD2;
 };
 
 // The bone matrices of a skinned mesh (V-PS2ALL-SKIN): x of the first vector is the count, then three rows a bone, the
@@ -95,20 +98,20 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
     bool parallel = m_raster.z == 2.0;
     float w = parallel ? 1.0 : p.z;
     float sx = m_raster.x / float(g_targetw), sy = m_raster.y / float(g_targeth);
-    float cx = 2.0 * sx * p.x - w;
-    float cy = w - 2.0 * sy * p.y;
+    float cx = 2.0 * sx * p.x - w + w / float(g_targetw);
+    float cy = w - 2.0 * sy * p.y - w / float(g_targeth);
     float range = max(m_depth.w - m_depth.z, 1.0e-6);
     float cz = parallel ? (p.z - m_depth.z) / range : (p.z - m_depth.z) * m_depth.w / range;
     o.pos = float4(cx, cy, cz, w);
-    float z = parallel ? 1.0 : max(p.z, 1.0e-4);
-    float zgs = clamp(parallel ? m_depth.x * p.z + m_depth.y : m_depth.x / z + m_depth.y, 0.0, 65535.0);
-    float q = 1.0 / z;
+    // Perspective interpolation of UV and camera-space depth remain valid through near-plane clipping.
+    float zgs = m_depth.x * p.z + m_depth.y;
     // The fog (V-PS2ALL-FOG): RenderWare's linear fog from the camera's constants, F = (z - end) * -255 / (end - fogPlane),
     // 255 (no fog) up to the fog plane and 0 (the fog colour) at the end, which is the far plane unless the driver's own
     // fog distance replaces it.
     float fog = m_unit.y != 0.0 ? clamp((p.z - m_unit.z) * m_unit.w, 0.0, 255.0) : v.fog;
-    o.zqf = float4(zgs, q, fog, 0.0);
-    o.st = v.st * q;
+    o.zqf = float4(zgs, 1.0, fog, 0.0);
+    o.st = 0.0;
+    o.mesh_uvz = float3(v.st, p.z);
     // The colour the program gives the GS (V-PS2ALL-LIGHTING): the vertex colour as a factor (the prelit colour, white, or 0
     // for a lit mesh without prelit colours) plus, for a lit mesh, the ambient lights and each directional light's colour
     // times the cosine between the normal and the way back to the light; times the material colour and the GS's unit
@@ -132,11 +135,12 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
     if (m_env[3].x != 0.0)
     {
         float3 ne = model_nrm.x * m_env[0].xyz + model_nrm.y * m_env[1].xyz + model_nrm.z * m_env[2].xyz;
-        o.st = float2((1.0 - ne.x) * 0.5, (1.0 - ne.y) * 0.5) * q;
+        o.mesh_uvz.xy = float2((1.0 - ne.x) * 0.5, (1.0 - ne.y) * 0.5);
         lit *= m_env[3].y;
     }
-    o.col = float4(min(lit, 255.0), v.col.a * m_colour.a);
-    o.zflat = float2(zgs, 0.0);
+    o.col = clamp(float4(lit, v.col.a * m_colour.a), 0.0, 255.0);
+    o.flat_col = o.col;
+    o.zflat = float3(m_depth.x, parallel ? -2.0 : -1.0, m_depth.y);
     return o;
 }
 
