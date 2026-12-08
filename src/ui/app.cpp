@@ -65,7 +65,7 @@ bool App::create_window() {
         std::println(stderr, "SDL could not start: {}", SDL_GetError());
         return false;
     }
-    window_ = SDL_CreateWindow("Persona 3 FES", settings_.display.window_width, settings_.display.window_height,
+    window_ = SDL_CreateWindow("New Moon", settings_.display.window_width, settings_.display.window_height,
                                SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window_) {
         std::println(stderr, "The window could not be created: {}", SDL_GetError());
@@ -574,7 +574,7 @@ int App::run_game_loop() {
             if (stop_.user_quit) {
                 quit = true;
             } else if (!presenter_.has_device() && options_.smoke_seconds <= 0) {
-                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Persona 3 FES",
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "New Moon",
                                          (stop_.reason + ": " + stop_.text).c_str(), window_);
                 quit = true;
             } else {
@@ -670,7 +670,7 @@ int App::run() {
     if (!status_.iso_found || !status_.extracted) return run_installer();
     if (!status_.guest_built) {
         SDL_ShowSimpleMessageBox(
-            SDL_MESSAGEBOX_ERROR, "Persona 3 FES",
+            SDL_MESSAGEBOX_ERROR, "New Moon",
             "The game's translated code is not built into this program yet. Run Install.cmd, which translates the "
             "game and builds it.",
             window_);

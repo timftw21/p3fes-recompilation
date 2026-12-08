@@ -274,4 +274,9 @@ if(WIN32)
     add_custom_command(TARGET p3fes POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/third_party/sdl3/bin/SDL3.dll $<TARGET_FILE_DIR:p3fes>/SDL3.dll
         VERBATIM)
+    # The project icon (resources/p3fes.svg is its source): the executable's first icon, which SDL also gives the
+    # window and the taskbar.
+    enable_language(RC)
+    target_sources(p3fes PRIVATE resources/p3fes.rc)
+    set_property(SOURCE resources/p3fes.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/resources/p3fes.ico") # the resource compiler's scan misses it
 endif()

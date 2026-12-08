@@ -1,4 +1,8 @@
-<h1 align="center">Persona 3 FES Recompilation</h1>
+<p align="center">
+  <img src="resources/p3fes.png" alt="New Moon project icon, a yellow-green crescent moon over the dark disc of the rest of the moon" width="128">
+</p>
+
+<h1 align="center">New Moon</h1>
 
 <p align="center">
   <strong>An unofficial Shin Megami Tensei: Persona 3 FES recompilation</strong>
@@ -8,7 +12,7 @@
   <em>From the creator of the <a href="https://github.com/timftw21/switchTTYD-recompilation">Paper Mario: The Thousand-Year Door</a>, <a href="https://github.com/timftw21/burnout2-recompilation">Burnout 2</a>, <a href="https://github.com/timftw21/scoobymm-recompilation">Scooby-Doo! Mystery Mayhem</a> and <a href="https://github.com/timftw21/smbd-recompilation">Super Monkey Ball Deluxe</a> recompilations.</em>
 </p>
 
-This is an unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements planned. The game's code is translated to C++ ahead of time, and everything it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively where the game calls it. Nothing emulates PlayStation 2 hardware. This fan project is independent of Atlus, SEGA and Sony.
+New Moon is an unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements planned. The game's code is translated to C++ ahead of time, and everything it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively where the game calls it. Nothing emulates PlayStation 2 hardware. This fan project is independent of Atlus, SEGA and Sony.
 
 **There are no downloads.** You build the game yourself from your own copy of the disc. Game files and compiled game code are not distributed here. See [Legal](#legal).
 
@@ -22,7 +26,7 @@ Anthropic Claude has assisted with development and research. Changes are checked
 
 This section describes the project's policy. It is not legal advice, and you are responsible for following the laws where you live.
 
-- **Not affiliated with Atlus, SEGA or Sony.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Atlus Co., Ltd., SEGA Corporation or Sony Interactive Entertainment. *Persona* and *Shin Megami Tensei* are trademarks of Atlus; *PlayStation* is a trademark of Sony Interactive Entertainment. Their names appear here only to identify the game this project works with.
+- **Not affiliated with Atlus, SEGA or Sony.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Atlus Co., Ltd., SEGA Corporation or Sony Interactive Entertainment. *Persona* and *Shin Megami Tensei* are trademarks of Atlus; *PlayStation* is a trademark of Sony Interactive Entertainment. Their names appear here only to identify the game this project works with. *New Moon* is this project's own name and not an Atlus product. The project icon is original artwork.
 - **No game content in this repository.** It holds original source code, third-party libraries under their own licenses, and factual records about the supported disc, used to verify your copy and work with it. These records are file names, sizes, hashes, addresses and instruction statistics. The repository contains no game code, graphics, sound, text, movies or system software.
 - **You need your own copy.** You must own the game and make the disc image from your own disc. Everything made from it, including the unpacked files in `data\local\` and the compiled game in `build\`, stays on your machine.
 - **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local\` or `build\` folders or your disc image either.

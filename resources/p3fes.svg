@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- The project icon: a crescent moon with the dark disc of the rest of the moon behind it, tilted, in the Dark Hour's colours (the moon's acid yellow-green fading to green over a green-black disc, with a soft glow). Original artwork, GPL-3.0-or-later like the rest of the project. -->
+  <defs>
+    <radialGradient id="lit" cx="200" cy="128" r="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fbffc8"/>
+      <stop offset="0.45" stop-color="#e2f86a"/>
+      <stop offset="0.8" stop-color="#9ddc3e"/>
+      <stop offset="1" stop-color="#4fae36"/>
+    </radialGradient>
+    <radialGradient id="dark" cx="0.4" cy="0.4" r="0.7">
+      <stop offset="0" stop-color="#1c3312"/>
+      <stop offset="1" stop-color="#070d06"/>
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="7"/></filter>
+  </defs>
+  <g transform="rotate(-25 128 128)">
+    <circle cx="128" cy="128" r="103" fill="url(#dark)" stroke="#3d6a26" stroke-opacity="0.8" stroke-width="3"/>
+    <path d="M97.8,28.48 A104,104 0 1,1 97.8,227.52 A100,100 0 0,0 97.8,28.48 Z" fill="#b8ee45" opacity="0.75" filter="url(#glow)"/>
+    <path d="M97.8,28.48 A104,104 0 1,1 97.8,227.52 A100,100 0 0,0 97.8,28.48 Z" fill="url(#lit)"/>
+  </g>
+</svg>

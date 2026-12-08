@@ -122,7 +122,7 @@ void Overlay::draw_settings() {
         ImVec2(std::min(io.DisplaySize.x * 0.94f, 980.0f * scale), std::min(io.DisplaySize.y * 0.9f, 640.0f * scale)));
     bool open = true;
     const Settings before = app_.settings();
-    ImGui::Begin("Persona 3 FES: settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::Begin("New Moon: settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
     if (ImGui::BeginTabBar("sections", ImGuiTabBarFlags_FittingPolicyScroll)) {
         const int selected = selected_tab_.exchange(-1);
         const auto flags = [&](int index) {

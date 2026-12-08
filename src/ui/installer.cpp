@@ -301,7 +301,7 @@ void Installer::draw() {
     ImGui::Begin("Install", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
-    ImGui::TextUnformatted("Persona 3 FES: install");
+    ImGui::TextUnformatted("New Moon: install");
     ImGui::Separator();
     ImGui::TextWrapped(
         "%s",
@@ -396,7 +396,7 @@ int Installer::run() {
         hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &device,
                                nullptr, &context);
     if (FAILED(hr)) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Persona 3 FES", "No Direct3D 11 device could be created.",
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "New Moon", "No Direct3D 11 device could be created.",
                                  window_);
         return 1;
     }
@@ -406,7 +406,7 @@ int Installer::run() {
     std::string why;
     void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
     if (!hwnd || !chain.create(device.Get(), hwnd, static_cast<u32>(pw), static_cast<u32>(ph), why)) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Persona 3 FES", why.c_str(), window_);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "New Moon", why.c_str(), window_);
         return 1;
     }
     ImGuiHost host;
