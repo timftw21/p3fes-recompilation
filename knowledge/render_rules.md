@@ -210,3 +210,11 @@ individual VU1 program equivalents remain open. The window and swap chain are in
   The leading vertex of each D3D triangle carries this colour and the matching skin attributes.
   Mesh UV and camera depth are perspective-correct interpolants. Perspective GS depth is
   reconstructed after clipping, and parallel cameras use linear depth.
+- **R-MESH-CULL** RenderWare state 20 selects which faces a 3D draw rejects. The setter
+  at `0x004d75a0` clears the culling bit for mode 1 and sets it for modes 2 and 3. It
+  stores the mode at `gp - 0x4244`. Both the PS2All bridge at `0x004a1140` and the
+  Im3D bridge at `0x004a29d4` read this word and reverse the cull direction for mode 3.
+  With the draw list's triangle order, front faces wind counterclockwise on the D3D
+  render target. A mesh draws both sides in mode 1, front faces in mode 2 and back
+  faces in mode 3. MatFX passes inherit the mesh's mode. The 4/7 dormitory shaft draw
+  uses mode 2.

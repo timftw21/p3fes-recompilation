@@ -137,7 +137,8 @@ struct Renderer::Impl {
     const float* bones_bound = nullptr;
     u32 bones_bound_count = 0;
     std::array<float, 4 + 768 * 4> bone_constants{};
-    ComPtr<ID3D11RasterizerState> rasterizer, rasterizer_mesh; // the second clips at the camera's near and far planes
+    ComPtr<ID3D11RasterizerState> rasterizer;
+    std::array<ComPtr<ID3D11RasterizerState>, 3> mesh_rasterizers; // indexed by graphics::MeshCull
     ComPtr<ID3D11DepthStencilState> no_depth;
     ComPtr<ID3D11BlendState> no_blend;
     ComPtr<ID3D11Texture2D> null_z;
@@ -336,7 +337,12 @@ struct Renderer::Impl {
         rd.DepthClipEnable = FALSE;
         if (!check(dev->CreateRasterizerState(&rd, &rasterizer), "CreateRasterizerState")) return false;
         rd.DepthClipEnable = TRUE; // a DrawMesh's clip-space z is 0 at the near plane and w at the far plane (vu1_ps2all.hlsl)
-        if (!check(dev->CreateRasterizerState(&rd, &rasterizer_mesh), "CreateRasterizerState(mesh)")) return false;
+        rd.FrontCounterClockwise = TRUE; // RenderWare front faces are counterclockwise on the render target.
+        constexpr std::array cull_modes{D3D11_CULL_NONE, D3D11_CULL_BACK, D3D11_CULL_FRONT};
+        for (size_t i = 0; i < cull_modes.size(); ++i) {
+            rd.CullMode = cull_modes[i];
+            if (!check(dev->CreateRasterizerState(&rd, &mesh_rasterizers[i]), "CreateRasterizerState(mesh)")) return false;
+        }
         D3D11_DEPTH_STENCIL_DESC dd{};
         if (!check(dev->CreateDepthStencilState(&dd, &no_depth), "CreateDepthStencilState")) return false;
         D3D11_BLEND_DESC bd{};
@@ -886,7 +892,7 @@ struct Renderer::Impl {
                 ctx->IASetVertexBuffers(1, 1, &sb, &stride, &offset);
             }
             ctx->VSSetShader(skinned ? vs_mesh_skin.Get() : vs_mesh.Get(), nullptr, 0);
-            ctx->RSSetState(rasterizer_mesh.Get());
+            ctx->RSSetState(mesh_rasterizers[static_cast<size_t>(s.mesh_cull)].Get());
             ID3D11Buffer* mesh_cb = cb_mesh.Get();
             ctx->VSSetConstantBuffers(1, 1, &mesh_cb);
             ctx->Draw(range.count, range.first);

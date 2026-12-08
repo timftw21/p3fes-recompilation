@@ -114,8 +114,8 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
     o.mesh_uvz = float3(v.st, p.z);
     // The colour the program gives the GS (V-PS2ALL-LIGHTING): the vertex colour as a factor (the prelit colour, white, or 0
     // for a lit mesh without prelit colours) plus, for a lit mesh, the ambient lights and each directional light's colour
-    // times the cosine between the normal and the way back to the light; times the material colour and the GS's unit
-    // (128 when textured, 255 when not), clamped only by the GS's 8 bits. Alpha is not lit: 0x80 is 1.0.
+    // times the cosine between the normal and the way back to the light. The VU caps that sum at 255 (1.0 here)
+    // before multiplying by the material colour and the GS unit. Alpha passes through unlit.
     float3 c = v.col.rgb / 128.0;
     if (m_raster.w != 0.0)
     {
@@ -131,7 +131,7 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
     // matrix gives s = (1 - n'.x) * 0.5 and t = (1 - n'.y) * 0.5 (the constants {1, 1, 0.5, 0.5} at 0x006b5150), times
     // q like any texture coordinate, and the colour is the first pass's times the coefficient, clamped by the GS's 8
     // bits; alpha stays.
-    float3 lit = c * m_colour.rgb * m_unit.x;
+    float3 lit = min(c, 1.0) * m_colour.rgb * m_unit.x;
     if (m_env[3].x != 0.0)
     {
         float3 ne = model_nrm.x * m_env[0].xyz + model_nrm.y * m_env[1].xyz + model_nrm.z * m_env[2].xyz;

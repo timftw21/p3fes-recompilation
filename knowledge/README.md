@@ -868,3 +868,41 @@ The release build passed 270 general checks and 423 runtime checks. Scripted run
 36,500 presents in each campaign. The renderer recorded 4,958,858 draw calls in The Journey
 and 6,736,546 in The Answer, with zero skipped draws or renderer errors in either run.
 Full-campaign playthroughs and visual parity with a physical console remain unverified.
+
+## Dormitory sun shafts on 4/7
+
+In capture `frame_20261207_204256`, draw-list command 123 draws the 52 triangles of
+the window shafts. Replaying the same dialogue with `journey_to_lobby.txt` identifies
+the material texture as `f007_001glow01` and the RenderWare cull mode as 2. Drawing
+each winding separately showed that the hard white bands came from the back faces
+adding light over the front faces. The mesh rasterizer now honors the game's cull mode.
+
+On the pillar between the windows, from (520, 115) to (525, 115) in the 640 × 480
+picture, the red channel jumped by 64 levels in the capture. It rises by 3 levels
+in the corrected replay at present 28,506 and by 4 in the supplied reference at
+the corresponding positions. [Mesh rasterization rules](render_rules.md)
+
+## School entrance lighting on 4/7
+
+In capture `frame_20261207_210623`, draw-list command 96 draws the tiled floor.
+Its VU1 program caps each vertex's accumulated light at 255 before multiplying
+by the material colour. The native shader applied only a final output cap, so
+the school's stronger blue light carried through to the floor and lockers.
+
+At the same line of Yukari's dialogue (present 30,974 in `journey_to_lobby.txt`),
+a 5 × 5 floor patch centered at (330, 309) averaged RGB (134, 151, 176) in the
+capture, (119, 119, 117) after the correction and (118, 119, 118) in the supplied
+reference. [Vertex lighting and instruction addresses](vu1_programs.md#v-ps2all-lighting-renderwares-lights-in-the-same-vertex-shader)
+
+## Dark Hour shadows on 4/8
+
+In capture `frame_20261207_221610`, draw 286 paints the effect's red mask into
+the visible picture. The game disables RGB writes for that draw, then restores
+them for draw 288, which uses the mask's alpha to darken a sample of the screen.
+The untextured quads starting at draw 204 also shaded the edges too weakly.
+The Im2D driver uses full vertex colour for those quads.
+
+At Shuji's “He's still sleeping” line, a 7 × 7 patch of the upper-left bookshelf
+centered at (10, 26) averaged RGB (31, 22, 26) in the capture, (0, 10, 16) in
+the corrected replay and (1, 8, 14) in the supplied reference. The center floor
+patch at (290, 325) stayed at (97, 103, 66). [Effect masking and Im2D colour](graphics_bindings.md)

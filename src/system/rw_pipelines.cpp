@@ -156,7 +156,7 @@ void rw_bridge_4a2790(Context& c) {
 
 namespace natives {
 void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r);
-graphics::GsState rw_draw_state(GraphicsState& g); // system/graphics.cpp
+graphics::GsState rw_mesh_state(GraphicsState& g); // system/graphics.cpp
 GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster); // system/graphics.cpp (G-RW-ADOPT)
 graphics::Handle raster_texture_handle(GraphicsState& g, u32 raster, graphics::Handle own, u16 size[2], std::optional<u32>& view_psm); // system/graphics.cpp (G-RW-CAMTEX)
 }
@@ -447,7 +447,7 @@ void ps2all_record(Context& c) {
         }
         ++g.ps2all_lit;
     }
-    graphics::GsState s = natives::rw_draw_state(g);
+    graphics::GsState s = natives::rw_mesh_state(g);
     s.textured = false, s.texture = 0, s.palette = 0, s.texture_is_target = false;
     s.target_texture_size[0] = s.target_texture_size[1] = 0;
     // A texture's raster (the RwTexture's word +0) as the renderer's handle, and its own addressing and filter: the bridges
@@ -746,7 +746,7 @@ void natives::im3d_record(Context& c) {
     const u32 colour = rd32(pd + 0x44);
     for (u32 k = 0; k < 4; ++k) t.colour_scale[k] = float((colour >> (8 * k)) & 255) / 255.0f;
     constexpr u32 kGp = 0x007D'2CF0;
-    graphics::GsState s = rw_draw_state(g);
+    graphics::GsState s = rw_mesh_state(g);
     const bool tme = (rd64(kGp - 0x4F30) & 0x10) != 0;
     if (!tme) s.textured = false, s.texture = 0, s.palette = 0, s.texture_is_target = false, s.target_texture_size[0] = s.target_texture_size[1] = 0;
     t.colour_unit[0] = s.textured ? 128.0f : 255.0f;

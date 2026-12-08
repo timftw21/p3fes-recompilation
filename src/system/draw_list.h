@@ -57,6 +57,7 @@ enum class Cmd : u8 {
 };
 
 enum class Prim : u8 { Point, Line, LineStrip, Triangle, TriangleStrip, TriangleFan, Sprite };
+enum class MeshCull : u8 { None, Back, Front };
 
 // One command: 32 bytes.
 struct Command {
@@ -130,6 +131,7 @@ struct GsState {
     bool aem = false;    // TEXA.AEM: a black texel's alpha is 0
     u8 clut_offset = 0;  // the palette entry a 4-bit texture's index 0 is (CSA * 16)
     bool gouraud = true; // SHADE: the colour is interpolated (false: the last vertex's colour)
+    MeshCull mesh_cull = MeshCull::None; // face rejection by the RenderWare 3D pipeline before the GS
     s32 scissor[4] = {0, -1, 0, -1};    // inclusive x0, x1, y0, y1; negative upper bounds use the whole target
     s32 offset[2] = {0, 0};             // XYOFFSET in 1/16 pixel (informational: vertex positions are in window pixels)
     bool colour_clamp = true;           // COLCLAMP

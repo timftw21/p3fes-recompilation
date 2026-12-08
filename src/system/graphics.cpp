@@ -15,6 +15,7 @@
 // knowledge/graphics_bindings.md gives each rule with its source and what is UNVERIFIED.
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -42,6 +43,7 @@ constexpr u32 kReadPtr = kGp - 0x4350, kWritePtr = kGp - 0x4354, kBusy = kGp - 0
               kCounter = kGp - 0x4368, kCompensate = kGp - 0x4358, kFieldFlag = kGp - 0x435C;
 // The RenderWare driver's images of the GS registers its render state setter keeps (G-RW-BLEND).
 constexpr u32 kRwPrim = kGp - 0x4F30, kRwAlpha = kGp - 0x4288, kRwTest = kGp - 0x42B0;
+constexpr u32 kRwFrame = kGp - 0x42B8, kRwClamp = kGp - 0x4298;
 // The RenderWare driver's display variables (0x004e1060 writes them from the video mode it selects).
 constexpr u32 kDriverFlags = 0x0096'5754, kDriverWidth = 0x0096'5748, kDriverHeight = 0x0096'574C,
               kDriverDepth = 0x0096'5750;
@@ -1142,6 +1144,7 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
     s.target_texture_psm = r.target_texture_psm;
     s.target_texture_size[0] = r.target_texture_size[0], s.target_texture_size[1] = r.target_texture_size[1];
     s.wrap_s = r.wrap_s, s.wrap_t = r.wrap_t, s.bilinear = r.bilinear;
+    std::copy_n(r.region, 4, s.region);
     s.blend = r.blend, s.blend_a = r.blend_a, s.blend_b = r.blend_b, s.blend_c = r.blend_c, s.blend_d = r.blend_d;
     s.blend_fix = r.blend_fix;
     s.fog = r.fog;
@@ -1174,15 +1177,30 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
     return s;
 }
 
+graphics::GsState rw_mesh_state(GraphicsState& g) {
+    graphics::GsState s = rw_draw_state(g);
+    // The PS2All and Im3D bridges read the driver's current rwCULLMODE (0x004a1140 and 0x004a29d4).
+    switch (rd32(kGp - 0x4244)) {
+    case 2: s.mesh_cull = graphics::MeshCull::Back; break;
+    case 3: s.mesh_cull = graphics::MeshCull::Front; break;
+    default: break; // rwCULLMODECULLNONE (1), or the driver has not been opened
+    }
+    return s;
+}
+
 namespace {
 // One RwIm2DVertex of the PS2 driver (0x40 bytes) as a draw-list vertex.
 graphics::Vertex im2d_vertex(u32 p) {
-    constexpr float kScale = 128.0f / 255.0f;
+    // The driver's two colour vectors (0x004ec1d8) and the VU's MUL and FTOI0.
+    constexpr float kAlphaScale = std::bit_cast<float>(0x3F008312u);
+    const float rgb_scale = (rd64(kRwPrim) & 0x10) ? kAlphaScale : std::bit_cast<float>(0x3F800149u);
     graphics::Vertex o;
     o.x = guest_read<float>(p), o.y = guest_read<float>(p + 4), o.z = guest_read<float>(p + 8);
     o.u = guest_read<float>(p + 0x10), o.v = guest_read<float>(p + 0x14);
-    o.r = guest_read<float>(p + 0x20) * kScale, o.g = guest_read<float>(p + 0x24) * kScale;
-    o.b = guest_read<float>(p + 0x28) * kScale, o.a = guest_read<float>(p + 0x2C) * kScale;
+    o.r = std::trunc(guest_read<float>(p + 0x20) * rgb_scale);
+    o.g = std::trunc(guest_read<float>(p + 0x24) * rgb_scale);
+    o.b = std::trunc(guest_read<float>(p + 0x28) * rgb_scale);
+    o.a = std::trunc(guest_read<float>(p + 0x2C) * kAlphaScale);
     return o;
 }
 void im2d_draw(GraphicsState& g, graphics::Prim prim, const std::vector<graphics::Vertex>& v) {
@@ -1198,9 +1216,7 @@ constexpr graphics::Prim kIm2dPrims[6] = {graphics::Prim::Point,     graphics::P
 // RwIm2DRenderPrimitive (0x004edba0, the device's Im2D slot 8): (primitive type, vertices, count). The primitive types are
 // RenderWare's (1 line list, 2 polyline, 3 triangle list, 4 strip, 5 fan) and the vertices RwIm2DVertex of the PS2 driver:
 // 0x40 bytes, x, y and z at +0, +4 and +8, u and v at +0x10 and +0x14, the colour as four floats of 0 to 255 at +0x20. The
-// original sorts the primitive into a packet (through the table at 0x0077f1b0); the native records a Draw. The driver
-// scales the 0-255 colour and alpha to the GS's 0-128 by 128/255 (the factor it clears with: G-RW-CAMERA), so a white vertex
-// is the GS's 1.0 (UNVERIFIED for the colour; the alpha follows the clear).
+// original dispatches through the table at 0x0077f1b0. The native records a Draw with the same vertex colours.
 void rw_im2d_render_primitive(Context& c) {
     GraphicsState& g = gfx();
     const u32 type = arg32(c, 0), vertices = arg32(c, 1), count = std::min<u32>(arg32(c, 2), 0xFFFF);
@@ -1244,6 +1260,37 @@ void rw_im2d_render_indexed(Context& c) {
     std::vector<graphics::Vertex> v(count);
     for (u32 i = 0; i < count; ++i) v[i] = im2d_vertex(vertices + 0x40 * guest_read<u16>(indices + 2 * i));
     im2d_draw(gfx(), kIm2dPrims[type], v);
+}
+
+// The first pass of an Atlus screen effect writes its texture's alpha into the frame buffer.
+// The second pass restores the driver's write mask and uses that alpha to blend a sample of the screen.
+void game_mask_frame_rgb(Context& c) {
+    gfx().state.frame_mask = static_cast<u32>(rd64(kRwFrame) >> 32) | 0x00FF'FFFFu;
+    set_result(c, 1);
+}
+
+void game_restore_frame_mask(Context& c) {
+    gfx().state.frame_mask = static_cast<u32>(rd64(kRwFrame) >> 32);
+    set_result(c, 1);
+}
+
+namespace {
+void set_texture_clamp(u64 clamp) {
+    auto& s = gfx().rw_state;
+    s.wrap_s = clamp & 3;
+    s.wrap_t = (clamp >> 2) & 3;
+    for (u32 i = 0; i < 4; ++i) s.region[i] = (clamp >> (4 + 10 * i)) & 0x3FF;
+}
+} // namespace
+
+void game_set_texture_clamp(Context& c) {
+    set_texture_clamp(arg64(c, 0));
+    set_result(c, 1);
+}
+
+void game_restore_texture_clamp(Context& c) {
+    set_texture_clamp(rd64(kRwClamp));
+    set_result(c, 1);
 }
 
 // game_upload_image(raster, data, w16, h16) (0x00191d70): the Atlus engine's upload of a picture to the GS memory of a RenderWare
@@ -1361,6 +1408,7 @@ void rw_render_state_set(Context& c) {
         s.fog_colour[0] = static_cast<u8>(value >> 16), s.fog_colour[1] = static_cast<u8>(value >> 8),
         s.fog_colour[2] = static_cast<u8>(value);
         break;
+    case 20: break; // CULLMODE: rw_mesh_state reads the value stored by the translated setter
     default:
         ++g.rw_states_unmapped;
         ++g.rw_unmapped_states[u64{state} << 32 | value];

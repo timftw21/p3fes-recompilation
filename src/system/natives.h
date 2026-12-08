@@ -130,6 +130,10 @@
     X(rw_im2d_render_triangle)                                                                                         \
     X(rw_im2d_render_indexed)                                                                                          \
     X(game_upload_image) /* the Atlus engine image upload to a RenderWare raster (movie frames) */ \
+    X(game_mask_frame_rgb) \
+    X(game_restore_frame_mask) \
+    X(game_set_texture_clamp) \
+    X(game_restore_texture_clamp) \
     X(rw_raster_resident) /* the driver raster upload to GS memory (0x004efa00) */ \
     X(rw_helper_enter) /* the packet helpers 0x004ec100 and 0x004f1020: who runs them */ \
     /* step 5 (RenderWare 3D), system/rw_pipelines.cpp: the PS2All pipeline's node body and callbacks, observed */ \

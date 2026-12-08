@@ -190,16 +190,21 @@ point, 0x81 and 0x82 spot) and its frame's direction or position.
 changes the set between its passes: the shadow pass has its own) and the shader
 computes, per vertex:
 
-- `colour = min(255, (prelit + ambient * surface.ambient + sum over
-  directional lights of colour * surface.diffuse * max(0, -N . at)) *
-  material colour * unit)`, alpha not lit, where `unit` is the GS colour of
+- In normalized units, `light = prelit + ambient * surface.ambient + sum over
+  directional lights of colour * surface.diffuse * max(0, -N . at)`. Each RGB
+  channel sent to the GS is `min(light, 1) * material colour * unit`. Alpha
+  passes through unlit. Here `unit` is the GS colour of
   1.0: 128 when the draw is textured, 255 when it is not. The bridge 0x004a0e00
   shows the unit: it scales the material colour by 128 / 255 / 255 (0x3b011b50)
   when PRIM's TME is set in the draw's primitive word (gp - 0x4f30, bit 0x10)
   and by 1 / 255 (0x3b808081) when it is not, and the alpha always by
   128 / 255 / 255. Before this rule every untextured mesh (the school's plain
-  walls, geometry flags 0x7b) was drawn at half brightness. Only the GS's 8 bits
-  clamp: a lit colour above 1 brightens the texture up to twice. `N` is
+  walls, geometry flags 0x7b) was drawn at half brightness. In the school
+  entrance, the floor uses program 0x0075a900. It loads 255 at 0x0075ad20,
+  caps the accumulated vertex channels with `MINIi` at 0x0075ad50 and
+  multiplies by the material vector from VU address 1019 at 0x0075ad70.
+  The stock programs at 0x006b5e90 and 0x006b8d40 and the UV-transform
+  program at 0x0074eb80 use the same sequence. `N` is
   the vertex's normal (morph target 0, +0x18) through the atomic's LTM,
   renormalised; `at` the light frame's LTM `at` axis; the surface properties are
   the material's +0xc (ambient) and +0x14 (diffuse). A lit geometry without
@@ -210,17 +215,16 @@ computes, per vertex:
   scenes (`ps2all_local_lights_not_applied` stays 0); they are counted, not
   applied.
 
-Measured against the reference frames: the capture is about 1.27 times
+Measurements before correcting the lighting clamp: the capture was about 1.27 times
 brighter than the console's output (the 2D date banner and dialogue box, drawn
 from the game's own palettes, measure 1.24 to 1.35 times ours). Allowing for
 that, the first-floor hallway (15:22) is about 20% darker here on its floor and
 10% on its wall. A rule that doubles every colour (prelit bytes as GS colours)
 was tried and gave walls 40% too bright, and it contradicts the bridge's 128 /
-255 / 255. UNVERIFIED: the remaining difference; where the clamp falls in the
-microprogram; the specular coefficient (unused here); point and spot lights;
-that the microprograms light exactly this way.
+255 / 255. The hallway brightness after the correction, the specular coefficient
+(unused here) and the point and spot lights remain unverified.
 
-**UNVERIFIED**: (1) the projection is confirmed by the framing of real-hardware
+**Unverified at the initial implementation**: (1) the projection is confirmed by the framing of real-hardware
 frames (`references.json`), not pixel for pixel, and the parallel camera's depth
 formula only by its range (near 65,528, far 7); (2) that the
 microprogram does the same (no VU code was read: the clip test and the guard

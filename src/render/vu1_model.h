@@ -95,7 +95,8 @@ inline void ps2all_colour(const graphics::MeshTransform& t, float nx, float ny, 
     }
     // The environment map pass multiplies the colour by the coefficient before the clamp (V-PS2ALL-ENVMAP).
     const float env = t.env[12] != 0.0f ? t.env[13] : 1.0f;
-    for (int k = 0; k < 3; ++k) out[k] = std::clamp(c[k] * t.colour_scale[k] * t.colour_unit[0] * env, 0.0f, 255.0f);
+    for (int k = 0; k < 3; ++k)
+        out[k] = std::clamp(std::min(c[k], 1.0f) * t.colour_scale[k] * t.colour_unit[0] * env, 0.0f, 255.0f);
     out[3] = std::clamp(colour[3] * t.colour_scale[3], 0.0f, 255.0f);
 }
 

@@ -383,9 +383,21 @@ rules); this section is what the bindings record for it.
   RenderWare's render states on top (`rw_draw_state`) and the camera's targets
   when a camera update is open. **observed** (the movie manager's quad and the
   menus' sprites).
-- **G-IM2D-COLOUR** Colour and alpha are scaled by 128 / 255 (the factor the
-  driver clears with: G-RW-CAMERA), so a white vertex is the GS's 1.0 for
-  MODULATE. UNVERIFIED: the driver's own scaling of Im2D colours was not read.
+- **G-IM2D-COLOUR** The driver tests PRIM.TME at 0x004ec1d8. A textured draw
+  uses the four factors at 0x009659f0 (each float has bits 0x3f008312).
+  An untextured draw uses the vector at 0x009659e0, with 0x3f800149 for RGB
+  and the same alpha factor. The Im2D VU program multiplies the vertex colour
+  by that vector and truncates each component before rasterization. White
+  therefore contributes 128 to texture modulation and 255 to an untextured draw.
+- **G-EFFECT-MASK** Atlus uses two draws for the Dark Hour's moving shadows.
+  Before the mask draw, 0x003294d0 sets the low 24 bits of FBMSK in the
+  driver's FRAME_1 image (gp - 0x42b8), preserving all destination RGB.
+  Its companion 0x00329550 restores the saved mask. The next draw blends a
+  screen sample using the alpha just written. The subtractive form in the
+  capture is `destination RGB - source RGB * destination alpha / 128`.
+  Where the caller limits screen sampling, 0x003295c0 sets CLAMP_1 from
+  its argument and 0x00329630 restores the driver's image (gp - 0x4298).
+  At 0x00348ec4 the region is x = 0..639, y = 0..447.
 - **G-BLEND-UNMAPPED** (superseded by G-RW-BLEND: destination 9 is outside the driver's table, so the destination stays what it was) The movie sets source blend 5 (source alpha) and
   destination blend 9 (destination colour), a pair the GS has no form for;
   any pair with source alpha not otherwise mapped is drawn as source alpha over.

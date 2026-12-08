@@ -659,12 +659,12 @@ void draw2d(Context& c) {
         args(c, state, value);
         natives::rw_render_state_set(c);
     }
-    // The register images the translated setter leaves (G-RW-BLEND): PRIM with ABE (vertex alpha on), ALPHA_1 0x44 (source
+    // The register images the translated setter leaves (G-RW-BLEND): PRIM with TME and ABE, ALPHA_1 0x44 (source
     // alpha 5 with the destination index kept at its start value, inverse source alpha: destination 9 is outside the
     // driver's table) and TEST_1 with the alpha test on (an 8888 raster), GEQUAL 0x40, AFAIL FB_ONLY.
     constexpr u32 kGpImages = 0x007D'2CF0;
     const u64 saved_prim = rd64(kGpImages - 0x4F30), saved_alpha = rd64(kGpImages - 0x4288), saved_test = rd64(kGpImages - 0x42B0);
-    wr64(kGpImages - 0x4F30, saved_prim | 0x40), wr64(kGpImages - 0x4288, 0x44);
+    wr64(kGpImages - 0x4F30, saved_prim | 0x50), wr64(kGpImages - 0x4288, 0x44);
     wr64(kGpImages - 0x42B0, 1u | 5u << 1 | 0x40u << 4 | 1u << 12);
     g.camera.active = false;
     const size_t draws_before = g.list.draws;
@@ -685,8 +685,14 @@ void draw2d(Context& c) {
     // DATE and DATM as the game writes them through the driver's register setter 0x004d7f60 (the field shadow's mask
     // quads: TEST_1 0x3c803, alpha test ALWAYS, destination alpha test on pixels with alpha bit 7 set; G-RW-DATE).
     wr64(kGpImages - 0x42B0, 0x3C803);
+    wr64(kGpImages - 0x4F30, saved_prim & ~u64{0x10});
+    args(c, 1, 0);
+    natives::rw_render_state_set(c);
+    args(c, 4, verts, 4);
     natives::rw_im2d_render_primitive(c);
     {
+        const auto& vertex = g.list.vertices[g.list.commands.back().a + 3];
+        g_trace.values[13] = static_cast<u32>(vertex.r) | static_cast<u32>(vertex.a) << 8;
         const graphics::GsState& cs = g.list.current_state();
         if (!(cs.dest_alpha_test && cs.dest_alpha_method == 1 && cs.alpha_method == 1)) g_trace.values[5] = 0;
     }
@@ -1084,8 +1090,9 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
                    "the Atlus image upload (0x00191d70) records an Upload of width/16 x 16 by height/16 x 16 PSMCT32 pixels");
             expect(t.values[2] == 1 && t.counters[1] == 1 && t.values[3] == 1,
                    "RwIm2DRenderPrimitive records one strip Draw of four vertices and returns 1");
-            expect(t.values[4] == (128u | 64u << 8), "Im2D colour and alpha 0 to 255 are scaled to the GS's 0 to 128 (128 / 255)",
-                   std::format("0x{:x}", t.values[4]));
+            expect(t.values[4] == (128u | 64u << 8) && t.values[13] == (255u | 64u << 8),
+                   "Im2D white is 128 with a texture and 255 without one, with the same alpha",
+                   std::format("0x{:x}, 0x{:x}", t.values[4], t.values[13]));
             expect(t.values[5] == 1, "the Draw's state is RenderWare's: the texture, no depth test, and the blend and alpha test the "
                                      "driver's PRIM, ALPHA_1 and TEST_1 images hold (G-RW-BLEND), with TEST_1's destination "
                                      "alpha test (G-RW-DATE)");

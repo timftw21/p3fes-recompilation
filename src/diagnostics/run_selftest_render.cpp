@@ -1116,7 +1116,7 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         t.ambient[0] = t.ambient[1] = t.ambient[2] = 0.25f, t.ambient[3] = 1.0f; // one directional light
         t.light_direction[0][2] = 1.0f;                                           // travelling along +z, away from the camera
         t.light_colour[0][0] = 0.5f, t.light_colour[0][1] = 0.75f, t.light_colour[0][2] = 1.0f;
-        t.colour_scale[0] = 1.0f, t.colour_scale[1] = 0.5f, t.colour_scale[2] = 1.0f;
+        t.colour_scale[0] = 1.0f, t.colour_scale[1] = t.colour_scale[2] = 0.5f;
         t.colour_unit[0] = 255.0f; // untextured: 1.0 is the GS's 255
         Vertex v[3];
         v[0].x = -5, v[0].y = -5, v[0].z = 10;
@@ -1132,9 +1132,9 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             const float in[4] = {0, 0, 0, 128};
             float out[4];
             render::vu1::ps2all_colour(t, 0, 0, -1, in, out);
-            // (0.25 + 0.5, 0.25 + 0.75, 0.25 + 1.0) times (1, 0.5, 1) times 255, clamped at 255: 191.25, 127.5, 255.
-            const bool model_ok = std::abs(out[0] - 191.25f) < 1e-3f && std::abs(out[1] - 127.5f) < 1e-3f && out[2] == 255.0f;
-            expect(model_ok, "the model lights (0.25 ambient, a directional light head on) to 191.25, 127.5 and 255 (clamped)",
+            // Green reaches 1.0 and blue reaches 1.25. Both cap at 1.0 before the half-strength material is applied.
+            const bool model_ok = std::abs(out[0] - 191.25f) < 1e-3f && out[1] == 127.5f && out[2] == 127.5f;
+            expect(model_ok, "the model caps lighting before material modulation",
                    std::format("{} {} {}", out[0], out[1], out[2]));
             const u32 px = at(f, 16, 8, 10);
             const auto near = [](u32 a, float b) { return std::abs(float(a) - b) <= 1.0f; };

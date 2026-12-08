@@ -64,6 +64,8 @@ void write_state(JsonWriter& j, const graphics::GsState& s) {
     j.field("textured", s.textured).field("function", s.function).field("tcc", s.tcc).field("wrap_s", s.wrap_s);
     j.field("wrap_t", s.wrap_t).field("bilinear", s.bilinear).field("mip_levels", s.mip_levels).field("aem", s.aem);
     j.field("clut_offset", s.clut_offset).field("gouraud", s.gouraud).field("colour_clamp", s.colour_clamp);
+    constexpr const char* cull_names[] = {"none", "back", "front"};
+    j.field("mesh_cull", cull_names[static_cast<size_t>(s.mesh_cull)]);
     j.field("dither", s.dither).field("pabe", s.alpha_blend_per_pixel).field("fba", s.fba);
     j.field("scissor", std::format("{} {} {} {}", s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]));
     j.end_object();
