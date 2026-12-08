@@ -1,71 +1,185 @@
-# Persona 3 FES recompilation
+<h1 align="center">Persona 3 FES Recompilation</h1>
 
-An unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. The game's code is translated to C++ ahead of time, and every system it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively at the software interface the game calls. Nothing emulates PlayStation 2 hardware. [DESIGN.txt](DESIGN.txt) holds the full design.
+<p align="center">
+  <strong>An unofficial Shin Megami Tensei: Persona 3 FES recompilation</strong>
+</p>
+
+<p align="center">
+  <em>From the creator of the <a href="https://github.com/timftw21/switchTTYD-recompilation">Paper Mario: The Thousand-Year Door</a>, <a href="https://github.com/timftw21/burnout2-recompilation">Burnout 2</a>, <a href="https://github.com/timftw21/scoobymm-recompilation">Scooby-Doo! Mystery Mayhem</a> and <a href="https://github.com/timftw21/smbd-recompilation">Super Monkey Ball Deluxe</a> recompilations.</em>
+</p>
+
+This is an unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements planned. The game's code is translated to C++ ahead of time, and everything it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively where the game calls it. Nothing emulates PlayStation 2 hardware. This fan project is independent of Atlus, SEGA and Sony.
 
 **There are no downloads.** You build the game yourself from your own copy of the disc. Game files and compiled game code are not distributed here. See [Legal](#legal).
 
-**Early development.** Steps 1 to 3 of the [implementation order](DESIGN.txt) are done, and steps 4 and 5 are far enough along that the opening hours of both campaigns run with picture and sound, though not yet faithfully. The disc is verified and catalogued in [knowledge/](knowledge/README.md); the whole executable is translated to C++ and passes its CPU checks; the game runs on a native EE kernel (threads, semaphores, interrupts, a virtual clock with the NTSC display's vertical blanks) with native services in place of the IOP (disc, pads, memory cards, the sound kit, ADX), each binding listed with its evidence in `knowledge/platform-bindings.tsv`.
-
-What works: the logos, the opening and title movies with their sound, the campaign select, the title menu, Config and Load Data, NEW GAME, the name entry, the opening dialogue with the speakers' portraits, and 4/7 in 3D (the dormitory's hallway, the walk to school, the school's entrance, lobby and hallway), framed as in real-hardware footage (`knowledge/references.json`); The Answer reaches its first dialogue. The Direct3D 11 renderer (`src/render/`) draws what the bindings record: the whole GS pixel pipeline in one pixel shader, checked against an exact model (`knowledge/render_rules.md`), RenderWare's 2D drawing with the driver's own blend and alpha-test registers and the Atlus image uploads, and RenderWare's standard 3D pipeline through one vertex shader with a C++ model, with lighting, linear fog, skinned characters in the vertex shader, RenderWare's material effects (light maps, environment maps and UV transforms; `knowledge/vu1_programs.md`) and the protagonist's shadow through RenderWare's immediate mode 3D. The game runs at its own 30 frames a second (a new frame every second vertical blank, as the console's interrupt chain gives it). Sound is one native 48 kHz mixer with a synthesizer for the sound kit's data and ADX streams (`knowledge/audio_rules.md`); Sofdec movies decode with FFmpeg (`knowledge/movies.md`). `p3fes.exe` is the game in a window with input, sound, memory cards, a settings overlay and an installer (see [Playing](#playing)).
-
-Not yet: point and spot lights, the game's own 118 VU1 microprograms one by one, native geometry, part of one school hallway that the game does not draw yet, some dropped sound while streams start, raw memory-card images, and everything past 4/7: full-game parity and performance are step 6. There are no enhancements yet. See [knowledge/README.md](knowledge/README.md) for the findings of each step.
+**Early development, with no release yet.** The game starts, plays its opening and has been played into the first days of The Journey. Most of the game has not been tested yet, so expect bugs, missing effects and stops.
 
 ## AI disclosure
 
-Anthropic Claude has assisted with development and research. Results are checked with the project's own diagnostics: known-answer self-tests, deterministic censuses of the disc and its executable, and comparison with independent records such as Redump's.
+Anthropic Claude has assisted with development and research. Changes are checked using known-answer self-tests, deterministic censuses of the disc and its executable, CPU checks against the Unicorn reference emulator and exact C++ models, scripted headless runs with image and audio fingerprints, and comparison with footage from real hardware. Those checks establish specific results, rather than complete game compatibility.
 
 ## Legal
 
 This section describes the project's policy. It is not legal advice, and you are responsible for following the laws where you live.
 
-- **Not affiliated with Atlus or SEGA.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Atlus Co., Ltd., SEGA Corporation or Sony Interactive Entertainment. *Persona* and *Shin Megami Tensei* are trademarks of Atlus; *PlayStation* is a trademark of Sony Interactive Entertainment. The names appear here only to identify the game this project works with.
-- **No game content in this repository.** It holds original source code and factual records about the supported disc, used to verify your copy and work with it: file names, sizes, hashes, addresses and instruction statistics. It contains no game code, graphics, sound, text, movies or system software.
+- **Not affiliated with Atlus, SEGA or Sony.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Atlus Co., Ltd., SEGA Corporation or Sony Interactive Entertainment. *Persona* and *Shin Megami Tensei* are trademarks of Atlus; *PlayStation* is a trademark of Sony Interactive Entertainment. Their names appear here only to identify the game this project works with.
+- **No game content in this repository.** It holds original source code, third-party libraries under their own licenses, and factual records about the supported disc, used to verify your copy and work with it. These records are file names, sizes, hashes, addresses and instruction statistics. The repository contains no game code, graphics, sound, text, movies or system software.
 - **You need your own copy.** You must own the game and make the disc image from your own disc. Everything made from it, including the unpacked files in `data\local\` and the compiled game in `build\`, stays on your machine.
-- **Nothing made from the game is shared.** A build will contain code translated from the game, so this project never distributes builds, and you should not share yours, your `data\local\` folder or your disc image.
-- **No piracy.** Issues and pull requests that ask for, include or link to game files or builds will be closed.
-- **Rights holders:** if you have a concern about this repository, please open an issue or contact the owner through GitHub.
+- **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local\` or `build\` folders or your disc image either.
+- **No piracy.** Issues and pull requests that ask for, include or link to game files, disc images, BIOS files or builds will be closed. This project does not help anyone obtain the game other than by making an image of a disc they own.
+- **Rights holders:** if you have a concern about this repository, please open an issue or contact the owner through GitHub, and it will be addressed promptly.
 
-## What you need
+## Current status
 
-- Windows 10 or 11, x64, with a CPU that supports x86-64-v3 (AVX2).
-- Visual Studio 2022 or newer with the C++ desktop workload (for the MSVC runtime, the Windows SDK and Ninja).
-- LLVM/Clang 23 or newer and CMake 3.30 or newer.
-- Your disc image of *Shin Megami Tensei: Persona 3 FES* (USA, SLUS-21621), as one `.iso` file.
+### Known issues
 
-## Building and checking your disc
+- Point and spot lights are not drawn yet, so scenes that use them are lit wrongly.
+- The game's 118 VU1 programs do not have shaders of their own yet. Its 3D is drawn through one shared shader, so effects that need a program's own maths can be missing or approximate.
+- Part of one school hallway is left undrawn, because the game submits nothing there.
+- Sound can drop briefly while a stream starts.
+- On a monitor slower than 59.94 Hz, VSync slows the game down. Turn VSync off there.
+- Bugs and stops in parts of the game that have not been played yet.
 
-1. Run `Install.cmd`. It builds the tools and the game's window, then opens the installer: pick your disc image (or put your `.iso` in `Shin Megami Tensei - Persona 3 FES\` first and it is used without asking). The installer copies it into that folder (the original is never changed), checks it (size, layout and SHA-256; the supported image matches Redump's verified dump), explains in plain words a wrong region, a different game or a bad dump, runs the tools' self-test, extracts the disc, records what it contains in `knowledge\` and translates the game's code. Then `Install.cmd` builds that code into `p3fes.exe`.
-2. Run `Play.cmd` to start the game.
+### What works
 
-`build\release\p3fes-tool.exe` runs each step on its own (`selftest`, `verify`, `extract`, `census`, `inspect`). Every command prints JSON and saves it in `data\local\reports\`.
+- Startup, the logos, the opening and title movies with their sound, the campaign select, the title menu, Config, Load Data, NEW GAME and the name entry.
+- The Journey from its opening through the first days in April: the dialogue with the speakers' portraits, the dormitory, the walk to school, the school, the Dark Hour and the first battle tutorial in Tartarus.
+- The Answer starts and plays its opening scenes.
+- 3D with lighting, fog, skinned characters, RenderWare's material effects (light maps, environment maps and UV transforms) and the protagonist's shadow, checked against footage from real hardware.
+- The game's own pace: 30 frames a second on a virtual 59.94 Hz NTSC display, shown at 4:3 in any window size.
+- Sound: one native 48 kHz mixer with a synthesizer for the game's sound kit, ADX music and voices, and the game's Sofdec movies.
+- Keyboard and controller input with rebinding and rumble. A controller's round stick gate is mapped onto the DualShock 2's square one, so diagonals run as they do on the console.
+- Memory cards as folders, with `.psu` import and export.
+- Frame captures and performance captures for bug reports.
 
-## Playing
+### What still needs work
 
-`Play.cmd` starts `build\release\p3fes.exe`. The window is resizable and the game is shown at 4:3, pillarboxed in any window size. The game keeps its own pace on any monitor (59.94 blanks a second, a new frame every second blank); VSync only decides tearing. Settings are saved in `data\user\settings.json`, memory cards are the folders `data\user\memcards\slot1` and `slot2` (one folder per save), and captures go to `data\local\debug\`.
+- Testing the rest of both campaigns.
+- The rest of the renderer: point and spot lights, the game's own VU1 programs and native geometry.
+- Visual and audio comparisons against real-hardware footage across the game.
+- Performance across the game, toward the 360 fps benchmark target (2.778 ms a frame). The two benchmarked 3D scenes, the dormitory at night and the school lobby, take 1.6 and 2.8 ms on the reference machine.
+- Enhancements, such as higher frame rates and widescreen.
+- Raw memory card images (`.ps2`).
+- Linux through Proton, later. Windows comes first.
 
-| Keys | |
-|---|---|
-| F1 | the settings overlay (pauses the game and its sound). On a gamepad: the Guide button, or Back + Start + L1 + R1 together |
-| F9 | capture the next frame: its draw list, states and a PNG |
-| F10 | capture five seconds of performance: per frame the EE, render and GPU time, hitches, median and 99th percentile |
-| F11 or Alt+Enter | toggle windowed and borderless fullscreen |
+## Building the game (Windows x64)
 
-Default keyboard controls (all remappable in the overlay, with PlayStation labels or positions; a gamepad is mapped by position, south is Cross): Cross X, Circle V, Square Z, Triangle C, L1 Q, R1 E, L2 [, R2 ], L3 F, R3 R, Start Return, Select Backspace, the D-pad on the arrow keys, the left stick on WASD and the right stick on IJKL. Rumble follows what the game asks of the pad, with a strength setting.
+### What you need
 
-The overlay has display (window, borderless or fullscreen, monitor, VSync), system configuration (time zone, date format), enhancements (the Original switch; there are none yet), audio (volume, output device), controls (remapping, labels, rumble, dead zone), memory cards (each slot's saves with their icon.sys titles; import and export `.psu` files, including Persona 3 carry-over saves; raw card images are not supported), game files (what is installed) and an advanced view (pacing and capture buttons). Everything is reachable by keyboard, mouse or gamepad.
+- **Your own copy of the game:** a disc image of *Shin Megami Tensei: Persona 3 FES* (USA, SLUS-21621, version 1.00), as one `.iso` file made from your own disc. Other versions are refused. The image is checked against [the supported-target record](knowledge/supported_target.json), which matches Redump's verified dump (disc 4125).
+- Windows 10 or 11 x64, with a CPU that supports AVX2.
+- Visual Studio 2022 or newer, with the **Desktop development with C++** workload (the MSVC runtime and the Windows SDK).
+- Clang/LLVM 23 or newer, including `clang-cl` and LLD, on your `PATH`. The LLVM installer offers to add it.
+- CMake 3.30 or newer, and Ninja. Visual Studio's CMake tools include both.
+- Git.
+- A graphics card with Direct3D 11.
+- About 10 GB of free disk space, the copy of your disc image included.
 
-`p3fes.exe --smoke-test <seconds>` opens a window (never fullscreen, muted), runs the game that long, writes the last back buffer to `data\local\screenshots\play_smoke.png` and a report with the measured blanks per host second to `data\local\reports\p3fes_smoke_test.json`. `p3fes.exe --help` lists the other options.
+### Steps
 
-## Translating the game's code
+Clone the repository, then run these from its folder in PowerShell:
 
-1. Run `build\release\p3fes-tool.exe recompile --stage all`. It writes the translated code to `data\local\generated\` (about a second).
-2. Run `Build.cmd` again. It compiles that code into the tool (about a minute).
-3. `p3fes-tool run --headless` starts the translated game on the native kernel and reports how it ended: a named stop (an unbound kernel call or library function, an IOP call, a hardware access outside a bound function), the threads, interrupt handlers, kernel calls and services' work, the graphics summary and the virtual time. `--frames N` ends the run after the Nth present (the game showing a new display buffer) and reports that frame's summary and the display mode; `--trace-calls` adds the targets of the indirect calls.
-4. `p3fes-tool boot --plan` lists, from the executable alone, what stands between the boot path and the first frame: the kernel calls, the IOP calls by server and function number, and the hardware accesses by function, each with its binding status. `p3fes-tool run --selftest threads` checks the scheduler, context switch, interrupts and clock, and `run --selftest services` the native services (the disc's sectors against the image, the pads, the scratch memory card, the sound kit, ADX output, the timers) through the generated thunks, and `run --selftest graphics` the graphics bindings (the virtual display and its presents, the DMAC registers and scratchpad copies, libgraph and libdma, the DMA queue, RenderWare's device functions, the draw list). `recompile --safe-points blocks` builds the diagnostic mode that delivers interrupts at every basic block.
-5. `p3fes-tool run --headless` renders every frame offscreen on the GPU (WARP when there is none) and `run --screenshots 1,100,300` or `--screenshot-every 50` (add `last` for the final frame) writes PNGs of the presented display buffer to `data\local\screenshots\`: `frame_000100.png` at 4:3 (640 x 480 for the game's 640 x 448) and `frame_000100_native.png` at 1x. The report's `renderer` block has the draws, state changes, texture uploads and GPU time per frame. `--no-render` skips the renderer, `--warp` forces WARP, `--d3d-debug` turns on the D3D11 debug layer. `--input <file>` drives port 1's DualShock 2 from a script, one command per line (`12 press cross for 3 frames`, `40 hold start`, `50 release all`, `60 stick lx 255`; frame N is the frame the Nth present shows; `src/system/input_script.h` has the grammar), and `--stop-on-opaque` ends the run at the first transfer of GS packets that nothing is bound for, naming the function that sent it. `run --selftest render` also writes a test card to `data\local\screenshots\render_testcard.png`.
+```powershell
+git clone https://github.com/timftw21/p3fes-recompilation.git
+cd p3fes-recompilation
+```
 
-The CPU checks compare the translated code with independent references. They need [Unicorn 2.1.4](https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz) saved as `data\local\downloads\unicorn-2.1.4.tar.gz`; `third_party\unicorn\build.cmd` checks it and builds it. Then run `p3fes-tool recompile --stage tests`, `Build.cmd`, and `p3fes-tool cpu --unicorn`, `cpu --unicorn-functions`, `cpu --model` and `cpu --mmi`. Unicorn is used by these checks only and is never part of the game.
+1. Run `.\Install.cmd`.
+2. When the installer window opens, pick your disc image. If you put your `.iso` in `Shin Megami Tensei - Persona 3 FES\` beforehand, it is used without asking.
+3. Double-click `build\release\p3fes.exe` or run `.\Play.cmd` to start the game.
+
+Install.cmd does the following:
+
+1. Builds the tools and the game's window.
+2. Copies your disc image into `Shin Megami Tensei - Persona 3 FES\` and checks its size, layout and SHA-256.
+3. Unpacks the disc into `data\local\`.
+4. Translates the game's code to C++ and compiles it into `p3fes.exe`.
+
+The first build is the longest step. Your original disc image is never modified. If something is wrong, the installer stops and says what in plain words, for example a disc from another region, a different game or a damaged dump.
+
+To update, close the game, pull the new source and run `.\Install.cmd` again. Your memory cards and settings in `data\user\` are kept. If the build fails after an update, delete `data\local\generated\sources.cmake` and run `.\Install.cmd` again.
+
+## Game settings
+
+Press **F1** to open settings, or on a controller the **Guide** button or **Back + Start + L1 + R1** together. The game and its sound pause while settings are open. Preferences save automatically to `data\user\settings.json`.
+
+- **Display:** windowed, borderless or fullscreen, the monitor, the window size and vertical sync. The game is shown at 4:3 and pillarboxed in any window size. It keeps its own pace on any monitor; vertical sync only decides whether frames tear.
+- **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.
+- **Enhancements:** the **Original** switch. There are no enhancements yet. Each will be off by default, and all of them will stay off while Original is on.
+- **Audio:** volume and the output device.
+- **Controls:** rebind keys and controller buttons, show PlayStation labels or positions, rumble strength and the stick dead zone.
+- **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves, or delete them.
+- **Game files:** what is installed.
+- **Advanced:** frame pacing details and the capture buttons.
+
+Everything in the settings is reachable by keyboard, mouse or controller.
+
+## Controls
+
+Controllers are mapped by position: the bottom face button is **Cross** and the right one is **Circle**. The triggers act as **L2** and **R2**.
+
+| DualShock 2 | Keyboard |
+| --- | --- |
+| Left stick | W / A / S / D |
+| Right stick | I / J / K / L |
+| Cross / Circle / Square / Triangle | X / V / Z / C |
+| L1 / R1 | Q / E |
+| L2 / R2 | [ / ] |
+| L3 / R3 | F / R |
+| Start / Select | Enter / Backspace |
+| D-pad | Arrow keys |
+| Open settings | F1 |
+| Capture a frame | F9 |
+| Record performance | F10 (five seconds) |
+| Windowed or borderless fullscreen | F11 or Alt+Enter |
+
+Change bindings in **Controls**.
+
+## Saves and bug reports
+
+Each memory card is a folder, `data\user\memcards\slot1` and `slot2`, with one folder per save. Settings are in `data\user\settings.json`. **Back up the whole `data\user\` folder.**
+
+If the game stops, its window shows the last frame and names the reason. Include that reason in your issue.
+
+F9 writes a folder to `data\local\debug\` with the frame as `frame.png`, its draw commands and states as `draw_list.json`, and `vertices.bin`. F10 writes `performance_<time>.json` there, with the EE, render and GPU time of every frame. To report a rendering bug, press F9 while it is on screen and attach `frame.png` and `draw_list.json`. To report a slowdown, press F10 while it happens and attach the `.json` file. `vertices.bin` holds the game's own geometry, so never attach it or anything else from `data\local\`.
+
+## Development and credits
+
+The game's MIPS R5900 code is translated ahead of time into native C++23 and compiled with Clang. There is no CPU emulator or interpreter at run time, and nothing emulates the PlayStation 2's hardware. Each system is bound natively where the game calls it:
+
+- The EE kernel's calls are native, with the game's threads scheduled by priority as the console's kernel does.
+- Native services stand in for the IOP: disc access, pads, memory cards, the Sony sound kit and CRI's ADX output.
+- RenderWare 3.7's PS2 driver is replaced at its device interface, and Atlus's own drawing code where it builds GS packets. The Direct3D 11 renderer draws what they record, with the GS's whole pixel pipeline in one pixel shader, checked against an exact model.
+- Every binding is listed with its evidence in [knowledge/platform-bindings.tsv](knowledge/platform-bindings.tsv).
+
+Libraries and references:
+
+- SDL3: the window, controllers, audio output and file dialogs.
+- Dear ImGui: the settings and the installer.
+- FFmpeg (an LGPL build): the game's Sofdec movies.
+- stb_image_write: screenshots and captures.
+- Direct3D 11 and FXC from the Windows SDK: rendering, with every shader compiled at build time.
+- Unicorn: the reference that the translated CPU code is checked against. Each developer builds it locally; it is never part of the game.
+- PS2SDK and ps2tek: public documentation of the PlayStation 2's kernel calls and hardware registers, used as research references.
+
+See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/README.md) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for the requirements, evidence and dependency notices. Disc images, extracted game files, generated game sources, memory cards and local diagnostics are intentionally excluded from this repository.
+
+### Developer tools
+
+`build\release\p3fes-tool.exe` runs every step on its own, headless and without sound. Each command prints JSON, saves it to `data\local\reports\` and exits 0 when it passes, 1 when a check fails.
+
+| Command | What it does |
+| --- | --- |
+| `selftest`, `verify`, `extract`, `census`, `inspect` | Check the tools, verify the disc, unpack and index it, and inspect the executable |
+| `recompile --stage all` | Translate the game's code into `data\local\generated\`. `Build.cmd` then compiles it into the tools and the game |
+| `run --headless` | Run the translated game offscreen and report how it ended. `--frames N`, `--screenshots 1,100,last`, `--input <script>` and `--audio-capture <file.wav>` stop, picture, drive and record it |
+| `run --selftest <name>` | Check the scheduler (`threads`), the native services (`services`), the graphics bindings (`graphics`), the renderer (`render`), the audio (`audio`) and the play parts (`cards`, `input`, `play`) |
+| `boot --plan` | List the kernel calls, IOP calls and hardware accesses ahead of the boot path, with their binding status |
+| `cpu --model`, `cpu --mmi`, `cpu --unicorn`, `cpu --unicorn-functions` | Check the translated CPU code against exact models and against Unicorn |
+| `bench`, `perf` | Benchmark fixed scenes and compare performance captures |
+
+The Unicorn checks need [Unicorn 2.1.4](https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz) saved as `data\local\downloads\unicorn-2.1.4.tar.gz`. Run `third_party\unicorn\build.cmd`, then `p3fes-tool recompile --stage tests` and `Build.cmd`, before the `cpu` commands.
 
 ## License
 
-The project's own code is licensed under the GNU General Public License, version 3 or later ([LICENSE](LICENSE)). Third-party code keeps its own licenses ([THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)).
+This project's source code is licensed under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version (GPL-3.0-or-later). Third-party components keep their own licenses, listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The license does not cover Shin Megami Tensei: Persona 3 FES itself or any of its game files, which remain the property of Atlus and are not distributed here.
