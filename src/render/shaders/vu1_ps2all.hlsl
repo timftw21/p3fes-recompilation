@@ -149,6 +149,26 @@ PSIn VSMesh(VSIn v)
     return mesh_vertex(v.pos.xyz, v.nrm, v);
 }
 
+cbuffer FillBrush : register(b3)
+{
+    float4 f_bounds;
+    float4 f_colour[4];
+    float4 f_uv[2]; // base.xy and delta.zw on each edge
+};
+
+// PS2fill (0x007416f0 to 0x007417f0). The path bounds parameterize both brush colour and texture.
+PSIn VSFill(VSIn v)
+{
+    float2 t = (v.pos.xy - f_bounds.xy) * f_bounds.zw;
+    float4 top = f_colour[0] + t.x * f_colour[1];
+    float4 bottom = f_colour[2] + t.x * f_colour[3];
+    v.st = lerp(f_uv[1].xy + t.x * f_uv[1].zw, f_uv[0].xy + t.x * f_uv[0].zw, t.y);
+    PSIn o = mesh_vertex(v.pos.xyz, 0.0, v);
+    o.col = trunc(clamp(lerp(bottom, top, t.y), 0.0, 255.0));
+    o.flat_col = o.col;
+    return o;
+}
+
 // RenderWare's skin (V-PS2ALL-SKIN; the model is vu1_model.h's ps2all_skin): the bind-pose position and normal weighted
 // through up to four bone matrices; a weight of 0 or a bone past the count adds nothing, and a vertex with no weight at
 // all keeps its bind pose. The matrices take the vertex to the atomic's own space, so mesh_vertex is unchanged.

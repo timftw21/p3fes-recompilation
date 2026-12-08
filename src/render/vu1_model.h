@@ -38,6 +38,19 @@ inline ScreenVertex ps2all_transform(const graphics::MeshTransform& t, float px,
     return o;
 }
 
+// PS2fill evaluates both edges of the brush at the path vertex's x, then interpolates between them at y.
+inline graphics::Vertex ps2fill_vertex(const graphics::FillBrush& brush, graphics::Vertex v) {
+    const float x = (v.x - brush.bounds[0]) * brush.bounds[2], y = (v.y - brush.bounds[1]) * brush.bounds[3];
+    const auto sample = [&](const auto& edges, unsigned k) {
+        const float top = edges[0][k] + x * edges[1][k], bottom = edges[2][k] + x * edges[3][k];
+        return bottom + y * (top - bottom);
+    };
+    const auto colour = [&](unsigned k) { return std::trunc(std::clamp(sample(brush.colour, k), 0.0f, 255.0f)); };
+    v.r = colour(0), v.g = colour(1), v.b = colour(2), v.a = colour(3);
+    v.u = sample(brush.uv, 0), v.v = sample(brush.uv, 1);
+    return v;
+}
+
 // One vertex through RenderWare's skin (V-PS2ALL-SKIN), modelled here for comparison with VSMeshSkin: the weighted sum of
 // the bind-pose position (and normal) through up to four bone matrices. `bones` holds each bone's matrix from the skin
 // matrix cache as 12 floats (the right, up, at and pos rows, x y z each: p' = p.x right + p.y up + p.z at + pos);

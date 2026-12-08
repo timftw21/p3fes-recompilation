@@ -473,3 +473,27 @@ RenderWare's as its EE code prepares it.
   at the whole target's size (G-RW-CAMTEX), and the mask ignored DATE. The reference (owner's frame of the
   school lobby, 4/7 Early Morning) shows the shadow on the carpet beside the
   protagonist; the other students have none, as here.
+
+### Battle world sectors and 2D path fills
+
+The PS2All bridge at `0x004a0e00` receives a leaf `RpWorldSector` (type -1)
+for the static battle stage. Its setup at `0x004a4060` uses the current
+world's flags and the camera view. Positions are already in world space.
+The instancer at `0x004a42f0` reads positions at sector +0x08, packed normals
+at +0x0c, texture coordinates at +0x10 and +0x14, and prelit colours at +0x30.
+At `0x004a4ba0` it indexes normals with a four-byte stride and reads three
+signed bytes. The vertex count is a halfword at +0x82. In tutorial encounter
+`0x1d2` these meshes carry the `f021_floor` and `f021_wall` materials.
+
+`Rt2dPathFill` at `0x0046bd00` supplies the flattened path, inset, brush and
+bounds to PS2fill. Its instancer at `0x00470e10` takes a point from each end
+of the path in turn to make a strip. The bridge at `0x00471470` selects the
+fill program from the callback table. The perspective program at `0x00741470`
+uses the inset position in the path bounds to interpolate both UV and RGBA
+between the brush edges (`0x007416b0` through `0x007417f0`). It projects the
+strip and emits both windings. The bridge enables alpha blending for the fill.
+
+Mitsuru's tutorial portrait uses three fills in order. The first paints the
+monitor outline. The next two use textures for the portrait and scan lines.
+`run --selftest render` checks the shader's textured pixels against the C++
+brush model with colours varying along both axes.

@@ -54,6 +54,7 @@ enum class Cmd : u8 {
               // which is 16 bits: an expanded strip can pass 65,535) vertices from DrawList::vertices[a] in model space (position in x, y, z; s and t in u, v; the vertex colour
               // in r, g, b, a in the GS's units), drawn as a triangle list under the state of the last SetState, with
               // DrawList::meshes[b] giving the transform and c the first of its normals in DrawList::normals
+    DrawFill, // a DrawMesh using fills[handle] to shade a RenderWare 2D path
 };
 
 enum class Prim : u8 { Point, Line, LineStrip, Triangle, TriangleStrip, TriangleFan, Sprite };
@@ -179,6 +180,13 @@ struct MeshTransform {
 };
 static_assert(sizeof(MeshTransform) == 400);
 
+struct FillBrush {
+    float bounds[4];       // minimum x and y, reciprocal width and height
+    float colour[4][4];    // top edge base and horizontal delta, then bottom edge base and delta
+    float uv[4][2];       // the corresponding texture coordinates
+};
+static_assert(sizeof(FillBrush) == 112);
+
 // A recorded list: commands in the order the game made the calls, the states and vertices they refer to, and the pixel
 // data of its uploads.
 class DrawList {
@@ -187,6 +195,7 @@ public:
     std::vector<GsState> states;
     std::vector<Vertex> vertices;
     std::vector<MeshTransform> meshes; // the transforms of the DrawMesh commands
+    std::vector<FillBrush> fills;
     std::vector<float> normals;        // model-space normals of DrawMesh vertices, three floats each (Command::c)
     // Skinned DrawMesh commands: their vertices' bones (Command::address is the first + 1, 0 when the mesh is not skinned)
     // and the bone matrices, 12 floats a bone in vu1_model.h's ps2all_skin layout (right, up, at, pos rows; Command::reserved
@@ -270,6 +279,13 @@ public:
         ++draws;
     }
 
+    void draw_fill(const Vertex* v, u32 count, const MeshTransform& transform, const FillBrush& brush) {
+        draw_mesh(v, count, transform);
+        commands.back().op = Cmd::DrawFill;
+        commands.back().handle = static_cast<u32>(fills.size());
+        fills.push_back(brush);
+    }
+
     // Adds count bone matrices (12 floats each) to the pool and returns the first one's number.
     u32 add_bones(const float* m, u32 count) {
         const u32 first = static_cast<u32>(bones.size() / 12);
@@ -280,6 +296,7 @@ public:
     void clear() {
         commands.clear();
         meshes.clear();
+        fills.clear();
         normals.clear();
         skin.clear();
         bones.clear();

@@ -129,6 +129,7 @@ if(WIN32)
     p3fes_add_shader(gs_ps_present g_ps_present ps_5_0 PSPresent)
     # Step 5 (RenderWare 3D): the VU1 equivalents (vertex shaders that feed gs.hlsl's pixel shader).
     p3fes_add_shader(vu1_vs_ps2all g_vs_mesh vs_5_0 VSMesh ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
+    p3fes_add_shader(vu1_vs_fill g_vs_fill vs_5_0 VSFill ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
     p3fes_add_shader(vu1_vs_ps2all_skin g_vs_mesh_skin vs_5_0 VSMeshSkin ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
     add_custom_target(p3fes_shaders DEPENDS ${P3FES_SHADER_HEADERS})
     add_dependencies(p3fes_core p3fes_shaders)

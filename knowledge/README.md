@@ -906,3 +906,13 @@ At Shuji's “He's still sleeping” line, a 7 × 7 patch of the upper-left book
 centered at (10, 26) averaged RGB (31, 22, 26) in the capture, (0, 10, 16) in
 the corrected replay and (1, 8, 14) in the supplied reference. The center floor
 patch at (290, 325) stayed at (97, 103, 66). [Effect masking and Im2D colour](graphics_bindings.md)
+
+## Tartarus battle tutorial
+
+Capture `frame_20261208_131632` shows the characters, shadows and dialogue over
+a bare arena. At Mitsuru's “Takeba has informed me” line in encounter `0x1d2`,
+the game submits 32 floor and wall meshes across four world sectors. The native
+renderer tried to read each sector as an atomic and skipped it. Mitsuru's
+radio display uses a separate RenderWare path-fill callback that had no native
+draw. The corrected encounter shows the checkerboard, the floor emblem, the
+walls and Mitsuru's portrait with its green scan lines. [World sectors and 2D path fills](vu1_programs.md#battle-world-sectors-and-2d-path-fills)

@@ -34,6 +34,7 @@ const char* command_name(graphics::Cmd op) {
     case Cmd::Present: return "present";
     case Cmd::Opaque: return "opaque";
     case Cmd::DrawMesh: return "draw_mesh";
+    case Cmd::DrawFill: return "draw_fill";
     }
     return "?";
 }

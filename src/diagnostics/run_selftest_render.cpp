@@ -1103,6 +1103,34 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
                    std::format("z {} x {}", n.camera_z, n.x));
         }
     }
+    // PS2fill: compare the textured, shaded path with the same triangles evaluated by the brush model.
+    {
+        Scene fill(16, 16), reference(16, 16);
+        const u32 texels[] = {word(255, 128, 128, 128), word(128, 255, 128, 128),
+                              word(128, 128, 255, 128), word(192, 192, 192, 128)};
+        for (Scene* sc : {&fill, &reference}) {
+            sc->texture(1, 2, 2, psm::CT32, texels, sizeof(texels));
+            GsState st = sc->base();
+            st.textured = true, st.texture = 1, st.gouraud = true;
+            sc->set(st);
+        }
+        const graphics::FillBrush brush{{2, 4, 0.5f, 0.25f},
+            {{80, 64, 112, 110}, {32, -16, -24, 16}, {40, 100, 32, 80}, {16, 8, 48, -32}},
+            {{0, 0}, {1, 0}, {0, 1}, {1, 0}}};
+        graphics::MeshTransform t;
+        t.projection = 2, t.near_plane = 0, t.far_plane = 2, t.raster_w = t.raster_h = 16;
+        t.model_view[0] = 0.5f, t.model_view[5] = 0.25f, t.model_view[12] = t.model_view[13] = -1;
+        Vertex vertices[6];
+        const float xy[6][2] = {{2, 4}, {4, 4}, {2, 8}, {2, 8}, {4, 4}, {4, 8}};
+        for (u32 i = 0; i < 6; ++i) vertices[i].x = xy[i][0], vertices[i].y = xy[i][1], vertices[i].z = 1;
+        fill.list.draw_fill(vertices, 6, t, brush);
+        for (Vertex& v : vertices) v = render::vu1::ps2fill_vertex(brush, v);
+        reference.list.draw_mesh(vertices, 6, t);
+        std::vector<u32> actual, expected;
+        expect(run_scene(fill, actual) && run_scene(reference, expected) && actual == expected &&
+               at(actual, 16, 3, 3) != at(actual, 16, 11, 11),
+               "PS2fill colours and samples the path like the C++ brush model across both axes");
+    }
     // ---- step 5: RenderWare's lighting in the same shader (V-PS2ALL-LIGHTING) against the model ----
     {
         Scene sc(16, 16);

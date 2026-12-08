@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <vector>
@@ -156,6 +157,7 @@ void rw_bridge_4a2790(Context& c) {
 
 namespace natives {
 void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r);
+graphics::GsState rw_draw_state(GraphicsState& g); // system/graphics.cpp
 graphics::GsState rw_mesh_state(GraphicsState& g); // system/graphics.cpp
 GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster); // system/graphics.cpp (G-RW-ADOPT)
 graphics::Handle raster_texture_handle(GraphicsState& g, u32 raster, graphics::Handle own, u16 size[2], std::optional<u32>& view_psm); // system/graphics.cpp (G-RW-CAMTEX)
@@ -179,17 +181,20 @@ void matrix_from_rw(u32 address, float out[16]) {
 // made orthonormal (0x004c2fb0 when the product is not flagged so). Translations do not move normals, so only the 3 x 3
 // parts are used. False when the frame's matrix cannot be inverted.
 bool env_matrix(u32 atomic_ltm, u32 env_ltm, bool with_atomic, float out[9]) {
-    float e[9], a[9];
+    float e[9];
     for (u32 r = 0; r < 3; ++r)
-        for (u32 c = 0; c < 3; ++c) e[r * 3 + c] = rdf(env_ltm + 16 * r + 4 * c), a[r * 3 + c] = rdf(atomic_ltm + 16 * r + 4 * c);
+        for (u32 c = 0; c < 3; ++c) e[r * 3 + c] = rdf(env_ltm + 16 * r + 4 * c);
     const float det = e[0] * (e[4] * e[8] - e[5] * e[7]) - e[1] * (e[3] * e[8] - e[5] * e[6]) + e[2] * (e[3] * e[7] - e[4] * e[6]);
     if (!(std::abs(det) > 1e-12f)) return false;
     const float inv[9] = {(e[4] * e[8] - e[5] * e[7]) / det, (e[2] * e[7] - e[1] * e[8]) / det, (e[1] * e[5] - e[2] * e[4]) / det,
                           (e[5] * e[6] - e[3] * e[8]) / det, (e[0] * e[8] - e[2] * e[6]) / det, (e[2] * e[3] - e[0] * e[5]) / det,
                           (e[3] * e[7] - e[4] * e[6]) / det, (e[1] * e[6] - e[0] * e[7]) / det, (e[0] * e[4] - e[1] * e[3]) / det};
     if (with_atomic) {
-        for (u32 r = 0; r < 3; ++r)
-            for (u32 c = 0; c < 3; ++c) out[r * 3 + c] = a[r * 3] * inv[c] + a[r * 3 + 1] * inv[3 + c] + a[r * 3 + 2] * inv[6 + c];
+        for (u32 r = 0; r < 3; ++r) {
+            const u32 row = atomic_ltm + 16 * r;
+            const float x = rdf(row), y = rdf(row + 4), z = rdf(row + 8);
+            for (u32 c = 0; c < 3; ++c) out[r * 3 + c] = x * inv[c] + y * inv[3 + c] + z * inv[6 + c];
+        }
     } else {
         std::copy_n(inv, 9, out);
     }
@@ -222,6 +227,27 @@ void matrix_multiply(const float a[16], const float b[16], float out[16]) {
         }
 }
 
+graphics::MeshTransform camera_transform(u32 camera, u32 ltm) {
+    graphics::MeshTransform t;
+    float view[16];
+    matrix_from_rw(camera + 0x20, view);
+    if (guest_ok(ltm)) {
+        float world[16];
+        matrix_from_rw(ltm, world);
+        matrix_multiply(world, view, t.model_view);
+    } else {
+        std::copy_n(view, 16, t.model_view);
+    }
+    t.recip_view_window[0] = rdf(camera + 0x70), t.recip_view_window[1] = rdf(camera + 0x74);
+    t.view_offset[0] = rdf(camera + 0x78), t.view_offset[1] = rdf(camera + 0x7C);
+    t.near_plane = rdf(camera + 0x80), t.far_plane = rdf(camera + 0x84);
+    t.z_scale = rdf(camera + 0x8C), t.z_shift = rdf(camera + 0x90);
+    t.projection = rd32(camera + 0x14) == 2 ? 2.0f : 1.0f;
+    if (const u32 raster = rd32(camera + 0x60); guest_ok(raster))
+        t.raster_w = static_cast<float>(rd32(raster + 0xC)), t.raster_h = static_cast<float>(rd32(raster + 0x10));
+    return t;
+}
+
 } // namespace
 
 // Records one PS2All mesh as a DrawMesh (see rw_probe_4a0e00).
@@ -229,27 +255,37 @@ void ps2all_record(Context& c) {
     GraphicsState& g = graphics_state();
     const u32 pd = arg32(c, 0);
     if (!guest_ok(pd)) return;
-    const u32 atomic = rd32(pd + 8), header = rd32(pd + 0xC), mesh = rd32(pd + 0x2C);
-    if (!guest_ok(atomic) || !guest_ok(header) || !guest_ok(mesh)) return void(++g.ps2all_skip_reason[0]), void(++g.ps2all_skipped);
-    u32 geometry = rd32(atomic + 0x18), frame = rd32(atomic + 4);
+    const u32 object = rd32(pd + 8), header = rd32(pd + 0xC), mesh = rd32(pd + 0x2C);
+    if (!guest_ok(object) || !guest_ok(header) || !guest_ok(mesh)) return void(++g.ps2all_skip_reason[0]), void(++g.ps2all_skipped);
+    const bool is_sector = rd32(object) == 0xFFFF'FFFFu; // RpWorldSector's leaf type
+    const u32 world = rd32(0x0096'0074);
+    const u32 geometry = is_sector ? 0 : rd32(object + 0x18), frame = is_sector ? 0 : rd32(object + 4);
     const u32 camera = g.camera.address;
     if (!guest_ok(camera)) return void(++g.ps2all_skip_reason[1]), void(++g.ps2all_skipped);
-    u32 flags = 0, vertex_count = 0, positions = 0, texcoords = 0, prelit = 0, normals = 0;
-    if (guest_ok(geometry) && guest_ok(frame)) {
+    u32 flags = 0, vertex_count = 0, positions = 0, texcoords = 0, texcoords2 = 0, prelit = 0, normals = 0;
+    if (is_sector) {
+        if (!guest_ok(world)) return void(++g.ps2all_skip_reason[1]), void(++g.ps2all_skipped);
+        flags = rd32(world + 8);
+        if (flags & 0x0100'0000u) return void(++g.ps2all_native), void(++g.ps2all_skip_reason[2]);
+        vertex_count = guest_read<u16>(object + 0x82);
+        positions = rd32(object + 8), prelit = rd32(object + 0x30), texcoords = rd32(object + 0x10);
+        if (flags & 0x80) texcoords2 = rd32(object + 0x14);
+        if (flags & 0x10) normals = rd32(object + 0x0C); // four packed bytes per world-space normal
+    } else if (guest_ok(geometry) && guest_ok(frame)) {
         // An atomic: its RpGeometry's morph target 0.
         flags = rd32(geometry + 8), vertex_count = rd32(geometry + 0x14);
         const u32 morph_targets = rd32(geometry + 0x18), targets = rd32(geometry + 0x5C);
         if ((flags & 0x0100'0000) != 0 || vertex_count == 0 || vertex_count > 0xFFFF || morph_targets == 0 || !guest_ok(targets))
             return void(++g.ps2all_native), void(++g.ps2all_skip_reason[2]);
         positions = rd32(targets + 0x14), texcoords = rd32(geometry + 0x34), prelit = rd32(geometry + 0x30);
+        if (flags & 0x80) texcoords2 = rd32(geometry + 0x38);
         if (flags & 0x10) normals = rd32(targets + 0x18); // rpGEOMETRYNORMALS: RpMorphTarget::normals
     } else {
-        // Not an atomic: the pipe data of a pipeline whose object is the engine's own (a fixed mesh in the image, 0x0077dec0;
-        // the 2D-like quads), or a world sector. Not drawn here.
+        // Other pipeline objects, including the fixed mesh at 0x0077dec0, have their own vertex layouts.
         return void(++g.ps2all_skip_reason[1]), void(++g.ps2all_skipped);
     }
     const u32 indices = rd32(mesh), index_count = rd32(mesh + 4), material = rd32(mesh + 8);    // The indices are 16-bit (2-byte aligned), the others words.
-    if (!guest_ok(positions) || indices < 0x0010'0000 || indices >= 0x0200'0000 || (indices & 1) || index_count < 3 ||
+    if (!vertex_count || !guest_ok(positions) || indices < 0x0010'0000 || indices >= 0x0200'0000 || (indices & 1) || index_count < 3 ||
         index_count > 0xFFFF || !guest_ok(material))
         return void(++g.ps2all_skip_reason[3]), void(++g.ps2all_skipped);
 
@@ -260,13 +296,11 @@ void ps2all_record(Context& c) {
     // rpGEOMETRYTEXTURED (4) or rpGEOMETRYTEXTURED2 (0x80: two coordinate sets; the first is the material texture's, the
     // second a light map's): the dormitory room's walls and floor are TEXTURED2 (V-PS2ALL-UV).
     const bool textured = (flags & 0x84) != 0 && guest_ok(texcoords);
-    // The second coordinate set (RpGeometry +0x38) of a TEXTURED2 geometry: MatFX's dual pass draws its texture with it
-    // (V-PS2ALL-MATFX).
-    const u32 texcoords2 = (flags & 0x80) != 0 ? rd32(geometry + 0x38) : 0;
+    // MatFX's dual pass uses the second coordinate set (V-PS2ALL-MATFX).
     const bool textured2 = guest_ok(texcoords2);
     // RpSkin (V-PS2ALL-SKIN): the skin plugin's geometry extension, whose offset is the word at 0x0095de18: +0 the bone
     // count, +0x14 four bone numbers a vertex (a byte each), +0x18 four float weights a vertex.
-    const u32 skin_offset = rd32(0x0095'DE18), skin = skin_offset ? rd32(geometry + skin_offset) : 0;
+    const u32 skin_offset = rd32(0x0095'DE18), skin = !is_sector && skin_offset ? rd32(geometry + skin_offset) : 0;
     const u32 bone_count = guest_ok(skin) ? rd32(skin) : 0, bone_index = guest_ok(skin) ? rd32(skin + 0x14) : 0,
               bone_weight = guest_ok(skin) ? rd32(skin + 0x18) : 0;
     const bool skinned_geometry = bone_count > 0 && bone_count <= 256 && guest_ok(bone_index) && guest_ok(bone_weight);
@@ -284,12 +318,12 @@ void ps2all_record(Context& c) {
         for (; i < bytes; ++i) mix(guest_read<u8>(address + i));
         return true;
     };
-    mix(geometry), mix(mesh), mix(flags), mix(strip), mix(vertex_count), mix(index_count);
+    mix(is_sector), mix(geometry), mix(mesh), mix(flags), mix(strip), mix(vertex_count), mix(index_count);
     if (!hash_array(positions, vertex_count * 12) || !hash_array(indices, index_count * 2) ||
         (textured && !hash_array(texcoords, vertex_count * 8)) ||
         (textured2 && !hash_array(texcoords2, vertex_count * 8)) ||
         (prelit_ok && !hash_array(prelit, vertex_count * 4)) ||
-        (has_normals && !hash_array(normals, vertex_count * 12)) ||
+        (has_normals && !hash_array(normals, vertex_count * (is_sector ? 4 : 12))) ||
         (skinned_geometry && (!hash_array(bone_index, vertex_count * 4) || !hash_array(bone_weight, vertex_count * 16))))
         return void(++g.ps2all_skip_reason[3]), void(++g.ps2all_skipped);
     mix(textured), mix(textured2), mix(prelit_ok), mix(has_normals), mix(skinned_geometry);
@@ -335,8 +369,9 @@ void ps2all_record(Context& c) {
             }
             if (has_normals) {
                 index = std::min(index, vertex_count - 1);
-                out_normals.push_back(rdf(normals + 12 * index)), out_normals.push_back(rdf(normals + 12 * index + 4));
-                out_normals.push_back(rdf(normals + 12 * index + 8));
+                for (u32 k = 0; k < 3; ++k)
+                    out_normals.push_back(is_sector ? float(guest_read<s8>(normals + 4 * index + k)) / 128.0f
+                                                 : rdf(normals + 12 * index + 4 * k));
             }
         };
         const auto index_at = [&](u32 i) { return u32{guest_read<u16>(indices + 2 * i)}; };
@@ -366,7 +401,7 @@ void ps2all_record(Context& c) {
     // shader (VSMeshSkin) weights each vertex through its four bones, as the program does.
     const graphics::SkinVertex* skin_of = nullptr;
     u32 first_bone = 0, bone_set = 0;
-    if (skinned_geometry && atomic == g.skin_atomic && cached->skin.size() == triangles->size()) {
+    if (skinned_geometry && object == g.skin_atomic && cached->skin.size() == triangles->size()) {
         if (const u32 cache = rd32(0x0095'DE1C); guest_ok(cache)) {
             if (g.skin_done_serial != g.skin_serial || g.skin_list_generation != g.list.generation) {
                 g.skin_bones.resize(size_t{bone_count} * 12);
@@ -387,18 +422,7 @@ void ps2all_record(Context& c) {
     // view window to 0 to 1: V-PS2ALL-TRANSFORM), and the camera's constants (RwCamera: projectionType +0x14,
     // recipViewWindow +0x70 and viewOffset +0x78 for the record, near +0x80, far +0x84, zScale +0x8c, zShift +0x90, the
     // frame buffer raster +0x60).
-    graphics::MeshTransform t;
-    float world[16], view[16];
-    matrix_from_rw(frame + 0x50, world);
-    matrix_from_rw(camera + 0x20, view);
-    matrix_multiply(world, view, t.model_view);
-    t.recip_view_window[0] = rdf(camera + 0x70), t.recip_view_window[1] = rdf(camera + 0x74);
-    t.view_offset[0] = rdf(camera + 0x78), t.view_offset[1] = rdf(camera + 0x7C);
-    t.near_plane = rdf(camera + 0x80), t.far_plane = rdf(camera + 0x84);
-    t.z_scale = rdf(camera + 0x8C), t.z_shift = rdf(camera + 0x90);
-    t.projection = rd32(camera + 0x14) == 2 ? 2.0f : 1.0f; // RwCamera::projectionType (rwPARALLEL 2)
-    if (const u32 raster = rd32(camera + 0x60); guest_ok(raster))
-        t.raster_w = static_cast<float>(rd32(raster + 0xC)), t.raster_h = static_cast<float>(rd32(raster + 0x10));
+    graphics::MeshTransform t = camera_transform(camera, is_sector ? 0 : frame + 0x50);
     // The material: its colour modulates the vertex colour (rpGEOMETRYMODULATEMATERIALCOLOR), its texture is the raster
     // of its RwTexture.
     const u32 colour = rd32(material + 4);
@@ -412,14 +436,16 @@ void ps2all_record(Context& c) {
     // the world sectors the atomic is in (atomic +0x64, a sector's lights at +0x40) are counted, not applied.
     if (lights) {
         t.lit = 1.0f;
-        for (u32 r = 0; r < 3; ++r)
-            for (u32 k = 0; k < 3; ++k) t.normal_matrix[r * 4 + k] = rdf(frame + 0x50 + 16 * r + 4 * k);
+        if (!is_sector) {
+            for (u32 r = 0; r < 3; ++r)
+                for (u32 k = 0; k < 3; ++k) t.normal_matrix[r * 4 + k] = rdf(frame + 0x50 + 16 * r + 4 * k);
+        }
         const float surface_ambient = rdf(material + 0xC), surface_diffuse = rdf(material + 0x14);
         u32 directional = 0;
-        if (const u32 w = rd32(0x0096'0074); guest_ok(w)) {
-            for (u32 link = rd32(w + 0x3C), k = 0; link != w + 0x3C && guest_ok(link) && k < 64; link = rd32(link), ++k) {
+        if (guest_ok(world)) {
+            for (u32 link = rd32(world + 0x3C), k = 0; link != world + 0x3C && guest_ok(link) && k < 64; link = rd32(link), ++k) {
                 const u32 light = link - 0x34, word = rd32(light);
-                if (!((word >> 16) & 1)) continue; // rpLIGHTLIGHTATOMICS
+                if (!((word >> 16) & (is_sector ? 2u : 1u))) continue; // rpLIGHTLIGHTWORLD or rpLIGHTLIGHTATOMICS
                 const u32 kind = (word >> 8) & 255;
                 const float rgb[3] = {rdf(light + 0x18), rdf(light + 0x1C), rdf(light + 0x20)};
                 if (kind == 2) {
@@ -439,11 +465,19 @@ void ps2all_record(Context& c) {
             }
         }
         t.ambient[3] = static_cast<float>(directional);
-        for (u32 tie = rd32(atomic + 0x64), k = 0; tie != atomic + 0x64 && guest_ok(tie) && k < 32; tie = rd32(tie), ++k) {
-            const u32 sector = rd32(tie + 8);
-            if (!guest_ok(sector)) continue;
-            for (u32 lt = rd32(sector + 0x40), m = 0; lt != sector + 0x40 && guest_ok(lt) && m < 32; lt = rd32(lt), ++m)
+        const auto count_local_lights = [&](u32 sector_address) {
+            const u32 head = sector_address + 0x40;
+            for (u32 lt = rd32(head), m = 0; lt != head && guest_ok(lt) && m < 32; lt = rd32(lt), ++m)
                 if (guest_ok(rd32(lt + 8))) ++g.ps2all_local_lights;
+        };
+        if (is_sector) {
+            count_local_lights(object);
+        } else {
+            const u32 head = object + 0x64;
+            for (u32 tie = rd32(head), k = 0; tie != head && guest_ok(tie) && k < 32; tie = rd32(tie), ++k) {
+                const u32 attached_sector = rd32(tie + 8);
+                if (guest_ok(attached_sector)) count_local_lights(attached_sector);
+            }
         }
         ++g.ps2all_lit;
     }
@@ -479,9 +513,9 @@ void ps2all_record(Context& c) {
         const u32 ext_offset = rd32(0x007D'2CF0 - 0x45B8), ext = ext_offset ? rd32(material + ext_offset) : 0;
         static std::map<u32, int> seen_ext;
         if (guest_ok(ext) && rd32(ext + 0x80) != 0 && seen_ext[material]++ == 0) {
-            std::fprintf(stderr, "ext material %08x present %llu index %u flags %08x verts %u texture raster %08x atomic %08x frame %08x\n",
+            std::fprintf(stderr, "ext material %08x present %llu index %u flags %08x verts %u texture raster %08x object %08x frame %08x\n",
                          material, static_cast<unsigned long long>(g.presents),
-                         rd32(ext + 0x80), flags, vertex_count, guest_ok(rd32(material)) ? rd32(rd32(material)) : 0, atomic, frame);
+                         rd32(ext + 0x80), flags, vertex_count, guest_ok(rd32(material)) ? rd32(rd32(material)) : 0, object, frame);
             for (u32 k = 0; k < 0x90; k += 4) std::fprintf(stderr, "%s%08x", k % 32 == 0 ? "\n    " : " ", rd32(ext + k));
             std::fprintf(stderr, "\n");
             for (const u32 off : {0x00u, 0x04u, 0x40u})
@@ -628,7 +662,7 @@ void ps2all_record(Context& c) {
         graphics::MeshTransform te = t;
         float m[9];
         if (guest_ok(env_frame) && use_texture(s2, rd32(fx + 4)) &&
-            env_matrix(frame + 0x50, env_frame + 0x50, guest_read<u8>(atomic) != 0xFF, m)) {
+            env_matrix(frame + 0x50, env_frame + 0x50, !is_sector, m)) {
             for (u32 r = 0; r < 3; ++r)
                 for (u32 c3 = 0; c3 < 3; ++c3) te.env[r * 4 + c3] = m[r * 3 + c3];
             te.env[12] = 1.0f, te.env[13] = rdf(fx + 8);
@@ -668,6 +702,58 @@ void ps2all_record(Context& c) {
     }
     ++g.ps2all_draws;
     g.ps2all_triangles += triangles->size() / 3;
+}
+
+// Rt2dPathFill's PS2fill bridge. The instancer (0x00470e10) walks the two ends of the flattened path
+// toward each other, one point from each end per pair in a triangle strip.
+void natives::rw_2d_fill(Context& c) {
+    GraphicsState& g = graphics_state();
+    const u32 pd = arg32(c, 0), camera = g.camera.address;
+    if (!guest_ok(pd) || !guest_ok(camera)) return;
+    const u32 stash = rd32(pd + 8), brush = rd32(0x0095'EF88);
+    const u32 first = rd32(0x0095'EF98), last = rd32(0x0095'EF9C), count = rd32(0x0095'EFC4);
+    if (!guest_ok(stash) || !guest_ok(brush) || count < 4 || count > 0xFFFF || (count & 1)) return;
+    const u32 span = (count / 2 - 1) * 24;
+    if (last < span || !guest_ram_range(first, span + 24) || !guest_ram_range(last - span, span + 24)) return;
+
+    // PS2fill emits the projected path strip in order, with no face test (0x00741a88-0x00741b28).
+    graphics::GsState state = rw_draw_state(g);
+    state.blend = true; // the bridge sets material alpha to 0xfe and enables ABE
+    graphics::FillBrush fill;
+    fill.bounds[0] = rdf(0x0095'EFAC), fill.bounds[1] = rdf(0x0095'EFB0);
+    fill.bounds[2] = rdf(0x0095'EFBC), fill.bounds[3] = rdf(0x0095'EFC0);
+    constexpr float alpha_scale = std::bit_cast<float>(0x3F009A34u);
+    const float rgb_scale = rd32(brush + 0x68) ? alpha_scale : 1.0f;
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 row = brush + 24 * i;
+        for (u32 k = 0; k < 4; ++k)
+            fill.colour[i][k] = rdf(row + 4 * k) * (k == 3 ? alpha_scale : rgb_scale);
+        fill.uv[i][0] = rdf(row + 0x10), fill.uv[i][1] = rdf(row + 0x14);
+    }
+    const float inset = rdf(0x0095'EFA0), z = rdf(0x0095'EF58);
+    const auto vertex = [&](u32 i) {
+        const u32 offset = (i / 2) * 24, p = (i & 1) ? last - offset : first + offset;
+        graphics::Vertex v;
+        v.x = rdf(p + 4), v.y = rdf(p + 8), v.z = z, v.fog = 255.0f;
+        if (inset != 0.0f) {
+            v.x -= rdf(p + 0xC) * inset;
+            v.y -= rdf(p + 0x10) * inset;
+        }
+        return v;
+    };
+    auto& triangles = g.im3d_vertices;
+    triangles.clear();
+    graphics::Vertex a = vertex(0), b = vertex(1);
+    for (u32 i = 2; i < count; ++i) {
+        const graphics::Vertex next = vertex(i);
+        triangles.push_back((i & 1) ? b : a);
+        triangles.push_back((i & 1) ? a : b);
+        triangles.push_back(next);
+        a = b, b = next;
+    }
+    g.list.set_state(state);
+    const auto transform = camera_transform(camera, rd32(stash + 4));
+    g.list.draw_fill(triangles.data(), static_cast<u32>(triangles.size()), transform, fill);
 }
 
 // RenderWare's immediate mode 3D (G-RW-IM3D): RwIm3DTransform keeps the vertices in the engine's stash (0x00960548: +0 the
@@ -724,23 +810,7 @@ void natives::im3d_record(Context& c) {
     if (out.empty()) return;
     // The transform: the stash's LTM (null: the vertices are in world space) then the camera's view matrix, as the object
     // set-up 0x004a2560 multiplies them (0x004c2f30), and the camera's projection constants (V-PS2ALL-TRANSFORM).
-    graphics::MeshTransform t;
-    float view[16];
-    matrix_from_rw(camera + 0x20, view);
-    if (guest_ok(ltm)) {
-        float world[16];
-        matrix_from_rw(ltm, world);
-        matrix_multiply(world, view, t.model_view);
-    } else {
-        std::copy_n(view, 16, t.model_view);
-    }
-    t.recip_view_window[0] = rdf(camera + 0x70), t.recip_view_window[1] = rdf(camera + 0x74);
-    t.view_offset[0] = rdf(camera + 0x78), t.view_offset[1] = rdf(camera + 0x7C);
-    t.near_plane = rdf(camera + 0x80), t.far_plane = rdf(camera + 0x84);
-    t.z_scale = rdf(camera + 0x8C), t.z_shift = rdf(camera + 0x90);
-    t.projection = rd32(camera + 0x14) == 2 ? 2.0f : 1.0f;
-    if (const u32 raster = rd32(camera + 0x60); guest_ok(raster))
-        t.raster_w = static_cast<float>(rd32(raster + 0xC)), t.raster_h = static_cast<float>(rd32(raster + 0x10));
+    graphics::MeshTransform t = camera_transform(camera, ltm);
     // The colour: the vertex colour times the pipe data's material colour (+0x44), scaled by 128 / 255 / 255 when PRIM's
     // TME is set and by 1 / 255 when it is not (0x004a28dc to 0x004a2900, 0x0049cab0), as for PS2All.
     const u32 colour = rd32(pd + 0x44);

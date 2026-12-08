@@ -31,6 +31,7 @@
 #include "gs_vs_full.h"
 #include "gs_vs_main.h"
 #include "vu1_vs_ps2all.h"
+#include "vu1_vs_fill.h"
 #include "vu1_vs_ps2all_skin.h"
 
 namespace p3fes::render {
@@ -123,10 +124,10 @@ struct Renderer::Impl {
 
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh, vs_mesh_skin;
+    ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh, vs_mesh_skin, vs_fill;
     ComPtr<ID3D11PixelShader> ps_main, ps_present;
     ComPtr<ID3D11InputLayout> layout, layout_skin; // the second adds the bones of a skinned DrawMesh (stream 1)
-    ComPtr<ID3D11Buffer> cb_draw, cb_present, cb_mesh, vertex_buffer;
+    ComPtr<ID3D11Buffer> cb_draw, cb_present, cb_mesh, cb_fill, vertex_buffer;
     size_t vertex_capacity = 0;
     // Skinned DrawMesh commands (V-PS2ALL-SKIN): the bones of each expanded vertex (stream 1, filled only for skinned
     // ranges; the others are never read), and the bone matrices of the draw in a constant buffer (b2), uploaded when they
@@ -297,6 +298,8 @@ struct Renderer::Impl {
             return false;
         if (!check(dev->CreateVertexShader(g_vs_mesh, sizeof(g_vs_mesh), nullptr, &vs_mesh), "CreateVertexShader(mesh)"))
             return false;
+        if (!check(dev->CreateVertexShader(g_vs_fill, sizeof(g_vs_fill), nullptr, &vs_fill), "CreateVertexShader(fill)"))
+            return false;
         if (!check(dev->CreatePixelShader(g_ps_main, sizeof(g_ps_main), nullptr, &ps_main), "CreatePixelShader(main)"))
             return false;
         if (!check(dev->CreatePixelShader(g_ps_present, sizeof(g_ps_present), nullptr, &ps_present),
@@ -328,7 +331,7 @@ struct Renderer::Impl {
             return check(dev->CreateBuffer(&d, nullptr, &out), "CreateBuffer(constants)");
         };
         if (!make_cb(sizeof(DrawConstants), cb_draw) || !make_cb(32, cb_present) || !make_cb(sizeof(graphics::MeshTransform), cb_mesh) ||
-            !make_cb(static_cast<u32>(sizeof(bone_constants)), cb_bones))
+            !make_cb(sizeof(graphics::FillBrush), cb_fill) || !make_cb(static_cast<u32>(sizeof(bone_constants)), cb_bones))
             return false;
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
@@ -781,6 +784,7 @@ struct Renderer::Impl {
         u32 first = 0, count = 0;
         bool lines = false;
         const graphics::MeshTransform* mesh = nullptr; // a DrawMesh: drawn through the VU1 equivalent vertex shader
+        const graphics::FillBrush* fill = nullptr;
         const float* bones = nullptr;                  // a skinned DrawMesh: its bone matrices (12 floats a bone)
         u32 bone_count = 0;
     };
@@ -891,7 +895,14 @@ struct Renderer::Impl {
                 ID3D11Buffer* sb = skin_buffer.Get();
                 ctx->IASetVertexBuffers(1, 1, &sb, &stride, &offset);
             }
-            ctx->VSSetShader(skinned ? vs_mesh_skin.Get() : vs_mesh.Get(), nullptr, 0);
+            ID3D11VertexShader* shader = skinned ? vs_mesh_skin.Get() : vs_mesh.Get();
+            if (range.fill) {
+                ctx->UpdateSubresource(cb_fill.Get(), 0, nullptr, range.fill, 0, 0);
+                ID3D11Buffer* brush_cb = cb_fill.Get();
+                ctx->VSSetConstantBuffers(3, 1, &brush_cb);
+                shader = vs_fill.Get();
+            }
+            ctx->VSSetShader(shader, nullptr, 0);
             ctx->RSSetState(mesh_rasterizers[static_cast<size_t>(s.mesh_cull)].Get());
             ID3D11Buffer* mesh_cb = cb_mesh.Get();
             ctx->VSSetConstantBuffers(1, 1, &mesh_cb);
@@ -1151,7 +1162,7 @@ struct Renderer::Impl {
                            list.states[state_index]);
                     r.count = static_cast<u32>(expanded.size()) - r.first;
                     ranges[i] = r;
-                } else if (c.op == Cmd::DrawMesh && state_index < list.states.size() && c.b < list.meshes.size()) {
+                } else if ((c.op == Cmd::DrawMesh || c.op == Cmd::DrawFill) && state_index < list.states.size() && c.b < list.meshes.size()) {
                     // Model-space triangles: the vertex shader transforms them, so the flat-depth hint is off.
                     DrawRange r;
                     r.first = static_cast<u32>(expanded.size());
@@ -1171,6 +1182,7 @@ struct Renderer::Impl {
                     }
                     r.count = static_cast<u32>(expanded.size()) - r.first;
                     r.mesh = &list.meshes[c.b];
+                    if (c.op == Cmd::DrawFill) r.fill = &list.fills.at(c.handle);
                     // A skinned mesh: its vertices' bones into stream 1 at the same places, and its bone matrices.
                     if (c.address != 0 && size_t{c.address} - 1 + r.count <= list.skin.size() &&
                         (size_t{c.reserved} + c.handle) * 12 <= list.bones.size()) {
@@ -1348,6 +1360,7 @@ struct Renderer::Impl {
                 break;
             }
             case Cmd::DrawMesh:
+            case Cmd::DrawFill:
                 if (state_index < list.states.size() && ranges[i].count) {
                     if (!draw(list.states[state_index], ranges[i])) ++cur.skipped_draws;
                 }
