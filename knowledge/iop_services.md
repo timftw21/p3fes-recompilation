@@ -298,12 +298,78 @@ for the kernel. Hand-written; the generators never touch it.
   S-PAD-DATA), and in analog mode the four axes, right X, right Y, left X,
   left Y with 0x80 at the centre (the order of the frame's bytes 4-7). The
   keyboard and a gamepad are mapped by `src/ui/input_map.cpp` (bindings,
-  remapping, a radial dead zone, keys moving a stick all the way, triggers past
-  half travel as L2 and R2). Pressure values are computed (0xFF for a pressed
-  button) and carried in `input::PadFrame`, but the game never enters pressure
-  mode (it calls none of libpad's pressure functions), so no byte of them
-  reaches it. Source: observed (the nine functions); ps2sdk (the layout).
+  remapping, the stick rule below, keys moving a stick all the way, triggers
+  past half travel as L2 and R2). Pressure values are computed (0xFF for a
+  pressed button) and carried in `input::PadFrame`, but the game never enters
+  pressure mode (it calls none of libpad's pressure functions), so no byte of
+  them reaches it. Source: observed (the nine functions); ps2sdk (the layout).
   The scripted input of S-PAD-DATA is used when there is no live pad.
+  **The stick rule** (`stick()`): the host deflection (x, y, each -1..1, y
+  positive downwards) is a radial dead zone (0.2 of full travel by default, the
+  overlay's setting) and then a magnitude m = min(1, (length - dead) / (0.95 -
+  dead)), so the outer 5% of the travel reads as full (a DualShock 2's axes
+  saturate before the stick meets its gate; **own choice** of 5%, approved by
+  the owner); the round gate is stretched onto a DualShock 2's square one by taking
+  the output as (x, y) * m / max(|x|, |y|), so the larger axis equals m and the
+  direction is kept; bytes are 128 + 128 * v clamped to 0-255. A cardinal push
+  is untouched (0x00 or 0xFF at full travel, the other axis 0x80), a full
+  diagonal of a pad or of two keys is 0x00 or 0xFF on both axes, the centre and
+  the dead zone are as before, and along every direction the output only grows
+  with the deflection. Opposite keys cancel on their own axis. Before this rule
+  the circle was kept (a full diagonal read about 0x25 / 0xDB, less on a pad
+  whose gate stops short of the circle) and the protagonist walked on every
+  diagonal: see S-PAD-STICK. The shape of a real DualShock 2's gate is
+  **own choice** (no hardware to measure; PCSX2's axis scale of 1.30-1.40 is
+  the same remedy, recalled). UNVERIFIED.
+- **S-PAD-STICK** What the game does with the left stick. The wrapper 0x00103110
+  stores libpad's bytes 6 and 7 (left X and Y) at pad + 0x1e and + 0x1f and 4
+  and 5 (right X and Y) at + 0x20 and + 0x21 of its 0x36-byte pad record (port 1
+  at 0x007e09b0, port 2 at 0x007e09e6); 0x00193ec0 then copies both records
+  (0x6c bytes, 0x00194024-0x00194040) to the input area 0x007e0940, or, when
+  bit 0x10 of the word at +0x1c of its argument is set (0x00193f98), clears the
+  area and puts the sticks at 0x80 (0x00193fb4-0x00194010). Everything below
+  reads that area: left X at 0x007e095e, left Y at 0x007e095f, right X and Y at
+  0x007e0960 and 0x007e0961, the button word (active high) at 0x007e094c.
+  The field mover 0x001e05b0 (a handler registered by 0x001e1230, state 1,
+  the one that picks walking or running) turns the bytes into floats, byte -
+  128, at 0x001e0700-0x001e0850 (a D-pad bit of the word at 0x007e094c replaces
+  an axis by 128 either way: up 0x1000, down 0x4000, left 0x8000, right
+  0x2000); it does nothing while both are within 48 of the centre either way
+  (compares at 0x001e0b54-0x001e0b8c; so bytes 0x50-0xB0 are idle); it sets an
+  axis within 48 to 0 (0x001e0c90-0x001e0cfc); it takes the length of the
+  vector (x, 0, y) with 0x004c6ac0 (0x001e0e3c, a square root of the sum of
+  squares), clamps it to 128.0 (0x001e0e50) and compares it with 125.0
+  (constant 0x42fa0000 at 0x001e0e60, `c.lt.s` at 0x001e0e6c). **Under 125 the
+  speed is 13.0** (0x41500000) and the walk animation is chosen (0x001de630,
+  from the test at 0x001e0ef0: a speed of 13.0 or less); **from 125 on the speed
+  is 128 * V * sin(pi/2 * length / 128)** (pi/2 is the float at 0x007cae00,
+  gp - 0x7ef0, with gp = 0x007d2cf0 from 0x001001c0; V is the float at
+  0x007ce234, gp - 0x4abc, zero in the image so set by the game: not followed;
+  sin is 0x0052e878) and the run animation is chosen (0x001ded40). The angle
+  of the stick, which only turns the protagonist, is 0x001b02c0 (dead zone 48
+  per axis, called from 0x001e0d74 with port 0, left stick). So the length
+  counts, not an axis: a cardinal push runs from a byte of 0xFD or more (or
+  0x03 or less), two equal axes from 0xD9 or more (0x27 or less); a stick that
+  reaches 0.7 per axis on a round gate stays under 125 at any radius below
+  about 0.98 of the gate. A real DualShock 2's square-ish gate gives bytes far
+  past that, so the game never meets the case. With the host dead zone of 0.2
+  and the game's own 48 of 128 (0.375) a cardinal push starts to walk at 0.49
+  of the travel and runs from 0.93 of it (0.98 before the outer 5% read as full). The other readers of those four
+  bytes are cameras and debug screens (0x001dfa70, 0x001e3f10, 0x001e4bc0,
+  0x001e58d0, 0x001e60b0, 0x0041aff0, 0x003625e0, 0x003628f0, 0x00382840): the
+  ones read (0x001e3f10, 0x0041aff0: 48 either way per axis; 0x003625e0,
+  0x003628f0, 0x00382840: below 0x3c or from 0xbc) cut each axis alone; the
+  rest are not read. The menus' direction bits come from the wrapper's own cut
+  at 0x00103650 (a byte over 0xC0 is right or down, under 0x40 left or up, per
+  axis: 0x001036a8-0x00103720), which a mapped diagonal also passes. Source:
+  observed (the disassembly and the generated code, every address above; the
+  constants read from the image); the stick rule is the fix for it.
+  **UNVERIFIED**: that 0x001de630 and 0x001ded40 (two parallel tables of
+  animation numbers by character, called with 1 for the protagonist) are the
+  walking and the running ones (named by the speed split and by the owner's
+  report that a diagonal walked); the meaning of V and of the curve of the run
+  speed; and that the DualShock 4 diagonals that walked were short of the
+  circle (the owner has not measured the pad's range).
 - **S-PAD-RUMBLE-LIVE** `scePadSetActDirect` also publishes the motors:
   the byte whose alignment is 0 is the small motor (on or off) and the one
   whose alignment is 1 the large motor (0-255). The SDL thread scales them by

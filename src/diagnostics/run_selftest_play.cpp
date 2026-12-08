@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <print>
 #include <thread>
 
@@ -288,6 +290,171 @@ int input_selftest(JsonWriter& out) {
         Snapshot absent = pad;
         absent.gamepad = false;
         t.check("a gamepad that is not attached contributes nothing", compute_frame(defaults, absent).buttons == 0);
+    }
+    {
+        // Diagonals. A host stick has a round gate and a DualShock 2 a square one; the mapping stretches the circle
+        // onto the square after the dead zone (input_map.cpp, stick()) so that a full diagonal reaches 0x00 / 0xFF on
+        // both axes. The game (S-PAD-LIVE) runs only when the stick's length reaches 125 of 128, so it needs that.
+        enum class Move { Idle, Walk, Run };
+        // What the game's field mover (guest 0x001e05b0) does with a left stick: each axis is byte - 128 (0x001e0700 to
+        // 0x001e0850); it stays idle while both are within 48 either way (0x001e0b54 to 0x001e0b8c); an axis within
+        // 48 reads as 0 (0x001e0c90 to 0x001e0cfc); the length (0x004c6ac0) is clamped to 128 (0x001e0e50) and the
+        // protagonist walks, at speed 13, while it is under 125 (the compare at 0x001e0e6c) and runs from 125 on.
+        const auto field_move = [](u8 byte_x, u8 byte_y) {
+            float x = static_cast<float>(byte_x) - 128.0f, y = static_cast<float>(byte_y) - 128.0f;
+            if (std::fabs(x) <= 48.0f && std::fabs(y) <= 48.0f) return Move::Idle;
+            if (std::fabs(x) <= 48.0f) x = 0.0f;
+            if (std::fabs(y) <= 48.0f) y = 0.0f;
+            const float length = std::min(128.0f, std::sqrt(x * x + y * y));
+            return length < 125.0f ? Move::Walk : Move::Run;
+        };
+        const auto move_name = [](Move m) { return m == Move::Idle ? "idle" : m == Move::Walk ? "walk" : "run"; };
+        // The left stick of a gamepad at SDL axis values (y is positive downwards), with the default dead zone.
+        const auto left = [&](int ax, int ay) {
+            Snapshot s;
+            s.gamepad = true;
+            s.axes[sdl::kAxisLeftX] = static_cast<s16>(ax);
+            s.axes[sdl::kAxisLeftY] = static_cast<s16>(ay);
+            return compute_frame(defaults, s);
+        };
+        const auto keys = [&](std::initializer_list<Control> down) {
+            Snapshot s;
+            for (const Control c : down) s.keys.set(static_cast<size_t>(defaults.controls[static_cast<size_t>(c)].key));
+            return compute_frame(defaults, s);
+        };
+        const auto run_of = [&](const PadFrame& f) { return field_move(f.axes[2], f.axes[3]); };
+
+        // A full diagonal: both axes at +-23,170 (a round gate's 45 degrees, 0.707 each), in all four directions.
+        constexpr int kFull = 23170, kWeak = 21000;
+        const PadFrame full_dr = left(kFull, kFull), full_ul = left(-kFull, -kFull), full_ur = left(kFull, -kFull),
+                       full_dl = left(-kFull, kFull);
+        t.check("a full gamepad diagonal reaches 0 and 255 on both axes, in all four directions",
+                full_dr.axes[2] == 255 && full_dr.axes[3] == 255 && full_ul.axes[2] == 0 && full_ul.axes[3] == 0 &&
+                    full_ur.axes[2] == 255 && full_ur.axes[3] == 0 && full_dl.axes[2] == 0 && full_dl.axes[3] == 255,
+                std::format("{},{} {},{} {},{} {},{}", full_dr.axes[2], full_dr.axes[3], full_ul.axes[2],
+                            full_ul.axes[3], full_ur.axes[2], full_ur.axes[3], full_dl.axes[2], full_dl.axes[3]));
+        t.check("... and the right stick does the same",
+                [&] {
+                    Snapshot s;
+                    s.gamepad = true;
+                    s.axes[sdl::kAxisRightX] = -kFull;
+                    s.axes[sdl::kAxisRightY] = kFull;
+                    const PadFrame f = compute_frame(defaults, s);
+                    return f.axes[0] == 0 && f.axes[1] == 255 && f.axes[2] == 0x80 && f.axes[3] == 0x80;
+                }());
+        // A pad whose gate stops short of the circle (a worn or low-travel one) still reaches the corner.
+        const PadFrame weak_dr = left(kWeak, kWeak), weak_ul = left(-kWeak, -kWeak), weak_ur = left(kWeak, -kWeak),
+                       weak_dl = left(-kWeak, kWeak);
+        t.check("a weaker diagonal (21,000 each way, 91% of the circle) is stretched to nearly the corner too",
+                weak_dr.axes[2] >= 0xF0 && weak_dr.axes[3] >= 0xF0 && weak_ul.axes[2] <= 0x10 &&
+                    weak_ul.axes[3] <= 0x10 && weak_ur.axes[2] >= 0xF0 && weak_ur.axes[3] <= 0x10 &&
+                    weak_dl.axes[2] <= 0x10 && weak_dl.axes[3] >= 0xF0,
+                std::format("{},{} {},{}", weak_dr.axes[2], weak_dr.axes[3], weak_ul.axes[2], weak_ul.axes[3]));
+        t.check("a full DS4 diagonal (23,170) passes the game's run threshold of 125 (compare at 0x001e0e6c), as does a "
+                "weaker one (21,000), in all four directions",
+                run_of(full_dr) == Move::Run && run_of(full_ul) == Move::Run && run_of(full_ur) == Move::Run &&
+                    run_of(full_dl) == Move::Run && run_of(weak_dr) == Move::Run && run_of(weak_ul) == Move::Run &&
+                    run_of(weak_ur) == Move::Run && run_of(weak_dl) == Move::Run,
+                std::format("{} {} {} {} / {} {} {} {}", move_name(run_of(full_dr)), move_name(run_of(full_ul)),
+                            move_name(run_of(full_ur)), move_name(run_of(full_dl)), move_name(run_of(weak_dr)),
+                            move_name(run_of(weak_ul)), move_name(run_of(weak_ur)), move_name(run_of(weak_dl))));
+        // The four cardinals are unchanged: exactly 0 and 255, and a run.
+        const PadFrame c_right = left(32767, 0), c_left = left(-32768, 0), c_down = left(0, 32767),
+                       c_up = left(0, -32768);
+        t.check("a full cardinal push is still exactly 0 or 255 on its axis and centred on the other, and runs",
+                c_right.axes[2] == 255 && c_right.axes[3] == 0x80 && c_left.axes[2] == 0 && c_left.axes[3] == 0x80 &&
+                    c_down.axes[2] == 0x80 && c_down.axes[3] == 255 && c_up.axes[2] == 0x80 && c_up.axes[3] == 0 &&
+                    run_of(c_right) == Move::Run && run_of(c_left) == Move::Run && run_of(c_down) == Move::Run &&
+                    run_of(c_up) == Move::Run);
+        // The dead zone is unchanged: a diagonal inside it is centred (0.12 each way is a length of 0.17), and one
+        // just outside it moves off the centre by a byte or two, in its own direction.
+        const PadFrame dead = left(4000, 4000), dead_n = left(-4000, 4000), just_out = left(5000, 5000);
+        t.check("a diagonal inside the dead zone stays centred, and one just outside it leaves the centre in its direction",
+                dead.axes[2] == 0x80 && dead.axes[3] == 0x80 && dead_n.axes[2] == 0x80 && dead_n.axes[3] == 0x80 &&
+                    just_out.axes[2] > 0x80 && just_out.axes[2] == just_out.axes[3] && just_out.axes[2] < 0x90,
+                std::format("{},{}", just_out.axes[2], just_out.axes[3]));
+        // A half diagonal (length 0.6, so half way after the dead zone) stays well short of full, and the game walks.
+        const PadFrame half_dr = left(13900, 13900), half_ul = left(-13900, -13900);
+        t.check("a half diagonal stays well short of full (0x90 to 0xE0 and 0x20 to 0x70) and the game walks",
+                half_dr.axes[2] > 0x90 && half_dr.axes[2] < 0xE0 && half_dr.axes[3] > 0x90 && half_dr.axes[3] < 0xE0 &&
+                    half_ul.axes[2] > 0x20 && half_ul.axes[2] < 0x70 && half_ul.axes[3] > 0x20 &&
+                    half_ul.axes[3] < 0x70 && run_of(half_dr) == Move::Walk && run_of(half_ul) == Move::Walk,
+                std::format("{},{} {},{} {}", half_dr.axes[2], half_dr.axes[3], half_ul.axes[2], half_ul.axes[3],
+                            move_name(run_of(half_dr))));
+        const PadFrame most_cardinal = left(29490, 0); // 90% of the travel, 93% of the dead zone to the outer edge
+        t.check("a cardinal push of 90% of the travel still walks (the walk zone is kept)",
+                most_cardinal.axes[2] > 0xC0 && most_cardinal.axes[2] < 0xFD &&
+                    run_of(most_cardinal) == Move::Walk,
+                std::format("{} {}", most_cardinal.axes[2], move_name(run_of(most_cardinal))));
+        // The outer 5% of the travel reads as full (input_map.cpp, kOuterEdge): a pad that stops a little short of
+        // its gate still reaches 0 / 255 and runs, cardinal or diagonal.
+        const PadFrame edge_right = left(31200, 0), edge_up = left(0, -31200), edge_diag = left(-22000, 22000);
+        const PadFrame cardinal_run = left(30600, 0); // 93.4% of the travel: 125 of 128
+        t.check("the outer 5% of the travel reads as full: a cardinal push at 95% is 255 or 0 and runs, a diagonal "
+                "at 95% of the circle is the corner, and a cardinal push runs from about 93%",
+                edge_right.axes[2] == 255 && edge_up.axes[3] == 0 && edge_diag.axes[2] == 0 &&
+                    edge_diag.axes[3] == 255 && run_of(edge_right) == Move::Run && run_of(edge_up) == Move::Run &&
+                    run_of(cardinal_run) == Move::Run,
+                std::format("{} {} {},{} {} {}", edge_right.axes[2], edge_up.axes[3], edge_diag.axes[2],
+                            edge_diag.axes[3], cardinal_run.axes[2], move_name(run_of(cardinal_run))));
+        // A small deflection keeps its direction: 2 to 1 in, 2 to 1 out (within a byte's rounding).
+        const PadFrame two_to_one = left(20000, 10000);
+        const int dx = two_to_one.axes[2] - 0x80, dy = two_to_one.axes[3] - 0x80;
+        t.check("a deflection keeps its direction through the stretch (2 to 1 in is 2 to 1 out)",
+                dx > dy && dy > 0 && std::abs(dx - 2 * dy) <= 2, std::format("{} {}", dx, dy));
+        // Along any direction the output only grows with the deflection (and never changes sign).
+        bool monotonic = true;
+        std::string where;
+        for (const int degrees : {0, 10, 30, 45, 70, 90, 135, 200, 250, 300, 345}) {
+            const double a = degrees * 3.14159265358979 / 180.0;
+            int last_x = 0, last_y = 0;
+            for (int step = 0; step <= 260; ++step) {
+                const double r = step * 0.005; // up to 1.3, past the gate
+                const int ax = static_cast<int>(std::lround(std::cos(a) * r * 32767.0));
+                const int ay = static_cast<int>(std::lround(std::sin(a) * r * 32767.0));
+                const PadFrame f = left(std::clamp(ax, -32768, 32767), std::clamp(ay, -32768, 32767));
+                const int ox = f.axes[2] - 0x80, oy = f.axes[3] - 0x80;
+                const bool sign_ok = (ox == 0 || (ox > 0) == (ax > 0)) && (oy == 0 || (oy > 0) == (ay > 0));
+                if (!sign_ok || std::abs(ox) < std::abs(last_x) || std::abs(oy) < std::abs(last_y)) {
+                    monotonic = false;
+                    where = std::format("{} degrees at {:.3f}: {},{} after {},{}", degrees, r, ox, oy, last_x, last_y);
+                }
+                last_x = ox;
+                last_y = oy;
+            }
+        }
+        t.check("along every direction the output only grows with the deflection", monotonic, where);
+
+        // Keys: a diagonal is a full push of both, so it reaches the corner, and opposite keys still cancel.
+        const PadFrame w_d = keys({Control::LeftStickUp, Control::LeftStickRight}),
+                       w_a = keys({Control::LeftStickUp, Control::LeftStickLeft}),
+                       s_d = keys({Control::LeftStickDown, Control::LeftStickRight}),
+                       s_a = keys({Control::LeftStickDown, Control::LeftStickLeft});
+        t.check("a keyboard diagonal (W+D, W+A, S+D, S+A) reaches 0 and 255 on both axes, and the game runs",
+                w_d.axes[2] == 255 && w_d.axes[3] == 0 && w_a.axes[2] == 0 && w_a.axes[3] == 0 &&
+                    s_d.axes[2] == 255 && s_d.axes[3] == 255 && s_a.axes[2] == 0 && s_a.axes[3] == 255 &&
+                    run_of(w_d) == Move::Run && run_of(s_a) == Move::Run,
+                std::format("{},{} {},{} {},{} {},{}", w_d.axes[2], w_d.axes[3], w_a.axes[2], w_a.axes[3], s_d.axes[2],
+                            s_d.axes[3], s_a.axes[2], s_a.axes[3]));
+        const PadFrame ijkl = keys({Control::RightStickUp, Control::RightStickRight});
+        t.check("... the right stick's keys too (I+L), leaving the left stick centred",
+                ijkl.axes[0] == 255 && ijkl.axes[1] == 0 && ijkl.axes[2] == 0x80 && ijkl.axes[3] == 0x80);
+        const PadFrame cancel = keys({Control::LeftStickLeft, Control::LeftStickRight, Control::LeftStickUp}),
+                       cancel_y = keys({Control::LeftStickUp, Control::LeftStickDown, Control::LeftStickRight});
+        t.check("opposite keys cancel on their own axis only, so the other key still goes all the way",
+                cancel.axes[2] == 0x80 && cancel.axes[3] == 0 && cancel_y.axes[2] == 255 && cancel_y.axes[3] == 0x80,
+                std::format("{},{} {},{}", cancel.axes[2], cancel.axes[3], cancel_y.axes[2], cancel_y.axes[3]));
+        // The pad's own deflection and a key together: the key wins on its axis, the pad's deflection stays on the
+        // other (0.707 down is byte 0xDB, and the circle needs no stretch because the key's axis is already full).
+        Snapshot mixed;
+        mixed.gamepad = true;
+        mixed.axes[sdl::kAxisLeftX] = -kFull;
+        mixed.axes[sdl::kAxisLeftY] = kFull;
+        mixed.keys.set(static_cast<size_t>(defaults.controls[static_cast<size_t>(Control::LeftStickRight)].key));
+        const PadFrame mix = compute_frame(defaults, mixed);
+        t.check("a key moves its axis all the way over the pad's deflection of that axis, the other axis is the pad's",
+                mix.axes[2] == 255 && mix.axes[3] >= 0xD8 && mix.axes[3] <= 0xDC && run_of(mix) == Move::Run,
+                std::format("{},{}", mix.axes[2], mix.axes[3]));
     }
     {
         // Remapping: a key moves, taking it from its old control.

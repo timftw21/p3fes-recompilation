@@ -93,7 +93,9 @@ struct PadFrame {
     bool operator==(const PadFrame&) const = default;
 };
 
-// The stick radius below which a gamepad stick reads as centred (0 to 0.9 of full travel).
+// The stick radius below which a gamepad stick reads as centred (0 to 0.9 of full travel). Beyond it the deflection
+// is rescaled to 0-1 (full from 95% of the travel) and the round host gate is stretched onto a DualShock 2's square one, so that a full diagonal
+// reaches 0x00 / 0xFF on both axes (the game runs only from a stick length of 125 of 128; input_map.cpp, stick()).
 PadFrame compute_frame(const Bindings& bindings, const Snapshot& snapshot, float dead_zone = 0.2f);
 
 // The word and axes packed into one 64-bit value for the atomic the EE thread reads: buttons (a 1 for down) in

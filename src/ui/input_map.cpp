@@ -64,13 +64,32 @@ bool control_down(const Binding& b, const Snapshot& s) {
 }
 
 // A stick axis pair after a radial dead zone, scaled to 0-255 with 0x80 the centre.
+//
+// A host stick is a round gate: a full diagonal push reads about (0.707, 0.707), or a little less, so a mapping
+// that keeps the circle never lets a diagonal pass 0x26/0xDA. A DualShock 2 reads each axis on its own, its gate
+// is square-ish, and a full diagonal reaches (or nearly reaches) 0x00/0xFF on both axes. The game depends on
+// that: its field mover (guest 0x001e05b0, knowledge/iop_services.md S-PAD-LIVE) runs only when the length of
+// (x - 128, y - 128) is at least 125, which a round-gate diagonal never reaches, so the protagonist walked.
+// So after the dead zone the circle is stretched radially onto the square: the magnitude (0 at the dead zone,
+// 1 at the full radius) becomes the larger of the two axes' deflections, and the direction is kept. A cardinal
+// push is untouched (the factor is 1), a full diagonal gives (1, 1), and along any direction the result grows
+// with the magnitude. It is the radial map 1 / max(|cos t|, |sin t|), cheap (one square root and one divide).
+//
+// A DualShock 2's axes also saturate before the stick meets its gate, and the game runs only from a length of 125
+// of 128 (a cardinal byte of 0xFD), so the outer 5% of the host travel reads as full: the magnitude reaches 1 at
+// kOuterEdge. A pad that stops a little short of its gate (worn, or a low-travel stick) still runs; a cardinal push
+// runs from about 93% of the travel with the default dead zone.
+constexpr float kOuterEdge = 0.95f; // above the largest dead zone (0.9)
+
 void stick(float x, float y, float dead_zone, u8& out_x, u8& out_y) {
     const float length = std::sqrt(x * x + y * y);
     if (length <= dead_zone) {
         out_x = out_y = 0x80;
         return;
     }
-    const float scaled = std::min(1.0f, (length - dead_zone) / (1.0f - dead_zone)) / length;
+    const float magnitude = std::min(1.0f, (length - dead_zone) / (kOuterEdge - dead_zone));
+    // length * max(|cos t|, |sin t|) is the larger axis, and it is positive because length > dead_zone >= 0.
+    const float scaled = magnitude / std::max(std::fabs(x), std::fabs(y));
     const auto to_byte = [](float v) {
         return static_cast<u8>(std::clamp(std::lround(128.0f + v * 128.0f), 0l, 255l));
     };
