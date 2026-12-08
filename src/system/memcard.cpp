@@ -1,6 +1,7 @@
 #include "system/memcard.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 
@@ -16,48 +17,98 @@ constexpr u16 kDirectoryMode = 0x8427, kFileMode = 0x8497;
 constexpr size_t kEntrySize = 512, kDataAlign = 1024;
 constexpr s64 kFileTimeToUnix = 11644473600;
 
-system::DateTime file_time_to_date_time(const fs::path& path) {
-    std::error_code ec;
-    const auto t = fs::last_write_time(path, ec);
-    if (ec) return {};
-    // The file clock counts from 1601-01-01 (the Windows FILETIME epoch); unix time is 11,644,473,600 s later.
-    const s64 since_1601 = std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
-    return system::date_time_from_unix(since_1601 - kFileTimeToUnix, 0);
+system::DateTime from_file_time(FILETIME time, int offset_minutes) {
+    const u64 ticks = u64{time.dwHighDateTime} << 32 | time.dwLowDateTime;
+    return system::date_time_from_unix(static_cast<s64>(ticks / 10'000'000) - kFileTimeToUnix, offset_minutes);
 }
 
-void set_file_time(const fs::path& path, const system::DateTime& t) {
-    if (t.year < 1980) return;
-    std::error_code ec;
-    const auto since_1601 = std::chrono::seconds(system::unix_from_date_time(t, 0) + kFileTimeToUnix);
-    fs::last_write_time(path, fs::file_time_type(std::chrono::duration_cast<fs::file_time_type::duration>(since_1601)),
-                        ec);
+void set_file_times(const fs::path& path, const system::DateTime& created, const system::DateTime& modified) {
+    const auto convert = [](const system::DateTime& t, FILETIME& ft) {
+        SYSTEMTIME st{};
+        st.wYear = t.year, st.wMonth = t.month, st.wDay = t.day;
+        st.wHour = t.hour, st.wMinute = t.minute, st.wSecond = t.second;
+        return SystemTimeToFileTime(&st, &ft);
+    };
+    FILETIME c{}, m{};
+    const FILETIME* creation = convert(created, c) ? &c : nullptr;
+    const FILETIME* modification = convert(modified, m) ? &m : nullptr;
+    if (!creation && !modification) return;
+    HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) fail("cannot set the time on {}", display(path));
+    const bool saved = SetFileTime(h, creation, nullptr, modification) != 0;
+    CloseHandle(h);
+    if (!saved) fail("cannot set the time on {}", display(path));
 }
 
 std::vector<u8> read_all(const fs::path& path) { return read_file(path); }
 
 } // namespace
 
-u64 clusters_for(u64 bytes) { return (bytes + 1023) / 1024; }
+EntryTimes entry_times(const fs::path& path, int offset_minutes) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+        fail("cannot read the time on {}", display(path));
+    return {from_file_time(data.ftCreationTime, offset_minutes), from_file_time(data.ftLastWriteTime, offset_minutes)};
+}
 
-u64 used_clusters(const fs::path& card) {
+void replace_contents(const fs::path& card, const fs::path& target, std::span<const u8> data) {
+    CardStaging staging(card);
+    const fs::path temp = staging.path / "write";
+    write_file(temp, data);
+    WIN32_FILE_ATTRIBUTE_DATA original{};
+    if (!GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &original))
+        fail("cannot read the creation time of {}", display(target));
+    HANDLE h = CreateFileW(temp.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) fail("cannot open the new card file");
+    const bool ok = SetFileTime(h, &original.ftCreationTime, nullptr, nullptr) != 0;
+    CloseHandle(h);
+    if (!ok) fail("cannot preserve the creation time of {}", display(target));
+    fs::rename(temp, target);
+}
+
+bool linked_entry(const fs::path& path) {
+    const DWORD flags = GetFileAttributesW(path.c_str());
+    return flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+CardStaging::CardStaging(const fs::path& card) {
+    static std::atomic<u64> serial{0};
+    fs::create_directories(card);
+    do {
+        path = card.parent_path() / std::format(".p3fes-card-{}-{}", GetCurrentProcessId(), serial.fetch_add(1));
+    } while (!fs::create_directory(path));
+}
+
+CardStaging::~CardStaging() {
     std::error_code ec;
-    u64 used = 0;
-    const auto directory_clusters = [&](const fs::path& dir) {
-        u64 entries = 2;
-        for (const auto& e : fs::directory_iterator(dir, ec)) {
-            (void)e;
+    if (!keep) fs::remove_all(path, ec);
+}
+
+u64 clusters_for(u64 bytes) { return bytes / 1024 + (bytes % 1024 != 0); }
+
+u64 directory_clusters(const fs::path& directory, unsigned extra_entries) {
+    u64 entries = 2 + extra_entries;
+    if (fs::exists(directory))
+        for (const auto& entry : fs::directory_iterator(directory)) {
+            (void)entry;
             ++entries;
         }
-        return (entries + 1) / 2;
-    };
-    used += directory_clusters(card);
-    for (const auto& e : fs::directory_iterator(card, ec)) {
-        if (e.is_directory(ec)) {
+    return (entries + 1) / 2;
+}
+
+u64 used_clusters(const fs::path& card) {
+    if (linked_entry(card)) return kAllocatableClusters;
+    u64 used = directory_clusters(card);
+    if (!fs::exists(card)) return used;
+    for (const auto& e : fs::directory_iterator(card)) {
+        if (linked_entry(e.path())) continue;
+        if (e.is_directory()) {
             used += directory_clusters(e.path());
-            for (const auto& f : fs::directory_iterator(e.path(), ec))
-                if (f.is_regular_file(ec)) used += clusters_for(f.file_size(ec));
-        } else if (e.is_regular_file(ec)) {
-            used += clusters_for(e.file_size(ec));
+            for (const auto& f : fs::directory_iterator(e.path()))
+                if (!linked_entry(f.path()) && f.is_regular_file()) used += clusters_for(f.file_size());
+        } else if (e.is_regular_file()) {
+            used += clusters_for(e.file_size());
         }
     }
     return used;
@@ -116,6 +167,12 @@ std::string icon_sys_title(std::span<const u8> sys) {
 
 bool valid_name(std::string_view name) {
     if (name.empty() || name.size() > 31 || name == "." || name == "..") return false;
+    if (name.back() == ' ' || name.back() == '.') return false;
+    std::string stem = lower(name.substr(0, name.find('.')));
+    while (stem.ends_with(' ')) stem.pop_back();
+    if (stem == "con" || stem == "nul" || stem == "prn" || stem == "aux" || stem == "conin$" || stem == "conout$" ||
+        (stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3] >= '0' && stem[3] <= '9'))
+        return false;
     for (const char ch : name) {
         const unsigned char c = static_cast<unsigned char>(ch);
         if (c < 0x20 || c == 0x7F || std::string_view("/\\:*?\"<>|").find(ch) != std::string_view::npos) return false;
@@ -126,32 +183,32 @@ bool valid_name(std::string_view name) {
 std::vector<SaveInfo> list_saves(const fs::path& card) {
     std::vector<SaveInfo> saves;
     std::error_code ec;
-    if (!fs::is_directory(card, ec)) return saves;
+    if (linked_entry(card) || !fs::is_directory(card, ec)) return saves;
     for (const auto& e : fs::directory_iterator(card, ec)) {
-        if (!e.is_directory(ec)) continue;
+        if (linked_entry(e.path()) || !e.is_directory(ec)) continue;
         SaveInfo s;
         s.folder = e.path().filename().string();
         s.clusters = 1;
         u64 entries = 2;
         for (const auto& f : fs::directory_iterator(e.path(), ec)) {
-            if (!f.is_regular_file(ec)) continue;
-            const std::string name = f.path().filename().string();
-            if (name.ends_with(".tmp")) continue;
+            if (linked_entry(f.path()) || !f.is_regular_file(ec)) continue;
             ++s.files, ++entries;
             const u64 size = f.file_size(ec);
+            if (ec) continue;
             s.bytes += size;
             s.clusters += clusters_for(size);
         }
         s.clusters = (entries + 1) / 2 + (s.clusters - 1);
         const fs::path icon = e.path() / "icon.sys";
-        if (fs::is_regular_file(icon, ec)) {
+        if (!linked_entry(icon) && fs::is_regular_file(icon, ec)) {
             try {
                 s.title = icon_sys_title(read_all(icon));
             } catch (const std::exception&) {
             }
         }
         s.carry_over = s.folder.starts_with("BASLUS-21569Save");
-        s.modified = file_time_to_date_time(e.path());
+        try { s.modified = entry_times(e.path()).modified; }
+        catch (const std::exception&) { continue; }
         saves.push_back(std::move(s));
     }
     std::ranges::sort(saves, [](const SaveInfo& a, const SaveInfo& b) { return a.folder < b.folder; });
@@ -203,7 +260,7 @@ bool parse_psu(std::span<const u8> bytes, PsuSave& save, std::string& error) {
     }
     const auto entry_name = [&](size_t at) { return std::string(c_string(bytes.subspan(at + 0x40, 32))); };
     const u16 mode = load<u16>(bytes, 0);
-    if (!(mode & 0x20)) {
+    if ((mode & 0x30) != 0x20) {
         error = "this file does not start with a save folder entry, so it is not a .psu save";
         return false;
     }
@@ -231,13 +288,18 @@ bool parse_psu(std::span<const u8> bytes, PsuSave& save, std::string& error) {
         const system::DateTime created = system::decode_mc_time(bytes.data() + at + 8);
         const system::DateTime modified = system::decode_mc_time(bytes.data() + at + 0x18);
         at += kEntrySize;
-        if (m & 0x10) {
+        if (i < 2) {
+            if ((m & 0x30) != 0x20 || name != (i == 0 ? "." : "..")) {
+                error = "the .psu save has invalid directory entries";
+                return false;
+            }
+        } else if ((m & 0x30) == 0x10) {
             if (!valid_name(name)) {
                 error = std::format("the .psu save holds a file named '{}', which a memory card cannot hold", name);
                 return false;
             }
             const size_t padded = (static_cast<size_t>(size) + kDataAlign - 1) / kDataAlign * kDataAlign;
-            if (size > (8u << 20) || at + size > bytes.size()) {
+            if (size > (8u << 20) || padded > bytes.size() - at) {
                 error = std::format("the file '{}' in the .psu save is cut short", name);
                 return false;
             }
@@ -246,8 +308,8 @@ bool parse_psu(std::span<const u8> bytes, PsuSave& save, std::string& error) {
             f.data.assign(bytes.begin() + static_cast<std::ptrdiff_t>(at),
                           bytes.begin() + static_cast<std::ptrdiff_t>(at + size));
             save.files.push_back(std::move(f));
-            at += std::min(padded, bytes.size() - at);
-        } else if (!(m & 0x20) || (name != "." && name != "..")) {
+            at += padded;
+        } else {
             error = std::format("the .psu save holds an entry '{}' this build does not understand", name);
             return false;
         }
@@ -263,33 +325,35 @@ bool read_save(const fs::path& card, std::string_view folder, PsuSave& save, std
     }
     const fs::path dir = card / std::string(folder);
     std::error_code ec;
-    if (!fs::is_directory(dir, ec)) {
+    if (linked_entry(card) || linked_entry(dir) || !fs::is_directory(dir, ec)) {
         error = std::format("the card has no save '{}'", folder);
         return false;
     }
     save.folder = std::string(folder);
-    std::vector<fs::path> names;
-    for (const auto& f : fs::directory_iterator(dir, ec))
-        if (f.is_regular_file(ec) && !f.path().filename().string().ends_with(".tmp")) names.push_back(f.path());
-    std::ranges::sort(names);
-    system::DateTime newest;
-    bool first = true;
     try {
+        std::vector<fs::path> names;
+        for (const auto& f : fs::directory_iterator(dir)) {
+            if (linked_entry(f.path()) || !f.is_regular_file() || !valid_name(f.path().filename().string())) {
+                error = "the save contains an entry that cannot be exported";
+                return false;
+            }
+            names.push_back(f.path());
+        }
+        std::ranges::sort(names);
         for (const fs::path& p : names) {
             PsuFile f;
             f.name = p.filename().string();
             f.data = read_all(p);
-            f.created = f.modified = file_time_to_date_time(p);
-            if (first || system::unix_from_date_time(f.modified, 0) > system::unix_from_date_time(newest, 0))
-                newest = f.modified;
-            first = false;
+            const auto times = entry_times(p);
+            f.created = times.created, f.modified = times.modified;
             save.files.push_back(std::move(f));
         }
+        const auto times = entry_times(dir);
+        save.created = times.created, save.modified = times.modified;
     } catch (const std::exception& e) {
         error = std::format("a file of the save could not be read: {}", e.what());
         return false;
     }
-    save.created = save.modified = newest;
     return true;
 }
 
@@ -298,46 +362,73 @@ bool write_save(const fs::path& card, const PsuSave& save, bool replace, std::st
         error = "that is not a save folder name";
         return false;
     }
-    std::error_code ec;
     const fs::path target = card / save.folder;
-    const bool exists = fs::exists(target, ec);
-    if (exists && !replace) {
-        error = std::format("the card already holds a save named '{}'", save.folder);
-        return false;
-    }
-    // Room: the new save's clusters against the free space plus what the old one gives back.
-    u64 needed = (save.files.size() + 2 + 1) / 2;
-    for (const PsuFile& f : save.files) needed += clusters_for(f.data.size());
-    needed += 1; // the save's entry in the root directory (the root's own clusters grow every second entry)
-    u64 available = free_clusters(card);
-    if (exists) {
-        u64 old = 1;
-        for (const auto& f : fs::directory_iterator(target, ec))
-            if (f.is_regular_file(ec)) old += clusters_for(f.file_size(ec));
-        available += old;
-    }
-    if (needed > available) {
-        error = std::format("the card has {} KB free and the save needs about {} KB", available, needed);
-        return false;
-    }
-    const fs::path staging = card.parent_path() / (card.filename().string() + ".import");
     try {
-        fs::remove_all(staging, ec);
-        fs::create_directories(staging);
-        for (const PsuFile& f : save.files) {
-            if (!valid_name(f.name)) {
-                error = std::format("'{}' is not a file name a memory card can hold", f.name);
-                fs::remove_all(staging, ec);
+        const bool exists = fs::exists(target);
+        if (linked_entry(card) || linked_entry(target) || (exists && !fs::is_directory(target))) {
+            error = "the destination is not a regular save folder";
+            return false;
+        }
+        if (exists && !replace) {
+            error = std::format("the card already holds a save named '{}'", save.folder);
+            return false;
+        }
+        u64 needed = (save.files.size() + 3) / 2;
+        for (const PsuFile& file : save.files) {
+            if (!valid_name(file.name)) {
+                error = "the save contains an invalid file name";
                 return false;
             }
-            write_file(staging / f.name, f.data);
-            set_file_time(staging / f.name, f.modified);
+            needed += clusters_for(file.data.size());
         }
-        if (exists) fs::remove_all(target, ec);
-        fs::create_directories(card);
-        fs::rename(staging, target);
+        u64 occupied = used_clusters(card);
+        if (exists) {
+            occupied -= directory_clusters(target);
+            for (const auto& f : fs::directory_iterator(target)) {
+                if (linked_entry(f.path()) || !f.is_regular_file()) {
+                    error = "the old save contains an unsupported directory entry";
+                    return false;
+                }
+                occupied -= clusters_for(f.file_size());
+            }
+        } else {
+            needed += directory_clusters(card, 1) - directory_clusters(card);
+        }
+        const u64 available = kAllocatableClusters - std::min(occupied, kAllocatableClusters);
+        if (needed > available) {
+            error = std::format("the card has {} KB free and the save needs {} KB", available, needed);
+            return false;
+        }
+        CardStaging staging(card);
+        const fs::path incoming = staging.path / "new", backup = staging.path / "previous";
+        fs::create_directory(incoming);
+        for (const PsuFile& f : save.files) {
+            const fs::path dest = incoming / f.name;
+            if (fs::exists(dest)) {
+                error = std::format("the save contains a duplicate file name '{}'", f.name);
+                return false;
+            }
+            write_file(dest, f.data);
+            set_file_times(dest, f.created, f.modified);
+        }
+        set_file_times(incoming, save.created, save.modified);
+        if (exists) fs::rename(target, backup);
+        try {
+            fs::rename(incoming, target);
+        } catch (...) {
+            if (exists) {
+                staging.keep = true;
+                std::error_code restore;
+                fs::rename(backup, target, restore);
+                if (restore) {
+                    error = std::format("could not restore the original save. Its files are in {}", display(backup));
+                    return false;
+                }
+                staging.keep = false;
+            }
+            throw;
+        }
     } catch (const std::exception& e) {
-        fs::remove_all(staging, ec);
         error = std::format("the save could not be written: {}", e.what());
         return false;
     }
@@ -360,6 +451,10 @@ bool import_psu(const fs::path& psu, const fs::path& card, bool replace, std::st
                 std::string& error) {
     std::vector<u8> bytes;
     try {
+        if (fs::file_size(psu) > kAllocatableClusters * kDataAlign + 4097ull * kEntrySize) {
+            error = "the archive is larger than a single memory card save";
+            return false;
+        }
         bytes = read_file(psu);
     } catch (const std::exception& e) {
         error = std::format("the file could not be read: {}", e.what());
@@ -378,7 +473,7 @@ bool delete_save(const fs::path& card, std::string_view folder, std::string& err
         return false;
     }
     std::error_code ec;
-    if (!fs::is_directory(card / std::string(folder), ec)) {
+    if (linked_entry(card) || linked_entry(card / std::string(folder)) || !fs::is_directory(card / std::string(folder), ec)) {
         error = "the card has no such save";
         return false;
     }

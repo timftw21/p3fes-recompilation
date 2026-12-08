@@ -69,9 +69,12 @@ s32 request_of(PadSlot& s) {
 } // namespace
 
 // scePadInit(mode) (0x00511138): binds the PADMAN servers, checks the module's version and clears the port table. The
-// native only records it: *0x00782748 = 1 and no user callback.
+// native also resets the open slots, sets *0x00782748 and clears the user callback.
 void pad_init(Context& c) {
     Services& s = services();
+    // The common initialization at 0x005112d0 clears both port tables even on a repeated call.
+    s.pad.slots = {};
+    if (s.pad.live) s.pad.live->store_rumble({});
     s.pad.initialised = true;
     wr32(kPadStateInitFlag, 1);
     wr32(kPadCallbackSlot, 0);

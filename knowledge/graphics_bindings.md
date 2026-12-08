@@ -194,17 +194,15 @@ arguments, records the call and changes no register.
   (type 4 and the others) with the raster's width, height and a GS pixel
   format. Type and format come from the creation flags (a2). The width,
   height and depth come from the raster structure at +0xC, +0x10 and +0x14,
-  found in the first two arguments by plausibility (the first run's 640 x
-  448 x 32 camera rasters confirm the offsets). UNVERIFIED: the pixel
-  format mapping (8888 and 32 to PSMCT32, 888 and 24 to PSMCT24, PAL8 to
-  PSMT8, PAL4 to PSMT4, the others to PSMCT16) and the argument order
-  of the lock functions.
+  addressed by a1. The disc routine copies a1 at 0x004db370 (create) and
+  0x004dd2f4 (destroy). Lock, unlock and palette unlock also read the raster
+  through a1 at 0x004de0dc, 0x004decf0 and 0x004defdc. The pixel format
+  mappings for less common raster types remain unverified.
 - **G-RW-LOCK** A read lock (mode bit 2) records a Readback, a write lock
   followed by an unlock (mode bit 1) an Upload of the raster's pixels.
 - **G-RW-STATE** `RwDevice.fpRenderStateSet` keeps RenderWare's states
   as the GS state a draw would use: texture raster, texture address
-  (clamp, else repeat), depth test, depth write, texture filter (linear
-  or better is bilinear), the source and destination blend pairs (source
+  (clamp, else repeat), depth test, depth write, texture filter (the table at 0x007bccc0 and PS2All helper at 0x0049ca50 select bilinear within a level for modes 2, 4 and 6), the source and destination blend pairs (source
   alpha over, additive by alpha and additive map to the GS blend
   equation; other pairs are counted), fog enable and colour. Other states
   are counted. UNVERIFIED: the numbers are RenderWare 3's, recalled.

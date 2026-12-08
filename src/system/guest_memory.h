@@ -12,6 +12,11 @@ namespace p3fes::system {
 
 inline u8* guest_ptr(u32 address) { return layout::host_address(address); }
 
+inline bool guest_ram_range(u32 address, u64 bytes) {
+    u32 offset;
+    return layout::ram_offset(address, offset) && bytes <= layout::kRamSize - offset;
+}
+
 template <class T> inline T guest_read(u32 address) {
     T value;
     std::memcpy(&value, guest_ptr(address), sizeof(T));

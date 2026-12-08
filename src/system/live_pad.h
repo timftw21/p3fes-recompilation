@@ -14,7 +14,7 @@ struct LivePad {
     std::atomic<u32> rumble{0};                // small motor strength 0-0xFFFF in bits 0-15, large motor in bits 16-31
     std::atomic<u32> mode{0x41};               // the pad id the game selected: 0x41 digital, 0x73 analog
     std::atomic<u64> reads{0};
-    std::atomic<u32> cards_changed{0}; // the overlay changed a memory card: libmc2 sees "media changed"
+    std::atomic<u32> cards_changed{0}; // bit per changed slot, consumed by libmc2
 
     void store_frame(const input::PadFrame& f) { frame.store(input::pack_frame(f), std::memory_order_relaxed); }
     void store_rumble(input::Rumble r) {

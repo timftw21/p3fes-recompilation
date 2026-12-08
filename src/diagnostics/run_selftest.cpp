@@ -435,11 +435,30 @@ void main_deadlocks(Context& c) {
 
 // The same wait, with an alarm that will signal the semaphore (SetAlarm: 1 ms in bus clocks): not a deadlock.
 void alarm_signals_sema(Context& c) {
+    if (c.gpr[5].lo == 147'456) {
+        c.gpr[2].lo = 1; // the SDK rounds this repeat interval up to 14,745 bus clocks
+        return;
+    }
+    note(c.gpr[5].lo == 162'201 && c.gpr[6].lo >= 162'201 ? 3 : -3);
     const u64 sema = c.gpr[7].lo; // handler(id, delay, elapsed, argument)
     ksys(c, -67, sema);           // iSignalSema(argument)
     c.gpr[2].lo = 0;              // the alarm is over
 }
 void main_alarm_wakes(Context& c) {
+    Kernel& k = *running_kernel();
+    std::array<s32, 64> ids{};
+    bool pool_ok = true;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        ids[i] = k.set_alarm(UINT64_MAX, kHandler, 0, 0);
+        pool_ok &= (static_cast<u32>(ids[i]) >> 8) == (0x0096D3C0u >> 4) + i;
+    }
+    pool_ok &= k.set_alarm(1, kHandler, 0, 0) < 0;
+    for (const s32 id : ids) pool_ok &= k.release_alarm(id);
+    for (int i = 0; i < 300; ++i) {
+        const s32 id = k.set_alarm(UINT64_MAX, kHandler, 0, 0);
+        pool_ok &= k.release_alarm(id);
+    }
+    note(pool_ok ? 4 : -4);
     const u32 s = create_sema(c, 0, 1);
     c.gpr[4].lo = 147'456; // one millisecond of bus clocks
     c.gpr[5].lo = kHandler;
@@ -684,9 +703,9 @@ int thread_selftest(JsonWriter& out) {
         run_scenario(s);
         // One millisecond of bus clocks is 294,912 EE cycles; the clock jumps to the alarm, whose handler signals
         // the semaphore main waits on.
-        check("a pending alarm is not a deadlock: it fires on the virtual clock at its time, in interrupt context",
-              exited(s) && s.trace == std::vector<int>{1, 2} && s.result.alarms_fired == 1 &&
-                  s.result.cycles >= 294'912ull && s.result.cycles < 300'000ull,
+        check("the 64-node alarm pool supports repeated releases and the SDK minimum repeat interval",
+              exited(s) && s.trace == std::vector<int>{4, 1, 3, 2} && s.result.alarms_fired == 2 &&
+                  s.result.cycles >= 324'402ull && s.result.cycles < 330'000ull,
               describe(s) + std::format(" cycles {}", s.result.cycles));
     }
     {

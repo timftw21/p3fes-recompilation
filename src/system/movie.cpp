@@ -70,7 +70,7 @@ constexpr u64 kPrepareCycles = kEeHz / 10;
 MovieState& movies() { return services().movie; }
 
 // The movies' audio (DESIGN.txt section 5). The decoder hands each block of samples to this queue on its own thread; the
-// EE thread moves the blocks the video has reached into the mixer's movie slot (mwPlyGetCurFrm), so the samples reach
+// EE thread moves the blocks the video has reached into the mixer's movie slot when the player's clock advances, so the samples reach
 // the mixer at the same virtual times in every run and start with the movie's first picture.
 // How far ahead of the picture just given the audio is moved into the mixer (seconds): the mixer's stream ring holds
 // more than a second, so this only keeps it from running dry between two frames.
@@ -125,46 +125,41 @@ std::string upper_base(const std::string& path) {
     return base;
 }
 
-Found find_file(Services& s, const std::string& raw) {
+Found find_file(Services& s, const std::string& raw, const std::string& requested) {
     open_volumes(s);
     // The directory comes from the path the game's start wrapper was given (M-PATH): the wrapper splits it, makes the
     // directory CRI's current one (0x00101520) and starts the player with the name alone. Two movies share a name
     // (SFD/P3CT003.SFD, 640 x 368, and SOUND/P3CT003.SFD, 512 x 448), so the name alone is not enough.
-    if (const std::string& full = s.movie.requested_path; !full.empty() && upper_base(full) == upper_base(raw)) {
-        const std::string path = normalise(full);
-        for (const auto& v : s.movie.volumes)
-            if (const IsoEntry* e = v->find(path)) return {v.get(), e};
-    }
-    const std::string path = normalise(raw);
-    for (const auto& v : s.movie.volumes)
-        if (const IsoEntry* e = v->find(path)) return {v.get(), e};
-    // The game names its movies on a device ("VOL:P3CTOP.SFD") whose default directory CRI keeps: the file of that name.
-    const size_t slash = path.find_last_of('/');
-    std::string base = path.substr(slash == std::string::npos ? 0 : slash + 1);
-    for (char& ch : base) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    for (const auto& v : s.movie.volumes)
-        for (const IsoEntry& e : v->files()) {
-            std::string name = e.path.substr(e.path.find_last_of('/') == std::string::npos ? 0 : e.path.find_last_of('/') + 1);
-            for (char& ch : name) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-            if (name == base) return {v.get(), &e};
+    const auto colon = raw.find(':');
+    const std::string device = colon == std::string::npos ? "" : lower(raw.substr(0, colon));
+    const std::string archive = device == "vol" ? "DATA.CVM" : device == "btl" ? "BTL.CVM" : device == "bgm" ? "BGM.CVM" : "";
+    if (!device.empty() && archive.empty()) return {};
+    const std::string path = normalise(requested.empty() ? raw : requested);
+    Found match;
+    for (const auto& v : s.movie.volumes) {
+        if (!archive.empty() && v->name() != archive) continue;
+        if (const auto* entry = v->find(path)) return {v.get(), entry};
+        if (path.find('/') != std::string::npos) continue;
+        for (const IsoEntry& entry : v->files()) {
+            if (upper_base(entry.path) != upper_base(path)) continue;
+            if (match.entry) return {};
+            match = {v.get(), &entry};
         }
-    return {};
+    }
+    return match;
 }
-
-u64 cycles_per_frame_num(const media::MovieInfo& i) { return kEeHz * i.fps_den; } // divided by fps_num
 
 // The movie's frame at virtual time `now`: floor((now - start) * fps / EE clock).
 s64 index_at(const MoviePlayer& p, u64 now) {
     if (now < p.play_cycle || !p.decoder) return -1;
-    const media::MovieInfo& i = p.decoder->info();
-    return static_cast<s64>((now - p.play_cycle) * i.fps_num / cycles_per_frame_num(i));
+    return p.decoder->info().frame_at(now - p.play_cycle, kEeHz);
 }
 
 // Opens the decoder for the player's path. False with the reason recorded in the movie's record.
 bool open_decoder(Services& s, MoviePlayer& p, MovieRecord& record) {
-    const Found f = find_file(s, p.path);
+    const Found f = find_file(s, p.path, record.requested);
     if (!f.entry) {
-        record.error = "the file is not in any CVM archive";
+        record.error = "the movie path is missing or ambiguous on the selected device";
         return false;
     }
     const IsoVolume* volume = f.volume;
@@ -176,7 +171,7 @@ bool open_decoder(Services& s, MoviePlayer& p, MovieRecord& record) {
         return n;
     };
     p.audio = std::make_unique<MovieAudioQueue>();
-    auto decoder = std::make_unique<media::MovieDecoder>(std::move(read), entry.size, 0, 12, p.audio.get());
+    auto decoder = std::make_unique<media::MovieDecoder>(std::move(read), entry.size, 0, 12, s.audio ? p.audio.get() : nullptr);
     if (std::string why; !decoder->open(why)) {
         record.error = why;
         return false;
@@ -200,6 +195,17 @@ void update(Services& s, MoviePlayer& p) {
     const u64 now = s.kernel.now();
     if (p.state == kPreparing && p.decoder && now >= p.play_cycle) p.state = kPlaying;
     if (p.state != kPlaying || !p.decoder) return;
+    const s64 index = index_at(p, now);
+    if (index > p.clock_index) {
+        p.decoder->discard_before(static_cast<u64>(index));
+        p.clock_index = index;
+        if (s.audio) {
+            const auto& info = p.decoder->info();
+            const double until = static_cast<double>(index) * info.fps_den / info.fps_num + kAudioLead;
+            p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
+                           std::min(until, p.decoder->audio_reached(until)));
+        }
+    }
     if (!p.decoder->finished()) return;
     if (const auto error = p.decoder->error(); !error.empty()) {
         movies().played[p.record].error = error;
@@ -208,11 +214,10 @@ void update(Services& s, MoviePlayer& p) {
         p.state = kError;
         return;
     }
-    const s64 index = index_at(p, now);
     if (index < static_cast<s64>(p.decoder->frames_total())) return;
-    if (p.loop) {
+    if (p.loop && p.decoder->frames_total()) {
         const media::MovieInfo info = p.decoder->info();
-        const u64 length = p.decoder->frames_total() * cycles_per_frame_num(info) / info.fps_num;
+        const u64 length = info.duration_ticks(p.decoder->frames_total(), kEeHz);
         finish_record(p);
         MovieRecord record = movies().played[p.record];
         p.previous_frames = record.frames_total;
@@ -225,8 +230,8 @@ void update(Services& s, MoviePlayer& p) {
             movies().played[p.record].error = record.error;
             return;
         }
-        p.play_cycle += length;
-        p.last_index = -1;
+        p.play_cycle += ((now - p.play_cycle) / length) * length;
+        p.clock_index = p.last_index = -1;
         return;
     }
     if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
@@ -247,6 +252,13 @@ void mwply_create(Context& c) {
     const u32 cprm = arg32(c, 0);
     if (!cprm) return set_result(c, 0);
     const u32 work = rd32(cprm + 0x18), work_size = rd32(cprm + 0x1C), w = rd32(cprm + 8), h = rd32(cprm + 0xC);
+    u32 offset = 0;
+    if (!layout::ram_offset(work, offset) || !guest_ram_range(work, work_size)) return set_result(c, 0);
+    for (const MoviePlayer& other : s.movie.players) {
+        u32 other_offset;
+        if (other.used && layout::ram_offset(other.work, other_offset) &&
+            offset < other_offset + other.work_size && other_offset < offset + work_size) return set_result(c, 0);
+    }
     MoviePlayer* slot = nullptr;
     for (MoviePlayer& p : s.movie.players)
         if (!p.used) {
@@ -295,6 +307,7 @@ void start_movie(Context& c, bool loop) {
     MovieRecord record;
     record.path = p->path;
     if (upper_base(s.movie.requested_path) == upper_base(p->path)) record.requested = s.movie.requested_path;
+    s.movie.requested_path.clear();
     record.started_cycle = s.kernel.now();
     ++s.movie.starts;
     if (!open_decoder(s, *p, record)) {
@@ -303,7 +316,7 @@ void start_movie(Context& c, bool loop) {
     } else {
         p->state = kPreparing;
         p->play_cycle = s.kernel.now() + kPrepareCycles;
-        p->last_index = -1;
+        p->clock_index = p->last_index = -1;
         p->holding = false;
         p->misfit_reported = false;
         p->slot = 0;
@@ -370,15 +383,6 @@ void mwply_get_cur_frm(Context& c) {
     p->holding = true;
     ++p->frames_delivered;
     ++s.movie.frames_given;
-    if (s.audio) {
-        const media::MovieInfo& info = p->decoder->info();
-        const double shown = static_cast<double>(frame.index) * info.fps_den / info.fps_num;
-        // Never "whatever the decoder thread has reached by now", which depends on thread timing and would make the
-        // mixer's input differ between runs: audio_reached() stops at a point fixed by the file and the frames taken.
-        const double until = shown + kAudioLead;
-        p->audio->drain(s.audio->mixer, p->audio_slot, static_cast<double>(s.kernel.now() - p->play_cycle) / kEeHz,
-                        std::min(until, p->decoder->audio_reached(until)));
-    }
     wr32(out + 0x00, buffer);
     wr32(out + 0x04, static_cast<u32>(frame.index));
     wr32(out + 0x08, 1);

@@ -37,7 +37,7 @@ enum class Cmd : u8 {
     Upload,        // handle, prim = Kind, a = x, b = y, c = width, d = height of the rectangle, address = the pixels'
                    // offset in DrawList::pool (rows packed), reserved = the pixel format of the data
     Readback,      // handle (target): the game read these pixels back (the renderer's service answers; counted here)
-    Clear,    // handle = the frame target (0: none), count = the depth target (0: none), a = RGBA8 colour in the GS's
+    Clear,    // handle = the frame target (0: none), d = the depth target (0: none), a = RGBA8 colour in the GS's
               // units, b = flags (1 colour, 2 depth), c = depth, address = x | y << 16 and reserved = w | h << 16
               // of the rectangle (0: the whole target)
     SetState, // handle = an index into DrawList::states

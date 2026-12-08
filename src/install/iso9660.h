@@ -15,6 +15,12 @@ struct IsoEntry {
     std::string recorded;  // the record's date and time, "YYYY-MM-DD HH:MM:SS"
 };
 
+struct IsoDirectoryEntry {
+    std::string name;
+    u32 size;
+    bool directory;
+};
+
 struct IsoVolumeInfo {
     std::string system_id, volume_id, volume_set_id, publisher_id, preparer_id, application_id;
     std::string copyright_file_id, abstract_file_id, bibliographic_file_id;
@@ -32,6 +38,7 @@ public:
     u64 base() const { return base_; }
     const IsoVolumeInfo& info() const { return info_; }
     const std::vector<IsoEntry>& files() const { return files_; }  // sorted by LBA, then path
+    const std::vector<IsoDirectoryEntry>& root_entries() const { return root_entries_; }
     const IsoEntry* find(std::string_view path) const;              // case-insensitive
 
     u64 file_offset(const IsoEntry& entry) const { return base_ + u64{entry.lba} * kSectorSize; }
@@ -47,6 +54,7 @@ private:
     std::string name_;
     IsoVolumeInfo info_;
     std::vector<IsoEntry> files_;
+    std::vector<IsoDirectoryEntry> root_entries_;
 };
 
 }  // namespace p3fes

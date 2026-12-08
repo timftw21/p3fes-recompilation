@@ -26,8 +26,7 @@ DateTime decode_mc_time(const u8 in[8]);
 // libcdvd's sceCdCLOCK: stat, second, minute, hour, pad, day, month, year, each BCD (year is the last two digits).
 void encode_cd_clock(const DateTime& t, u8 out[8]);
 
-// What the console's OSD configuration says (kernel.cpp lays ConfigParam out; ConfigParam2 is UNVERIFIED, see
-// knowledge/kernel_semantics.md): the time notation and date notation of the settings.
+// Time and date notation in the second byte of the OSD Config2Param.
 u32 osd_config2_word(bool clock_24h, u32 date_format, bool daylight_saving);
 
 } // namespace p3fes::system

@@ -65,7 +65,7 @@ A rule marked UNVERIFIED must be checked against the game's observed behaviour f
 | K-FIELD | A field lasts 24,600,576 / 5 EE cycles (4,920,115.2: 59.94 Hz, 60000/1001 a second). The vertical blank starts 240 of 262 lines into the field and ends where the next field begins. The field parity alternates every vertical blank. | ps2tek (NTSC 262 lines, VBOFF 240, VBON 22; 9370 bus clocks a line gives 59.95 Hz, the NTSC colour rate 59.94 Hz is used) | documented / UNVERIFIED (the 60/1.001 choice) |
 | K-SETGSCRT | `SetGsCrt(interlace, mode, frame)` records the three values in the virtual display. The clock stays NTSC; a PAL request is recorded and reported, not followed. | ps2sdk (prototype) | UNVERIFIED |
 | K-DXDY | `_GetGsDxDyOffset(mode, *dx, *dy, *dw, *dh)` writes four zeros: the virtual console has no board variation. | ps2sdk ("board-specific offsets") | UNVERIFIED |
-| K-OSD-LAYOUT | `GetOsdConfigParam(addr)` stores one word laid out as ps2sdk's libosd `ConfigParam` (recalled): spdif bit 0, screen type bits 1-2 (0 is 4:3), video output bit 3, Japanese language bit 4, PS1 driver bits 5-12, version bits 13-15 (2), language bits 16-20 (1 is English), time zone offset bits 21-31. `SetOsdConfigParam` replaces it. The values come from the settings defaults. | **recalled** | UNVERIFIED |
+| K-OSD-LAYOUT | `GetOsdConfigParam(addr)` stores one word laid out as PS2SDK's `ConfigParam`: spdif bit 0, screen type bits 1-2 (0 is 4:3), video output bit 3, Japanese language bit 4, PS1 driver bits 5-12, version bits 13-15 (2), language bits 16-20 (1 is English), time zone offset bits 21-31. `SetOsdConfigParam` replaces it. The values come from the settings defaults. | [PS2SDK osd_config.h](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/osd_config.h) | documented |
 | K-MEMORY | `GetMemorySize` returns 0x02000000. | ps2tek (7Fh) | documented |
 | K-TLB | There is no TLB: the guest window is the console's map. `_InitTLB` and `_SetTLBEntry` return 0, are counted and change nothing. The game calls them only from its exit path. | **observed**; own choice | UNVERIFIED |
 | K-ALARM | libkernl's timer and alarm module is bound at its five public functions onto the virtual clock; see "Alarms" below for the rules. | **observed** | documented by the code |
@@ -169,7 +169,7 @@ interrupt handler 0x0050e250. It is bound at its five public functions
 0x0050def0, the microseconds to bus clocks conversion 0x0050eee0 and `SetAlarm`
 in its two forms 0x0050f090 and 0x0050f1c0. Everything else in the module is
 reached only through them; after the binding no translated code touches the
-SDK's alarm pool (0x0096d7c0, 0x00780b48) or timer 2 or 3 (the kernel patch
+SDK's user alarm nodes (0x0096d3c0), free-list head (0x0096d7c0), timer state (0x00780b48) or timer 2 or 3 (the kernel patch
 installer that read timer 3's MODE is bound empty). 0x0050f2b0-0x0050f470 (the
 release functions and a handler registrar) have no callers and are not
 translated.
@@ -184,14 +184,17 @@ translated.
 - **K-ALARM-HANDLER** The handler is called in interrupt context as
   `handler(id, delay, elapsed, argument)` with the gp of the caller of
   SetAlarm, times in bus clocks (the trampoline 0x0050f030 under the timer
-  handler). Result 0 or -1 releases the alarm; n > 0 fires it again n bus
-  clocks after the time it was due (the delay grows by n, so a periodic alarm
-  does not drift). Source: **observed** (0x0050f030, 0x0050e250).
-- **K-ALARM-ID** One id format for every alarm: the pool slot in bits 8 up, a
-  generation in bits 1-7 and bit 0 set, like the SDK's own ids. Callers only
-  hand an id back. SetAlarm with no handler returns 0x80000016, with the pool
-  full 0x80008005 (128 alarms). Source: **observed** for the errors; the id
-  layout **own choice**. UNVERIFIED.
+  handler). A zero return releases both the user node and the timer. Returning
+  -1 directly retires the timer while the user node stays allocated. Other
+  return values are unsigned 64-bit repeat intervals. The handler adds at least
+  14,745 bus clocks to the scheduled delay. The comparison and addition are at
+  0x0050e3a8 through 0x0050e3f0. **Observed**.
+- **K-ALARM-ID** The initializer at 0x0050efe0 links 64 consecutive 16-byte
+  user nodes starting at 0x0096d3c0. Released nodes return to the front.
+  The user ID is `(node_address << 4) | (timer_id & 0xfe) | 1`.
+  The timer allocator increments a counter at 0x0050e620 before packing
+  the generation. SetAlarm returns 0x80000016 for a missing handler and
+  0x80008005 for an exhausted pool. **Observed**.
 - **K-TIMER-SERVICE** InitTimer records the clock source and StartTimer returns
   0 the first time, 1 after (the SDK returns 1 when the counter was already
   enabled). The virtual clock always runs. Source: **observed**.
@@ -281,8 +284,8 @@ each VBLANK start, before the interrupt is raised, and `FramePacer`
 - **K-CONFIG** The system configuration is answered from the settings when
   the game starts: the time zone offset into `GetOsdConfigParam`'s word
   (K-OSD-LAYOUT), language English and screen 4:3 fixed, and the date and time
-  notation into `Kernel::osd_config2` (ConfigParam2's layout is recalled and
-  **UNVERIFIED**). The executable calls no `sceCdReadClock` and no
+  notation into bits 12 through 15 of `Kernel::osd_config2`. Its upper bytes
+  hold version 2 and the language, as defined in PS2SDK's `Config2Param`. The executable calls no `sceCdReadClock` and no
   `GetOsdConfigParam2` (`iop_services.md` S-CDVD-API; no stub for syscalls 110
   and 111 is in `syscall_sites.tsv`), so no game code reads the date format:
   it is carried for the day a build binds them. The one visible clock is the

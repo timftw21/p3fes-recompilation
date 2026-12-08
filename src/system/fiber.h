@@ -1,7 +1,7 @@
 #pragma once
 // Guest threads as user-mode contexts on one host thread (DESIGN.txt section 3): an in-tree context switch, not
 // Win32 fibers. Each guest thread gets its own host stack; a switch saves the callee-saved registers of the
-// Windows x64 ABI (rbx, rbp, rdi, rsi, r12-r15, xmm6-xmm15) on the old stack, swaps the stack pointer and
+// Windows x64 ABI (rbx, rbp, rdi, rsi, r12-r15, xmm6-xmm15, MXCSR and the x87 control word) on the old stack, swaps the stack pointer and
 // restores them from the new one. It also points the TEB's StackBase, StackLimit and DeallocationStack at the
 // new stack: structured exception dispatch and C++ exceptions check the stack pointer against them and fail
 // when it lies outside, so without this no exception could be thrown on a guest stack.

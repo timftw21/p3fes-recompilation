@@ -18,6 +18,11 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
                            const ProgramOptions& options) {
     cpu::Arena arena;
     arena.load_image(image);
+    struct FunctionTableScope {
+        size_t size = 0;
+        const cpu::FunctionEntry* previous = cpu::function_table(size);
+        ~FunctionTableScope() { cpu::set_function_table(previous, size); }
+    } function_table_scope;
     cpu::set_function_table(table, table_size);
 
     KernelOptions kernel_options = options.kernel;
@@ -31,6 +36,8 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
         Services services(kernel, options.services);
         Watchdog watchdog(options.real_seconds);
         outcome.result = kernel.run(entry);
+        watchdog.finish();
+        outcome.watchdog_fired = watchdog.fired();
         // A diagnostic: P3FES_DUMP_ON_STOP="<hex address>:<hex bytes>;..." prints those guest bytes to stderr when the
         // run ends (the guest window is still mapped here).
         if (const char* dump = std::getenv("P3FES_DUMP_ON_STOP")) {
@@ -43,22 +50,28 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
                 if (colon == std::string::npos) continue;
                 const u32 base = static_cast<u32>(std::stoul(item.substr(0, colon), nullptr, 16));
                 const u32 bytes = static_cast<u32>(std::stoul(item.substr(colon + 1), nullptr, 16));
-                for (u32 k = 0; k < bytes; k += 16) {
-                    std::string line = std::format("DUMP {:08x}:", base + k);
-                    for (u32 m = 0; m < 16 && k + m < bytes; m += 4) line += std::format(" {:08x}", rd32(base + k + m));
+                if (!arena.accessible(base, bytes)) continue;
+                for (u64 k = 0; k < bytes; k += 16) {
+                    const auto address = base + static_cast<u32>(k);
+                    std::string line = std::format("DUMP {:08x}:", address);
+                    for (u32 m = 0; m < 16 && k + m < bytes;) {
+                        if (k + m + 4 <= bytes) {
+                            line += std::format(" {:08x}", rd32(address + m));
+                            m += 4;
+                        } else {
+                            line += std::format(" {:02x}", guest_read<u8>(address + m++));
+                        }
+                    }
                     std::fprintf(stderr, "%s\n", line.c_str());
                 }
             }
         }
-        watchdog.finish();
-        outcome.watchdog_fired = watchdog.fired();
         services.finish();
         JsonWriter report;
         services.write_report(report);
         outcome.services_json = report.text();
     }
     outcome.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    cpu::set_function_table(nullptr, 0);
     return outcome;
 }
 

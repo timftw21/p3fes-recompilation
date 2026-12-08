@@ -171,7 +171,7 @@ void App::process_jobs() {
                 message = std::format("Imported {} into slot {}.", folder, job.slot + 1);
             else
                 message = "The import failed: " + error;
-            if (error.empty()) live_pad_.cards_changed.store(1);
+            if (error.empty()) live_pad_.cards_changed.fetch_or(1u << job.slot);
             break;
         }
         case CardJob::Kind::ExportFile: {
@@ -186,7 +186,7 @@ void App::process_jobs() {
         case CardJob::Kind::Delete:
             if (memcard::delete_save(card, job.folder, error)) {
                 message = std::format("Deleted {} from slot {}.", job.folder, job.slot + 1);
-                live_pad_.cards_changed.store(1);
+                live_pad_.cards_changed.fetch_or(1u << job.slot);
             } else {
                 message = "The delete failed: " + error;
             }

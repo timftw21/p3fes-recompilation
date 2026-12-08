@@ -254,9 +254,7 @@ void ps2all_record(Context& c) {
 
     // The vertices of the mesh as data: RpGeometry's morph target 0 positions, the first texture coordinate set and the
     // prelit colours (RwRGBA bytes, 0 to 255; the GS's units scale them by 0x80 / 255), as a triangle list. Decoded once
-    // and cached by a hash of what they are made from (the arrays' addresses and sizes, the mesh header's serial number
-    // and a sample of the bytes of each array): the game does not edit a geometry it draws, and one that is freed and
-    // made again at the same place differs in its sample (UNVERIFIED for a geometry edited in place).
+    // and cached by the complete source arrays, topology and flags so in-place vertex edits take effect.
     constexpr float kScale = 128.0f / 255.0f;
     // rpGEOMETRYTEXTURED (4) or rpGEOMETRYTEXTURED2 (0x80: two coordinate sets; the first is the material texture's, the
     // second a light map's): the dormitory room's walls and floor are TEXTURED2 (V-PS2ALL-UV).
@@ -277,17 +275,23 @@ void ps2all_record(Context& c) {
     const bool strip = (rd32(header) & 1) != 0;
     u64 key = 0xCBF29CE484222325ull;
     const auto mix = [&](u64 v) { key = (key ^ v) * 0x100000001B3ull, key ^= key >> 29; };
-    const auto sample = [&](u32 address, u32 bytes) {
-        if (address < 0x0010'0000 || address + bytes > 0x0200'0000) return;
-        for (u32 k = 0; k + 8 <= bytes; k += 8) mix(rd64(address + k));
+    const auto hash_array = [&](u32 address, u32 bytes) {
+        if (!guest_ram_range(address, bytes)) return false;
+        mix(bytes);
+        u32 i = 0;
+        for (; i + 8 <= bytes; i += 8) mix(rd64(address + i));
+        for (; i < bytes; ++i) mix(guest_read<u8>(address + i));
+        return true;
     };
-    mix(texcoords2), mix(skinned_geometry ? skin : 0);
-    mix(geometry), mix(mesh), mix(positions), mix(texcoords), mix(prelit), mix(normals), mix(indices), mix(flags),
-        mix(rd32(header)), mix(rd32(header + 4)), mix(vertex_count), mix(index_count), mix(strip);
-    sample(positions, std::min<u32>(vertex_count * 12, 96)), sample(positions + vertex_count * 12 - 32 * (vertex_count > 3), 32);
-    sample(indices, std::min<u32>(index_count * 2 & ~7u, 64)), sample(texcoords, textured ? std::min<u32>(vertex_count * 8, 32) : 0);
-    sample(prelit, prelit_ok ? std::min<u32>(vertex_count * 4 & ~7u, 32) : 0);
-    sample(normals, has_normals ? std::min<u32>(vertex_count * 12, 48) : 0);
+    mix(geometry), mix(mesh), mix(flags), mix(strip), mix(vertex_count), mix(index_count);
+    if (!hash_array(positions, vertex_count * 12) || !hash_array(indices, index_count * 2) ||
+        (textured && !hash_array(texcoords, vertex_count * 8)) ||
+        (textured2 && !hash_array(texcoords2, vertex_count * 8)) ||
+        (prelit_ok && !hash_array(prelit, vertex_count * 4)) ||
+        (has_normals && !hash_array(normals, vertex_count * 12)) ||
+        (skinned_geometry && (!hash_array(bone_index, vertex_count * 4) || !hash_array(bone_weight, vertex_count * 16))))
+        return void(++g.ps2all_skip_reason[3]), void(++g.ps2all_skipped);
+    mix(textured), mix(textured2), mix(prelit_ok), mix(has_normals), mix(skinned_geometry);
     std::shared_ptr<const GraphicsState::Ps2AllMesh> cached;
     if (const auto it = g.ps2all_cache.find(key); it != g.ps2all_cache.end()) {
         cached = it->second;
@@ -460,7 +464,7 @@ void ps2all_record(Context& c) {
         const u32 modes = rd32(texture + 0x50);
         st.wrap_s = ((modes >> 8) & 0xF) == 3 ? 1 : 0, st.wrap_t = ((modes >> 12) & 0xF) == 3 ? 1 : 0;
         const u32 filter = modes & 0xFF;
-        st.bilinear = filter == 2 || filter >= 4;
+        st.bilinear = rw_bilinear(filter);
         return true;
     };
     if (textured) use_texture(s, rd32(material));

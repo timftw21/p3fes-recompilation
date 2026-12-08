@@ -109,7 +109,7 @@ public:
     // Waits until the I/O thread has finished the request (the EE thread waits when it is not done by the
     // virtual time the completion is due).
     void wait(DiscRequest& request);
-    void abandon(const std::shared_ptr<DiscRequest>& request) { (void)request; } // a broken read is simply dropped
+    void abandon(const std::shared_ptr<DiscRequest>& request);
     u64 host_waits = 0; // completions the EE thread had to wait for (a host timing, not part of the guest's view)
 
 private:
@@ -149,7 +149,6 @@ struct FileEntry {
     bool on_disc = false;
     u64 position = 0;
     size_t entry_index = 0; // directory listing position
-    std::vector<std::string> names; // directory listing
 };
 
 struct FileIoState {
@@ -330,6 +329,7 @@ struct MoviePlayer {
     std::unique_ptr<MovieAudioQueue> audio;
     std::unique_ptr<media::MovieDecoder> decoder;
     u64 play_cycle = 0;   // the virtual time of frame 0 (the start of the movie)
+    s64 clock_index = -1; // last frame reached by a status or picture request
     s64 last_index = -1;  // the last frame handed to the game
     u32 slot = 0;         // which of the two frame buffers in the work area the next frame goes to
     bool holding = false; // between GetCurFrm and RelCurFrm
@@ -410,6 +410,7 @@ void mc2_close_cards(Services& services);
 fs::path scratch_card_directory(const fs::path& local);
 
 // The natives of each service (natives.h lists them; each file defines its own).
+void cdvd_abort(Services& services);
 void cdvd_complete(u64 generation, u64 unused); // the virtual-time completion event (cdvd.cpp)
 
 } // namespace p3fes::system

@@ -23,6 +23,22 @@ u64 clusters_for(u64 bytes);
 // each file ceil(size / 1024).
 u64 used_clusters(const fs::path& card);
 u64 free_clusters(const fs::path& card);
+u64 directory_clusters(const fs::path& directory, unsigned extra_entries = 0);
+bool linked_entry(const fs::path& path);
+void replace_contents(const fs::path& card, const fs::path& target, std::span<const u8> data);
+struct EntryTimes { system::DateTime created, modified; };
+EntryTimes entry_times(const fs::path& path, int offset_minutes = 0);
+
+// An exclusively created sibling of a card, on the same volume for atomic renames.
+class CardStaging {
+public:
+    explicit CardStaging(const fs::path& card);
+    ~CardStaging();
+    CardStaging(const CardStaging&) = delete;
+    CardStaging& operator=(const CardStaging&) = delete;
+    fs::path path;
+    bool keep = false;
+};
 
 // A save as the overlay lists it.
 struct SaveInfo {

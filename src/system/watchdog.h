@@ -15,12 +15,12 @@ namespace p3fes::system {
 class Watchdog {
 public:
     explicit Watchdog(double seconds) {
-        if (seconds <= 0) return;
-        thread_ = std::thread([this, seconds] {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+        if (!(seconds > 0)) return;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+        thread_ = std::thread([this, deadline] {
             while (!finished_ && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            if (finished_) return;
+            if (finished_.exchange(true)) return;
             fired_ = true;
             cpu::request_stop();
         });

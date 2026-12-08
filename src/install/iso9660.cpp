@@ -74,6 +74,10 @@ void IsoVolume::walk(u32 lba, u32 size, const std::string& prefix, int depth) {
         const u8 name_length = rec[32];
         if (33u + name_length > length) fail("{}: bad name length in {}", name_, prefix);
         std::string name(reinterpret_cast<const char*>(rec.data() + 33), name_length);
+        if (depth == 0) {
+            const std::string visible = name == std::string(1, '\0') ? "." : name == std::string(1, '\1') ? ".." : name;
+            root_entries_.push_back({visible, load<u32>(rec, 10), (rec[25] & 2) != 0});
+        }
         if (name == std::string(1, '\0') || name == std::string(1, '\1')) continue;
         if (const auto semicolon = name.find(';'); semicolon != std::string::npos) name.resize(semicolon);
         if (!name.empty() && name.back() == '.') name.pop_back();

@@ -49,7 +49,7 @@ private:
         u64 duration = 0;          // Press: frames
         u8 axis = 0, value = 0x80; // Axis: 0 rx, 1 ry, 2 lx, 3 ly
     };
-    std::vector<Event> events_; // in file order
+    std::vector<Event> events_; // sorted by frame, in file order for ties
 };
 
 } // namespace p3fes::system

@@ -56,6 +56,8 @@ Resolved resolve(const std::string& path) {
         if (part.empty() || part == ".") {
         } else if (part == "..") {
             if (!r.parts.empty()) r.parts.pop_back();
+        } else if (!memcard::valid_name(part)) {
+            r.error = kBadArgument;
         } else {
             r.parts.push_back(part);
         }
@@ -82,16 +84,17 @@ Resolved resolve(const std::string& path) {
 
 fs::path host_path(const Mc2State& m, u32 slot, const std::vector<std::string>& parts) {
     fs::path p = m.folder[slot];
-    for (const std::string& part : parts) p /= part;
+    if (memcard::linked_entry(p)) return {};
+    for (const std::string& part : parts) {
+        p /= part;
+        if (memcard::linked_entry(p)) return {};
+    }
     return p;
 }
 
 // A card's entries carry a time. Headless runs keep a fixed one (two runs are identical); in play it is the host's
 // local time in the settings' time zone (system/console_clock.h).
-void write_time(u32 at) {
-    system::DateTime time; // 2007-01-01 00:00:00
-    if (const ServiceOptions& o = services().options; o.host_clock)
-        time = date_time_from_unix(host_unix_seconds(), o.clock_offset_minutes);
+void write_time(u32 at, const DateTime& time) {
     u8 bytes[8];
     encode_mc_time(time, bytes);
     std::memcpy(guest_ptr(at), bytes, 8);
@@ -113,14 +116,15 @@ void mc2_open_cards(Services& s) {
         m.folder[1] = s.options.card_directory / "slot2";
         for (size_t i = 0; i < 2; ++i) {
             fs::create_directories(m.folder[i], ec);
-            m.present[i] = m.formatted[i] = true;
+            m.present[i] = m.formatted[i] = !ec && !memcard::linked_entry(m.folder[i]);
         }
         return;
     }
     fs::remove_all(s.options.card_directory, ec);
+    if (ec) fail("cannot reset scratch card {}", display(s.options.card_directory));
     m.folder[0] = s.options.card_directory / "slot1";
     m.folder[1] = s.options.card_directory / "slot2";
-    fs::create_directories(m.folder[0], ec);
+    fs::create_directories(m.folder[0]);
 }
 
 void mc2_close_cards(Services& s) {
@@ -143,14 +147,19 @@ s32 execute(Services& s, Mc2Command& cmd) {
     Mc2Socket& sock = m.sockets[static_cast<size_t>(cmd.socket)];
     const u32 slot = sock.slot;
     // The overlay imported, exported over or deleted a save: the library sees the card change.
-    if (s.pad.live && s.pad.live->cards_changed.exchange(0) != 0)
-        for (Mc2Socket& other : m.sockets) other.needs_revalidation = true;
+    if (s.pad.live) {
+        const u32 changed = s.pad.live->cards_changed.exchange(0);
+        for (Mc2Socket& other : m.sockets)
+            if (other.valid && (changed & (1u << other.slot))) other.needs_revalidation = true;
+    }
     const bool present = m.present[slot], formatted = m.formatted[slot];
     std::error_code ec;
+    if (present && memcard::linked_entry(m.folder[slot])) return kIoError;
     if (cmd.code == kGetInfo) {
         // The info struct {card type 2, formatted, free clusters}: nothing for an absent card, {2, 0, 0} unformatted.
         if (!present) return kNoCard;
         if (!formatted) {
+            sock.needs_revalidation = false;
             wr32(cmd.a, 2), wr32(cmd.a + 4, 0), wr32(cmd.a + 8, 0);
             return kNotFormatted;
         }
@@ -166,7 +175,9 @@ s32 execute(Services& s, Mc2Command& cmd) {
     if (!formatted && cmd.code != kFormat) return kNotFormatted;
     if (cmd.code == kFormat) {
         fs::remove_all(m.folder[slot], ec);
+        if (ec) return kIoError;
         fs::create_directories(m.folder[slot], ec);
+        if (ec) return kIoError;
         m.formatted[slot] = true;
         sock.needs_revalidation = false;
         return ec ? kIoError : kOk;
@@ -174,14 +185,17 @@ s32 execute(Services& s, Mc2Command& cmd) {
     const Resolved path = resolve(cmd.path);
     if (path.error != kOk) return path.error;
     const fs::path target = host_path(m, slot, path.parts);
+    if (target.empty()) return kBadArgument;
     const bool exists = fs::exists(target, ec);
+    if (ec) return kIoError;
     const bool is_directory = exists && fs::is_directory(target, ec);
     switch (cmd.code) {
     case kStat: {
         if (!exists) return kNotFound;
         const u32 out = cmd.a;
         std::memset(guest_ptr(out), 0, 0x38);
-        write_time(out), write_time(out + 8);
+        const auto times = s.options.host_clock ? memcard::entry_times(target, s.options.clock_offset_minutes) : memcard::EntryTimes{};
+        write_time(out, times.created), write_time(out + 8, times.modified);
         u64 size = 0;
         if (is_directory) {
             size = 2;
@@ -189,6 +203,7 @@ s32 execute(Services& s, Mc2Command& cmd) {
         } else {
             size = fs::file_size(target, ec);
         }
+        if (ec) return kIoError;
         wr32(out + 0x10, static_cast<u32>(size));
         const u32 attr = is_directory ? 0x8427u : (size > 0 ? 0x8497u : 0x8417u);
         guest_write<u16>(out + 0x14, static_cast<u16>(attr));
@@ -199,6 +214,7 @@ s32 execute(Services& s, Mc2Command& cmd) {
     case kRead: {
         if (!exists || is_directory) return kNotFound;
         const u64 length = fs::file_size(target, ec);
+        if (ec || length > memcard::kAllocatableClusters * 1024) return kIoError;
         const u32 buffer = cmd.a, offset = cmd.b;
         u32 size = cmd.c;
         if (offset > length) return kBadArgument;
@@ -220,6 +236,7 @@ s32 execute(Services& s, Mc2Command& cmd) {
         if (!exists || is_directory) return kNotFound;
         const u32 buffer = cmd.a, offset = cmd.b, size = cmd.c;
         const u64 length = fs::file_size(target, ec);
+        if (ec || length > memcard::kAllocatableClusters * 1024) return kIoError;
         if (offset > length) return kBadArgument;
         const u64 new_length = std::max<u64>(length, u64{offset} + size);
         if (clusters_for(new_length) > clusters_for(length) &&
@@ -228,18 +245,10 @@ s32 execute(Services& s, Mc2Command& cmd) {
         std::vector<u8> content(new_length);
         if (length) {
             std::ifstream in(target, std::ios::binary);
-            in.read(reinterpret_cast<char*>(content.data()), static_cast<std::streamsize>(length));
+            if (!in.read(reinterpret_cast<char*>(content.data()), static_cast<std::streamsize>(length))) return kIoError;
         }
         if (size) std::memcpy(content.data() + offset, guest_ptr(buffer), size);
-        const fs::path temporary = target.string() + ".tmp";
-        {
-            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-            if (!out) return kIoError;
-            out.write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size()));
-            if (!out) return kIoError;
-        }
-        fs::rename(temporary, target, ec);
-        if (ec) return kIoError;
+        memcard::replace_contents(m.folder[slot], target, content);
         m.bytes_written += size;
         return static_cast<s32>(size);
     }
@@ -251,7 +260,9 @@ s32 execute(Services& s, Mc2Command& cmd) {
         if (directory && path.parts.size() > 1) return kTooDeep;
         std::vector<std::string> parent_parts(path.parts.begin(), path.parts.end() - 1);
         if (!fs::is_directory(host_path(m, slot, parent_parts), ec)) return kNotFound;
-        if (free_clusters(m.folder[slot]) < (directory ? 2u : 1u)) return kNoSpace;
+        const auto parent = target.parent_path();
+        const u64 growth = memcard::directory_clusters(parent, 1) - memcard::directory_clusters(parent);
+        if (free_clusters(m.folder[slot]) < growth + (directory ? 1u : 0u)) return kNoSpace;
         if (directory) {
             fs::create_directory(target, ec);
         } else {
@@ -327,7 +338,13 @@ void mc2_check_async(Context& c) {
     const u32 cmd_out = arg32(c, 0), result_out = arg32(c, 1);
     if (cmd_out) wr32(cmd_out, static_cast<u32>(cmd.code));
     if (s.kernel.display().fields <= cmd.issued_at_vblank) return set_result(c, 0);
-    cmd.result = execute(s, cmd);
+    try {
+        cmd.result = execute(s, cmd);
+    } catch (const std::filesystem::filesystem_error&) {
+        cmd.result = kIoError;
+    } catch (const Failure&) {
+        cmd.result = kIoError;
+    }
     if (result_out) wr32(result_out, static_cast<u32>(cmd.result));
     ++s.mc2.completed;
     cmd = Mc2Command{};

@@ -46,16 +46,19 @@ Kernel::Kernel(const KernelOptions& options) : options_(options) {
     ready_head_.fill(0xFFFF);
     ready_tail_.fill(0xFFFF);
     for (u32 i = 0; i < kMaxThreads; ++i) threads[i].id = i + 1;
-    pending_alarms_.reserve(alarms_.size());
+    for (size_t i = 0; i < kAlarmCount; ++i) free_alarms_[i] = kAlarmCount - 1 - i;
+    pending_alarms_.reserve(kAlarmCount);
     for (auto& chain : intc_handlers) chain.reserve(4);
     for (auto& chain : dmac_handlers) chain.reserve(4);
     main_gp = options.gp;
-    // ConfigParam as ps2sdk's libosd lays it out (recalled, UNVERIFIED K-OSD-LAYOUT): spdif bit 0, screen type
+    // ConfigParam as PS2SDK defines it (K-OSD-LAYOUT): spdif bit 0, screen type
     // bits 1-2, video output bit 3, Japanese-language bit 4, PS1 driver bits 5-12, version bits 13-15, language
     // bits 16-20, time zone offset bits 21-31.
-    osd_config = ((options.screen_type & 3u) << 1) | (2u << 13) | ((options.language & 31u) << 16) |
+    const u32 language = options.language <= 7 ? options.language : 1; // primary word supports Japanese through Portuguese
+    osd_config = ((options.screen_type & 3u) << 1) | ((language != 0) << 4) | (2u << 13) | (language << 16) |
                  ((options.timezone_offset_minutes & 0x7FFu) << 21);
-    osd_config2 = osd_config2_word(options.clock_24h, options.date_format, options.daylight_saving);
+    osd_config2 = osd_config2_word(options.clock_24h, options.date_format, options.daylight_saving) |
+                  (2u << 16) | ((options.language & 0xFFu) << 24);
     cpu::context_reset(handler_context_);
 }
 
@@ -170,6 +173,8 @@ bool Kernel::start_thread(Thread& t, u32 argument) {
     t.argument = argument;
     t.wakeups = 0;
     t.wait = WaitKind::None;
+    t.wait_id = 0;
+    t.wait_result = 0;
     t.priority = t.initial_priority;
     make_ready(t);
     return true;
@@ -327,6 +332,7 @@ void Kernel::switch_to(Thread& t) {
     running_context_.store(t.context.get());
     ++switches_;
     fiber_switch(scheduler_, t.fiber);
+    sync_time(*t.context);
     running_context_.store(nullptr);
     current_ = nullptr;
     cpu::set_execution_point({0, cpu::StopWhere::Scheduler, 0});
@@ -502,15 +508,15 @@ std::optional<size_t> Kernel::earliest_event() const {
 
 void Kernel::refill_budget(cpu::Context& c) {
     s64 q = kMaxQuantum;
-    s64 horizon = -1; // cycles until something needs the slow path
+    u64 horizon = UINT64_MAX;
     if (const auto e = earliest_event())
-        horizon = events_[*e].time > now_ ? static_cast<s64>(events_[*e].time - now_) : 0;
+        horizon = events_[*e].time > now_ ? events_[*e].time - now_ : 0;
     if (options_.time_limit_cycles) {
-        const s64 left = options_.time_limit_cycles > now_ ? static_cast<s64>(options_.time_limit_cycles - now_) : 0;
-        horizon = horizon < 0 ? left : std::min(horizon, left);
+        const u64 left = options_.time_limit_cycles > now_ ? options_.time_limit_cycles - now_ : 0;
+        horizon = std::min(horizon, left);
     }
-    if (horizon >= 0)
-        q = std::min<s64>(q, std::max<s64>(1, (horizon + cpu::kCyclesPerBackEdge - 1) / cpu::kCyclesPerBackEdge));
+    if (horizon < u64{kMaxQuantum} * cpu::kCyclesPerBackEdge)
+        q = std::max<u64>(1, (horizon + cpu::kCyclesPerBackEdge - 1) / cpu::kCyclesPerBackEdge);
     if (interrupts_pending()) q = std::min<s64>(q, kBlockedInterruptQuantum);
     quantum_ = static_cast<s32>(q);
     c.budget = quantum_;
@@ -534,6 +540,15 @@ void Kernel::schedule_native(u64 time, NativeEventFn function, u64 a, u64 b) {
     e.a = a;
     e.b = b;
     schedule_event(e);
+    if (auto* c = running_context_.load()) {
+        sync_time(*c);
+        refill_budget(*c);
+    }
+}
+
+void Kernel::cancel_native(NativeEventFn function, u64 a) {
+    for (auto& e : events_)
+        if (e.kind == EventKind::Native && e.function == function && e.a == a) e.kind = EventKind::None;
 }
 
 void Kernel::schedule_vblank() {
@@ -619,7 +634,9 @@ bool Kernel::deadlocked() const {
 bool Kernel::advance_to_next_event() {
     const auto index = earliest_event();
     if (!index) return false;
-    now_ = std::max(now_, events_[*index].time);
+    u64 next = events_[*index].time;
+    if (options_.time_limit_cycles) next = std::min(next, options_.time_limit_cycles);
+    now_ = std::max(now_, next);
     return true;
 }
 
@@ -652,7 +669,7 @@ bool Kernel::interrupts_pending() const {
     return (intc_stat & intc_mask) != 0 || (dmac_pending & dmac_mask) != 0 || !pending_alarms_.empty();
 }
 
-s32 Kernel::call_handler(u32 function, u32 gp, u32 a0, u32 a1, u32 a2, u32 a3, u32 t0, u32 cause, u32 pc) {
+u64 Kernel::call_handler(u32 function, u32 gp, u32 a0, u64 a1, u64 a2, u32 a3, u32 t0, u32 cause, u32 pc) {
     cpu::GuestFn fn = cpu::lookup_function(function);
     if (!fn) {
         cpu::GuestStop s(cpu::StopReason::UnknownIndirectTarget, pc, function, 0, "an interrupt handler");
@@ -678,13 +695,17 @@ s32 Kernel::call_handler(u32 function, u32 gp, u32 a0, u32 a1, u32 a2, u32 a3, u
     cpu::set_execution_point({current_ ? current_->id : 0, cpu::StopWhere::InterruptHandler, cause});
     refill_budget(hc);
     running_context_.store(&hc);
-    cpu::run_guest(hc, fn);
+    const auto failure = cpu::run_guest_catching(hc, fn);
     sync_time(hc);
     running_context_.store(saved_context);
     in_handler_ = false;
     cpu::set_execution_point(saved_point);
     quantum_ = saved_quantum;
-    return static_cast<s32>(hc.gpr[2].lo);
+    if (failure) {
+        finish_with_stop(*failure, &hc);
+        throw *failure;
+    }
+    return hc.gpr[2].lo;
 }
 
 void Kernel::fire_alarm(size_t index, u32 pc) {
@@ -696,21 +717,23 @@ void Kernel::fire_alarm(size_t index, u32 pc) {
     const u64 delay = a.delay_ticks;
     // libkernl's alarm layer (0x0050f030 under the timer handler 0x0050e250) calls the handler as
     // handler(id, delay, elapsed, argument) with the gp of the caller of SetAlarm, times in bus clocks. Its result:
-    // 0 releases the alarm (the layer returns the node to its pool), -1 too, n > 0 fires it again n bus clocks after
-    // the time it was due (the node's delay grows by n: a periodic alarm does not drift).
-    const s32 result =
-        call_handler(handler, gp, id, static_cast<u32>(delay), static_cast<u32>(elapsed), argument, 0, 0, pc);
+    // 0 returns the user node to its free list. A direct -1 stops the timer and leaves the user node allocated.
+    const u64 result = call_handler(handler, gp, id, delay, elapsed, argument, pc, 0, pc);
     Alarm& after = alarms_[index];
     if (!after.used || after.id != id) return;
-    if (result <= 0) {
-        after.used = false;
+    if (result == 0) {
+        after.used = after.active = false;
+        free_alarms_[free_alarm_count_++] = index;
+    } else if (result == UINT64_MAX) {
         after.active = false;
     } else {
-        after.delay_ticks += static_cast<u64>(result);
+        // 0x0050e3dc compares the full unsigned return value and enforces a minimum of 14,745 bus clocks.
+        const u64 interval = std::max<u64>(14'745, result);
+        after.delay_ticks += std::min(interval, UINT64_MAX - after.delay_ticks);
         after.sequence = event_sequence_;
         Event e;
         e.kind = EventKind::Alarm;
-        e.time = std::max(now_, after.start + after.delay_ticks * kCyclesPerBusClock);
+        e.time = std::max(now_, after.due());
         e.a = index;
         e.b = after.sequence;
         schedule_event(e);
@@ -720,41 +743,23 @@ void Kernel::fire_alarm(size_t index, u32 pc) {
 void Kernel::deliver_interrupts(u32 pc) {
     bool ran = false;
     for (;;) {
-        if (const u32 ready = intc_stat & intc_mask) {
+        const u32 intc_ready = intc_stat & intc_mask;
+        const u32 ready = intc_ready ? intc_ready : dmac_pending & dmac_mask;
+        if (ready) {
             const u32 cause = static_cast<u32>(std::countr_zero(ready));
-            intc_stat &= ~(1u << cause); // acknowledged as the dispatcher calls the chain
+            (intc_ready ? intc_stat : dmac_pending) &= ~(1u << cause);
             ++delivered_;
             ran = true;
-            // The chain as it was when the interrupt came: a handler may add or remove handlers while it runs. A
-            // fixed array, so that delivering an interrupt allocates nothing.
-            std::array<InterruptHandler, 16> chain;
-            const size_t count = std::min(chain.size(), intc_handlers[cause].size());
-            std::copy_n(intc_handlers[cause].begin(), count, chain.begin());
-            if (count == 0) ++unhandled_;
-            // A handler that returns a negative value ends the chain: the ones after it do not run for this
-            // interrupt (K-INTC-CHAIN). The game's VBLANK gate 0x0019d320, queued first, returns -1 on even fields so
-            // that RenderWare's flip handler after it runs every other field: the game's 30 frames a second.
-            for (size_t i = 0; i < count; ++i)
-                if (call_handler(chain[i].function, main_gp, cause, chain[i].argument, pc, 0, 0, cause, pc) < 0) {
+            // Registered handlers may change the chain while this interrupt is being delivered.
+            handler_snapshot = intc_ready ? intc_handlers[cause] : dmac_handlers[cause];
+            if (handler_snapshot.empty()) ++unhandled_;
+            for (size_t i = 0; i < handler_snapshot.size(); ++i) {
+                const InterruptHandler h = handler_snapshot[i];
+                if (static_cast<s32>(call_handler(h.function, main_gp, cause, h.argument, pc, 0, 0, cause, pc)) < 0) {
                     ++chains_stopped_;
                     break;
                 }
-            continue;
-        }
-        if (const u32 ready = dmac_pending & dmac_mask) {
-            const u32 channel = static_cast<u32>(std::countr_zero(ready));
-            dmac_pending &= ~(1u << channel);
-            ++delivered_;
-            ran = true;
-            std::array<InterruptHandler, 16> chain;
-            const size_t count = std::min(chain.size(), dmac_handlers[channel].size());
-            std::copy_n(dmac_handlers[channel].begin(), count, chain.begin());
-            if (count == 0) ++unhandled_;
-            for (size_t i = 0; i < count; ++i)
-                if (call_handler(chain[i].function, main_gp, channel, chain[i].argument, pc, 0, 0, channel, pc) < 0) {
-                    ++chains_stopped_;
-                    break;
-                }
+            }
             continue;
         }
         if (!pending_alarms_.empty()) {
@@ -815,6 +820,7 @@ bool Kernel::on_syscall(cpu::Context& c, s32 number, u32 pc) {
     ++k.call_counts_[static_cast<size_t>(number + 300)];
     k.sync_time(c);
     k.now_ += kKernelCallCycles;
+    k.check_stop_conditions(pc);
     if (k.current_ && &c == k.current_->context.get()) k.current_->last_pc = pc;
     call->function(k, c, pc);
     k.finish_entry(c, pc);

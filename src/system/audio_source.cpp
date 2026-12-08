@@ -32,9 +32,16 @@ void pull_audio(float* interleaved, int frames) {
     if (frames <= 0) return;
     if (!g_busy.test_and_set(std::memory_order_acquire)) {
         const Source source = g_source;
-        if (source.pull) source.pull(source.user, interleaved, frames);
+        if (source.pull) {
+            try {
+                source.pull(source.user, interleaved, frames);
+                g_busy.clear(std::memory_order_release);
+                return;
+            } catch (...) {
+                // A failed device pull produces one silent buffer.
+            }
+        }
         g_busy.clear(std::memory_order_release);
-        if (source.pull) return;
     }
     std::memset(interleaved, 0, sizeof(float) * kAudioChannels * static_cast<size_t>(frames));
 }

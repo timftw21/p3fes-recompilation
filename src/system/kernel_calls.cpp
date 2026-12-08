@@ -130,6 +130,7 @@ void terminate(Kernel& k, Context& c, bool reschedule) {
         if (Semaphore* s = k.semaphore_by_id(static_cast<s32>(t->wait_id))) k.wait_queue_remove(*s, *t);
     t->state = ThreadState::Dormant;
     t->wait = WaitKind::None;
+    t->wait_id = 0;
     t->wakeups = 0;
     set_result(c, static_cast<s32>(t->id));
     if (reschedule) k.request_reschedule();
@@ -353,7 +354,8 @@ void sys_ReferSemaStatus(Kernel& k, Context& c, u32) {
 // other value before the handler with that id; the result is the handler's id or -1 (ps2tek, 10h).
 s32 add_handler(Kernel& k, std::vector<InterruptHandler>& chain, Context& c) {
     InterruptHandler h;
-    h.id = k.next_handler_id++;
+    if (k.next_handler_id == INT32_MAX) return -1;
+    h.id = k.next_handler_id;
     h.function = arg32(c, 1);
     h.argument = arg32(c, 3);
     const s32 next = static_cast<s32>(arg32(c, 2));
@@ -363,8 +365,11 @@ s32 add_handler(Kernel& k, std::vector<InterruptHandler>& chain, Context& c) {
         chain.push_back(h);
     } else {
         const auto at = std::ranges::find_if(chain, [&](const InterruptHandler& e) { return e.id == next; });
+        if (at == chain.end()) return -1;
         chain.insert(at, h);
     }
+    ++k.next_handler_id;
+    k.handler_snapshot.reserve(chain.size());
     return h.id;
 }
 
@@ -466,20 +471,20 @@ void sys_KExit(Kernel&, Context& c, u32 pc) {
     throw s;
 }
 
-void load_exec(Kernel&, Context& c, u32 pc, const char* name) {
-    const u32 file = arg32(c, 0);
-    const std::string path = file ? guest_string(file) : std::string();
-    cpu::GuestStop s(cpu::StopReason::LoadExecPS2, pc, arg32(c, 1), 0, path.empty() ? name : path);
+[[noreturn]] void exec_stop(u32 pc, u32 argc, std::string_view name) {
+    cpu::GuestStop s(cpu::StopReason::LoadExecPS2, pc, argc, 0, name);
     s.function = cpu::function_containing(pc);
     throw s;
 }
-void sys__LoadExecPS2(Kernel& k, Context& c, u32 pc) { load_exec(k, c, pc, "_LoadExecPS2"); }
-void sys__ExecPS2(Kernel& k, Context& c, u32 pc) { load_exec(k, c, pc, "_ExecPS2"); }
-void sys__ExecOSD(Kernel& k, Context& c, u32 pc) { load_exec(k, c, pc, "_ExecOSD"); }
+void sys__LoadExecPS2(Kernel&, Context& c, u32 pc) {
+    const u32 file = arg32(c, 0);
+    exec_stop(pc, arg32(c, 1), file ? guest_string(file) : "_LoadExecPS2");
+}
+void sys__ExecPS2(Kernel&, Context& c, u32 pc) {
+    exec_stop(pc, arg32(c, 2), std::format("_ExecPS2 entry 0x{:08x}", arg32(c, 0)));
+}
+void sys__ExecOSD(Kernel&, Context& c, u32 pc) { exec_stop(pc, arg32(c, 0), "_ExecOSD"); }
 
-// Deci2Call is the console's link to the host's debugging tool. No tool is attached to this machine, so the DECI2
-// manager has nothing to talk to and every request fails with -1 (K-DECI2): the game's TTY open (0x00504b00)
-// checks for that and goes without a connection. UNVERIFIED: the real kernel's code for "no manager".
 void sys_Deci2Call(Kernel&, Context& c, u32) { set_result(c, -1); }
 
 // The SIF DMA and register calls talk to the IOP: nothing in the native kernel stands behind them, so reaching

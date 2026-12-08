@@ -13,7 +13,7 @@
 namespace p3fes::system {
 
 // The switch. Layout of what it leaves on the old stack, from the saved stack pointer up: ten XMM registers
-// (0xA8 bytes with the alignment slot), then r15, r14, r13, r12, rsi, rdi, rbx, rbp and the return address.
+// and the MXCSR and x87 control words (0xA8 bytes total), then r15, r14, r13, r12, rsi, rdi, rbx, rbp and the return address.
 // A new fiber's stack is built to look like that, with the return address pointing at p3fes_fiber_start and
 // rbx holding the fiber: the first switch "returns" into the start stub.
 extern "C" void p3fes_fiber_switch(void** save_sp, void* new_sp);
@@ -46,8 +46,12 @@ __asm__(".att_syntax prefix\n"
         "    movaps %xmm13, 0x70(%rsp)\n"
         "    movaps %xmm14, 0x80(%rsp)\n"
         "    movaps %xmm15, 0x90(%rsp)\n"
+        "    stmxcsr 0xA0(%rsp)\n"
+        "    fnstcw 0xA4(%rsp)\n"
         "    movq %rsp, (%rcx)\n"
         "    movq %rdx, %rsp\n"
+        "    ldmxcsr 0xA0(%rsp)\n"
+        "    fldcw 0xA4(%rsp)\n"
         "    movaps 0x00(%rsp), %xmm6\n"
         "    movaps 0x10(%rsp), %xmm7\n"
         "    movaps 0x20(%rsp), %xmm8\n"
@@ -100,9 +104,10 @@ std::array<Slot, 1024> g_slots;
 int claim_slot(u64 low, u64 high, u64 bytes) {
     for (size_t i = 0; i < g_slots.size(); ++i) {
         u64 expected = 0;
-        if (g_slots[i].low.compare_exchange_strong(expected, low)) {
+        if (g_slots[i].low.compare_exchange_strong(expected, UINT64_MAX)) {
             g_slots[i].high.store(high);
             g_slots[i].bytes.store(bytes);
+            g_slots[i].low.store(low);
             return static_cast<int>(i);
         }
     }
@@ -112,8 +117,10 @@ int claim_slot(u64 low, u64 high, u64 bytes) {
 bool classify(u64 address, u64* bytes) {
     for (const Slot& s : g_slots) {
         const u64 low = s.low.load();
-        if (low != 0 && address >= low && address < s.high.load()) {
-            *bytes = s.bytes.load();
+        if (!low || address < low || address >= s.high.load()) continue;
+        const u64 size = s.bytes.load();
+        if (s.low.load() == low) {
+            *bytes = size;
             return true;
         }
     }
@@ -146,6 +153,7 @@ bool HostStack::allocate(size_t usable) {
         cpu::set_stack_fault_classifier(classify);
         g_classifier_installed = true;
     }
+    if (!usable || usable > SIZE_MAX - (kBottomGuard + kRedZone + kGuardPage + kPage - 1)) return false;
     usable_ = (usable + kPage - 1) & ~(kPage - 1);
     total_ = kBottomGuard + kRedZone + kGuardPage + usable_;
     void* memory = VirtualAlloc(nullptr, total_, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -160,6 +168,10 @@ bool HostStack::allocate(size_t usable) {
     base_ = bytes;
     slot_ = claim_slot(reinterpret_cast<u64>(base_),
                        reinterpret_cast<u64>(base_) + kBottomGuard + kRedZone + kGuardPage, usable_);
+    if (slot_ < 0) {
+        release();
+        return false;
+    }
     return true;
 }
 
@@ -167,7 +179,6 @@ void HostStack::release() {
     if (!base_) return;
     if (slot_ >= 0) {
         g_slots[static_cast<size_t>(slot_)].low.store(0);
-        g_slots[static_cast<size_t>(slot_)].high.store(0);
     }
     VirtualFree(base_, 0, MEM_RELEASE);
     base_ = nullptr;
@@ -186,6 +197,8 @@ bool fiber_prepare(Fiber& f, size_t usable, Fiber::Entry entry, void* arg) {
     // address at top - 0x18, so that after the `ret` the stack pointer is 16-byte aligned.
     u8* sp = top - 0x100;
     std::memset(sp, 0, 0x100 - 0x10);
+    __asm__ volatile("stmxcsr %0" : "=m"(*reinterpret_cast<u32*>(sp + 0xA0)));
+    __asm__ volatile("fnstcw %0" : "=m"(*reinterpret_cast<u16*>(sp + 0xA4)));
     auto slot = [&](size_t below) { return reinterpret_cast<u64*>(top - below); };
     *slot(0x18) = reinterpret_cast<u64>(&p3fes_fiber_start);
     *slot(0x28) = reinterpret_cast<u64>(&f); // rbx

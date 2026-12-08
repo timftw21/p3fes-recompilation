@@ -38,6 +38,7 @@ bool parse_number(std::string_view text, u64& out) {
 
 InputScript InputScript::parse(std::string_view text, std::string& error) {
     InputScript script;
+    error.clear();
     std::istringstream in{std::string(text)};
     std::string line;
     u32 number = 0;
@@ -79,6 +80,7 @@ InputScript InputScript::parse(std::string_view text, std::string& error) {
                 if (e.op != Op::Press) return bad("only press takes a duration");
                 if (i + 1 >= words.size() || !parse_number(words[i + 1], e.duration) || e.duration == 0)
                     return bad("for wants a number of frames");
+                if (i + 3 < words.size()) return bad("unexpected text after the duration");
                 if (i + 2 < words.size() && words[i + 2] != "frames" && words[i + 2] != "frame")
                     return bad("unexpected '" + words[i + 2] + "'");
             }
@@ -95,7 +97,7 @@ InputScript InputScript::parse(std::string_view text, std::string& error) {
                 Event x = e, y = e;
                 const bool left = words[2] == "left";
                 x.axis = left ? 2 : 0, y.axis = left ? 3 : 1;
-                if (!value(3, x.value) || !value(4, y.value)) return bad("stick left|right wants x and y (0-255)");
+                if (words.size() != 5 || !value(3, x.value) || !value(4, y.value)) return bad("stick left|right wants x and y (0-255)");
                 script.events_.push_back(x);
                 script.events_.push_back(y);
             } else {
@@ -103,28 +105,26 @@ InputScript InputScript::parse(std::string_view text, std::string& error) {
                 bool found = false;
                 for (u8 a = 0; words.size() >= 3 && a < 4; ++a)
                     if (words[2] == kAxes[a]) e.axis = a, found = true;
-                if (!found || !value(3, e.value)) return bad("stick wants lx, ly, rx or ry and a value (0-255)");
+                if (!found || words.size() != 4 || !value(3, e.value)) return bad("stick wants lx, ly, rx or ry and a value (0-255)");
                 script.events_.push_back(e);
             }
         } else {
             return bad("unknown command '" + cmd + "' (press, hold, release, stick)");
         }
     }
+    std::ranges::stable_sort(script.events_, {}, &Event::frame);
     return script;
 }
 
 u16 InputScript::buttons(u64 frame) const {
-    u16 down = 0;
-    u16 held = 0;
-    // Holds and releases in file order, by frame (a stable order is enough: scripts are short).
-    std::vector<const Event*> ordered;
-    for (const Event& e : events_)
-        if ((e.op == Op::Hold || e.op == Op::Release) && e.frame <= frame) ordered.push_back(&e);
-    std::ranges::stable_sort(ordered, [](const Event* a, const Event* b) { return a->frame < b->frame; });
-    for (const Event* e : ordered) held = e->op == Op::Hold ? u16(held | e->mask) : u16(held & ~e->mask);
-    down = held;
-    for (const Event& e : events_)
-        if (e.op == Op::Press && frame >= e.frame && frame < e.frame + e.duration) down |= e.mask;
+    u16 down = 0, held = 0;
+    for (const Event& e : events_) {
+        if (e.frame > frame) break;
+        if (e.op == Op::Hold) held |= e.mask;
+        if (e.op == Op::Release) held &= static_cast<u16>(~e.mask);
+        if (e.op == Op::Press && frame - e.frame < e.duration) down |= e.mask;
+    }
+    down |= held;
     return down;
 }
 
@@ -138,7 +138,10 @@ std::array<u8, 4> InputScript::sticks(u64 frame) const {
 
 u64 InputScript::last_frame() const {
     u64 last = 0;
-    for (const Event& e : events_) last = std::max(last, e.frame + (e.op == Op::Press ? e.duration : 0));
+    for (const Event& e : events_) {
+        const u64 tail = e.op == Op::Press ? e.duration - 1 : 0;
+        last = std::max(last, e.frame + std::min(tail, UINT64_MAX - e.frame));
+    }
     return last;
 }
 

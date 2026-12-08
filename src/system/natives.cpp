@@ -42,9 +42,7 @@ void kernel_patch_noop(Context&) {}
 // lists them). The SDK's own code runs EE timer 2 as a free-running 64-bit counter (T2 COUNT, MODE, COMP with an
 // overflow count in memory), keeps a node pool of alarms sorted by due time and runs the timer 2 interrupt
 // handler. The native module is the virtual clock itself: no timer is programmed, nothing of the SDK's pool is
-// touched, and every alarm is an event on the clock (Kernel::set_alarm). One alarm id format (kernel.cpp): the
-// slot in bits 8 up, a generation in bits 1-7 and bit 0 set, like the SDK's own ids (a pool node's address in bits
-// 4 up, the timer node's generation in bits 1-7, bit 0 set); callers only hand the id back.
+// touched. The user ID combines the guest node address with the low seven bits of the allocation counter.
 
 // InitTimer(source) is 0x0050dcb0: clock source 0 the bus clock, 1 a sixteenth, 2 a 256th of it, 3 HBLANK (the
 // granularity of the SDK's counter; alarm times are bus clocks whatever it is).
@@ -106,33 +104,39 @@ const NativeEntry* find_native(std::string_view name) {
 // The alarm service on the kernel's clock (kernel.h): the slot, the id the caller gets back and the event that
 // will fire it.
 s32 Kernel::set_alarm(u64 ticks, u32 handler, u32 argument, u32 gp) {
-    for (size_t i = 0; i < alarms_.size(); ++i) {
-        Alarm& a = alarms_[i];
-        if (a.used) continue;
-        a = Alarm{};
-        a.used = a.active = true;
-        a.id = static_cast<u32>(((i + 1) << 8) | ((++alarm_generation_ & 0x7F) << 1) | 1);
-        a.handler = handler;
-        a.argument = argument;
-        a.gp = gp;
-        a.start = now();
-        a.delay_ticks = ticks;
-        a.sequence = event_sequence_;
-        Event e;
-        e.kind = EventKind::Alarm;
-        e.time = a.start + ticks * kCyclesPerBusClock;
-        e.a = i;
-        e.b = a.sequence;
-        schedule_event(e);
-        return static_cast<s32>(a.id);
+    if (!free_alarm_count_) return -1;
+    const size_t i = free_alarms_[--free_alarm_count_];
+    Alarm& a = alarms_[i];
+    a = Alarm{};
+    a.used = a.active = true;
+    a.id = static_cast<u32>(((kAlarmNodeBase + 16 * i) << 4) | ((++alarm_generation_ & 0x7F) << 1) | 1);
+    a.handler = handler;
+    a.argument = argument;
+    a.gp = gp;
+    a.start = now();
+    a.delay_ticks = ticks;
+    a.sequence = event_sequence_;
+    Event e;
+    e.kind = EventKind::Alarm;
+    e.time = a.due();
+    e.a = i;
+    e.b = a.sequence;
+    schedule_event(e);
+    if (auto* c = running_context_.load()) {
+        sync_time(*c);
+        refill_budget(*c);
     }
-    return -1;
+    return static_cast<s32>(a.id);
 }
 
 bool Kernel::release_alarm(s32 id) {
-    const size_t index = (static_cast<u32>(id) >> 8) - 1;
+    const size_t index = (static_cast<u32>(id) - (kAlarmNodeBase << 4)) >> 8;
     if (index >= alarms_.size() || !alarms_[index].used || alarms_[index].id != static_cast<u32>(id)) return false;
+    for (Event& e : events_)
+        if (e.kind == EventKind::Alarm && e.a == index) e.kind = EventKind::None;
+    std::erase(pending_alarms_, index);
     alarms_[index].used = alarms_[index].active = false;
+    free_alarms_[free_alarm_count_++] = index;
     return true;
 }
 

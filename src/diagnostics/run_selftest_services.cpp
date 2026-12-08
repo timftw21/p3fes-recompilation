@@ -108,7 +108,7 @@ void sif_boot(Context& c) {
     expect(static_cast<u32>(call(c, 0x0050B620, 0x800)) == a, "the freed block is the first fit again (reproducible addresses)");
     // SIF DMA: a copy at once into the IOP address space; the status call says finished.
     for (u32 i = 0; i < 0x100; ++i) guest_write<u8>(kC + i, static_cast<u8>(i * 7 + 1));
-    wr32(kB, kC | 0x2000'0000), wr32(kB + 4, b), wr32(kB + 8, 0x100), wr32(kB + 12, 0);
+    wr32(kB, kC | 0x3000'0000), wr32(kB + 4, b), wr32(kB + 8, 0x100), wr32(kB + 12, 0);
     const s32 id = call32(c, 0x00506088, kB, 1);
     expect(id != 0 && std::memcmp(services().iop.data(b), guest_ptr(kC), 0x100) == 0 && static_cast<s32>(kernel_call(c, 118, static_cast<u32>(id))) == -1,
            "sceSifSetDma copies the descriptor's bytes into the IOP address space and sceSifDmaStat reports it finished");
@@ -140,13 +140,14 @@ void fileio(Context& c) {
            "sceOpen/sceRead/sceClose serve rom0:ROMVER one byte at a time; the end of the file reads 0 and writes nothing", text);
     put_string(kA, "cdrom0:\\");
     const s32 dir = call32(c, 0x00509ED0, kA);
-    bool found = false;
+    bool found = false, lib31 = false;
     int entries = 0;
     while (call32(c, 0x0050A100, static_cast<u32>(dir), kB) > 0 && entries < 100) {
         ++entries;
+        if (guest_string(kB + 0x40) == "LIB31" && rd32(kB) == 0x1000) lib31 = true;
         if (guest_string(kB + 0x40) == "SLUS_216.21;1" && rd32(kB + 8) == 9096860) found = true;
     }
-    expect(dir >= 0 && found && entries == 7 && call32(c, 0x00509F98, static_cast<u32>(dir)) == 0,
+    expect(dir >= 0 && found && lib31 && entries == 8 && call32(c, 0x00509F98, static_cast<u32>(dir)) == 0,
            "sceDopen/sceDread/sceDclose list the disc's root with ';1' names and sizes", std::format("{} entries", entries));
     finish(c);
 }
@@ -375,6 +376,10 @@ void sound(Context& c) {
     expect(call32(c, 0x0051DF58, static_cast<u64>(player), 2, 10, 0, 0) == 0 && call32(c, 0x0051DF58, static_cast<u64>(player), 2, 10, 0, 0) == -102 &&
                call32(c, 0x0051DDF0, 5, static_cast<u64>(entry), static_cast<u64>(data), 0, 0) == -202,
            "a sequence stops once; a second stop is -102; a second player on the track is -202");
+    expect(call32(c, 0x0051DD48, 1, bank) == 0 && s.banks[bank].flags == 2 &&
+               call32(c, 0x0051DC70, 1, bank, iop, 0x100) == bank && s.banks[bank].flags == 3 &&
+               call32(c, 0x0051DD48, 2, bank) == 0 && s.banks[bank].flags == 1,
+           "a bank can replace its header and delete its body independently");
     finish(c);
 }
 

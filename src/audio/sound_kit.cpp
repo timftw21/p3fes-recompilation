@@ -322,11 +322,11 @@ void SoundKit::retire_bank(u32 id) {
     mixer_.kill_bank(mixer_.position(), id);
 }
 
-void SoundKit::bank_deleted(u32 id) {
+void SoundKit::bank_deleted(u32 id, u32 parts) {
     if (id >= banks_.size()) return;
     retire_bank(id);
-    banks_[id].reset();
-    bank_size_[id] = 0;
+    if (parts & 1) banks_[id].reset();
+    if (parts & 2) bank_address_[id] = bank_size_[id] = 0;
 }
 
 bool SoundKit::data_created(u32 id, std::span<const u8> sq, std::string& error) {

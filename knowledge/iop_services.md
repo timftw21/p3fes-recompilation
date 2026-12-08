@@ -99,12 +99,12 @@ for the kernel. Hand-written; the generators never touch it.
   and tests `atoi(tail) > 20010608`. Source: observed. UNVERIFIED: the real
   file's bytes (the date is chosen after the test; the region letter is A for
   NTSC-U).
-- **S-FIO-DIR** `sceDopen("cdrom0:\")` lists `.` and `..` and the root's files
+- **S-FIO-DIR** `sceDopen("cdrom0:\")` lists both dot entries, the LIB31 directory and five files in disc order
   with the ISO 9660 version suffix (`SLUS_216.21;1`), `sceDread` fills the
   0x144 byte `iox_dirent` (mode 0x1000 or 0x2000 at +0, size at +8, name at
   +0x40) and returns 0 at the end. The DVD check task 0x001934f0 scans for
   `SLPM_664.45;1` and `SLPM_666.89;1`, which the disc does not have. Source:
-  observed; ps2sdk (iox_dirent). UNVERIFIED: the order and the mode bits.
+  verified ISO root directory and PS2SDK `iox_dirent`. Additional device-specific mode bits remain unverified.
 
 ## cdvd
 

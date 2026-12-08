@@ -52,8 +52,8 @@ its table.
   0x00566b08 for the `VOL:` device, DATA.CVM, or `BTL:`) and starts the player
   with the name alone on the device ("VOL:P3CT003.SFD"). The wrapper is observed
   (`movie_start_observe`, `platform-bindings.tsv`) and the native opens the
-  wrapper's path when its file name is the started one; otherwise it falls back to
-  the first file of that name in DATA.CVM, BTL.CVM or BGM.CVM. The directory
+  wrapper's path on the selected device. A bare name must identify one file
+  on that device. An ambiguous name puts the player in the error state. The directory
   matters: DATA.CVM holds two P3CT003.SFD, `SFD/` (640 x 368, four ADX streams,
   the walk to school on 4/7) and `SOUND/` (512 x 448, no audio). The name alone
   opened the second, whose pictures did not fit the 640 x 368 player the game
@@ -71,7 +71,8 @@ its table.
   stream larger than its creation parameters (no movie of the game needs it now).
 - **M-STATUS** 0 stopped, 1 preparing, 2 playing, 3 play ended, 4 error
   (0x00581840 maps SFD's states to them; the game ends the movie at 3 or 4). A
-  destroyed or unknown handle reads 4.
+  destroyed or unknown handle reads 4. Polling status advances decoding past expired pictures
+  while keeping the current picture available. This lets playback reach its end with status polling alone.
 - **M-CLOCK** Frame k is the current frame from `start + 100 ms + k / fps` on
   the virtual clock (fps from the stream, 30000/1001 where the sequence header
   gives none). The 100 ms preparation is own choice, UNVERIFIED. A frame is given
@@ -100,8 +101,7 @@ its table.
   looking for the missing codec id, took 0.58 s on the EE thread at every movie
   start in play); every movie on the disc gives the same streams, sizes, frame
   counts, audio counts and pictures as with the default.
-- **M-AUDIO** Each player owns its decoder, sample queue and mixer slot. The queue is in `src/system/movie.cpp`. When GetCurFrm
-  gives frame k, the blocks that start before `k / fps + 0.25 s` move into the
+- **M-AUDIO** Each player owns its decoder, sample queue and mixer slot. The queue is in `src/system/movie.cpp`. When a status or frame request advances the movie clock to frame k, the blocks that start before `k / fps + 0.25 s` move into the
   mixer's movie slot, but never further than the point the decoder reaches by
   itself: the audio reaching that time, the movie's end, or the worker waiting
   with twelve pictures queued. Each of those is fixed by the file and the frames

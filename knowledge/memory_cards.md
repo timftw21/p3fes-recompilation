@@ -27,17 +27,15 @@ and is only recalled is UNVERIFIED until a real .psu or card image is read.
   too), a file ceil(size / 1024). libmc2's `GetInfo` free-cluster count and
   the overlay's "KB used" both use `memcard::free_clusters`. recalled
   (S-MC2-GEOMETRY), UNVERIFIED.
-- **M-WRITE** libmc2 writes go through a temporary file renamed over the
-  original; an import writes the whole save beside the card
-  (`<card>.import`) and renames it in, so a failure leaves the card as it
-  was. chosen.
-- **M-CHANGED** When the overlay imports or deletes a save, the next libmc2
-  command of the game sees the library's "media changed" answer once (every
-  socket needs a new `GetInfo`), as it would after a card swap. chosen.
-- **M-TIME** Directory entries answered by `Stat` carry a time. Headless:
-  2007-01-01 00:00:00, so runs are identical. Play: the host's local time in
-  the time zone of the settings. Whether the game reads it is not known (the
-  save screens show the console's own time stamps on a real card); UNVERIFIED.
+- **M-WRITE** Each write stages a replacement beside the card on the same
+  volume. A file write preserves its creation time. A save import credits
+  the space occupied by the previous save and finishes writing the new save
+  before moving the old one. A failed rename restores the previous save or
+  reports the path where its backup can be recovered.
+- **M-CHANGED** Importing or deleting a save marks each socket on the affected
+  slot for revalidation on its next `GetInfo`.
+- **M-TIME** In play, `Stat` converts the entry's creation and modification
+  times to the configured time zone. Headless runs use 2007-01-01 00:00:00.
 
 ## icon.sys
 
@@ -59,16 +57,15 @@ The format of uLaunchELF, mymc and the EMS tools: one save in one file.
   directory entry u32 at +0x14 (zero here), modified time at +0x18 (8
   bytes), attributes u32 at +0x20, zeros to +0x40, the name at +0x40 (32
   bytes, NUL-padded), zeros to +0x200. recalled (mymc ps2mc_dirent), the
-  layout is UNVERIFIED.
+  layout is documented in [PlayStation 2 Memory Card File System](https://www.ps2savetools.com/ps2memcardformat.html).
 - **M-PSU-ORDER** The first entry is the save's directory: its length is the
   number of entries that follow, ".", ".." and then one per file. Each file's
   entry is followed by its data, zero-padded to a multiple of 1,024 bytes
   counted from the start of the data. The entry's length is the file's
-  exact size. recalled, UNVERIFIED.
+  exact size. [EMS archive layout](https://www.ps2savetools.com/documents/ps2-save-game-format-for-ems-adapter-psu/)
 - **M-PSU-TIME** A time is reserved byte, second, minute, hour, day, month
-  and a 16-bit year (sceMcStDateTime). Export writes each file's modification
-  time (UTC; the PS2 stores local time, which the game does not care about).
-  Import restores them. chosen.
+  and a 16-bit year (sceMcStDateTime). Export records creation and modification times for files and the save folder in UTC.
+  Import restores both timestamps when the archive supplies valid dates.
 - **M-PSU-IMPORT** Import accepts what export writes and what the public
   tools write as far as the rules above go: it reads the directory entry's
   count, skips "." and "..", takes every entry with the file bit, and

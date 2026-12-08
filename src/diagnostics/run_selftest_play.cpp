@@ -145,6 +145,18 @@ int cards_selftest(const Paths& paths, JsonWriter& out) {
             !import_psu(psu, card, false, imported, error) && error.contains("already"), error);
     t.check("importing with replace works", import_psu(psu, card, true, imported, error), error);
 
+    PsuSave collision;
+    collision.folder = imported;
+    collision.files = {{"data", {1}, {}, {}}, {"DATA", {2}, {}, {}}};
+    t.check("a duplicate name in a replacement preserves the previous save",
+            !write_save(card, collision, true, error) && read_file(card / imported / imported) == data_a);
+    const fs::path filler = card / "filler";
+    write_file(filler, {});
+    fs::resize_file(filler, free_clusters(card) * 1024);
+    t.check("an existing save fits its own space on a full card",
+            free_clusters(card) == 0 && import_psu(psu, card, true, imported, error));
+    fs::remove(filler);
+
     // Hostile and damaged files are refused with a plain message and leave the card as it was.
     std::vector<u8> bad = psu_bytes;
     bad.resize(bad.size() - 2000);
@@ -526,7 +538,7 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
                     ui::time_zone_minutes(ui::SystemSettings{}) == ui::host_time_zone_minutes());
         t.check("the notation word carries the date format and the clock",
                 system::osd_config2_word(true, 0, false) == 0 &&
-                    system::osd_config2_word(false, 2, true) == (1u | 2u | (2u << 2)));
+                    system::osd_config2_word(false, 2, true) == 0xB000u);
     }
     return t.finish();
 }

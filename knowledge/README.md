@@ -802,3 +802,43 @@ the live audio callback and the headless capture path.
   These checks cover the software paths and disc data. Physical PS2 sound and
   picture parity, including voice stealing and the pitch-slide update interval,
   remain unverified.
+
+## System correctness audit, 2026-12-07
+
+Reviewed all 35 source and header files in `src/system`, including their callers
+in the translated game, the renderer, the mixer and the card manager. The disc
+checks used the NTSC-U 1.00 image and targeted ranges in its executable,
+directory records and sound modules.
+
+- The kernel now accounts for guest time at context switches, removes cancelled
+  events, preserves floating-point control across fibers and reports faults from
+  the interrupt handler that raised them. The SDK initializer at 0x0050efe0
+  builds 64 alarm nodes. Its timer handler uses 64-bit repeat intervals and
+  enforces a minimum of 14,745 bus clocks. [Kernel rules](kernel_semantics.md)
+  [Windows x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+- The disc root has eight entries, including LIB31. Directory reads now
+  preserve their on-disc order and sizes. Disc cancellation retires outstanding
+  completions, SIF copies accept the accelerated RAM mirror, and repeated
+  controller initialization clears the port table as the executable does at
+  0x005112d0. [IOP service rules](iop_services.md)
+- The raster create and destroy routines take their raster in a1 at 0x004db370
+  and 0x004dd2f4. The renderer now releases the matching texture and palette,
+  honors zero-valued blend and test registers and sees edits inside mesh and
+  texture source arrays. Scratchpad copies wrap at every 16 KiB boundary.
+  [Graphics binding evidence](graphics_bindings.md)
+- Card imports credit the space they replace, validate names and archive data,
+  and preserve the old save on a failed replacement. Creation and modification
+  times survive export and import. A card change reaches the affected slot.
+  [Memory-card model and archive references](memory_cards.md)
+- SKHSYNTH deletes the bank header and sample body independently. Its command
+  handler at module offsets 0x0c5c through 0x0d94 clears the selected parts.
+  PS2RNA releases outstanding ring transfers when a stream closes. Movie
+  playback follows the selected archive and advances on status-only polling.
+  [Audio rules](audio_rules.md) [Movie rules](movies.md)
+
+The release build passed 270 general checks and 412 runtime checks. Scripted
+headless runs reached 36,500 presents in each campaign, with 10,722 movie
+pictures delivered in The Journey and 7,772 in The Answer. Neither run
+reported a movie picture that exceeded its player buffer. After checking the
+texture-filter table against the disc, the final build repeated both openings
+to 5,000 presents. Full-campaign and physical-console parity remain unverified.

@@ -44,6 +44,8 @@ public:
 struct MovieInfo {
     u32 width = 0, height = 0;
     u32 fps_num = 30000, fps_den = 1001; // the frame rate (the video stream's, 29.97 when it names none)
+    s64 frame_at(u64 ticks, u32 clock_hz) const;
+    u64 duration_ticks(u64 frames, u32 clock_hz) const;
     bool mpeg2 = false;
     u32 audio_streams = 0;               // how many audio streams the file holds
     u32 audio_rate = 0, audio_channels = 0; // of the stream played
@@ -65,7 +67,8 @@ public:
 
     // The frame with display index `index`: waits for the worker; frames before it are dropped. False when the movie
     // ends first, or when that index has already been consumed. At EOF frames_total() is known.
-    bool frame(u64 index, VideoFrame& out);
+    bool frame(u64 index, VideoFrame& out) { return reach_frame(index, &out); }
+    void discard_before(u64 index) { reach_frame(index, nullptr); }
     // Waits until the audio sent to the sink reaches `seconds` of movie time, the movie ends, or the worker waits for room
     // for its next picture, and returns how far the audio reached (seconds; every block that starts earlier has been
     // submitted). Each of the three is a point in the file's order and the frames taken so far, never in thread timing,
@@ -81,6 +84,7 @@ public:
 private:
     struct Impl;
     void run();
+    bool reach_frame(u64 index, VideoFrame* out);
 
     ReadAt read_;
     u64 size_ = 0;

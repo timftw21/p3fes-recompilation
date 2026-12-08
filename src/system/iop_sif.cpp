@@ -21,7 +21,6 @@ namespace {
 Services* g_services = nullptr;
 
 // The disc's file names as the console's cdrom0: driver returns them: upper case with the ISO 9660 version suffix.
-std::string cdrom_name(const std::string& path) { return path + ";1"; }
 
 std::string upper(std::string text) {
     for (char& ch : text)
@@ -79,6 +78,7 @@ void IopMemory::reset() {
 }
 
 u32 IopMemory::allocate(u32 size) {
+    if (size > kSize - kHeapBase) return 0;
     size = (std::max<u32>(size, 1) + 63) & ~63u;
     // First fit between the blocks, from kHeapBase: addresses are reproducible.
     u32 at = kHeapBase;
@@ -113,7 +113,6 @@ u32 IopMemory::block_size(u32 address) const {
 // ---------------------------------------------------------------------------------------------------------
 
 Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
-    g_services = this;
     if (!options.iso.empty()) {
         disc = std::make_unique<DiscReader>(options.iso);
         root = std::make_unique<IsoVolume>(disc->file(), 0, disc->file().size(), "disc");
@@ -124,12 +123,18 @@ Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
         if (!why.empty()) fail("{}", why);
     }
     pad.live = options.live_pad;
-    mc2_open_cards(*this);
-    install_graphics_hooks(*this);
     audio = std::make_unique<audio::AudioSystem>();
     sound.spu2_ram.resize((2u << 20) / audio::kVagBlockBytes);
     audio->mixer.synth().bind_memory(sound.spu2_ram);
     if (!options.audio_capture.empty()) audio->mixer.enable_capture(true);
+    mc2_open_cards(*this);
+    try {
+        install_graphics_hooks(*this);
+    } catch (...) {
+        mc2_close_cards(*this);
+        throw;
+    }
+    g_services = this;
     if (options.live_audio) {
         // Play: the audio device's thread renders the mix (system/audio_source.h), starting at the EE's virtual time;
         // the EE thread only runs the sequencer and posts commands and stream samples.
@@ -254,6 +259,7 @@ using cpu::Context;
 // waits for an IOP.
 void sif_init_cmd(Context&) {
     Services& s = services();
+    if (rd32(kSifCommandFlag)) return;
     wr32(kSifCommandFlag, 1);
     s.sif.command_layer_up = true;
     // cmd_data (0x00966a58): receive buffers, the IOP's command buffer (any nonzero address), the system handler table
@@ -296,6 +302,8 @@ void sif_reboot_iop(Context& c) {
     wr32(kSifRpcFlag, 0);
     s.sif.command_layer_up = s.sif.rpc_layer_up = false;
     s.sif.heap_initialised = false;
+    cdvd_abort(s);
+    s.fileio.files = {};
     s.iop.reset();
     s.modules.clear();
     s.cdvd.initialised = false;
@@ -377,17 +385,27 @@ void sif_set_dma(Context& c) {
     const u32 list = arg32(c, 0);
     const s32 count = static_cast<s32>(arg32(c, 1));
     if (count <= 0 || count >= 0x20) return set_result(c, 0);
+    if (!guest_ram_range(list, 16u * static_cast<u32>(count))) return set_result(c, 0);
     for (s32 i = 0; i < count; ++i) {
         const u32 entry = list + 16 * static_cast<u32>(i);
-        const u32 source = rd32(entry) & 0x1FFF'FFFFu, destination = rd32(entry + 4), size = rd32(entry + 8);
+        const u32 source = rd32(entry), destination = rd32(entry + 4), size = rd32(entry + 8);
         if (size == 0) continue;
         if (!s.iop.contains(destination, size))
             stop_iop(c, "sceSifSetDma", 0xFFFF'FFFFu, 0xFFFF'FFFFu,
                      std::format("to IOP address 0x{:x} size 0x{:x}: outside the IOP address space", destination, size));
+        if (!guest_ram_range(source, size))
+            stop_iop(c, "sceSifSetDma", 0xFFFF'FFFFu, 0xFFFF'FFFFu,
+                     std::format("from EE address 0x{:x} size 0x{:x}: outside main RAM", source, size));
+    }
+    for (s32 i = 0; i < count; ++i) {
+        const u32 entry = list + 16 * static_cast<u32>(i);
+        const u32 source = rd32(entry), destination = rd32(entry + 4), size = rd32(entry + 8);
+        if (!size) continue;
         std::memcpy(s.iop.data(destination), guest_ptr(source), size);
         s.sif.dma_bytes += size;
     }
     ++s.sif.dma_transfers;
+    if (!s.sif.next_dma_id) ++s.sif.next_dma_id;
     set_result(c, static_cast<s32>(s.sif.next_dma_id++));
 }
 
@@ -514,12 +532,12 @@ void fio_lseek(Context& c) {
 void fio_ioctl(Context& c) {
     const s32 command = static_cast<s32>(arg32(c, 1));
     if (command != 1) stop_iop(c, "sceIoctl", 0x8000'0001u, 5, std::format("command {}", command));
+    if (!descriptor(static_cast<s32>(arg32(c, 0)))) return set_result(c, kBadDescriptor);
     if (const u32 out = arg32(c, 2)) wr32(out, 0);
     set_result(c, 0);
 }
 
 void fio_dopen(Context& c) {
-    Services& s = services();
     const std::string path = guest_string(arg32(c, 0), 0x400);
     const std::string wanted = upper(path);
     if (wanted != "CDROM0:\\" && wanted != "CDROM0:" && wanted != "CDROM0:/") stop_device(c, "sceDopen", path);
@@ -528,10 +546,6 @@ void fio_dopen(Context& c) {
     if (fd < 0) return set_result(c, fd);
     entry->path = path;
     entry->directory = true;
-    entry->names = {".", ".."};
-    if (s.root)
-        for (const IsoEntry& file : s.root->files())
-            if (file.path.find('/') == std::string::npos) entry->names.push_back(cdrom_name(file.path));
     set_result(c, fd);
 }
 
@@ -550,18 +564,12 @@ void fio_dread(Context& c) {
     if (!f || !f->directory) return set_result(c, kBadDescriptor);
     const u32 out = arg32(c, 1);
     ++s.fileio.directory_reads;
-    if (f->entry_index >= f->names.size()) return set_result(c, 0);
-    const std::string& name = f->names[f->entry_index++];
+    if (!s.root || f->entry_index >= s.root->root_entries().size()) return set_result(c, 0);
+    const auto& item = s.root->root_entries()[f->entry_index++];
     std::memset(guest_ptr(out), 0, 0x144);
-    const bool dir = name == "." || name == "..";
-    u32 size = 0;
-    if (!dir && s.root) {
-        const IsoEntry* file = s.root->find(name.substr(0, name.size() - 2));
-        if (file) size = file->size;
-    }
-    wr32(out + 0, dir ? 0x1000u : 0x2000u); // FIO_S_IFDIR / FIO_S_IFREG
-    wr32(out + 8, size);
-    std::memcpy(guest_ptr(out + 0x40), name.c_str(), std::min<size_t>(name.size() + 1, 255));
+    wr32(out, item.directory ? 0x1000u : 0x2000u);
+    wr32(out + 8, item.size);
+    std::memcpy(guest_ptr(out + 0x40), item.name.data(), std::min<size_t>(item.name.size(), 255));
     set_result(c, 1);
 }
 

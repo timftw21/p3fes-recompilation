@@ -65,7 +65,7 @@ struct KernelOptions {
     u32 language = 1;    // 0 Japanese, 1 English, 2 French, 3 Spanish, 4 German, 5 Italian, ...
     u32 screen_type = 0; // 0 4:3, 1 full screen, 2 16:9
     u32 timezone_offset_minutes = 0;
-    // Date and time notation (ConfigParam2, UNVERIFIED: the game never asks): 0 year/month/day, 1 month/day/year,
+    // Date and time notation (Config2Param, unused by this executable): 0 year/month/day, 1 month/day/year,
     // 2 day/month/year.
     u32 date_format = 0;
     bool clock_24h = true, daylight_saving = false;
@@ -141,6 +141,9 @@ struct Alarm {
     u32 id = 0, handler = 0, argument = 0, gp = 0;
     u64 start = 0, delay_ticks = 0;
     u64 sequence = 0;
+    u64 due() const {
+        return delay_ticks > (UINT64_MAX - start) / 2 ? UINT64_MAX : start + delay_ticks * 2;
+    }
 };
 
 // One EE timer (T0-T3), as the guest clock shows it (system/timers.cpp). The counter is a view of the clock: while
@@ -215,6 +218,7 @@ public:
     void raise_dmac(u32 channel);
     // Calls function(a, b) when the clock reaches `time` (from the scheduler or a kernel call, not in a handler).
     void schedule_native(u64 time, NativeEventFn function, u64 a, u64 b);
+    void cancel_native(NativeEventFn function, u64 a);
     // The alarm service (natives.cpp binds libkernl's timer module at its public functions). Alarm times are bus
     // clocks (147.456 MHz, two EE cycles each), whatever clock source the timer service was started with.
     s32 set_alarm(u64 bus_clocks, u32 handler, u32 argument, u32 gp);
@@ -259,6 +263,7 @@ public:
     std::array<std::vector<InterruptHandler>, intc::Count> intc_handlers;
     std::array<std::vector<InterruptHandler>, 16> dmac_handlers;
     s32 next_handler_id = 1;
+    std::vector<InterruptHandler> handler_snapshot;
 
     // Scheduler state used by the call implementations.
     std::array<Thread, kMaxThreads> threads;
@@ -334,7 +339,7 @@ private:
     bool interrupts_pending() const;
     void deliver_interrupts(u32 pc);
     // Runs a guest handler on the handler context and returns its result (v0).
-    s32 call_handler(u32 function, u32 gp, u32 a0, u32 a1, u32 a2, u32 a3, u32 t0, u32 cause, u32 pc);
+    u64 call_handler(u32 function, u32 gp, u32 a0, u64 a1, u64 a2, u32 a3, u32 t0, u32 cause, u32 pc);
     void fire_alarm(size_t index, u32 pc);
     u32 alarm_generation_ = 0;
 
@@ -356,7 +361,11 @@ private:
     u64 event_sequence_ = 0;
     std::array<Event, 256> events_{};
     DisplayState display_;
-    std::array<Alarm, 128> alarms_{};
+    static constexpr u32 kAlarmNodeBase = 0x0096'D3C0;
+    static constexpr size_t kAlarmCount = 64;
+    std::array<Alarm, kAlarmCount> alarms_{};
+    std::array<size_t, kAlarmCount> free_alarms_{};
+    size_t free_alarm_count_ = kAlarmCount;
     std::vector<size_t> pending_alarms_;
 
     // Ready queues: heads and tails per priority, and which are not empty.

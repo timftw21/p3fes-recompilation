@@ -1,5 +1,6 @@
 #include "system/console_clock.h"
 
+#include <algorithm>
 #include <chrono>
 
 namespace p3fes::system {
@@ -34,7 +35,10 @@ u8 bcd(unsigned v) { return static_cast<u8>(((v / 10) << 4) | (v % 10)); }
 } // namespace
 
 DateTime date_time_from_unix(s64 unix_seconds, int offset_minutes) {
-    const s64 local = unix_seconds + static_cast<s64>(offset_minutes) * 60;
+    const s64 offset = static_cast<s64>(offset_minutes) * 60;
+    const s64 first = days_from_civil(0, 1, 1) * 86400;
+    const s64 last = days_from_civil(65536, 1, 1) * 86400 - 1;
+    const s64 local = std::clamp(unix_seconds, first - offset, last - offset) + offset;
     s64 days = local / 86400;
     s64 rest = local % 86400;
     if (rest < 0) rest += 86400, --days;
@@ -77,9 +81,8 @@ void encode_cd_clock(const DateTime& t, u8 out[8]) {
 }
 
 u32 osd_config2_word(bool clock_24h, u32 date_format, bool daylight_saving) {
-    // UNVERIFIED layout (recalled from the PS2's browser settings): bit 0 daylight saving, bit 1 12-hour clock,
-    // bits 2-3 date notation (0 year/month/day, 1 month/day/year, 2 day/month/year).
-    return (daylight_saving ? 1u : 0u) | (clock_24h ? 0u : 2u) | ((date_format & 3u) << 2);
+    // Config2Param byte 1, bits 4-7 (PS2SDK osd_config.h).
+    return (daylight_saving ? 1u << 12 : 0u) | (clock_24h ? 0u : 1u << 13) | ((date_format & 3u) << 14);
 }
 
 } // namespace p3fes::system

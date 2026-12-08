@@ -70,17 +70,13 @@ void Kernel::timer_sync(TimerState& t, u64 at) {
 // Schedules the next overflow interrupt when the timer counts with OVFE set; any pending one is made stale.
 void Kernel::timer_reschedule(size_t index) {
     TimerState& t = timers[index];
+    cancel_native(&Kernel::timer_overflow_event, index);
     ++t.generation;
     if (!(t.mode & kCue) || !(t.mode & kOvfe)) return;
     const u64 at = now();
     const s64 next = ((total_ticks(t, at) >> 16) + 1) << 16; // the total at which the counter wraps
     const u64 when = std::max(time_of_tick(t.mode, next - t.offset), at + 1);
     schedule_native(when, &Kernel::timer_overflow_event, index, t.generation);
-    // The running code's slice must end where the new event is due: account for the time it has used and refill.
-    if (cpu::Context* c = running_context_.load()) {
-        sync_time(*c);
-        refill_budget(*c);
-    }
 }
 
 void Kernel::timer_overflow_event(u64 index, u64 generation) {

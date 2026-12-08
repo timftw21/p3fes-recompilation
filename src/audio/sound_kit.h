@@ -132,7 +132,7 @@ public:
     // The HD (the tone headers) and the BD (where the VAG bodies are in sound memory) arrive separately or together.
     bool bank_hd(u32 id, std::span<const u8> hd, std::string& error);
     void bank_bd(u32 id, u32 address, u32 size);
-    void bank_deleted(u32 id);
+    void bank_deleted(u32 id, u32 parts = 3);
     bool data_created(u32 id, std::span<const u8> sq, std::string& error);
     void data_deleted(u32 id);
 

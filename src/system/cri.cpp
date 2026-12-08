@@ -76,12 +76,13 @@ u32 issue_transfer(Services& s, RnaChannel& ch) {
     if (!sj) return 0;
     const u32 data = rd32(sj + kDataBytes), offset = rd32(sj + kDataOffset), size = rd32(sj + kBufferSize),
               margin = rd32(sj + kMargin), buffer = rd32(sj + kBuffer);
-    const u32 source_chunk = std::min(data, size - offset + margin);
+    if (!size || offset >= size) return 0;
+    const u32 source_chunk = static_cast<u32>(std::min<u64>(data, u64{size - offset} + margin));
     const u32 free_bytes = (kRingSamples - ch.fill) * 2, contiguous = std::min(free_bytes, (kRingSamples - ch.write) * 2);
     u32 n = std::min(source_chunk, contiguous) / kUnit * kUnit;
     if (n == 0) return 0;
     std::memcpy(ch.ring.data() + ch.write, guest_ptr(buffer + offset), n);
-    wr32(sj + kDataOffset, (offset + n) % size);
+    wr32(sj + kDataOffset, static_cast<u32>((u64{offset} + n) % size));
     wr32(sj + kDataBytes, data - n);
     wr32(sj + kDataHandedOut, rd32(sj + kDataHandedOut) + n);
     ch.write = (ch.write + n / 2) % kRingSamples;
@@ -97,7 +98,8 @@ u32 issue_transfer(Services& s, RnaChannel& ch) {
 // setup call, or 16). The original binds the DTX server on the IOP and allocates IOP memory, which the native never does.
 void ps2rna_init(Context&) {
     CriState& cri = services().cri;
-    if (cri.references++ != 0) return;
+    wr32(0x007A'943C, ++cri.references);
+    if (cri.references != 1) return;
     cri.voice_count = rd32(kSetupFlag) == 0 ? 16 : std::min<u32>(rd32(kNvoices), 32);
     cri.voice_used.fill(false);
     wr32(kOutputMode, 2); // the IOP's output mode: stereo
@@ -106,8 +108,16 @@ void ps2rna_init(Context&) {
 // PS2RNA_Finish() (0x00560698): the last reference tears the mixer down.
 void ps2rna_finish(Context&) {
     CriState& cri = services().cri;
-    if (cri.references == 0 || --cri.references != 0) return;
-    for (RnaHandle& h : cri.handles) h = RnaHandle{};
+    if (!cri.references) return;
+    wr32(0x007A'943C, --cri.references);
+    if (cri.references) return;
+    for (auto& h : cri.handles) {
+        if (!h.used) continue;
+        for (u32 ch = 0; ch < h.channels; ++ch) complete_transfer(h.ch[ch]);
+        services().audio->mixer.stream_close(audio::Mixer::samples_at(services().kernel.now()), slot_of(cri, h));
+        wr8(h.guest + kUsed, 0);
+        h = RnaHandle{};
+    }
     cri.voice_used.fill(false);
 }
 
@@ -116,7 +126,7 @@ void ps2rna_finish(Context&) {
 void ps2rna_create(Context& c) {
     CriState& cri = services().cri;
     const u32 sources = arg32(c, 0), channels = arg32(c, 1);
-    if (channels == 0 || channels > 2) return set_result(c, 0);
+    if (!cri.references || !sources || channels == 0 || channels > 2) return set_result(c, 0);
     u32 slot = kHandleCount;
     for (u32 i = 0; i < kHandleCount; ++i)
         if (!cri.handles[i].used && rd8(kHandleTable + i * kHandleStride) == 0) {
@@ -174,6 +184,7 @@ void ps2rna_destroy(Context& c) {
     CriState& cri = services().cri;
     RnaHandle* h = handle_of(arg32(c, 0));
     if (!h) return;
+    for (u32 ch = 0; ch < h->channels; ++ch) complete_transfer(h->ch[ch]);
     for (const s32 v : h->voice)
         if (v >= 0) cri.voice_used[static_cast<size_t>(v)] = false;
     wr8(h->guest + kUsed, 0);
@@ -242,9 +253,9 @@ void ps2rna_exec_server(Context&) {
         }
         // (c) the IOP side: consumption since the last exchange under the state that held then, then the new commands
         if (h.playing && h.sfreq != 0) {
-            h.accumulator += (now - h.last_cycle) * h.sfreq;
-            const u64 samples = h.accumulator / kEeHz;
-            h.accumulator %= kEeHz;
+            const unsigned __int128 elapsed = static_cast<unsigned __int128>(now - h.last_cycle) * h.sfreq + h.accumulator;
+            const u64 samples = static_cast<u64>(elapsed / kEeHz);
+            h.accumulator = static_cast<u64>(elapsed % kEeHz);
             for (u32 ch = 0; ch < active; ++ch) {
                 RnaChannel& r = h.ch[ch];
                 const u32 take = static_cast<u32>(std::min<u64>(samples, r.fill));

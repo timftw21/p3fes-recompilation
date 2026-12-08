@@ -27,7 +27,7 @@ constexpr s32 kNoSlot = -101, kBadParameter = -102, kNotLoaded = -201, kInUse = 
 constexpr u32 kSpu2Size = 2u << 20;
 
 // The IOP's own name for a missing argument: -1 means "allocate".
-bool allocate_request(u32 id) { return static_cast<s32>(id) < 0; }
+bool allocate_request(u32 id) { return id == UINT32_MAX; }
 
 SoundState& sound() { return services().sound; }
 
@@ -188,10 +188,11 @@ void hsyn_create(Context& c) {
         return set_result(c, index);
     }
     if (type == 5) { // an entry that plays a bank
-        if (p2 >= s.banks.size() || (s.banks[p2].flags & 3) != 3) return set_result(c, kNotLoaded);
-        if (p3 > 15) return set_result(c, kBadParameter);
         s32 track = allocate_request(id) ? first_free(s.tracks, 3, 0) : static_cast<s32>(id);
         if (track < 0 || track >= static_cast<s32>(s.tracks.size())) return set_result(c, kNoSlot);
+        if (p2 >= s.banks.size()) return set_result(c, kNoSlot);
+        if ((s.banks[p2].flags & 3) != 3) return set_result(c, kNotLoaded);
+        if (p3 > 15) return set_result(c, kBadParameter);
         KitTrack& t = s.tracks[static_cast<size_t>(track)];
         t.flags |= 2;
         t.bank = p2;
@@ -208,13 +209,19 @@ void hsyn_delete(Context& c) {
     const u32 type = arg32(c, 0), id = arg32(c, 1);
     if (type == 5) {
         if (id >= s.tracks.size()) return set_result(c, kNoSlot);
+        if (!(s.tracks[id].flags & 2)) return set_result(c, kNotLoaded);
+        tick();
+        audio().kit.stop_track(id, now_samples());
         s.tracks[id].flags &= ~2u;
         return set_result(c, 0);
     }
     if (type >= 1 && type <= 3) {
         if (id >= s.banks.size()) return set_result(c, kNoSlot);
-        s.banks[id] = KitBank{};
-        audio().kit.bank_deleted(id);
+        KitBank& bank = s.banks[id];
+        if (type & 1) bank.hd_address = bank.hd_size = 0;
+        if (type & 2) bank.bd_address = bank.bd_size = 0;
+        bank.flags &= ~type;
+        audio().kit.bank_deleted(id, type);
         return set_result(c, 0);
     }
     set_result(c, kBadCommand);

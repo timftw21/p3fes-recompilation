@@ -101,35 +101,32 @@ void FramePacer::vblank(u64 field) {
     }
 
     const u64 due = deadline_for(field);
-    float late_ms = 0;
-    bool hitch = false;
     if (now < due) {
         clock_.sleep_until_ns(due);
         now = clock_.now_ns();
-    } else {
-        const u64 late = now - due;
-        late_ms = static_cast<float>(static_cast<double>(late) / 1e6);
-        // More than a whole blank behind: a hitch, and the schedule restarts here instead of the guest catching up
-        // with a burst of blanks.
-        if (late > deadline_for(field + 1) - due) {
-            hitch = true;
-            hitches_.fetch_add(1);
-            anchor_field_ = field;
-            anchor_ns_ = now;
-        }
+    }
+    const u64 late = now - due;
+    const float late_ms = static_cast<float>(static_cast<double>(late) / 1e6);
+    const bool hitch = late > deadline_for(field + 1) - due;
+    if (hitch) {
+        hitches_.fetch_add(1);
+        anchor_field_ = field;
+        anchor_ns_ = now;
     }
     resumed_ns_ = now;
-    vblanks_.fetch_add(1, std::memory_order_relaxed);
-    last_ee_ms_.store(ee_ms, std::memory_order_relaxed);
-    last_late_ms_.store(late_ms, std::memory_order_relaxed);
-    last_hitch_.store(hitch, std::memory_order_relaxed);
+    // Publish the sample and its field/time pair together to the display thread.
+    ++sample_sequence_;
+    last_ee_ms_.store(ee_ms);
+    last_late_ms_.store(late_ms);
+    last_hitch_.store(hitch);
     if (late_ms > max_late_ms_.load(std::memory_order_relaxed)) max_late_ms_.store(late_ms);
-    if (!have_first_.load(std::memory_order_relaxed)) {
+    if (vblanks_.load() == 0) {
         first_field_.store(field), first_ns_.store(now);
-        have_first_.store(true);
     }
-    last_field_.store(field, std::memory_order_relaxed);
-    last_ns_.store(now, std::memory_order_relaxed);
+    last_field_.store(field);
+    last_ns_.store(now);
+    ++vblanks_;
+    ++sample_sequence_;
 }
 
 void FramePacer::set_paused(bool paused) {
@@ -148,8 +145,20 @@ void FramePacer::shutdown() {
     wake_.notify_all();
 }
 
+PacerSample FramePacer::last() const {
+    for (;;) {
+        const u64 seq = sample_sequence_.load();
+        const PacerSample value{last_ee_ms_.load(), last_late_ms_.load(), last_hitch_.load()};
+        if (!(seq & 1) && seq == sample_sequence_.load()) return value;
+    }
+}
+
 FramePacer::Span FramePacer::span() const {
-    return {first_field_.load(), last_field_.load(), first_ns_.load(), last_ns_.load()};
+    for (;;) {
+        const u64 seq = sample_sequence_.load();
+        const Span value{first_field_.load(), last_field_.load(), first_ns_.load(), last_ns_.load()};
+        if (!(seq & 1) && seq == sample_sequence_.load()) return value;
+    }
 }
 
 } // namespace p3fes::system

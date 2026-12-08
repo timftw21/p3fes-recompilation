@@ -1179,7 +1179,7 @@ struct Renderer::Impl {
             case Cmd::Clear:
                 if (ranges[i].count) {
                     GsState s;
-                    s.frame = c.handle, s.depth = c.count;
+                    s.frame = c.handle, s.depth = c.d;
                     s.depth_test = false;
                     s.blend = false;
                     s.colour_clamp = true;

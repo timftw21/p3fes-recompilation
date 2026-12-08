@@ -211,12 +211,13 @@ void dmac(Context& c) {
     store32(c, 0x1000'D080, 0x100);                     // D8_SADR
     store32(c, 0x1000'D000, 0x100);                     // D8_CHCR
     g_trace.counters[2] = std::memcmp(guest_ptr(kB), guest_ptr(kA), 0x80) == 0;
-    // The scratchpad's end wraps at 16 KB.
-    for (u32 i = 0; i < 0x20; ++i) guest_write<u8>(kC + i, static_cast<u8>(0xA0 + i));
-    store32(c, 0x1000'D410, kC), store32(c, 0x1000'D420, 2), store32(c, 0x1000'D480, 0x3FF0),
+    // Start at the last quadword and cross the end three times in one transfer.
+    for (u32 i = 0; i < 0x8020; ++i) guest_write<u8>(kC + i, static_cast<u8>((i >> 14) * 37 + i));
+    store32(c, 0x1000'D410, kC), store32(c, 0x1000'D420, 0x802), store32(c, 0x1000'D480, 0x3FF0),
         store32(c, 0x1000'D400, 0x101);
-    g_trace.counters[3] = std::memcmp(guest_ptr(0x7000'3FF0), guest_ptr(kC), 0x10) == 0 &&
-                          std::memcmp(guest_ptr(0x7000'0000), guest_ptr(kC + 0x10), 0x10) == 0;
+    g_trace.counters[3] = std::memcmp(guest_ptr(0x7000'3FF0), guest_ptr(kC + 0x8000), 0x10) == 0 &&
+                          std::memcmp(guest_ptr(0x7000'0000), guest_ptr(kC + 0x8010), 0x10) == 0 &&
+                          std::memcmp(guest_ptr(0x7000'0010), guest_ptr(kC + 0x4020), 0x3FE0) == 0;
     // Through the library wrappers the game uses (0x00580fe8: memory to the scratchpad; 0x00580f10: scratchpad out).
     for (u32 i = 0; i < 0x40; ++i) guest_write<u8>(kD + i, static_cast<u8>(0x11 * (i & 15) + i));
     call(c, 0x0058'0FE8, kD, 0x40, 0x200);
@@ -347,9 +348,9 @@ void renderware(Context& c) {
     }
     wr32(texture + 0x0C, 128), wr32(texture + 0x10, 64);
     wr32(texture + 0x04, 0x0060'0000);                          // its pixels
-    c.gpr[4].lo = camera, c.gpr[5].lo = 0, c.gpr[6].lo = 0x502; // RasterCreate(raster, 0, camera | 8888)
+    c.gpr[4].lo = 0, c.gpr[5].lo = camera, c.gpr[6].lo = 0x502; // RasterCreate(0, raster, camera | 8888)
     natives::rw_raster_create(c);
-    c.gpr[4].lo = texture, c.gpr[6].lo = 0x504; // texture | 8888
+    c.gpr[5].lo = texture, c.gpr[6].lo = 0x504; // texture | 8888
     natives::rw_raster_create(c);
     g_trace.counters[0] = g.current.targets;
     g_trace.counters[1] = g.current.textures;
@@ -384,7 +385,7 @@ void renderware(Context& c) {
     g_trace.values[5] = s.bilinear ? 1 : 0;
     g_trace.counters[4] = g.rw_states_unmapped;
     // Destroying a raster ends its handle.
-    c.gpr[4].lo = texture;
+    c.gpr[4].lo = camera, c.gpr[5].lo = texture;
     natives::rw_raster_destroy(c);
     g_trace.counters[5] = g.rasters.size();
     // A pointer that is not a raster is ignored by lock and unlock.
@@ -440,7 +441,7 @@ void camera(Context& c) {
     wr32(pal_raster + 0x0C, 4), wr32(pal_raster + 0x10, 4), wr32(pal_raster + 0x14, 8);
     wr32(pal_raster + 0x08, palette);
     for (u32 i = 0; i < 256; ++i) wr32(palette + 4 * i, i | (i == 1 ? 0xFFu << 24 : i == 2 ? 0x6Fu << 24 : 0));
-    c.gpr[4].lo = pal_raster, c.gpr[5].lo = 0, c.gpr[6].lo = 0x4504; // PAL8 | 8888 | texture
+    c.gpr[4].lo = 0, c.gpr[5].lo = pal_raster, c.gpr[6].lo = 0x4504; // PAL8 | 8888 | texture
     natives::rw_raster_create(c);
     c.gpr[4].lo = 0, c.gpr[5].lo = pal_raster, c.gpr[6].lo = 0;
     natives::rw_raster_unlock_palette(c);
@@ -510,7 +511,7 @@ void ps2all(Context& c) {
     natives::rw_probe_4a0e00(c);
     g_trace.counters[5] = g.ps2all_cache_hits;
     g_trace.counters[6] = g.ps2all_cache_misses;
-    wf(positions, -6.0f);
+    wf(positions + 12, -6.0f);
     natives::rw_probe_4a0e00(c);
     g_trace.counters[7] = g.ps2all_cache_hits;
     g_trace.counters[8] = g.ps2all_cache_misses;
@@ -625,7 +626,7 @@ void draw2d(Context& c) {
     // A 640 x 448 texture raster (8888) lives at the next powers of two: the game's movie texture coordinates assume them.
     const u32 raster = kA + 0x200;
     wr32(raster + 0x0C, 640), wr32(raster + 0x10, 448), wr32(raster + 0x14, 32);
-    args(c, raster, 0, 0x584);
+    args(c, 0, raster, 0x584);
     natives::rw_raster_create(c);
     g_trace.values[0] = 0;
     for (const graphics::Command& cmd : g.list.commands)
@@ -643,6 +644,11 @@ void draw2d(Context& c) {
             g_trace.values[1] = 1;
     }
     g_trace.counters[0] = g.game_image_uploads;
+    for (u32 filter = 1; filter <= 6; ++filter) {
+        args(c, 9, filter);
+        natives::rw_render_state_set(c);
+        if (g.rw_state.bilinear) g_trace.values[12] |= 1u << filter;
+    }
     // The render states of the movie quad, then four vertices as a strip.
     const u32 verts = kC;
     write_vertex(verts + 0x00, 0, 0, 0, 0, 255, 255, 255, 255);
@@ -705,7 +711,7 @@ void draw2d(Context& c) {
     wr32(tex + 0x0C, 32), wr32(tex + 0x10, 32), wr32(tex + 0x14, 8), wr32(tex + 0x04, pixels), wr32(tex + 0x08, palette);
     for (u32 i = 0; i < 32 * 32; ++i) wr8(pixels + i, static_cast<u8>(i));
     for (u32 i = 0; i < 256; ++i) wr32(palette + 4 * i, i);
-    args(c, tex, 0, 0x2504); // PAL8 (0x2000) texture, 8888
+    args(c, 0, tex, 0x2504); // PAL8 (0x2000) texture, 8888
     natives::rw_raster_create(c);
     const u64 uploads0 = g.resident_uploads;
     args(c, tex, 0x1000);
@@ -723,7 +729,7 @@ void draw2d(Context& c) {
         wr32(kGpWord, ext);
         wr32(glyph + 0x0C, 32), wr32(glyph + 0x10, 32), wr32(glyph + 0x14, 4), wr32(glyph + 0x04, glyph_pixels);
         wr8(glyph + ext + 0x36, 5), wr32(glyph + ext + 8, 0x14u << 20); // flags: PSMT4 upload as 16-bit; TEX0 PSMT4
-        args(c, glyph, 0, 0x4504); // PAL4 (0x4000) texture, 8888
+        args(c, 0, glyph, 0x4504); // PAL4 (0x4000) texture, 8888
         natives::rw_raster_create(c);
         // The game's table (0x006a28f0), first row of the first column: x 0 to 15 of y 0 are nibbles 0, 4, ... 28, 2, ...
         for (u32 i = 0; i < 512; ++i) wr8(glyph_pixels + i, 0);
@@ -1088,6 +1094,7 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
             expect(t.counters[2] == 2 && t.counters[3] == 0x13,
                    "the driver's raster upload records the pixels (and palette) once and again only when they changed",
                    std::format("{} uploads, format {:#x}", t.counters[2], t.counters[3]));
+            expect(t.values[12] == 0x54, "the raster filter uses bilinear texels for modes 2, 4 and 6");
             expect(t.values[9] == 1, "the packet helpers record their caller, which says whether the driver runs them");
             expect(t.values[10] == 1 && t.values[11] == 1,
                    "a raw-locked 4-bit raster is unswizzled to linear texels at its unlock, a plain-locked one is uploaded as it is");

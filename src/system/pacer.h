@@ -56,7 +56,7 @@ public:
     // Counters and the last blank's numbers, readable from any thread.
     u64 vblanks() const { return vblanks_.load(); }
     u64 hitches() const { return hitches_.load(); }
-    PacerSample last() const { return {last_ee_ms_.load(), last_late_ms_.load(), last_hitch_.load()}; }
+    PacerSample last() const;
     // The blank count and host times (ns) of the first and the latest paced blank, for the measured rate.
     struct Span {
         u64 first_field = 0, last_field = 0, first_ns = 0, last_ns = 0;
@@ -79,7 +79,7 @@ private:
     std::atomic<bool> last_hitch_{false};
     std::atomic<double> max_late_ms_{0};
     std::atomic<u64> first_field_{0}, last_field_{0}, first_ns_{0}, last_ns_{0};
-    std::atomic<bool> have_first_{false};
+    std::atomic<u64> sample_sequence_{0};
 };
 
 } // namespace p3fes::system

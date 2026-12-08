@@ -103,7 +103,7 @@ Handle target_at(GraphicsState& g, u32 base, u32 blocks, u32 format, bool depth)
         if (t.base == base && t.depth == depth) {
             if (blocks) t.width_blocks = blocks;
             if (blocks) t.width = blocks * 64;
-            if (format) t.format = format;
+            t.format = format;
             return t.handle;
         }
     TargetRecord t;
@@ -229,7 +229,7 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
         // The display area the circuit shows (DISPLAY: DW and DH, magnified horizontally by MAGH + 1; ps2tek).
         const u64 d = g.gs.display[circuit];
         cmd.b = static_cast<u32>((((d >> 32) & 0xFFF) + 1) / (((d >> 23) & 0xF) + 1));
-        cmd.c = static_cast<u32>(((d >> 44) & 0x7FF) + 1);
+        cmd.c = static_cast<u32>((((d >> 44) & 0x7FF) + 1) / (((d >> 27) & 3) + 1));
         cmd.d = buffer.dbx | buffer.dby << 16;
     }
     add_command(g, cmd);
@@ -240,7 +240,7 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
         const graphics::GsState* st = nullptr;
         for (const Command& c : g.list.commands) {
             if (c.op == Cmd::SetState) st = &g.list.states[c.handle];
-            if (c.op == Cmd::Clear) std::fputs(std::format("clear frame {} depth {} colour {:08x} flags {} z {} rect {:08x} {:08x}\n", c.handle, c.count, c.a, c.b, c.c, c.address, c.reserved).c_str(), stderr);
+            if (c.op == Cmd::Clear) std::fputs(std::format("clear frame {} depth {} colour {:08x} flags {} z {} rect {:08x} {:08x}\n", c.handle, c.d, c.a, c.b, c.c, c.address, c.reserved).c_str(), stderr);
             if (c.op == Cmd::DrawMesh && st) std::fputs(std::format("mesh n {} tex {} ztest {} zmethod {} zmask {} frame {} depth {}\n", c.d, st->texture, st->depth_test, st->depth_method, st->depth_mask, st->frame, st->depth).c_str(), stderr);
             if (c.op != Cmd::Draw || !st) continue;
             float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
@@ -262,7 +262,8 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
 
     g.shown_target = f.target;
     read_driver_variables(g);
-    g.frames.push_back(f);
+    if (g.frames.size() < 5) g.frames.push_back(std::move(f));
+    else g.frames.back() = std::move(f);
     g.current = FrameSummary{};
     if (g.renderer) g.renderer->submit(std::move(g.list));
     g.list.clear();
@@ -388,20 +389,20 @@ constexpr u32 kSprBase = 0x7000'0000, kSprSize = 0x4000;
 // A transfer on channel 8 (from the scratchpad) or 9 (to it), normal mode: a copy between the scratchpad at SADR and
 // main memory at MADR, `qwc` quadwords, finished at once. Chain and interleave modes are not modelled and stop.
 void spr_start(u32 index, DmacChannel& ch, u32 pc, u32 chcr_address) {
-    GraphicsState& g = gfx();
     const u32 mode = (ch.chcr >> 2) & 3;
     if (mode != 0) cpu::hardware_access(pc, chcr_address, 4, true);
     const u32 bytes = (ch.qwc & 0xFFFF) * 16;
     const u32 sadr = ch.sadr & 0x3FF0;
-    u8* memory = guest_ptr(ch.madr & 0x7FFF'FFF0u);
+    const u32 address = ch.madr & 0x7FFF'FFF0u;
+    if (bytes && !guest_ram_range(address, bytes)) cpu::hardware_access(pc, address, 16, index == 0);
+    u8* memory = guest_ptr(address);
     u8* spr = guest_ptr(kSprBase);
-    const u32 first = std::min(bytes, kSprSize - sadr); // the scratchpad address wraps at 16 KB
-    if (index == 0) {                                   // channel 8: scratchpad to memory
-        std::memcpy(memory, spr + sadr, first);
-        if (first < bytes) std::memcpy(memory + first, spr, bytes - first);
-    } else { // channel 9: memory to scratchpad
-        std::memcpy(spr + sadr, memory, first);
-        if (first < bytes) std::memcpy(spr, memory + first, bytes - first);
+    for (u32 done = 0; done < bytes;) {
+        const u32 offset = (sadr + done) % kSprSize;
+        const u32 chunk = std::min(bytes - done, kSprSize - offset);
+        if (index == 0) std::memcpy(memory + done, spr + offset, chunk);
+        else std::memcpy(spr + offset, memory + done, chunk);
+        done += chunk;
     }
     ch.madr += bytes;
     ch.sadr = (sadr + bytes) & 0x3FF0;
@@ -409,7 +410,7 @@ void spr_start(u32 index, DmacChannel& ch, u32 pc, u32 chcr_address) {
     ch.chcr &= ~0x100u; // STR clears when the transfer is done
     ++ch.transfers;
     ch.bytes += bytes;
-    g.dmac_stat |= 1u << (8 + index); // CIS8 or CIS9
+    krn().raise_dmac(8 + index); // CIS8 or CIS9
 }
 
 u64 dmac_read(u32 address, u32 pc, u32 size) {
@@ -421,7 +422,7 @@ u64 dmac_read(u32 address, u32 pc, u32 size) {
     case 0x1000'F000: return krn().intc_stat; // INTC I_STAT: the kernel's interrupt state
     case 0x1000'F010: return krn().intc_mask;
     case 0x1000'E000: return g.dmac_ctrl;
-    case 0x1000'E010: return g.dmac_stat;
+    case 0x1000'E010: return krn().dmac_pending | (krn().dmac_mask << 16);
     case 0x1000'E020: return g.dmac_pcr;
     case 0x1000'E030: return g.dmac_sqwc;
     case 0x1000'E040: return g.dmac_rbsr;
@@ -457,7 +458,8 @@ void dmac_write(u32 address, u64 value, u32 pc, u32 size) {
     case 0x1000'F010: krn().intc_mask ^= v & 0x7FFF; return; // I_MASK: a 1 toggles the cause's mask bit
     case 0x1000'E000: g.dmac_ctrl = v; return;
     case 0x1000'E010: // D_STAT: the low half clears the status bits written as 1, the high half toggles the masks
-        g.dmac_stat = (g.dmac_stat & ~(v & 0xFFFF)) ^ (v & 0xFFFF'0000u);
+        krn().dmac_pending &= ~(v & 0xFFFF);
+        krn().dmac_mask ^= v >> 16;
         return;
     case 0x1000'E020: g.dmac_pcr = v; return;
     case 0x1000'E030: g.dmac_sqwc = v; return;
@@ -489,25 +491,38 @@ void dmac_write(u32 address, u64 value, u32 pc, u32 size) {
     cpu::hardware_access(pc, address, size, true);
 }
 
-u64 hardware_load(Context&, u32 pc, u32 address, u32 size) {
-    const u32 a = address & 0x1FFF'FFFFu;
-    if (a >= kGsBase && a < kGsBase + 0x2000)
-        return size == 4 ? static_cast<u32>(gs_read(a - kGsBase)) : gs_read(a - kGsBase);
-    return dmac_read(a, pc, size);
+u32 gs_offset(u32 address, u32 pc, u32 size, bool store) {
+    const u32 offset = address - kGsBase;
+    const u32 reg = offset & ~15u;
+    if ((reg > 0xE0 && reg != 0x1000 && reg != 0x1010 && reg != 0x1040 && reg != 0x1080) ||
+        ((offset & 15) != 0 && !(size == 4 && (offset & 15) == 4)))
+        cpu::hardware_access(pc, address, size, store);
+    return reg;
 }
 
+u64 hardware_load(Context&, u32 pc, u32 address, u32 size) {
+    const u32 a = address & 0x1FFF'FFFFu;
+    if (a >= kGsBase && a < kGsBase + 0x2000) {
+        const u64 value = gs_read(gs_offset(a, pc, size, false));
+        return size == 4 ? static_cast<u32>(value >> ((a & 4) * 8)) : value;
+    }
+    return dmac_read(a, pc, size);
+}
 void hardware_store(Context&, u32 pc, u32 address, u32 size, u64 value) {
     const u32 a = address & 0x1FFF'FFFFu;
     if (a >= kGsBase && a < kGsBase + 0x2000) {
-        // A word store writes the low half of the 64-bit register and keeps the high half.
-        if (size == 4) value = (gs_read_quiet(a - kGsBase) & ~0xFFFF'FFFFull) | (value & 0xFFFF'FFFFull);
-        return gs_write(a - kGsBase, value);
+        const u32 reg = gs_offset(a, pc, size, true);
+        if (size == 4) {
+            const u32 shift = (a & 4) * 8;
+            const u64 mask = u64{UINT32_MAX} << shift;
+            const u64 old = reg == 0x1000 ? 0 : gs_read_quiet(reg);
+            value = (old & ~mask) | ((value << shift) & mask);
+        }
+        return gs_write(reg, value);
     }
     dmac_write(a, value, pc, size);
 }
 
-// CPCOND0 (BC0F, BC0T): true when every channel D_PCR selects is idle. A transfer is never in flight in a bound
-// service's sense of the word: the scratchpad copies finish at once and the others are records.
 bool cop0_condition_idle(Context&, u32) {
     ++gfx().bc0_tests;
     return true;
@@ -566,8 +581,8 @@ void install_graphics_hooks(Services& s) {
         s.graphics.renderer = render::Renderer::create(ro, why);
         if (!s.graphics.renderer) fail("the renderer could not start: {}", why);
     }
-    if (s.options.trace_calls) cpu::set_call_trace(&trace_call);
     s.graphics.load_programs();
+    if (s.options.trace_calls) cpu::set_call_trace(&trace_call);
     cpu::set_hardware_handlers(&hardware_load, &hardware_store);
     cpu::set_cop0_condition_handler(&cop0_condition_idle);
 }
@@ -605,7 +620,8 @@ u32 dma_reset_state(u32 mode) {
     GraphicsState& g = gfx();
     const u32 old = g.dmac_ctrl & 1;
     for (DmacChannel& ch : g.spr) ch.chcr = ch.madr = ch.qwc = ch.tadr = ch.sadr = 0;
-    g.dmac_stat = g.dmac_pcr = g.dmac_sqwc = g.dmac_rbsr = g.dmac_rbor = 0;
+    krn().dmac_pending = krn().dmac_mask = 0;
+    g.dmac_pcr = g.dmac_sqwc = g.dmac_rbsr = g.dmac_rbor = 0;
     g.dmac_ctrl = mode == 1 ? 1 : 0;
     return old;
 }
@@ -632,6 +648,8 @@ bool draw_env_context2(GraphicsState& g, u32 address) {
     s.frame = target_at(g, static_cast<u32>(frame & 0x1FF), static_cast<u32>((frame >> 16) & 0x3F),
                         static_cast<u32>((frame >> 24) & 0x3F), false);
     s.frame_mask = static_cast<u32>(frame >> 32);
+    s.colour_clamp = reg(5) & 1;
+    s.dither = reg(6) & 1;
     s.depth_mask = (zbuf >> 32) & 1;
     s.depth = target_at(g, static_cast<u32>(zbuf & 0x1FF), g.targets[s.frame - 1].width_blocks,
                         static_cast<u32>((zbuf >> 24) & 0xF), true);
@@ -789,10 +807,9 @@ u32 psm_of(u32 flags) {
     }
 }
 
-GraphicsState::RasterRecord* raster_among(GraphicsState& g, const Context& c) {
-    for (const unsigned i : {1u, 0u, 2u})
-        if (const auto it = g.rasters.find(arg32(c, i)); it != g.rasters.end()) return &it->second;
-    return nullptr;
+GraphicsState::RasterRecord* device_raster(GraphicsState& g, const Context& c) {
+    const auto it = g.rasters.find(arg32(c, 1));
+    return it == g.rasters.end() ? nullptr : &it->second;
 }
 
 } // namespace
@@ -803,7 +820,7 @@ GraphicsState::RasterRecord* raster_among(GraphicsState& g, const Context& c) {
 // binding therefore takes what RasterCreate would have been told from the raster's own header. Only a texture raster
 // that is its own parent, with a size the GS can hold and a depth its format agrees with, is adopted.
 GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster) {
-    if (raster < 0x0010'0000 || raster >= 0x0200'0000 || (raster & 3) || rd32(raster) != raster) return nullptr;
+    if (raster < 0x0010'0000 || !guest_ram_range(raster, 0x24) || (raster & 3) || rd32(raster) != raster) return nullptr;
     const u32 w = rd32(raster + kRasterWidth), h = rd32(raster + kRasterHeight), d = rd32(raster + kRasterDepth);
     const u32 type = rd8(raster + 0x20) & 7, flags = u32{rd8(raster + 0x23)} << 8 | type;
     const u32 psm = psm_of(flags);
@@ -824,27 +841,19 @@ GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster) {
     return &(g.rasters[raster] = r);
 }
 
-// RasterCreate(raster, 0, flags) (0x004db350, standard 4): the core has filled the raster's width, height, depth and
+// RasterCreate(unused, raster, flags) (0x004db350, standard 4): the core has filled the raster's width, height, depth and
 // type before the call. A camera or depth raster is a render target, a texture a texture (camera textures are both).
 void rw_raster_create(Context& c) {
     GraphicsState& g = gfx();
     const u32 flags = arg32(c, 2);
-    // The raster is the first of the first two arguments whose fields look like a raster's.
-    u32 raster = arg32(c, 0);
-    for (const unsigned i : {0u, 1u}) {
-        const u32 p = arg32(c, i);
-        if (p < 0x0010'0000 || (p & 3)) continue;
-        const u32 w = rd32(p + kRasterWidth), h = rd32(p + kRasterHeight), d = rd32(p + kRasterDepth);
-        if (w >= 1 && w <= 4096 && h >= 1 && h <= 4096 && (d == 4 || d == 8 || d == 16 || d == 24 || d == 32)) {
-            raster = p;
-            break;
-        }
-    }
+    const u32 raster = arg32(c, 1); // 0x004db370 copies a1 into s4
+    if (!raster || !guest_ram_range(raster, 0x24)) return;
     GraphicsState::RasterRecord r;
     r.address = raster;
     r.width = rd32(raster + kRasterWidth);
     r.height = rd32(raster + kRasterHeight);
     r.depth = rd32(raster + kRasterDepth);
+    if (r.width > 4096 || r.height > 4096) return;
     r.type = flags & 7; // rwRASTERTYPENORMAL 0, ZBUFFER 1, CAMERA 2, TEXTURE 4, CAMERATEXTURE 5
     r.is_target = r.type == 2 || r.type == 1 || r.type == 5;
     r.format = flags;
@@ -876,17 +885,29 @@ void rw_raster_create(Context& c) {
     if (g.rw_create_samples.size() < 8) g.rw_create_samples.push_back(r);
 }
 
-// RasterDestroy(raster) (0x004dd2e0, standard 5).
+// RasterDestroy(unused, raster) (0x004dd2e0, standard 5).
 void rw_raster_destroy(Context& c) {
     GraphicsState& g = gfx();
     ++g.rw_destroys;
-    const auto it = g.rasters.find(arg32(c, 0));
+    const auto it = g.rasters.find(arg32(c, 1)); // 0x004dd2f4 copies a1 into s1
     if (it == g.rasters.end()) return;
     Command cmd;
     cmd.op = Cmd::Destroy;
     cmd.handle = it->second.handle;
     cmd.prim = static_cast<u8>(it->second.is_target ? graphics::Kind::Target : graphics::Kind::Texture);
     add_command(g, cmd);
+    if (it->second.palette) {
+        cmd.handle = it->second.palette;
+        cmd.prim = static_cast<u8>(graphics::Kind::Palette);
+        add_command(g, cmd);
+    }
+    if (g.rw_texture_raster == it->first) {
+        g.rw_texture_raster = 0;
+        g.rw_state.target_texture_size[0] = g.rw_state.target_texture_size[1] = 0;
+        g.rw_state.textured = false;
+        g.rw_state.texture = g.rw_state.palette = 0;
+        g.rw_state.texture_is_target = false;
+    }
     g.rasters.erase(it);
 }
 
@@ -895,7 +916,7 @@ void rw_raster_destroy(Context& c) {
 void rw_raster_lock(Context& c) {
     GraphicsState& g = gfx();
     ++g.rw_locks;
-    GraphicsState::RasterRecord* r = raster_among(g, c);
+    GraphicsState::RasterRecord* r = device_raster(g, c);
     if (!r) return;
     r->lock_mode = arg32(c, 2) & 0xFF;
     if (r->lock_mode & 2) { // rwRASTERLOCKREAD
@@ -950,20 +971,27 @@ namespace {
 bool gs_ordered(const GraphicsState::RasterRecord& r) {
     if (r.psm != 0x13 && r.psm != 0x14) return false;
     const u32 ext = r.address + rd32(kGp - 0x4248); // the driver's extension (G-RW-CAMERA)
+    if (!guest_ram_range(ext, 0x37)) return false;
     const u32 flags = rd8(ext + 0x36), format = (rd32(ext + 8) >> 20) & 0x3F;
     return format == r.psm && (flags & (r.psm == 0x14 ? 4u : 2u));
 }
-u32 add_raster_pixels(GraphicsState& g, const GraphicsState::RasterRecord& r, u32 pixels, size_t bytes, bool native) {
-    if (native && (r.psm == 0x13 || r.psm == 0x14)) {
-        if (gs_ordered(r)) {
-            // The driver uploads the whole GS block: 32 x 16 texels of PSMT4 and 16 x 16 of PSMT8 at least.
-            const u32 w = std::max(r.width, r.psm == 0x14 ? 32u : 16u), h = std::max(r.height, 16u);
-            const size_t source = size_t{w / 2} * (h / 2) * (r.psm == 0x14 ? 2 : 4);
-            thread_local std::vector<u8> linear;
-            render::gs_layout::unswizzle(r.psm, r.width, r.height, guest_ptr(pixels), source, linear);
-            ++g.reinterpreted_uploads;
-            return g.list.add_pixels(linear.data(), linear.size());
-        }
+size_t raster_bytes(const GraphicsState::RasterRecord& r, bool swizzled) {
+    if (!r.width || !r.height) return 0;
+    if (swizzled) {
+        // The driver transfers at least one full GS block.
+        const u32 w = std::max(r.width, r.psm == 0x14 ? 32u : 16u), h = std::max(r.height, 16u);
+        return size_t{w / 2} * (h / 2) * (r.psm == 0x14 ? 2 : 4);
+    }
+    const u32 bits = r.psm == 0x14 ? 4 : r.psm == 0x13 ? 8 : r.psm == 1 ? 24 : r.psm == 2 ? 16 : 32;
+    return (size_t{r.width} * r.height * bits + 7) / 8;
+}
+
+u32 add_raster_pixels(GraphicsState& g, const GraphicsState::RasterRecord& r, u32 pixels, size_t bytes, bool swizzled) {
+    if (swizzled) {
+        thread_local std::vector<u8> linear;
+        render::gs_layout::unswizzle(r.psm, r.width, r.height, guest_ptr(pixels), bytes, linear);
+        ++g.reinterpreted_uploads;
+        return g.list.add_pixels(linear.data(), linear.size());
     }
     return g.list.add_pixels(guest_ptr(pixels), bytes);
 }
@@ -975,24 +1003,23 @@ u32 add_raster_pixels(GraphicsState& g, const GraphicsState::RasterRecord& r, u3
 void rw_raster_unlock(Context& c) {
     GraphicsState& g = gfx();
     ++g.rw_unlocks;
-    GraphicsState::RasterRecord* r = raster_among(g, c);
+    GraphicsState::RasterRecord* r = device_raster(g, c);
     if (!r) return;
     if (r->lock_mode & 1) { // rwRASTERLOCKWRITE
-        const u32 pixels = rd32(arg32(c, 1) + kRasterPixels);
-        const u64 bits = u64{r->width} * r->height *
-                         (r->psm == 0x14   ? 4
-                          : r->psm == 0x13 ? 8
-                          : r->psm == 1    ? 24
-                          : r->psm == 2    ? 16
-                                           : 32);
-        const u64 bytes = std::min<u64>((bits + 7) / 8, 32u << 20);
+        const u32 pixels = rd32(r->address + kRasterPixels);
+        const bool swizzled = (r->lock_mode & 8) && gs_ordered(*r);
+        const size_t bytes = raster_bytes(*r, swizzled);
         Command cmd;
         cmd.op = Cmd::Upload;
         cmd.handle = r->handle;
         cmd.prim = static_cast<u8>(r->is_target ? graphics::Kind::Target : graphics::Kind::Texture);
         cmd.c = r->width, cmd.d = r->height;
         cmd.reserved = r->psm;
-        cmd.address = pixels && bytes ? add_raster_pixels(g, *r, pixels, static_cast<size_t>(bytes), (r->lock_mode & 8) != 0) : 0;
+        if (!pixels || !bytes || !guest_ram_range(pixels, bytes)) {
+            r->lock_mode = 0;
+            return;
+        }
+        cmd.address = add_raster_pixels(g, *r, pixels, bytes, swizzled);
         r->uploaded = true;
         if (pixels && bytes) dump_upload(std::format("unlock_d{}_f{:x}", r->depth, r->format).c_str(), r->handle, r->width, r->height, r->psm, guest_ptr(pixels), static_cast<size_t>(bytes));
         add_command(g, cmd);
@@ -1012,10 +1039,10 @@ namespace {
 // are in the GS's order is then in the GS's order too, CSM1 (entries 8 to 15 and 16 to 23 swapped in each 32), as the
 // school's and the dormitory's textures show (G-RW-PAL-CSM1); the renderer un-swizzles it.
 void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_residency = false) {
-    if (!r) return;
+    if (!r || (r->psm != 0x14 && r->psm != 0x13)) return;
     const u32 entries = r->psm == 0x14 ? 16 : 256;
     const u32 palette = rd32(r->address + 8);
-    if (!palette) return;
+    if (!palette || !guest_ram_range(palette, entries * 4)) return;
     if (!r->palette) {
         r->palette = static_cast<Handle>(++g.palette_count);
         Command make;
@@ -1026,8 +1053,9 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_re
         ++g.current.palettes;
         // The raster may already be the current texture (its palette is made at its first upload, which can follow the
         // render state set): the draws from now on use the palette.
-        if (g.rw_state.texture == r->handle && !g.rw_state.texture_is_target) g.rw_state.palette = r->palette;
+        if (g.rw_texture_raster == r->address) g.rw_state.palette = r->palette;
     }
+    const u32 layout = at_residency && entries == 256 && gs_ordered(*r) ? graphics::kCsm1 : 0;
     std::vector<u32> words(entries);
     for (u32 i = 0; i < entries; ++i) {
         const u32 rgba = rd32(palette + 4 * i);
@@ -1035,7 +1063,7 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_re
         words[i] = (rgba & 0x00FF'FFFFu) | (a == 255 ? 0x80u : a) << 24; // verbatim: the driver copies the entries (G-RW-PALETTE)
     }
     {
-        u64 h = 0xCBF29CE484222325ull;
+        u64 h = 0xCBF29CE484222325ull ^ layout;
         for (const u32 w : words) h = (h ^ w) * 0x100000001B3ull;
         if (h == r->palette_hash && r->palette) return;
         r->palette_hash = h;
@@ -1045,7 +1073,7 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_re
     up.handle = r->palette;
     up.prim = static_cast<u8>(graphics::Kind::Palette);
     up.c = entries, up.d = 1;
-    up.reserved = at_residency && entries == 256 && gs_ordered(*r) ? graphics::kCsm1 : 0;
+    up.reserved = layout;
     up.address = g.list.add_pixels(words.data(), words.size() * 4);
     add_command(g, up);
     ++g.current.uploads;
@@ -1054,7 +1082,7 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_re
 
 void rw_raster_unlock_palette(Context& c) {
     GraphicsState& g = gfx();
-    record_palette(g, raster_among(g, c));
+    record_palette(g, device_raster(g, c));
 }
 
 namespace {
@@ -1062,11 +1090,6 @@ u64 fnv(const u8* p, size_t n) {
     u64 h = 0xCBF29CE484222325ull;
     for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
     return h;
-}
-size_t raster_bytes(const GraphicsState::RasterRecord& r) {
-    const u64 bits = u64{r.width} * r.height *
-                     (r.psm == 0x14 ? 4 : r.psm == 0x13 ? 8 : r.psm == 1 ? 24 : r.psm == 2 ? 16 : 32);
-    return static_cast<size_t>(std::min<u64>((bits + 7) / 8, 32u << 20));
 }
 } // namespace
 
@@ -1086,9 +1109,11 @@ void rw_raster_resident(Context& c) {
     GraphicsState::RasterRecord& r = it->second;
     if (r.is_target) return;
     const u32 pixels = rd32(r.address + kRasterPixels);
-    if (!r.uploaded && pixels >= 0x0010'0000 && pixels < 0x0200'0000) {
-        const size_t bytes = raster_bytes(r);
-        const u64 h = fnv(guest_ptr(pixels), bytes);
+    if (!r.uploaded && pixels) {
+        const bool swizzled = gs_ordered(r);
+        const size_t bytes = raster_bytes(r, swizzled);
+        if (!guest_ram_range(pixels, bytes)) return;
+        const u64 h = fnv(guest_ptr(pixels), bytes) ^ static_cast<u64>(swizzled);
         if (h != r.pixel_hash && bytes) {
             r.pixel_hash = h;
             Command cmd;
@@ -1097,7 +1122,7 @@ void rw_raster_resident(Context& c) {
             cmd.prim = static_cast<u8>(graphics::Kind::Texture);
             cmd.c = r.width, cmd.d = r.height;
             cmd.reserved = r.psm;
-            cmd.address = add_raster_pixels(g, r, pixels, bytes, true);
+            cmd.address = add_raster_pixels(g, r, pixels, bytes, swizzled);
             add_command(g, cmd);
             ++g.current.uploads;
             ++g.resident_uploads;
@@ -1134,7 +1159,7 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
     // construction: the translated setter has run for every state the game set.
     const u64 prim = rd64(kRwPrim), alpha = rd64(kRwAlpha), test = rd64(kRwTest);
     s.blend = ((prim >> 6) & 1) != 0;
-    if (alpha != ~0ull && alpha != 0) { // 0: the setter has not run yet (no entry of the table is 0)
+    if (alpha != ~0ull) {
         g.rw_alpha_last = alpha;
         g.rw_alpha_seen = true;
     }
@@ -1143,14 +1168,12 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
         s.blend_a = a & 3, s.blend_b = (a >> 2) & 3, s.blend_c = (a >> 4) & 3, s.blend_d = (a >> 6) & 3;
         s.blend_fix = static_cast<u8>(a >> 32);
     }
-    if (test != 0) {
-        s.alpha_test = (test & 1) != 0;
-        s.alpha_method = (test >> 1) & 7, s.alpha_ref = static_cast<u8>(test >> 4), s.alpha_fail = (test >> 12) & 3;
-        // DATE and DATM (G-RW-DATE): no render state sets them, but the game writes them into the image itself (the field
-        // shadow's mask quads draw only where the protagonist's pixels have alpha bit 7 set), and the driver sends the
-        // image as it is.
-        s.dest_alpha_test = ((test >> 14) & 1) != 0, s.dest_alpha_method = static_cast<u8>((test >> 15) & 1);
-    }
+    s.alpha_test = (test & 1) != 0;
+    s.alpha_method = (test >> 1) & 7, s.alpha_ref = static_cast<u8>(test >> 4), s.alpha_fail = (test >> 12) & 3;
+    // DATE and DATM (G-RW-DATE): no render state sets them, but the game writes them into the image itself (the field
+    // shadow's mask quads draw only where the protagonist's pixels have alpha bit 7 set), and the driver sends the
+    // image as it is.
+    s.dest_alpha_test = ((test >> 14) & 1) != 0, s.dest_alpha_method = static_cast<u8>((test >> 15) & 1);
     return s;
 }
 
@@ -1235,8 +1258,10 @@ void game_upload_image(Context& c) {
     const auto it = g.rasters.find(arg32(c, 0));
     if (it == g.rasters.end()) return;
     GraphicsState::RasterRecord& r = it->second;
-    const u32 data = arg32(c, 1), w = arg32(c, 2) * 16, h = arg32(c, 3) * 16;
-    if (!data || !w || !h || w > 2048 || h > 2048) return;
+    const u32 data = arg32(c, 1), columns = arg32(c, 2), rows = arg32(c, 3);
+    if (!data || !columns || !rows || columns > 128 || rows > 128) return;
+    const u32 w = columns * 16, h = rows * 16;
+    if (!guest_ram_range(data, size_t{w} * h * 4)) return;
     Command cmd;
     cmd.op = Cmd::Upload;
     cmd.handle = r.handle;
@@ -1301,8 +1326,10 @@ void rw_render_state_set(Context& c) {
     };
     switch (state) {
     case 1: // rwRENDERSTATETEXTURERASTER
+        g.rw_texture_raster = value;
         s.textured = value != 0;
         s.texture = 0;
+        s.texture_is_target = false;
         s.palette = 0;
         s.target_texture_size[0] = s.target_texture_size[1] = 0;
         if (auto it = g.rasters.find(value); it != g.rasters.end() || adopt_raster(g, value)) {
@@ -1314,7 +1341,8 @@ void rw_render_state_set(Context& c) {
             auto& u = g.unknown_texture_rasters[value];
             if (u.sets++ == 0) {
                 u.caller = sender_of(c);
-                for (u32 k = 0; k < 10; ++k) u.header[k] = rd32(value + 4 * k);
+                if (guest_ram_range(value, sizeof(u.header)))
+                    for (u32 k = 0; k < 10; ++k) u.header[k] = rd32(value + 4 * k);
             }
         }
         break;
@@ -1326,7 +1354,7 @@ void rw_render_state_set(Context& c) {
     case 6: s.depth_test = value != 0; break;         // ZTESTENABLE
     case 8: s.depth_mask = value == 0; break;         // ZWRITEENABLE
     case 9:
-        s.bilinear = value == 2 || value >= 4; // TEXTUREFILTER: LINEAR, MIPLINEAR, LINEARMIPNEAREST, LINEARMIPLINEAR
+        if (value >= 1 && value <= 6) s.bilinear = rw_bilinear(value);
         break;
     case 10: g.rw_source_blend = value, blend(); break; // SRCBLEND
     case 11: g.rw_dest_blend = value, blend(); break;   // DESTBLEND
@@ -1440,7 +1468,7 @@ void rw_camera_clear(Context& c) {
     Command cmd;
     cmd.op = Cmd::Clear;
     cmd.handle = (flags & 1) || (flags & 2) ? raster_render_target(g, frame_raster, false) : 0;
-    cmd.count = static_cast<u16>((flags & 2) ? raster_render_target(g, depth_raster, true) : 0);
+    cmd.d = (flags & 2) ? raster_render_target(g, depth_raster, true) : 0;
     const u8 r = rd8(colour), gg = rd8(colour + 1), b = rd8(colour + 2), a = rd8(colour + 3);
     const float scaled = static_cast<float>(a) * std::bit_cast<float>(0x3f008312u);
     cmd.a = u32(r) | u32(gg) << 8 | u32(b) << 16 | static_cast<u32>(static_cast<s32>(scaled)) << 24;

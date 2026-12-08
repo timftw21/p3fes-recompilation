@@ -8,10 +8,19 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/log.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/rational.h>
 }
 
 namespace p3fes::media {
+
+s64 MovieInfo::frame_at(u64 ticks, u32 clock_hz) const {
+    return av_rescale_rnd(static_cast<s64>(std::min<u64>(ticks, INT64_MAX)), fps_num, s64{clock_hz} * fps_den, AV_ROUND_DOWN);
+}
+
+u64 MovieInfo::duration_ticks(u64 frames, u32 clock_hz) const {
+    return static_cast<u64>(av_rescale_rnd(static_cast<s64>(frames), s64{clock_hz} * fps_den, fps_num, AV_ROUND_UP));
+}
 
 namespace {
 
@@ -376,7 +385,7 @@ void MovieDecoder::run() {
 
 }
 
-bool MovieDecoder::frame(u64 index, VideoFrame& out) {
+bool MovieDecoder::reach_frame(u64 index, VideoFrame* out) {
     std::unique_lock lock(mutex_);
     if (!thread_.joinable()) return false;
     for (;;) {
@@ -386,7 +395,8 @@ bool MovieDecoder::frame(u64 index, VideoFrame& out) {
         }
         if (!ready_.empty()) {
             if (ready_.front().index != index) return false;
-            out = std::move(ready_.front());
+            if (!out) return true;
+            *out = std::move(ready_.front());
             ready_.pop_front();
             wake_worker_.notify_all();
             return true;

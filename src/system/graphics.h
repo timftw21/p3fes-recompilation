@@ -21,6 +21,9 @@ namespace p3fes::system {
 
 class Services;
 
+// TEX1 filtering selected by the device table at 0x007bccc0 and the PS2All helper at 0x0049ca50.
+constexpr bool rw_bilinear(u32 mode) { return mode == 2 || mode == 4 || mode == 6; }
+
 // The GS's privileged registers (ps2tek): what the game wrote, and what a read answers.
 struct GsRegisters {
     u64 pmode = 0, smode1 = 0, smode2 = 0, srfsh = 0, synch1 = 0, synch2 = 0, syncv = 0;
@@ -79,7 +82,7 @@ struct GraphicsState {
     std::array<DisplayBuffer, 2> shown;
 
     // The DMAC's global registers.
-    u32 dmac_ctrl = 0, dmac_stat = 0, dmac_pcr = 0, dmac_sqwc = 0, dmac_rbsr = 0, dmac_rbor = 0, dmac_stadr = 0,
+    u32 dmac_ctrl = 0, dmac_pcr = 0, dmac_sqwc = 0, dmac_rbsr = 0, dmac_rbor = 0, dmac_stadr = 0,
         dmac_enabler = 0x1201, dmac_enablew = 0;
     std::array<DmacChannel, 2> spr; // channel 8 and channel 9
     u64 stat_reads = 0, stat_writes = 0, bc0_tests = 0;
@@ -96,7 +99,7 @@ struct GraphicsState {
     u32 palette_count = 0;             // palette handles handed out
     std::map<u32, u64> indirect_calls; // target -> calls, with run --trace-calls
     FrameSummary current;              // counts since the last present
-    std::vector<FrameSummary> frames;  // every present, in order
+    std::vector<FrameSummary> frames;  // the first four presents and the latest
     u64 presents = 0, display_sets = 0;
     graphics::Handle shown_target = 0;
 
@@ -130,6 +133,7 @@ struct GraphicsState {
     };
     std::map<u32, RasterRecord> rasters;
     graphics::GsState rw_state;
+    u32 rw_texture_raster = 0; // guest raster selected by the RenderWare state setter
     u32 rw_source_blend = 2, rw_dest_blend = 1; // rwBLENDONE and rwBLENDZERO
     bool rw_vertex_alpha = false;               // rwRENDERSTATEVERTEXALPHAENABLE
     u64 rw_alpha_last = 0;                      // the driver's last valid ALPHA_1 image (G-RW-BLEND)

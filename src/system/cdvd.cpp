@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <charconv>
 
 #include "system/guest_memory.h"
 #include "system/natives.h"
@@ -48,6 +49,15 @@ void DiscReader::wait(DiscRequest& request) {
     finished_.wait(lock, [&] { return request.done; });
 }
 
+void DiscReader::abandon(const std::shared_ptr<DiscRequest>& request) {
+    std::lock_guard lock(mutex_);
+    if (std::erase(queue_, request)) {
+        request->failed = request->done = true;
+        request->error = 1; // SCECdErABRT
+        finished_.notify_all();
+    }
+}
+
 void DiscReader::run() {
     for (;;) {
         std::shared_ptr<DiscRequest> request;
@@ -60,10 +70,11 @@ void DiscReader::run() {
         }
         // Positional reads of the sectors the disc has; the rest of a request past the end of the image is an error.
         const u64 total = file_.size() / kSectorSize;
-        std::vector<u8> data(u64{request->sectors} * kSectorSize);
+        std::vector<u8> data;
         u32 error = 0;
         const u64 available = request->lsn >= total ? 0 : std::min<u64>(request->sectors, total - request->lsn);
         try {
+            data.resize(u64{request->sectors} * kSectorSize);
             if (available) file_.read(u64{request->lsn} * kSectorSize, {data.data(), available * kSectorSize});
         } catch (const std::exception&) {
             error = 0x30; // SCECdErREAD
@@ -87,7 +98,7 @@ void cdvd_complete(u64 generation, u64) {
     if (generation != cd.generation || !cd.busy || !cd.pending) return; // aborted by sceCdBreak or a new sceCdInit
     s.disc->wait(*cd.pending);
     const DiscRequest& request = *cd.pending;
-    std::memcpy(guest_ptr(cd.pending_buffer), request.data.data(), request.data.size());
+    if (!request.data.empty()) std::memcpy(guest_ptr(cd.pending_buffer), request.data.data(), request.data.size());
     cd.error = request.error;
     if (request.failed) ++cd.failed_reads;
     cd.sectors_read += request.sectors;
@@ -101,29 +112,27 @@ void cdvd_complete(u64 generation, u64) {
 // The natives: libcdvd's public functions (platform-bindings.tsv gives each address)
 // ---------------------------------------------------------------------------------------------------------
 
-namespace natives {
-
-using cpu::Context;
-
-namespace {
-
-void abort_read(Services& s) {
+void cdvd_abort(Services& s) {
     CdvdState& cd = s.cdvd;
     if (!cd.busy) return;
-    ++cd.generation; // the pending completion event finds a different generation and does nothing
+    s.kernel.cancel_native(&cdvd_complete, cd.generation);
+    s.disc->abandon(cd.pending);
+    ++cd.generation;
     cd.pending.reset();
     cd.busy = false;
     --s.kernel.io_in_flight;
     s.signal_event(Services::kCdvdEvent);
 }
 
-} // namespace
+namespace natives {
+
+using cpu::Context;
 
 // sceCdInit(mode) (0x00510460): mode 5 shuts the library down, anything else starts it; the IOP's cdvd state is new
 // after a reboot. Returns 1 (the retail IOP's answer).
 void cd_init(Context& c) {
     Services& s = services();
-    abort_read(s);
+    cdvd_abort(s);
     ++s.cdvd.inits;
     s.cdvd.initialised = arg32(c, 0) != 5;
     s.cdvd.error = 0;
@@ -166,7 +175,8 @@ void cd_read(Context& c) {
         std::fprintf(stderr, "CDREAD t=%llu lsn=%u sectors=%u buffer=%08x%s\n",
                      static_cast<unsigned long long>(s.kernel.now()), lsn, sectors, buffer,
                      (!cd.initialised || cd.busy || buffer == 0) ? " REFUSED" : "");
-    if (!cd.initialised || cd.busy || buffer == 0) return set_result(c, 0);
+    if (!s.disc || !cd.initialised || cd.busy || !buffer || !guest_ram_range(buffer, u64{sectors} * kSectorSize))
+        return set_result(c, 0);
     // The read mode {trycount, spindle control, data pattern}: the game's is {0, 0, 0}; 2,328 and 2,340-byte
     // sectors are CD-only.
     if (mode && guest_read<u8>(mode + 2) != 0)
@@ -181,8 +191,17 @@ void cd_read(Context& c) {
     u64 latency = s.options.disc_latency_cycles;
     // A diagnostic: P3FES_DISC_LATENCY_US=<microseconds> replaces the fixed 1 ms (S-CDVD-TIME), per request.
     static const char* const latency_env = std::getenv("P3FES_DISC_LATENCY_US");
-    if (latency_env) latency = static_cast<u64>(std::atoll(latency_env)) * (kEeHz / 1'000'000);
-    cd.completion_time = s.kernel.now() + latency;
+    if (latency_env) {
+        u64 usec = 0;
+        const char* end = latency_env + std::strlen(latency_env);
+        const auto parsed = std::from_chars(latency_env, end, usec);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) {
+            const auto cycles = static_cast<unsigned __int128>(usec) * kEeHz / 1'000'000;
+            latency = static_cast<u64>(std::min<unsigned __int128>(cycles, UINT64_MAX));
+        }
+    }
+    const u64 now = s.kernel.now();
+    cd.completion_time = now + std::min(latency, UINT64_MAX - now);
     s.kernel.schedule_native(cd.completion_time, &cdvd_complete, cd.generation, 0);
     set_result(c, 1);
 }
@@ -194,7 +213,7 @@ void cd_get_error(Context& c) { set_result(c, static_cast<s32>(services().cdvd.e
 void cd_break(Context& c) {
     Services& s = services();
     ++s.cdvd.breaks;
-    abort_read(s);
+    cdvd_abort(s);
     set_result(c, 1);
 }
 
