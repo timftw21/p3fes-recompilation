@@ -20,6 +20,7 @@
 #include "audio/spu.h"
 #include "common/file.h"
 #include "common/json.h"
+#include "common/sha256.h"
 
 namespace p3fes::audio {
 
@@ -192,6 +193,16 @@ public:
         if (on && capture_.capacity() == 0) capture_.reserve(size_t{kSampleRate} * 2 * 120);
     }
     const std::vector<s16>& capture() const { return capture_; }
+    // The benchmark's audio fingerprint: a SHA-256 of the 16-bit samples (the capture's conversion) at positions
+    // [from, to) as advance_to renders them. `to` may be set later (UINT64_MAX until then).
+    void set_hash_window(u64 from, u64 to) {
+        hash_on_ = true, hash_from_ = from, hash_to_ = to;
+        hash_ = Sha256();
+    }
+    void set_hash_end(u64 to) { hash_to_ = to; }
+    u64 hash_from() const { return hash_from_; }
+    u64 hash_to() const { return hash_to_; }
+    std::string hash_hex() const; // of what was hashed so far (empty without a window)
     void write_capture(const fs::path& wav) const;
     void set_sink(AudioSink* sink) { sink_ = sink; }
 
@@ -220,6 +231,10 @@ private:
     bool virtual_ = false;
     bool capture_on_ = false;
     std::vector<s16> capture_;
+    bool hash_on_ = false;
+    u64 hash_from_ = 0, hash_to_ = UINT64_MAX;
+    Sha256 hash_;
+    void hash_block(u64 first, u32 frames);
     std::vector<float> scratch_l_, scratch_r_;
     AudioSink* sink_ = nullptr;
     MixerStats stats_;

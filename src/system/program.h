@@ -3,6 +3,8 @@
 // loaded, the native kernel, the main thread at the entry point, and a watchdog on the host clock. Shared by
 // `p3fes-tool run` and the game.
 
+#include <functional>
+
 #include "cpu/runtime.h"
 #include "recompiler/elf.h"
 #include "system/kernel.h"
@@ -14,6 +16,9 @@ struct ProgramOptions {
     KernelOptions kernel;
     ServiceOptions services;
     double real_seconds = 10; // a host-time limit; the run ends with TimeLimit and a thread dump
+    // Called on the EE thread once the run has ended and the services have finished, before they are destroyed (the
+    // capture collects the renderer's numbers there).
+    std::function<void(Services&)> on_finish;
 };
 
 struct ProgramOutcome {

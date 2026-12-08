@@ -5,6 +5,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <print>
 #include <set>
@@ -146,14 +147,37 @@ public:
         return (static_cast<u32>(rng_.next()) & 0x8000'0000u) | ((low + rng_.below(high - low + 1)) << 23) |
                (static_cast<u32>(rng_.next()) & 0x7F'FFFF);
     }
+    // A value with few significant bits (a power of two, a short fraction): a multiplicand whose low bits are zero,
+    // which is where the multiplier's dropped carry shows (F-MUL), and the hardware example 129.5.
+    u32 short_value() {
+        if (rng_.below(8) == 0) return rng_.below(2) ? 0x4301'8000u : 0x4301'7FFFu;
+        const unsigned kept = static_cast<unsigned>(rng_.below(9));  // fraction bits kept
+        const u32 fraction = kept == 0 ? 0u : (static_cast<u32>(rng_.next()) & ((1u << kept) - 1)) << (23 - kept);
+        return (static_cast<u32>(rng_.next()) & 0x8000'0000u) | ((100 + static_cast<u32>(rng_.below(54))) << 23) | fraction;
+    }
     u32 any() {
-        switch (rng_.below(6)) {
+        switch (rng_.below(8)) {
             case 0: case 1: return edge();
             case 2: return static_cast<u32>(rng_.next());
             case 3: return normal(100, 154);
             case 4: return edge() ^ rng_.below(4);  // a neighbour of an edge value
+            case 5: return short_value();
+            case 6: return (static_cast<u32>(rng_.next()) & 0x807F'FFFFu) | (static_cast<u32>(rng_.below(2)) << 23);  // zero or one exponent, any fraction
             default: return normal(1, 254);
         }
+    }
+    // A partner b for a product where the multiplier's dropped carry can matter: b's low 16 bits are not zero and
+    // the low 23 bits of the product of the two words are below 0x8000 (the bits 16 to 22 of b are chosen for it).
+    u32 candidate_partner(u32 a) {
+        const u32 head = (static_cast<u32>(rng_.next()) & 0x8000'0000u) | (static_cast<u32>(rng_.below(254) + 1) << 23);
+        u32 low = static_cast<u32>(rng_.next()) & 0xFFFF;
+        if (low == 0) low = 1;
+        const u32 start = static_cast<u32>(rng_.below(128));
+        for (u32 i = 0; i < 128; ++i) {
+            const u32 b = head | (((start + i) & 127) << 16) | low;
+            if (((a * b) & 0x7F'FFFF) < 0x8000) return b;
+        }
+        return head | low;
     }
     // A partner for a sum: exponents 0 to 28 apart (the model drops the smaller operand from 25), equal or
     // opposite sign, or a near cancellation.
@@ -175,13 +199,15 @@ public:
     // A partner for a product: the exponents sum near the overflow or the underflow limit, or anywhere.
     u32 product_partner(u32 a) {
         const s32 ea = static_cast<s32>((a >> 23) & 0xFF);
-        switch (rng_.below(4)) {
+        switch (rng_.below(7)) {
             case 0:
                 return normal(static_cast<u32>(std::clamp(381 - ea + static_cast<s32>(rng_.below(5)) - 2, 1, 255)),
                               255); // overflow
             case 1:
                 return normal(1, static_cast<u32>(std::clamp(127 - ea + static_cast<s32>(rng_.below(5)) - 2 + 127, 1,
                                                              255))); // underflow
+            case 2: case 3: return candidate_partner(a);
+            case 4: return short_value();
             default: return any();
         }
     }
@@ -279,6 +305,34 @@ u32 boundary_dividend(FloatSource& src, u32 y) {
     return a;
 }
 
+// The inline forms generated code calls (vu0_fast.h) reached from run-time operands: one function for each operation,
+// destination mask and accumulator write. `t` is read as one broadcast value when `broadcast` is set.
+using InlineFmac = void (*)(u8&, u32*, const u32*, const u32*, const u32*, bool);
+
+template <vu0::Fmac Op, bool WritesAcc, unsigned Dest>
+void inline_fmac(u8& latch, u32* out, const u32* acc, const u32* s, const u32* t, bool broadcast) {
+    if (broadcast) vu0::fmac_scalar_inline<Op, static_cast<u8>(Dest), WritesAcc>(latch, out, acc, s, t[0]);
+    else vu0::fmac_inline<Op, static_cast<u8>(Dest), WritesAcc>(latch, out, acc, s, t);
+}
+
+template <vu0::Fmac Op, bool WritesAcc, unsigned... Dest>
+constexpr std::array<InlineFmac, 16> inline_row(std::integer_sequence<unsigned, Dest...>) {
+    return {&inline_fmac<Op, WritesAcc, Dest>...};
+}
+
+template <vu0::Fmac Op>
+constexpr std::array<std::array<InlineFmac, 16>, 2> inline_pair() {
+    return {inline_row<Op, false>(std::make_integer_sequence<unsigned, 16>{}),
+            inline_row<Op, true>(std::make_integer_sequence<unsigned, 16>{})};
+}
+
+InlineFmac inline_fmac_for(vu0::Fmac op, bool writes_acc, unsigned dest) {
+    static const std::array<std::array<std::array<InlineFmac, 16>, 2>, 5> table = {
+        inline_pair<vu0::Fmac::Add>(), inline_pair<vu0::Fmac::Sub>(), inline_pair<vu0::Fmac::Mul>(),
+        inline_pair<vu0::Fmac::Madd>(), inline_pair<vu0::Fmac::Msub>()};
+    return table[static_cast<size_t>(op)][writes_acc ? 1 : 0][dest];
+}
+
 }  // namespace
 
 u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& out) {
@@ -287,6 +341,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
     Findings findings;
     std::vector<CheckRow> rows;
     u64 division_cases = 0, division_differs = 0;
+    std::map<std::string, u64> lane_coverage;  // how often the four-lane checks reached each case worth mutating
 
     // ---- the COP1 functions generated code calls, against the exact model ----
     const std::vector<ScalarOp> scalar_ops = {
@@ -430,7 +485,8 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                 for (unsigned l = 0; l < 4; ++l)
                     if (!(fast_c.vu_acc_overflow & (vu0::kX >> l))) fast_c.vu_acc[l] = src.partner(s[l]);
             exact_c = fast_c;
-            Context value_c = fast_c;  // the same operation through the form without flags
+            Context value_c = fast_c;   // the same operation through the form without flags
+            Context inline_c = fast_c;  // and through the inline form generated code calls
             const u8 dest = static_cast<u8>(src.rng().below(16));
             const bool to_acc = src.rng().below(4) == 0;
             const bool scalar = src.rng().below(3) == 0;
@@ -438,18 +494,34 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
             u32* fast_out = to_acc ? fast_c.vu_acc : fast_c.vf[target];
             u32* exact_out = to_acc ? exact_c.vu_acc : exact_c.vf[target];
             u32* value_out = to_acc ? value_c.vu_acc : value_c.vf[target];
-            if (scalar) {
-                vu0::fmac_scalar(fast_c, op, fast_out, s, t[0], dest);
-                vu0::exact::fmac_scalar(exact_c, op, exact_out, s, t[0], dest);
-                vu0::fmac_scalar(value_c.vu_acc_overflow, op, value_out, value_c.vu_acc, s, t[0], dest);
-            } else {
-                vu0::fmac(fast_c, op, fast_out, s, t, dest);
-                vu0::exact::fmac(exact_c, op, exact_out, s, t, dest);
-                vu0::fmac(value_c.vu_acc_overflow, op, value_out, value_c.vu_acc, s, t, dest);
+            u32* inline_out = to_acc ? inline_c.vu_acc : inline_c.vf[target];
+            // Some operations read the register they write.
+            const bool alias_s = !to_acc && i % 5 == 0;
+            const u32* fast_s = s;
+            const u32* exact_s = s;
+            const u32* value_s = s;
+            const u32* inline_s = s;
+            if (alias_s) {
+                for (unsigned l = 0; l < 4; ++l) fast_out[l] = exact_out[l] = value_out[l] = inline_out[l] = s[l];
+                fast_s = fast_out, exact_s = exact_out, value_s = value_out, inline_s = inline_out;
             }
+            if (scalar) {
+                vu0::fmac_scalar(fast_c, op, fast_out, fast_s, t[0], dest);
+                vu0::exact::fmac_scalar(exact_c, op, exact_out, exact_s, t[0], dest);
+                vu0::fmac_scalar(value_c.vu_acc_overflow, op, value_out, value_c.vu_acc, value_s, t[0], dest);
+            } else {
+                vu0::fmac(fast_c, op, fast_out, fast_s, t, dest);
+                vu0::exact::fmac(exact_c, op, exact_out, exact_s, t, dest);
+                vu0::fmac(value_c.vu_acc_overflow, op, value_out, value_c.vu_acc, value_s, t, dest);
+            }
+            inline_fmac_for(op, to_acc, dest)(inline_c.vu_acc_overflow, inline_out, inline_c.vu_acc, inline_s, t, scalar);
             ++row.cases;
             std::string diff = vu_difference(fast_c, exact_c);
             if (diff.empty()) diff = vu_difference(value_c, exact_c, false);  // the values without the flags
+            if (diff.empty()) {
+                diff = vu_difference(inline_c, exact_c, false);
+                if (!diff.empty()) diff = "inline form: " + diff;
+            }
             if (!diff.empty()) {
                 ++row.mismatches;
                 findings.add({name,
@@ -459,6 +531,148 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
             }
         }
         rows.push_back(std::move(row));
+    }
+
+    // ---- the four-lane multiplier and adder generated code calls (vu0_fast.h), lane by lane ----
+    {
+        CheckRow mul_row{"four-lane multiply: the double path and the exact path for the dropped carry",
+                         rules_for(Op::VMUL)};
+        CheckRow exact_row{"four-lane exact multiply (the dropped-carry path on any lanes)", rules_for(Op::VMUL)};
+        CheckRow add_row{"four-lane add and subtract", rules_for(Op::VADD)};
+        const auto lanes_of = [](const vu0::Lanes& r, u32 (&bits)[4]) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(bits), r.bits);
+        };
+        for (u32 i = 0; i < rounds / 4; ++i) {
+            u32 a[4], b[4];
+            for (unsigned l = 0; l < 4; ++l) {
+                a[l] = src.any();
+                b[l] = src.product_partner(a[l]);
+            }
+            const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
+            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+            u32 want[4], got[4];
+            unsigned want_over = 0;
+            for (unsigned l = 0; l < 4; ++l) {
+                u8 raised = 0;
+                want[l] = ps2f::mul(a[l], b[l], raised);
+                want_over |= (raised & ps2f::kOverflow) ? 1u << l : 0;
+                const bool zero_exponent = !(a[l] & 0x7F80'0000) || !(b[l] & 0x7F80'0000);
+                ++lane_coverage["mul: a zero exponent operand"] += zero_exponent;
+                if (!zero_exponent) {
+                    const u64 plain = static_cast<u64>((a[l] & 0x7F'FFFF) | 0x80'0000) * ((b[l] & 0x7F'FFFF) | 0x80'0000);
+                    const u64 modelled = ps2f::significand_product((a[l] & 0x7F'FFFF) | 0x80'0000, (b[l] & 0x7F'FFFF) | 0x80'0000);
+                    ++lane_coverage["mul: the multiplier's precondition holds (low 16 bits, low 23 bits of the product)"] +=
+                        (b[l] & 0xFFFF) && ((a[l] * b[l]) & 0x7F'FFFF) < 0x8000;
+                    ++lane_coverage["mul: the dropped carry changes the product"] += modelled != plain;
+                    ++lane_coverage["mul: the corrected product loses its top bit (exponent or fraction differ)"] +=
+                        modelled != plain && (modelled >> 47) != (plain >> 47);
+                    ++lane_coverage["mul: product's top bit set"] += (plain >> 47) != 0;
+                    ++lane_coverage["mul: overflow"] += (raised & ps2f::kOverflow) != 0;
+                    ++lane_coverage["mul: underflow"] += (raised & ps2f::kUnderflow) != 0;
+                }
+            }
+            const auto compare = [&](CheckRow& row, const char* name, const vu0::Lanes& r, bool over) {
+                lanes_of(r, got);
+                ++row.cases;
+                for (unsigned l = 0; l < 4; ++l)
+                    if (got[l] != want[l] || (over && r.over != want_over)) {
+                        ++row.mismatches;
+                        findings.add({name, std::format("a={} b={}", f(a[l]), f(b[l])), f(got[l]), f(want[l])});
+                        return;
+                    }
+            };
+            compare(mul_row, "four-lane multiply", vu0::detail::mul<true>(va, vb), true);
+            compare(exact_row, "four-lane exact multiply", vu0::detail::mul_exact(va, vb), true);
+            for (unsigned l = 0; l < 4; ++l) b[l] = src.partner(a[l]);
+            const __m128i vp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+            for (const bool subtract : {false, true}) {
+                want_over = 0;
+                for (unsigned l = 0; l < 4; ++l) {
+                    u8 raised = 0;
+                    want[l] = subtract ? ps2f::sub(a[l], b[l], raised) : ps2f::add(a[l], b[l], raised);
+                    want_over |= (raised & ps2f::kOverflow) ? 1u << l : 0;
+                    const u32 bb = subtract ? b[l] ^ 0x8000'0000u : b[l];
+                    const int ea = (a[l] >> 23) & 0xFF, eb = (bb >> 23) & 0xFF;
+                    const bool opposite = ((a[l] ^ bb) >> 31) != 0;
+                    ++lane_coverage["add: exponents differ by 25 or more (the smaller drops out)"] +=
+                        ea && eb && std::abs(ea - eb) >= 25;
+                    ++lane_coverage["add: exponents differ by 1 to 24"] += ea && eb && std::abs(ea - eb) >= 1 && std::abs(ea - eb) <= 24;
+                    ++lane_coverage["add: equal exponents"] += ea && eb && ea == eb;
+                    ++lane_coverage["add: opposite signs, nonzero result"] += opposite && ea && eb && (want[l] & 0x7FFF'FFFF) != 0;
+                    ++lane_coverage["add: exact cancellation"] += ea && eb && opposite && (want[l] & 0x7FFF'FFFF) == 0 && (a[l] & 0x7FFF'FFFF) == (bb & 0x7FFF'FFFF);
+                    ++lane_coverage["add: both operands zero"] += (ea == 0 && eb == 0);
+                    ++lane_coverage["add: one operand zero (exponent field 0, any fraction)"] += (ea == 0) != (eb == 0);
+                    ++lane_coverage["add: overflow"] += (raised & ps2f::kOverflow) != 0;
+                    ++lane_coverage["add: underflow (a readable fraction below the minimum exponent)"] += (raised & ps2f::kUnderflow) != 0;
+                    ++lane_coverage["add: same signs with a carry out of the larger (25 or 26 bit sum)"] +=
+                        !opposite && ea && eb && ea - eb <= 1 && eb - ea <= 1;
+                }
+                compare(add_row, subtract ? "four-lane subtract" : "four-lane add",
+                        vu0::detail::add<true>(va, subtract ? _mm_xor_si128(vp, _mm_set1_epi32(INT32_MIN)) : vp), true);
+            }
+        }
+        rows.push_back(std::move(mul_row));
+        rows.push_back(std::move(exact_row));
+        rows.push_back(std::move(add_row));
+    }
+
+    // ---- the Booth correction on four lanes against significand_product ----
+    // Every value of the multiplier's low 16 bits (the only bits whose digits reach column 15) against all powers of
+    // two and a set of random multiplicands, with the multiplier's other bits chosen so that the product's low 23
+    // bits are below 0x8000 (a candidate for the dropped carry) and at random.
+    {
+        CheckRow booth{"Booth correction, four lanes: every low 16 bits of the multiplier against significand_product",
+                       {"F-MUL"}};
+        static std::array<std::array<u8, 128>, 128> solve{};  // solve[a mod 128][v]: bits 16 to 22 of b that clear the product's
+        for (unsigned am = 0; am < 128; ++am)
+            for (unsigned v = 0; v < 128; ++v) {
+                solve[am][v] = 0xFF;
+                for (unsigned h = 0; h < 128; ++h)
+                    if (((v + am * h) & 127) == 0) {
+                        solve[am][v] = static_cast<u8>(h);
+                        break;
+                    }
+            }
+        std::vector<u32> multiplicands;
+        for (unsigned k = 0; k < 32; ++k) multiplicands.push_back(1u << k);
+        for (unsigned k = 0; k < 24; ++k) multiplicands.push_back(0x80'0000u | (1u << k));
+        multiplicands.push_back(0xFF'FFFFu);
+        multiplicands.push_back(0xFFFF'FFFFu);
+        for (u32 n = 0; n < std::max(options.cases, 20u) * 4; ++n)
+            multiplicands.push_back(n % 4 == 0 ? 0x80'0000u | (static_cast<u32>(src.rng().next()) & 0x7F'FFFFu)
+                                    : n % 4 == 1 ? (static_cast<u32>(src.rng().next()) & 0xFF'FFFFu)
+                                    : n % 4 == 2 ? (n % 8 == 2 ? 0x80'0000u | ((static_cast<u32>(src.rng().next()) & 0x7Fu) << 16)
+                                                               : 0x80'0000u | ((static_cast<u32>(src.rng().next()) & 0xFFu) << 8))
+                                                 : static_cast<u32>(src.rng().next()));
+        for (const u32 a : multiplicands) {
+            for (u32 base = 0; base < 65536; base += 4) {
+                u32 candidates[4], any[4];
+                for (u32 l = 0; l < 4; ++l) {
+                    const u32 low = base + l, rest = static_cast<u32>(src.rng().next());
+                    const u32 product = a * low;
+                    const u32 h = solve[a & 127][(product >> 16) & 127];
+                    candidates[l] = low | ((((product & 0xFFFF) < 0x8000 && h != 0xFF) ? h : (rest & 127)) << 16) |
+                                    (rest & 0xFF80'0000u);
+                    any[l] = low | (rest & 0xFFFF'0000u);
+                }
+                for (u32* variant : {candidates, any}) {
+                    const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(variant));
+                    u64 got[4];
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(got),
+                                        vu0::detail::significand_product4(_mm_set1_epi32(static_cast<int>(a)), vb));
+                    for (unsigned l = 0; l < 4; ++l) {
+                        const u64 want = ps2f::significand_product(a, variant[l]);
+                        ++booth.cases;
+                        if (got[l] != want) {
+                            ++booth.mismatches;
+                            findings.add({booth.name, std::format("a={} b={}", f(a), f(variant[l])),
+                                          std::format("{:#x}", got[l]), std::format("{:#x}", want)});
+                        }
+                    }
+                }
+            }
+        }
+        rows.push_back(std::move(booth));
     }
 
     // ---- the model against the host's SSE unit in round-toward-zero mode ----
@@ -813,6 +1027,9 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
     }
     out.end_array();
     out.field("cases", total_cases);
+    out.key("lane_coverage").begin_object();
+    for (const auto& [name, count] : lane_coverage) out.field(name, count);
+    out.end_object();
     out.key("division_rounding").begin_object();
     out.field("in_range_quotients", division_cases).field("differ_from_truncation", division_differs);
     out.end_object();

@@ -464,8 +464,10 @@ void Mixer::advance_to(u64 target) {
     virtual_ = true;
     const u32 capacity = static_cast<u32>(interleaved_.size() / 2);
     while (position_.load(std::memory_order_relaxed) < target) {
-        const u32 n = static_cast<u32>(std::min<u64>(capacity, target - position_.load(std::memory_order_relaxed)));
+        const u64 first = position_.load(std::memory_order_relaxed);
+        const u32 n = static_cast<u32>(std::min<u64>(capacity, target - first));
         render(interleaved_.data(), n);
+        if (hash_on_) hash_block(first, n);
         if (capture_on_) {
             const size_t at = capture_.size();
             capture_.resize(at + size_t{n} * 2);
@@ -476,6 +478,30 @@ void Mixer::advance_to(u64 target) {
         }
         if (sink_) sink_->submit(interleaved_.data(), n);
     }
+}
+
+void Mixer::hash_block(u64 first, u32 frames) {
+    const u64 lo = std::max(first, hash_from_), hi = std::min(first + frames, hash_to_);
+    if (lo >= hi) return;
+    s16 buffer[1024];
+    size_t used = 0;
+    for (u64 i = lo; i < hi; ++i) {
+        for (int ch = 0; ch < 2; ++ch) {
+            const float v = std::clamp(interleaved_[(i - first) * 2 + static_cast<u64>(ch)], -1.0f, 1.0f);
+            buffer[used++] = static_cast<s16>(std::clamp(std::lround(v * 32768.0f), -32768L, 32767L));
+        }
+        if (used == std::size(buffer)) {
+            hash_.update({reinterpret_cast<const u8*>(buffer), used * sizeof(s16)});
+            used = 0;
+        }
+    }
+    if (used) hash_.update({reinterpret_cast<const u8*>(buffer), used * sizeof(s16)});
+}
+
+std::string Mixer::hash_hex() const {
+    if (!hash_on_) return {};
+    Sha256 copy = hash_;
+    return hex(copy.finish());
 }
 
 MixerStats Mixer::stats() const {

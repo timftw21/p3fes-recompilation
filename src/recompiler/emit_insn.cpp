@@ -157,8 +157,14 @@ std::optional<std::string> emit_vu(Spell& s, const Insn& in, u32 pc) {
                                source, t, dest);
         }
         const bool flags = ctx.vu_mac_status();
-        return std::format("vu0::fmac{}{}({}vu0::Fmac::{}, {}, {}, {}, {}, {});", scalar ? "_scalar" : "",
-                           flags ? "_flags" : "", flags ? "c, " : "c.vu_acc_overflow, ", op, out, acc, source, t, dest);
+        if (flags)
+            return std::format("vu0::fmac{}_flags(c, vu0::Fmac::{}, {}, {}, {}, {}, {});", scalar ? "_scalar" : "", op,
+                               out, acc, source, t, dest);
+        // Nothing reads the flags: a destination of VF0 does nothing, and the rest is the inline form whose
+        // operation, mask and accumulator write are known when it compiles (vu0_fast.h).
+        if (out == "nullptr") return std::string();
+        return std::format("vu0::fmac{}_inline<vu0::Fmac::{}, {}, {}>(c.vu_acc_overflow, {}, {}, {}, {});",
+                           scalar ? "_scalar" : "", op, dest, arith->accumulator ? "true" : "false", out, acc, source, t);
     }
     const u32 fsf = (in.word >> 21) & 3, ftf = (in.word >> 23) & 3;
     const auto convert = [&](const char* helper, unsigned bits) {

@@ -35,6 +35,7 @@ const char* command_name(graphics::Cmd op) {
     case Cmd::Opaque: return "opaque";
     case Cmd::DrawMesh: return "draw_mesh";
     case Cmd::DrawFill: return "draw_fill";
+    case Cmd::DrawCached: return "draw_cached";
     }
     return "?";
 }
@@ -72,22 +73,6 @@ void write_state(JsonWriter& j, const graphics::GsState& s) {
     j.end_object();
 }
 
-double percentile(std::vector<float> v, double p) {
-    if (v.empty()) return 0;
-    std::ranges::sort(v);
-    const size_t i = std::min(v.size() - 1, static_cast<size_t>(p * static_cast<double>(v.size() - 1) + 0.5));
-    return v[i];
-}
-
-void write_stats(JsonWriter& j, std::string_view key, const std::vector<float>& v) {
-    j.key(key).begin_object();
-    j.field("median", percentile(v, 0.5))
-        .field("p99", percentile(v, 0.99))
-        .field("max", v.empty() ? 0.0 : static_cast<double>(*std::ranges::max_element(v)));
-    j.field("samples", v.size());
-    j.end_object();
-}
-
 } // namespace
 
 Captures::~Captures() {
@@ -103,7 +88,7 @@ fs::path Captures::stamped(std::string_view prefix) const {
 
 void Captures::request_performance(double seconds) {
     if (perf_running_.load()) return;
-    samples_.assign(kMaxSamples, PerfSample{});
+    samples_.assign(kMaxSamples, perf::Sample{});
     sample_count_.store(0);
     perf_seconds_ = seconds;
     perf_end_ns_.store(now_ns() + static_cast<u64>(seconds * 1e9));
@@ -135,16 +120,23 @@ void Captures::after_list(render::Renderer& renderer, bool presented, double ren
     const size_t i = sample_count_.fetch_add(1);
     if (i >= samples_.size()) return;
     const system::PacerSample p = pacer_.last();
-    PerfSample& s = samples_[i];
+    perf::Sample& s = samples_[i];
     s.ee_ms = p.ee_ms, s.late_ms = p.late_ms, s.hitch = p.hitch;
     s.render_ms = static_cast<float>(render_ms);
     s.gpu_ms = static_cast<float>(renderer.recent_stats(3).gpu_ms); // a list's GPU time is known a few lists later
+    const render::FrameStats now = renderer.recent_stats(0);        // this list's counts
+    s.present = now.frame;
+    s.counts = {static_cast<u32>(now.draws), static_cast<u32>(now.state_changes), static_cast<u32>(now.texture_uploads),
+                static_cast<u32>(now.vertices), static_cast<u32>(now.commands), static_cast<u32>(now.mesh_draws)};
+    if (adapter_.empty()) adapter_ = renderer.device().adapter;
 }
 
 void Captures::write_frame(std::unique_ptr<graphics::DrawList> list, std::vector<u8> rgba, u32 width, u32 height,
                            fs::path dir) {
     std::string message;
     try {
+        // The meshes the list draws by reference become the vertices they stand for: the capture is the whole frame.
+        list->resolve_cached();
         fs::create_directories(dir);
         JsonWriter j;
         j.begin_object();
@@ -198,36 +190,21 @@ std::string Captures::poll() {
         perf_running_.store(false);
         std::this_thread::sleep_for(std::chrono::milliseconds(20)); // a sample in flight lands
         const size_t n = std::min(sample_count_.load(), samples_.size());
-        std::vector<float> ee, render, gpu, late;
-        u32 hitches = 0;
-        for (size_t i = 0; i < n; ++i) {
-            ee.push_back(samples_[i].ee_ms), render.push_back(samples_[i].render_ms),
-                late.push_back(samples_[i].late_ms);
-            if (samples_[i].gpu_ms >= 0) gpu.push_back(samples_[i].gpu_ms);
-            hitches += samples_[i].hitch;
-        }
-        JsonWriter j;
-        j.begin_object().field("seconds", perf_seconds_).field("frames", n).field("hitches", hitches);
-        j.field("pacer_hitches_total", pacer_.hitches());
-        write_stats(j, "ee_ms", ee);
-        write_stats(j, "render_ms", render);
-        write_stats(j, "gpu_ms", gpu);
-        write_stats(j, "late_ms", late);
-        j.key("frames_detail").begin_array();
-        for (size_t i = 0; i < n; ++i) {
-            const PerfSample& s = samples_[i];
-            j.begin_object()
-                .field("ee_ms", static_cast<double>(s.ee_ms))
-                .field("render_ms", static_cast<double>(s.render_ms));
-            j.field("gpu_ms", static_cast<double>(s.gpu_ms))
-                .field("late_ms", static_cast<double>(s.late_ms))
-                .field("hitch", s.hitch);
-            j.end_object();
-        }
-        j.end_array().end_object();
+        perf::CaptureData data;
+        data.source = "p3fes F10";
+        data.name = "F10";
+        data.machine = perf::host_machine();
+        data.machine.adapter = adapter_;
+        data.host_seconds = perf_seconds_;
+        data.first_present = n ? samples_[0].present : 0;
+        data.pacer_hitches_total = pacer_.hitches();
+        data.memory = perf::process_memory();
+        data.samples.assign(samples_.begin(), samples_.begin() + static_cast<std::ptrdiff_t>(n));
+        data.presents_asked = n;
+        const std::string text = perf::capture_json(data);
         const fs::path file = stamped("performance").string() + ".json";
         try {
-            write_text(file, j.text());
+            write_text(file, text);
             return "Performance captured: " + display(file);
         } catch (const std::exception& e) {
             return std::string("The performance capture failed: ") + e.what();

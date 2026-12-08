@@ -14,6 +14,7 @@
 #include <map>
 #include <string>
 
+#include "common/fast_hash.h"
 #include "cpu/runtime.h"
 #include "render/vu1_model.h"
 #include "system/guest_memory.h"
@@ -308,14 +309,14 @@ void ps2all_record(Context& c) {
     const bool has_normals = (flags & 0x10) != 0 && guest_ok(normals);
     const bool lights = (flags & 0x20) != 0 && has_normals; // rpGEOMETRYLIGHT (V-PS2ALL-LIGHTING)
     const bool strip = (rd32(header) & 1) != 0;
+    // The key: the scalars through a short serial mix, each source array through the wide hash of its bytes (the range is
+    // one stretch of RAM whichever mirror the address is in, so it is read in place).
     u64 key = 0xCBF29CE484222325ull;
     const auto mix = [&](u64 v) { key = (key ^ v) * 0x100000001B3ull, key ^= key >> 29; };
     const auto hash_array = [&](u32 address, u32 bytes) {
         if (!guest_ram_range(address, bytes)) return false;
         mix(bytes);
-        u32 i = 0;
-        for (; i + 8 <= bytes; i += 8) mix(rd64(address + i));
-        for (; i < bytes; ++i) mix(guest_read<u8>(address + i));
+        mix(hash_wide(guest_ptr(address), bytes));
         return true;
     };
     mix(is_sector), mix(geometry), mix(mesh), mix(flags), mix(strip), mix(vertex_count), mix(index_count);
@@ -328,8 +329,14 @@ void ps2all_record(Context& c) {
         return void(++g.ps2all_skip_reason[3]), void(++g.ps2all_skipped);
     mix(textured), mix(textured2), mix(prelit_ok), mix(has_normals), mix(skinned_geometry);
     std::shared_ptr<const GraphicsState::Ps2AllMesh> cached;
+    // A mesh seen before is drawn by reference: the draw list holds the cached mesh and the renderer its GPU copy. A mesh
+    // seen for the first time is copied into the list as before, so one whose arrays change every frame (a new key each
+    // time, never a hit) never gets a GPU copy. The draws below that make their own vertices (a UV transform, MatFX's
+    // second pass with a matrix, the diagnostic colour) copy as well.
+    bool by_reference = false;
     if (const auto it = g.ps2all_cache.find(key); it != g.ps2all_cache.end()) {
         cached = it->second;
+        by_reference = true;
         ++g.ps2all_cache_hits;
     } else {
         // The vertex colour: the prelit colour; without one, white for a geometry that is not lit and 0 for one that is
@@ -615,7 +622,13 @@ void ps2all_record(Context& c) {
     }
     ++g.ps2all_flags[flags];
     g.list.set_state(s);
-    g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), t, mesh_normals, skin_of, first_bone, bone_set);
+    // The bones a skinned draw takes (none when the mesh is not skinned for this draw).
+    const u32 draw_first_bone = skin_of ? first_bone : 0, draw_bones = skin_of ? bone_set : 0;
+    const bool cached_triangles = by_reference && triangles == &cached->vertices;
+    if (cached_triangles)
+        g.list.draw_cached(cached, t, false, draw_first_bone, draw_bones);
+    else
+        g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), t, mesh_normals, skin_of, first_bone, bone_set);
     // The dual pass (effects 4 and 6): the program draws the triangles a second time in the GS's second context with the
     // second texture (slot +0x00 for effect 4, the second slot +0x40 for effect 6), the second coordinate set (through the
     // RwMatrix at +0x04 for effect 6), PRIM TME, ABE and IIP (0x258, FGE from the pipe data), ALPHA_2 the slot's word +0x28,
@@ -635,15 +648,20 @@ void ps2all_record(Context& c) {
             if (fogcol != 0x0100'0000ull)
                 s2.fog_colour[0] = static_cast<u8>(fogcol), s2.fog_colour[1] = static_cast<u8>(fogcol >> 8),
                 s2.fog_colour[2] = static_cast<u8>(fogcol >> 16);
-            g.matfx_dual_vertices = *triangles;
-            for (size_t i = 0; i < g.matfx_dual_vertices.size(); ++i) {
-                graphics::Vertex& v = g.matfx_dual_vertices[i];
-                v.u = cached->uv2[2 * i], v.v = cached->uv2[2 * i + 1];
-                uv_transform(dual_matrix, v.u, v.v);
-            }
             g.list.set_state(s2);
-            g.list.draw_mesh(g.matfx_dual_vertices.data(), static_cast<u32>(g.matfx_dual_vertices.size()), t, mesh_normals,
-                             skin_of, first_bone, bone_set);
+            if (by_reference && !guest_ok(dual_matrix) && triangles != &debug_copy) {
+                // No matrix (effect 4): the cached triangles with the second coordinate set as they are.
+                g.list.draw_cached(cached, t, true, draw_first_bone, draw_bones);
+            } else {
+                g.matfx_dual_vertices = *triangles;
+                for (size_t i = 0; i < g.matfx_dual_vertices.size(); ++i) {
+                    graphics::Vertex& v = g.matfx_dual_vertices[i];
+                    v.u = cached->uv2[2 * i], v.v = cached->uv2[2 * i + 1];
+                    uv_transform(dual_matrix, v.u, v.v);
+                }
+                g.list.draw_mesh(g.matfx_dual_vertices.data(), static_cast<u32>(g.matfx_dual_vertices.size()), t, mesh_normals,
+                                 skin_of, first_bone, bone_set);
+            }
             ++g.ps2all_dual_passes;
         }
     }
@@ -677,8 +695,11 @@ void ps2all_record(Context& c) {
                 s2.fog_colour[0] = static_cast<u8>(fogcol), s2.fog_colour[1] = static_cast<u8>(fogcol >> 8),
                 s2.fog_colour[2] = static_cast<u8>(fogcol >> 16);
             g.list.set_state(s2);
-            g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), te, mesh_normals, skin_of, first_bone,
-                             bone_set);
+            if (cached_triangles)
+                g.list.draw_cached(cached, te, false, draw_first_bone, draw_bones);
+            else
+                g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), te, mesh_normals, skin_of, first_bone,
+                                 bone_set);
             ++g.ps2all_env_passes;
             if (static const bool ext_debug = std::getenv("P3FES_EXT_DEBUG") != nullptr; ext_debug) {
                 static u64 last_present = ~0ull;

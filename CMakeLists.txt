@@ -14,7 +14,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     # clang-cl
-    add_compile_options(/utf-8 /clang:-march=x86-64-v3)
+    # /Z7 with line tables only: function names and sizes for the sampling profiler (p3fes-tool perf); no code changes.
+    add_compile_options(/utf-8 /clang:-march=x86-64-v3 /Z7 /clang:-gline-tables-only)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     set(P3FES_WARNINGS /W4)
 else()
@@ -40,6 +41,9 @@ add_library(p3fes_core STATIC
     src/cpu/selftest.cpp
     src/cpu/stop.cpp
     src/cpu/vu0.cpp
+    src/diagnostics/perf_capture.cpp
+    src/diagnostics/perf_recorder.cpp
+    src/diagnostics/perf_sampler.cpp
     src/install/assets.cpp
     src/install/disc.cpp
     src/install/install.cpp
@@ -92,7 +96,7 @@ target_compile_options(p3fes_core PRIVATE ${P3FES_WARNINGS})
 set(P3FES_FFMPEG ${CMAKE_SOURCE_DIR}/third_party/ffmpeg)
 target_include_directories(p3fes_core PUBLIC ${P3FES_FFMPEG}/include)
 target_link_libraries(p3fes_core PUBLIC ${P3FES_FFMPEG}/lib/avformat.lib ${P3FES_FFMPEG}/lib/avcodec.lib
-    ${P3FES_FFMPEG}/lib/avutil.lib ${P3FES_FFMPEG}/lib/swresample.lib bcrypt ole32 user32)
+    ${P3FES_FFMPEG}/lib/avutil.lib ${P3FES_FFMPEG}/lib/swresample.lib bcrypt ole32 user32 dbghelp psapi)
 
 # The renderer (src/render/): Direct3D 11 and DXGI from the Windows SDK, stb_image_write for PNG screenshots
 # (third_party/stb), and its HLSL, compiled with the SDK's FXC at build time and embedded as byte arrays
@@ -141,6 +145,7 @@ add_executable(p3fes-tool
     src/tool.cpp
     src/diagnostics/boot_plan.cpp
     src/diagnostics/movie_command.cpp
+    src/diagnostics/perf_command.cpp
     src/diagnostics/cpu_bench.cpp
     src/diagnostics/cpu_command.cpp
     src/diagnostics/cpu_model.cpp
@@ -163,6 +168,9 @@ if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     # and stacks in the lowest 8 TiB, so the window's base stays free. Translated functions call each other with
     # native calls, so a run needs a deep stack (reserved, not committed).
     target_link_options(p3fes-tool PRIVATE /HIGHENTROPYVA:NO /STACK:67108864)
+    # A PDB for the sampling profiler: its symbols name the functions (/DEBUG would otherwise turn dead-code removal off,
+    # and identical-code folding would merge generated functions that the profile must tell apart).
+    target_link_options(p3fes-tool PRIVATE /DEBUG /OPT:REF /OPT:NOICF)
 endif()
 
 # The guest library: the C++ that `p3fes-tool recompile --stage all` writes into data/local/generated. Without
@@ -256,7 +264,7 @@ if(WIN32)
     target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui ${CMAKE_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib)
     target_compile_options(p3fes PRIVATE ${P3FES_WARNINGS})
     if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        target_link_options(p3fes PRIVATE /HIGHENTROPYVA:NO /STACK:67108864)
+        target_link_options(p3fes PRIVATE /HIGHENTROPYVA:NO /STACK:67108864 /DEBUG /OPT:REF /OPT:NOICF)
     endif()
     if(TARGET p3fes_guest)
         target_link_libraries(p3fes PRIVATE p3fes_guest)

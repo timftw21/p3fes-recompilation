@@ -7,6 +7,7 @@
 #include "cpu/fault.h"
 #include "cpu/layout.h"
 #include "cpu/vu0.h"
+#include "diagnostics/perf_zones.h"
 #include "recompiler/ps2_tables.h"
 #include "system/console_clock.h"
 #include "system/guest_memory.h"
@@ -183,6 +184,7 @@ bool Kernel::start_thread(Thread& t, u32 argument) {
 void Kernel::thread_entry(void* p) {
     Thread& t = *static_cast<Thread*>(p);
     Kernel& k = *g_kernel;
+    perf::zone_set(perf::Zone::Guest); // a thread's first instruction is guest code
     cpu::GuestFn fn = t.entry_function ? t.entry_function : cpu::lookup_function(t.entry);
     std::optional<cpu::GuestStop> stop;
     if (!fn) {
@@ -331,7 +333,12 @@ void Kernel::switch_to(Thread& t) {
     refill_budget(*t.context);
     running_context_.store(t.context.get());
     ++switches_;
+    // The thread runs guest code unless it is inside a kernel scope of its own, whose end restores the zone it entered
+    // from. A scope that began while the zones were off does nothing, so the zone has to be set here and not left to
+    // whatever the thread that ran before it was doing.
+    perf::zone_set(perf::Zone::Guest);
     fiber_switch(scheduler_, t.fiber);
+    perf::zone_set(perf::Zone::Kernel); // the scheduler is running again
     sync_time(*t.context);
     running_context_.store(nullptr);
     current_ = nullptr;
@@ -695,7 +702,11 @@ u64 Kernel::call_handler(u32 function, u32 gp, u32 a0, u64 a1, u64 a2, u32 a3, u
     cpu::set_execution_point({current_ ? current_->id : 0, cpu::StopWhere::InterruptHandler, cause});
     refill_budget(hc);
     running_context_.store(&hc);
-    const auto failure = cpu::run_guest_catching(hc, fn);
+    std::optional<cpu::GuestStop> failure;
+    {
+        perf::ZoneScope handler_zone(perf::Zone::Guest); // the guest's handler is guest code, not the kernel
+        failure = cpu::run_guest_catching(hc, fn);
+    }
     sync_time(hc);
     running_context_.store(saved_context);
     in_handler_ = false;
@@ -804,6 +815,7 @@ void Kernel::finish_entry(cpu::Context& c, u32 pc) {
 }
 
 void Kernel::on_safe_point(cpu::Context& c, u32 pc) {
+    perf::ZoneScope zone(perf::Zone::Kernel);
     Kernel& k = *g_kernel;
     ++k.slow_;
     k.sync_time(c);
@@ -815,6 +827,7 @@ void Kernel::on_safe_point(cpu::Context& c, u32 pc) {
 bool Kernel::on_syscall(cpu::Context& c, s32 number, u32 pc) {
     const CallEntry* call = find_call(number);
     if (!call) return false;
+    perf::ZoneScope zone(perf::Zone::Kernel);
     Kernel& k = *g_kernel;
     ++k.calls_;
     ++k.call_counts_[static_cast<size_t>(number + 300)];

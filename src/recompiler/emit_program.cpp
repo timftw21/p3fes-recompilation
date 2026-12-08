@@ -131,7 +131,7 @@ WriteStats write_program(const Program& program, const fs::path& dir, const Emit
     std::ranges::sort(addresses);
 
     std::string header(kBanner);
-    header += "#pragma once\n#include \"cpu/context.h\"\n#include \"cpu/runtime.h\"\n#include \"system/natives.h\"\n"
+    header += "#pragma once\n#include \"cpu/context.h\"\n#include \"cpu/runtime.h\"\n#include \"system/natives.h\"\n#include \"diagnostics/perf_zones.h\"\n"
               "\nnamespace guest {\n";
     // How this library was generated, for the checks (they compare only what the generated flags computed).
     header += std::format("inline constexpr bool kPromoted = {};\ninline constexpr bool kExactFlags = {};\n"

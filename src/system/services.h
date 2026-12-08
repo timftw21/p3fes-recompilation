@@ -47,6 +47,7 @@ struct ServiceOptions {
     std::vector<u64> screenshot_frames;              // the presents to write (run --screenshots 1,10,300)
     u64 screenshot_every = 0;                        // and every Nth present (run --screenshot-every N)
     bool screenshot_last = false;                    // and the last one presented, when the run ends
+    std::vector<u64> hash_frames;                    // the presents whose image the renderer hashes (the fingerprint)
     bool stop_on_opaque = false;                     // an opaque transfer ends the run (run --stop-on-opaque)
     std::string input_script;                        // the text of run --input's file: port 1's scripted buttons
 

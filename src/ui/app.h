@@ -63,6 +63,7 @@ struct AppOptions {
     bool mute = false;              // --mute: the audio device runs at volume 0
     bool smoke_captures = false; // --smoke-captures: the smoke test takes an F9 and an F10 capture (it needs 8 seconds
                                  // or more)
+    double smoke_captures_at = 1.0; // --smoke-captures-at <seconds>: when the smoke test takes them
     int smoke_overlay_tab = -1;  // --smoke-overlay <tab>: the smoke test opens the settings at that tab for its
                                  // screenshot
     fs::path user_directory;     // --user: data/user (settings, memory cards); default under the project folder

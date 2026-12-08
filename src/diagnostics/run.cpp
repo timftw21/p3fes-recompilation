@@ -7,6 +7,8 @@
 #include "cpu/arena.h"
 #include "cpu/fault.h"
 #include "cpu/guest.h"
+#include "diagnostics/perf_capture.h"
+#include "diagnostics/perf_recorder.h"
 #include "recompiler/census.h"
 #include "recompiler/ps2_tables.h"
 #include "recompiler/recompile.h"
@@ -172,9 +174,53 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     // What the mixer produced (16-bit PCM WAV): headless runs are muted for the user.
     if (const auto it = options.find("audio-capture"); it != options.end())
         program.services.audio_capture = utf8_path(it->second);
+    // A performance capture of a window of presents (DESIGN.txt section 8): zones, per-present times, the sampling
+    // profiler and the fingerprint; the run ends at the window's last present unless --frames asks for earlier.
+    std::unique_ptr<perf::Recorder> recorder;
+    if (const auto it = options.find("perf-capture"); it != options.end()) {
+        perf::RecorderOptions ro;
+        const std::string& spec = it->second;
+        const size_t colon = spec.find(':');
+        try {
+            ro.first = std::stoull(spec.substr(0, colon));
+            if (colon != std::string::npos) ro.count = std::stoull(spec.substr(colon + 1));
+        } catch (const std::exception&) {
+            fail("run --perf-capture wants <first present>[:<count>], not '{}'", spec);
+        }
+        if (const auto n = options.find("perf-name"); n != options.end()) ro.name = n->second;
+        ro.profile = options.contains("profile");
+        if (const auto n = options.find("profile-lines"); n != options.end()) ro.profile_lines = n->second;
+        if (const auto n = options.find("profile-hz"); n != options.end()) ro.sampler.hz = std::stod(n->second);
+        if (const auto n = options.find("profile-seconds"); n != options.end()) ro.sampler.max_seconds = std::stod(n->second);
+        ro.sampler.render_thread = !options.contains("no-profile-render");
+        ro.fingerprint = !options.contains("no-fingerprint");
+        ro.zones = !options.contains("no-zones");
+        if (const auto n = options.find("hash-presents"); n != options.end()) {
+            std::string list = n->second;
+            std::ranges::replace(list, ',', ' ');
+            std::istringstream tokens(list);
+            std::string token;
+            while (tokens >> token) ro.hash_presents.push_back(std::stoull(token));
+        }
+        ro.knowledge = paths.knowledge;
+        ro.warp = options.contains("warp");
+        recorder = std::make_unique<perf::Recorder>(ro);
+        if (program.services.frame_limit == 0 || program.services.frame_limit > recorder->last_present())
+            program.services.frame_limit = recorder->last_present();
+        program.services.hash_frames = recorder->hash_presents();
+        program.on_finish = [&recorder](system::Services& services) { recorder->collect(services); };
+        perf::g_recorder.store(recorder.get());
+    }
     system::ProgramOutcome outcome =
         system::run_program(image, guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008, program);
+    perf::g_recorder.store(nullptr);
     const system::RunResult& r = outcome.result;
+    std::optional<perf::CaptureData> capture;
+    if (recorder) {
+        capture = recorder->finish();
+        capture->detail = true;
+        write_text(paths.local / "reports" / std::format("perf_{}.json", recorder->options().name), perf::capture_json(*capture));
+    }
 
     const bool clean = r.stop && ((r.stop->reason == StopReason::Exit && r.stop->arg0 == 0) ||
                                   (r.stop->reason == StopReason::Frames && program.services.frame_limit != 0));
@@ -183,6 +229,15 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     out.field("ended", r.stop ? stop_reason_name(r.stop->reason) : "no_stop");
     out.field("entry", "0x00100008").field("host_seconds", outcome.seconds);
     out.field("watchdog_fired", outcome.watchdog_fired);
+    if (capture) {
+        // The report carries the summary; the file perf_<name>.json has the per-present rows and the profile.
+        perf::CaptureData brief = *capture;
+        brief.detail = false;
+        brief.has_profile = false;
+        const std::string text = perf::capture_json(brief);
+        out.key("perf").json(std::string_view(text).substr(0, text.size() - 1));
+        out.field("perf_file", std::format("data/local/reports/perf_{}.json", recorder->options().name));
+    }
 
     out.key("virtual_time").begin_object();
     out.field("ee_cycles", r.cycles);
@@ -255,6 +310,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     }
     out.end_object();
     if (r.stop && r.stop->reason == StopReason::HostError) return 3;
+    if (capture && !capture->complete) return 1;
     return clean ? 0 : 1;
 }
 

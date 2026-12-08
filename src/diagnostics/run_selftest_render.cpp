@@ -1289,6 +1289,83 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
                    "and texel (1, 1) for the opposite normal", hex8(b));
         }
     }
+    // ---- a mesh drawn by reference (Cmd::DrawCached, one immutable GPU buffer per mesh) against the same mesh copied ----
+    {
+        // Two lit, textured triangles with a second coordinate set and two bones, drawn four ways: as they are, skinned,
+        // with the second coordinate set, and skinned with it; each scene twice, so the second list uses the buffers the
+        // first made. The renderer is the same for both, so the frames must be identical.
+        auto mesh = std::make_shared<graphics::CachedMesh>();
+        const float xy[6][2] = {{-6, -6}, {2, -6}, {-2, 2}, {-1, -1}, {7, -1}, {3, 7}};
+        for (u32 i = 0; i < 6; ++i) {
+            Vertex v;
+            v.x = xy[i][0], v.y = xy[i][1], v.z = 10.0f + float(i % 3);
+            v.u = float(i % 2), v.v = float(i % 3) * 0.5f;
+            v.r = 40.0f + 15.0f * float(i), v.g = 128.0f, v.b = 220.0f - 20.0f * float(i), v.a = 128.0f;
+            v.fog = 255.0f;
+            mesh->vertices.push_back(v);
+            mesh->uv2.push_back(float((i + 1) % 2)), mesh->uv2.push_back(float((i + 2) % 3) * 0.5f);
+            mesh->normals.insert(mesh->normals.end(), {0.0f, 0.6f * float(i % 2), -1.0f});
+            graphics::SkinVertex sk;
+            sk.bones = 0u | 1u << 8, sk.weights[0] = 0.25f * float(i % 4 + 1), sk.weights[1] = 1.0f - sk.weights[0];
+            mesh->skin.push_back(sk);
+        }
+        const u32 texels[4] = {word(200, 100, 50, 0x80), word(10, 220, 30, 0x80), word(40, 50, 160, 0x80), word(220, 240, 80, 0x80)};
+        const float bones[24] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 3, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, -2, 1, 0};
+        graphics::MeshTransform t;
+        t.raster_w = 16, t.raster_h = 16;
+        t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
+        t.model_view[0] = 0.5f, t.model_view[8] = 0.5f, t.model_view[5] = 0.5f, t.model_view[9] = 0.5f;
+        t.lit = 1.0f;
+        t.ambient[0] = t.ambient[1] = t.ambient[2] = 0.3f, t.ambient[3] = 1.0f;
+        t.light_direction[0][2] = 1.0f;
+        t.light_colour[0][0] = 0.6f, t.light_colour[0][1] = 0.7f, t.light_colour[0][2] = 0.8f;
+        const auto build = [&](Scene& sc, bool by_reference) {
+            sc.texture(1, 2, 2, psm::CT32, texels, sizeof texels);
+            GsState st = sc.base();
+            st.textured = true, st.texture = 1, st.function = 0, st.tcc = true, st.bilinear = false;
+            st.blend = true, st.blend_a = 0, st.blend_b = 1, st.blend_c = 0, st.blend_d = 1;
+            sc.set(st);
+            const u32 first = sc.list.add_bones(bones, 2);
+            std::vector<Vertex> second = mesh->vertices;
+            for (u32 i = 0; i < 6; ++i) second[i].u = mesh->uv2[2 * i], second[i].v = mesh->uv2[2 * i + 1];
+            for (u32 k = 0; k < 4; ++k) {
+                graphics::MeshTransform tk = t;
+                tk.model_view[12] = float(k) * 0.5f, tk.model_view[13] = float(k % 2) * 0.25f;
+                const bool skinned = (k & 1) != 0, uv2 = (k & 2) != 0;
+                if (by_reference)
+                    sc.list.draw_cached(mesh, tk, uv2, skinned ? first : 0, skinned ? 2 : 0);
+                else
+                    sc.list.draw_mesh((uv2 ? second : mesh->vertices).data(), 6, tk, mesh->normals.data(),
+                                      skinned ? mesh->skin.data() : nullptr, first, skinned ? 2 : 0);
+            }
+        };
+        bool same = true;
+        u32 covered = 0;
+        std::string detail;
+        for (u32 repeat = 0; repeat < 2; ++repeat) {
+            Scene referenced(16, 16), copied(16, 16);
+            build(referenced, true), build(copied, false);
+            std::vector<u32> a, b;
+            const bool ok = run_scene(referenced, a) && run_scene(copied, b);
+            same &= ok && a == b;
+            if (!ok) detail = "a scene failed";
+            if (ok && repeat == 0)
+                for (const u32 px : a) covered += px != 0;
+        }
+        expect(same && covered > 20, "a mesh drawn by reference (plain, skinned, second coordinates, both) renders as the copied mesh",
+               detail + std::format(" {} pixels covered", covered));
+        // The same list made self-contained draws the same again.
+        {
+            Scene referenced(16, 16), resolved(16, 16);
+            build(referenced, true), build(resolved, true);
+            resolved.list.resolve_cached();
+            std::vector<u32> a, b;
+            const bool ok = run_scene(referenced, a) && run_scene(resolved, b);
+            expect(ok && a == b && resolved.list.cached.empty() && resolved.list.vertices.size() == 24,
+                   "a list's cached meshes resolved into vertices (a frame capture) draw as before",
+                   std::format("{} vertices", resolved.list.vertices.size()));
+        }
+    }
     // ---- step 5: the skinned vertex shader (VSMeshSkin) against the skin model and the transform model ----
     {
         Scene sc(16, 16);

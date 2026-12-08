@@ -39,6 +39,7 @@ struct RendererOptions {
     fs::path screenshot_dir;            // where screenshots go (empty: none can be taken)
     std::vector<u64> screenshot_frames; // the presents to write a PNG of
     u64 screenshot_every = 0;           // and every Nth present, 0: none
+    std::vector<u64> hash_frames;       // the presents whose displayed image is hashed (the benchmark's fingerprint)
 };
 
 struct DeviceInfo {
@@ -56,6 +57,7 @@ struct FrameStats {
         palette_uploads = 0, target_switches = 0, clears = 0, uploads = 0, readbacks = 0, targets_made = 0,
         skipped_draws = 0, mesh_draws = 0, skinned_draws = 0, bone_uploads = 0;
     double gpu_ms = -1; // -1: not measured
+    double cpu_ms = -1; // the render thread's time to record and submit the list (-1: not measured)
     bool present = false;
     bool operator==(const FrameStats&) const = default;
 };
@@ -82,6 +84,10 @@ public:
     // Draws the list (and takes the screenshots it asks for). With a render thread this returns when the list is
     // queued.
     void submit(graphics::DrawList&& list);
+    // After submit(std::move(list)): replaces `list` (moved from, with no capacity) by a list already drawn, cleared, whose
+    // vectors keep their capacity, so the next frame is recorded without growing every vector again. False when there is no
+    // such list (the caller clears its own).
+    bool recycle(graphics::DrawList& list);
     // Waits until every submitted list has been drawn.
     void wait_idle();
 
@@ -111,6 +117,13 @@ public:
 
     std::vector<FrameStats> frame_stats() const; // after wait_idle()
     std::vector<ScreenshotRecord> screenshots() const;
+    // SHA-256 (as hex) of the displayed image (RGBA8, 4:3 at the buffer's width) at each present RendererOptions::
+    // hash_frames named, in present order. After wait_idle().
+    std::vector<std::pair<u64, std::string>> image_hashes() const;
+    // The render thread's native handle (null without a thread), for the sampling profiler.
+    void* thread_handle() const;
+    // The process's use of the adapter's local video memory in bytes (0 when the adapter cannot say).
+    u64 video_memory_in_use() const;
     std::string last_error() const;
     // Totals over every frame so far.
     FrameStats totals() const;

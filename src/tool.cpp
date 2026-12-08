@@ -18,6 +18,7 @@
 #include "diagnostics/cpu_command.h"
 #include "diagnostics/run.h"
 #include "diagnostics/movie_command.h"
+#include "diagnostics/perf_command.h"
 #include "install/assets.h"
 #include "install/disc.h"
 #include "install/install.h"
@@ -106,6 +107,41 @@ commands:
                                              of the run
              --stop-on-timer-overflow        stop at a timer mode that enables an overflow interrupt (the game's own
                                              timer 0 does at boot; knowledge/kernel_semantics.md K-TIMER-OVF)
+             --perf-capture <first>[:<count>]  record the presents first .. first+count-1 (default 300 of them; the run
+                                             ends at the last): per present the wall time, the EE thread's time by
+                                             runtime zone (guest, kernel, graphics, mesh, audio, movie, disc, other and
+                                             the two waits), the render thread's CPU time, the GPU time and the draw,
+                                             state-change, texture-upload and vertex counts; a fingerprint (SHA-256 of
+                                             the displayed image at three presents of the window and of the mixer's
+                                             output over it); the process's peak memory. The summary is in the run
+                                             report, everything in data/local/reports/perf_<name>.json (read it with
+                                             perf). Zones and the fingerprint cost nothing outside the window.
+               --perf-name <name>            the capture's name (default run)
+               --profile                     also sample the EE and render threads (--profile-hz <n>, default 1000;
+                                             --profile-seconds <n> buffer, default 120; --no-profile-render): the report
+                                             names the guest functions, native functions and modules by samples
+               --profile-lines <name>        also list the samples inside the native functions whose symbol contains
+                                             <name> by source line (e.g. run_fmac): where a hot helper spends its time
+               --no-fingerprint, --hash-presents <n,n,n>   leave the fingerprint out, or choose its presents
+               --no-zones                    leave the zone accounting out (it costs about 2% of the EE thread's time
+                                             while the window runs; ee_ms is then the wall time)
+  perf       --file <capture.json> [--baseline <other capture.json>] [--top <n>]
+                                             read a performance capture (F10's or run --perf-capture's): frame times,
+                                             counts, zones, the sampling profile, the fingerprint and a verdict on what
+                                             limits the frame; --baseline compares two metric by metric (zones, top
+                                             functions) and a changed fingerprint is a failed check (exit 1)
+  bench      [--scenario <name>] [--quick] [--repeat <n>] [--warp] [--no-profile] [--baseline <bench.json>]
+             [--out <file>] [--profile-hz <n>]
+                                             run the scenarios of knowledge/bench_scenarios.tsv headless, each run in a
+                                             process of its own (virtual clock, no pacing, a real GPU unless --warp): per
+                                             scenario the median, 99th percentile, mean and maximum of the wall, EE,
+                                             render CPU and GPU time per present, presents a second, draws and state
+                                             changes, peak memory, the spread of --repeat runs, the profile of one more
+                                             run, and the fingerprint (it must be identical in every run of one build).
+                                             --quick runs the short scenarios only; --baseline compares with an earlier
+                                             report and a changed fingerprint is a failed check (exit 1). The input
+                                             scripts are local-only (data/local/input); the report is data/local/reports/
+                                             bench.json, with a timestamped copy in data/local/bench/
 
 options for every command:
   --iso <file>   the disc image (default: the one .iso in "Shin Megami Tensei - Persona 3 FES/")
@@ -551,6 +587,10 @@ int main(int argc, char** argv) {
             code = run_command(paths_for(args), args.options, out);
         } else if (args.command == "movie") {
             code = movie_command(paths_for(args), args.options, out);
+        } else if (args.command == "perf") {
+            code = perf_command(paths_for(args), args.options, out);
+        } else if (args.command == "bench") {
+            code = bench_command(paths_for(args), args.options, out);
         } else if (args.command == "cpu") {
             code = cpu_command(paths_for(args), args.options, out);
         } else if (args.command == "help" || args.command == "--help") {

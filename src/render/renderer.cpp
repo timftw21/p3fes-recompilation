@@ -10,6 +10,7 @@
 
 #include <d3d11_3.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "common/sha256.h"
 #include "render/gs.h"
 
 #include "gs_ps_main.h"
@@ -110,6 +112,17 @@ struct GpuVertex {
 };
 static_assert(sizeof(GpuVertex) == 64);
 
+// The vertex buffers of one cached mesh (Cmd::DrawCached): the mesh as DrawMesh expands it (each triangle's vertices in the
+// order D3D takes flat attributes from, with the normal), made once and never written again.
+struct MeshBuffers {
+    std::weak_ptr<const graphics::CachedMesh> owner; // the buffers go when the mesh does
+    ComPtr<ID3D11Buffer> vertices[2];                // the mesh's coordinates; the second coordinate set in place of them
+    ComPtr<ID3D11Buffer> skin;                       // stream 1 of a skinned draw
+    u32 count = 0;                                   // vertices (whole triangles)
+    u64 bytes = 0;
+    u64 last_used = 0; // the number of the last list that drew the mesh
+};
+
 u32 expand16(u32 v) {
     const u32 r = (v & 31) << 3, g = ((v >> 5) & 31) << 3, b = ((v >> 10) & 31) << 3;
     return r | g << 8 | b << 16 | ((v & 0x8000) ? 0x80000000u : 0);
@@ -135,6 +148,14 @@ struct Renderer::Impl {
     ComPtr<ID3D11Buffer> skin_buffer, cb_bones;
     size_t skin_capacity = 0;
     std::vector<graphics::SkinVertex> expanded_skin;
+    // Meshes drawn by reference: their buffers by the mesh's id (graphics::CachedMesh), kept while the recorder's cache or a
+    // queued list holds the mesh, and never past the budget (the least recently drawn go first).
+    std::unordered_map<u64, MeshBuffers> mesh_gpu;
+    u64 mesh_bytes = 0, list_number = 0;
+    static constexpr u64 kMeshBufferLimit = 256ull << 20;
+    std::vector<GpuVertex> mesh_scratch;
+    std::vector<graphics::SkinVertex> skin_scratch;
+    ID3D11Buffer* bound_vertex_buffer = nullptr; // what stream 0 holds during a list
     const float* bones_bound = nullptr;
     u32 bones_bound_count = 0;
     std::array<float, 4 + 768 * 4> bone_constants{};
@@ -165,6 +186,10 @@ struct Renderer::Impl {
     std::recursive_mutex context_mutex; // immediate context and results, including calls made by the frame sink
     std::condition_variable wake, idle;
     std::deque<DrawList> queue;
+    // Lists already drawn and cleared, their vectors' capacity kept, for the recorder to fill again (Renderer::recycle):
+    // a list is a few megabytes of vectors that would otherwise grow from nothing and be freed every frame.
+    std::vector<DrawList> spare_lists;
+    static constexpr size_t kSpareLists = 6;
     bool busy = false, stopping = false;
     Renderer* owner = nullptr; // for the frame sink's calls
 
@@ -172,6 +197,8 @@ struct Renderer::Impl {
     std::vector<FrameStats> stats;
     std::vector<ScreenshotRecord> shots;
     std::set<u64> shot_frames;
+    std::set<u64> hash_frames;
+    std::vector<std::pair<u64, std::string>> image_hash_list;
     FrameStats cur;
     struct Presented {
         bool valid = false;
@@ -453,6 +480,81 @@ struct Renderer::Impl {
     void upload_vertices(const GpuVertex* v, size_t count) {
         const D3D11_BOX box{0, 0, 0, UINT(count * sizeof(GpuVertex)), 1, 1};
         ctx->UpdateSubresource(vertex_buffer.Get(), 0, &box, v, 0, 0);
+    }
+
+    ComPtr<ID3D11Buffer> make_immutable_buffer(const void* data, size_t bytes) {
+        D3D11_BUFFER_DESC d{};
+        d.ByteWidth = UINT(bytes);
+        d.Usage = D3D11_USAGE_IMMUTABLE;
+        d.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        const D3D11_SUBRESOURCE_DATA init{data, 0, 0};
+        ComPtr<ID3D11Buffer> buffer;
+        if (FAILED(dev->CreateBuffer(&d, &init, &buffer))) buffer.Reset();
+        return buffer;
+    }
+
+    // The buffers of a cached mesh, made at its first draw: its vertices as a DrawMesh expands them (variant 1 with the second
+    // texture coordinate set in place of the first), and with `skinned` its bones in the same order. Null when they cannot be made.
+    MeshBuffers* mesh_buffers_for(const std::shared_ptr<const graphics::CachedMesh>& mesh, u32 variant, bool skinned) {
+        const graphics::CachedMesh& m = *mesh;
+        const size_t count = m.vertices.size() / 3 * 3;
+        if (!count || count > UINT_MAX / sizeof(GpuVertex)) return nullptr;
+        const auto [it, fresh] = mesh_gpu.try_emplace(m.id);
+        MeshBuffers& b = it->second;
+        if (fresh) b.owner = mesh, b.count = static_cast<u32>(count);
+        b.last_used = list_number;
+        if (!b.vertices[variant]) {
+            if (variant == 1 && m.uv2.size() != m.vertices.size() * 2) return nullptr;
+            const bool has_normals = m.normals.size() == m.vertices.size() * 3;
+            mesh_scratch.clear();
+            for (size_t k = 0; k + 3 <= count; k += 3) {
+                for (size_t j = 0; j < 3; ++j) {
+                    const size_t index = k + (j + 2) % 3; // D3D takes flat attributes from the leading vertex.
+                    GpuVertex g{m.vertices[index], 0.0f};
+                    if (has_normals) std::copy_n(m.normals.data() + index * 3, 3, g.normal);
+                    if (variant == 1) g.v.u = m.uv2[2 * index], g.v.v = m.uv2[2 * index + 1];
+                    mesh_scratch.push_back(g);
+                }
+            }
+            b.vertices[variant] = make_immutable_buffer(mesh_scratch.data(), mesh_scratch.size() * sizeof(GpuVertex));
+            if (!b.vertices[variant]) return nullptr;
+            b.bytes += mesh_scratch.size() * sizeof(GpuVertex), mesh_bytes += mesh_scratch.size() * sizeof(GpuVertex);
+        }
+        if (skinned && !b.skin) {
+            skin_scratch.clear();
+            for (size_t k = 0; k + 3 <= count; k += 3)
+                for (size_t j = 0; j < 3; ++j) skin_scratch.push_back(m.skin[k + (j + 2) % 3]);
+            b.skin = make_immutable_buffer(skin_scratch.data(), skin_scratch.size() * sizeof(graphics::SkinVertex));
+            if (!b.skin) return nullptr;
+            b.bytes += skin_scratch.size() * sizeof(graphics::SkinVertex), mesh_bytes += skin_scratch.size() * sizeof(graphics::SkinVertex);
+        }
+        return &b;
+    }
+
+    // Before a list: the buffers of meshes the recorder dropped (and no queued list holds) go, and when the rest pass the
+    // budget so do the least recently drawn.
+    void trim_mesh_buffers() {
+        ++list_number;
+        if (list_number % 16 == 0 || mesh_bytes > kMeshBufferLimit) {
+            for (auto it = mesh_gpu.begin(); it != mesh_gpu.end();) {
+                if (it->second.owner.expired()) {
+                    mesh_bytes -= it->second.bytes;
+                    it = mesh_gpu.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (mesh_bytes <= kMeshBufferLimit) return;
+        std::vector<std::pair<u64, u64>> by_use; // (last list that drew it, id)
+        by_use.reserve(mesh_gpu.size());
+        for (const auto& [id, b] : mesh_gpu) by_use.emplace_back(b.last_used, id);
+        std::ranges::sort(by_use);
+        for (const auto& [used, id] : by_use) {
+            if (mesh_bytes <= kMeshBufferLimit / 4 * 3) break;
+            mesh_bytes -= mesh_gpu[id].bytes;
+            mesh_gpu.erase(id);
+        }
     }
 
     void bind_common() {
@@ -787,7 +889,13 @@ struct Renderer::Impl {
         const graphics::FillBrush* fill = nullptr;
         const float* bones = nullptr;                  // a skinned DrawMesh: its bone matrices (12 floats a bone)
         u32 bone_count = 0;
+        // A cached mesh drawn by reference: its own vertex buffer (stream 0, `first` is 0) and, when skinned, its bones'.
+        ID3D11Buffer* buffer = nullptr;
+        ID3D11Buffer* skin_buffer = nullptr;
     };
+    // The expanded vertices and the draw ranges of the list being drawn, kept between lists (their capacity) like the spare lists.
+    std::vector<GpuVertex> expanded;
+    std::vector<DrawRange> ranges;
 
     // The bone matrices of a skinned draw into b2, transposed to three rows a bone (vu1_ps2all.hlsl's Bones).
     void bind_bones(const float* bones, u32 count) {
@@ -885,14 +993,20 @@ struct Renderer::Impl {
         if (x1 <= x0 || y1 <= y0) return true;
         const D3D11_RECT rect{x0, y0, x1, y1};
         ctx->RSSetScissorRects(1, &rect);
+        // Stream 0: the list's own expanded vertices, or a cached mesh's buffer.
+        if (ID3D11Buffer* vb = range.buffer ? range.buffer : vertex_buffer.Get(); vb != bound_vertex_buffer) {
+            const UINT stride = sizeof(GpuVertex), offset = 0;
+            ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            bound_vertex_buffer = vb;
+        }
         if (range.mesh) {
             ctx->UpdateSubresource(cb_mesh.Get(), 0, nullptr, range.mesh, 0, 0);
-            const bool skinned = range.bones && range.bone_count && skin_buffer;
+            ID3D11Buffer* sb = range.skin_buffer ? range.skin_buffer : skin_buffer.Get();
+            const bool skinned = range.bones && range.bone_count && sb;
             if (skinned) {
                 bind_bones(range.bones, range.bone_count);
                 ctx->IASetInputLayout(layout_skin.Get());
                 const UINT stride = sizeof(graphics::SkinVertex), offset = 0;
-                ID3D11Buffer* sb = skin_buffer.Get();
                 ctx->IASetVertexBuffers(1, 1, &sb, &stride, &offset);
             }
             ID3D11VertexShader* shader = skinned ? vs_mesh_skin.Get() : vs_mesh.Get();
@@ -1053,6 +1167,19 @@ struct Renderer::Impl {
         (void)h;
     }
 
+    // The fingerprint of a present: SHA-256 of the 4:3 image a screenshot would write.
+    void hash_presented(u64 frame, const Presented& p) {
+        const auto it = targets.find(p.target);
+        std::string text = "unavailable";
+        if (it != targets.end() && it->second.tex) {
+            u32 ow, oh;
+            presentation_size(p.w, p.h, ow, oh);
+            std::vector<u8> rgba;
+            if (present_pass(it->second, p.x, p.y, p.w, p.h, ow, oh, rgba)) text = hex(Sha256::of(rgba));
+        }
+        image_hash_list.emplace_back(frame, std::move(text));
+    }
+
     void take_screenshot(u64 frame, const Presented& p) {
         ScreenshotRecord rec;
         rec.frame = frame;
@@ -1138,14 +1265,18 @@ struct Renderer::Impl {
     }
 
     void execute(DrawList& list, u64& frame_counter, Timing& timing) {
+        const auto cpu_started = std::chrono::steady_clock::now();
         cur = FrameStats{};
         cur.commands = list.commands.size();
 
-        // Pass 1: the expanded triangle list of every draw and clear, in command order.
-        std::vector<GpuVertex> expanded;
+        // Pass 1: the expanded triangle list of every draw and clear, in command order. The meshes drawn by reference have
+        // their own buffers and only a range here.
+        expanded.clear();
         expanded_skin.clear();
         expanded.reserve(list.vertices.size() * 2 + 64);
-        std::vector<DrawRange> ranges(list.commands.size());
+        ranges.assign(list.commands.size(), DrawRange{});
+        u64 referenced_vertices = 0;
+        trim_mesh_buffers();
         {
             u32 state_index = ~0u;
             for (size_t i = 0; i < list.commands.size(); ++i) {
@@ -1196,6 +1327,25 @@ struct Renderer::Impl {
                         r.bones = list.bones.data() + size_t{c.reserved} * 12, r.bone_count = c.handle;
                     }
                     ranges[i] = r;
+                } else if (c.op == Cmd::DrawCached && state_index < list.states.size() && c.b < list.meshes.size() &&
+                           c.a < list.cached.size()) {
+                    const std::shared_ptr<const graphics::CachedMesh>& mesh = list.cached[c.a];
+                    const bool skinned = c.handle != 0 && mesh->skin.size() == mesh->vertices.size() &&
+                                         (size_t{c.reserved} + c.handle) * 12 <= list.bones.size();
+                    if (mesh->vertices.size() < 3) continue;
+                    const u32 variant = c.c & 1u;
+                    MeshBuffers* gpu = mesh_buffers_for(mesh, variant, skinned);
+                    if (!gpu) throw std::runtime_error("mesh vertex buffer allocation failed");
+                    DrawRange r;
+                    r.count = gpu->count;
+                    r.buffer = gpu->vertices[variant].Get();
+                    r.mesh = &list.meshes[c.b];
+                    if (skinned) {
+                        r.skin_buffer = gpu->skin.Get();
+                        r.bones = list.bones.data() + size_t{c.reserved} * 12, r.bone_count = c.handle;
+                    }
+                    referenced_vertices += r.count;
+                    ranges[i] = r;
                 } else if (c.op == Cmd::Clear) {
                     // A clear is a sprite over the rectangle (the whole target when the size is 0).
                     DrawRange r;
@@ -1216,7 +1366,7 @@ struct Renderer::Impl {
                 }
             }
         }
-        cur.vertices = expanded.size();
+        cur.vertices = expanded.size() + referenced_vertices;
         if (!expanded.empty()) {
             if (!ensure_vertex_buffer(expanded.size())) throw std::runtime_error("vertex buffer allocation failed");
             upload_vertices(expanded.data(), expanded.size());
@@ -1228,6 +1378,7 @@ struct Renderer::Impl {
             const UINT stride = sizeof(GpuVertex), offset = 0;
             ID3D11Buffer* vb = vertex_buffer.Get();
             ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            bound_vertex_buffer = vb;
         }
         bound_frame = nullptr;
 
@@ -1328,6 +1479,10 @@ struct Renderer::Impl {
                 presented = p;
                 have_presented = p.valid;
                 cur.present = p.valid;
+                if (!hash_frames.empty() && hash_frames.contains(c.a)) {
+                    unbind_uavs();
+                    hash_presented(c.a, p);
+                }
                 if (!options.screenshot_dir.empty() &&
                     (shot_frames.contains(c.a) || (options.screenshot_every && c.a % options.screenshot_every == 0))) {
                     unbind_uavs();
@@ -1361,6 +1516,7 @@ struct Renderer::Impl {
             }
             case Cmd::DrawMesh:
             case Cmd::DrawFill:
+            case Cmd::DrawCached:
                 if (state_index < list.states.size() && ranges[i].count) {
                     if (!draw(list.states[state_index], ranges[i])) ++cur.skipped_draws;
                 }
@@ -1378,6 +1534,9 @@ struct Renderer::Impl {
         timings.push_back(std::move(timing));
         resolve_timings(false);
         ctx->Flush();
+        stats.back().cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_started).count();
+        // An unusual list does not make its buffers stay for the rest of the run.
+        if (expanded.capacity() > (size_t{1} << 21)) std::vector<GpuVertex>().swap(expanded);
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -1432,9 +1591,13 @@ struct Renderer::Impl {
             }
             wake.notify_all();
             run_list(list);
+            // Cleared here, on this thread: the cached meshes the list held are released and the vectors keep their capacity.
+            list.clear();
+            if (list.pool.capacity() > (size_t{16} << 20)) std::vector<u8>().swap(list.pool); // a movie's or a large texture's pixels
             {
                 std::lock_guard lock(mutex);
                 busy = false;
+                if (spare_lists.size() < kSpareLists) spare_lists.push_back(std::move(list));
             }
             idle.notify_all();
         }
@@ -1452,6 +1615,7 @@ std::unique_ptr<Renderer> Renderer::create(const RendererOptions& options, std::
     std::unique_ptr<Renderer> r(new Renderer());
     r->impl_->options = options;
     for (const u64 f : options.screenshot_frames) r->impl_->shot_frames.insert(f);
+    for (const u64 f : options.hash_frames) r->impl_->hash_frames.insert(f);
     if (!r->impl_->init(error)) return nullptr;
     r->impl_->owner = r.get();
     if (options.threaded) r->impl_->thread = std::thread([impl = r->impl_.get()] { impl->thread_main(); });
@@ -1471,6 +1635,15 @@ void Renderer::submit(graphics::DrawList&& list) {
     m.queue.push_back(std::move(list));
     lock.unlock();
     m.wake.notify_all();
+}
+
+bool Renderer::recycle(graphics::DrawList& list) {
+    Impl& m = *impl_;
+    std::lock_guard lock(m.mutex);
+    if (m.spare_lists.empty()) return false;
+    list = std::move(m.spare_lists.back());
+    m.spare_lists.pop_back();
+    return true;
 }
 
 void Renderer::wait_idle() {
@@ -1576,6 +1749,25 @@ std::vector<FrameStats> Renderer::frame_stats() const {
 std::vector<ScreenshotRecord> Renderer::screenshots() const {
     std::lock_guard context_lock(impl_->context_mutex);
     return impl_->shots;
+}
+
+std::vector<std::pair<u64, std::string>> Renderer::image_hashes() const {
+    std::lock_guard context_lock(impl_->context_mutex);
+    return impl_->image_hash_list;
+}
+
+void* Renderer::thread_handle() const { return impl_->thread.joinable() ? impl_->thread.native_handle() : nullptr; }
+
+u64 Renderer::video_memory_in_use() const {
+    const Impl& m = *impl_;
+    if (!m.dev) return 0;
+    ComPtr<IDXGIDevice> dxgi_device;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIAdapter3> adapter3;
+    if (FAILED(m.dev.As(&dxgi_device)) || FAILED(dxgi_device->GetAdapter(&adapter)) || FAILED(adapter.As(&adapter3))) return 0;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) return 0;
+    return info.CurrentUsage;
 }
 
 std::string Renderer::last_error() const {

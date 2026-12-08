@@ -419,7 +419,34 @@ rules); this section is what the bindings record for it.
   the last one, but not for a raster whose pixels already reached the renderer
   at a write unlock (the driver converts them in place afterwards: reading them
   again gave noise). UNVERIFIED for rasters filled by direct stores with no
-  lock.
+  lock. "Changed" is a wide hash (`common/fast_hash.h`) of the pixels' bytes
+  (seeded with whether they are in the GS's order) and of a palette's entries
+  (seeded with the CSM1 layout), taken where they are in guest memory at every
+  residency call; the palette's bytes are copied into the list only when the
+  hash changed.
+- **G-RW-MESHCACHE** `ps2all_record` decodes a PS2All mesh once and keeps it as an
+  immutable `graphics::CachedMesh` (`system/graphics.h` `ps2all_cache`), keyed by
+  the mesh's scalars (geometry, mesh, flags, strip, counts) and by a wide hash
+  (`common/fast_hash.h`, `hash_wide`) of each source array's bytes: positions,
+  indices, texture coordinates, prelit colours, normals, bone numbers and
+  weights, so an in-place edit of any of them makes a new key. A range is read
+  where it is in guest memory (RAM is one stretch whichever mirror the address is
+  in; `guest_ram_range` checks it as before). A mesh's first sighting is copied
+  into the draw list (`DrawList::draw_mesh`); every later one (a cache hit) is a
+  `Cmd::DrawCached`, which only refers to the mesh (the list holds a
+  `shared_ptr`), and the renderer keeps one immutable vertex buffer per mesh id
+  (`Renderer::Impl::mesh_gpu`: the vertices as DrawMesh expands them, with
+  normals; a second buffer with the second texture coordinate set for MatFX's
+  dual pass without a matrix; a skin buffer), so a mesh whose arrays change every
+  frame never gets a GPU copy. The renderer drops a mesh's buffers when neither
+  the cache nor a queued list holds the mesh (checked every 16 lists), and the
+  least recently drawn ones past 256 MB. Draws that make their own vertices (the
+  UV transform, a dual pass with a matrix, the diagnostic colour, Im3D, fills)
+  still copy. A DrawCached draw is identical to the DrawMesh
+  `DrawList::resolve_cached` turns it into (a frame capture resolves its list;
+  `run --selftest render` draws both and compares them). The key is not stable
+  between builds and nothing stores it. Drawn lists are recycled
+  (`Renderer::recycle`): the vectors keep their capacity from frame to frame.
 - **G-RW-VERTEXALPHA** (the blend part is superseded by G-RW-BLEND below) Im2D draws blend only while VERTEXALPHAENABLE (render state 12) is set; SHADEMODE (state 7) flat is 1 and Gouraud 2. The two were counted as unmapped (80,000 sets in a menu run). UNVERIFIED: that the driver ignores the blend pair otherwise.
 - **G-HELPERS** 0x004ec100 and 0x004f1020 open packets and are run by the
   driver's camera functions (accounted) and by the engine's own drawing and

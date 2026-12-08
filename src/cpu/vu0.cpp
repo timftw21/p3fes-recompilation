@@ -3,6 +3,7 @@
 #include <immintrin.h>
 
 #include "cpu/stop.h"
+#include "cpu/vu0_fast.h"
 
 namespace p3fes::cpu::vu0 {
 
@@ -256,6 +257,125 @@ void run_fmac(Context* flags, u8& acc_overflow, Fmac op, u32* out, const u32* ac
 
 }  // namespace
 
+// ---- the multiplier's dropped carry, four lanes at once (vu0_fast.h) ----
+
+namespace {
+
+struct Columns4 {
+    __m128i sum, carry;
+};
+
+// ps2float.cpp's compress on four lanes.
+Columns4 compress4(__m128i a, __m128i b, __m128i c) {
+    return {_mm_xor_si128(_mm_xor_si128(a, b), c),
+            _mm_slli_epi32(_mm_or_si128(_mm_and_si128(a, b), _mm_and_si128(c, _mm_or_si128(a, b))), 1)};
+}
+
+// The word `retained` of ps2float.cpp's significand_product for four pairs: eight Booth rows of `a` chosen by the low
+// 16 bits of `b`, summed in the same carry-save columns. A row's digit comes from its group of three multiplier bits
+// (b[2i+1], b[2i], b[2i-1], as a number with b[2i-1] lowest): the digits in order are 0, +1, +1, +2, -2, -1, -1, 0,
+// so the row is `a` shifted left by 32 (nothing), 0 or 1, complemented for the negative digits.
+__m128i booth_retained(__m128i a, __m128i b) {
+    const __m256i shift_of = _mm256_setr_epi32(32, 0, 0, 1, 1, 0, 0, 32);
+    const __m256i negative_of = _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, 0);
+    const __m128i b2 = _mm_slli_epi32(b, 1);
+    __m128i row[8], correction[8];
+    const auto build = [&](auto position_constant) {
+        constexpr int position = decltype(position_constant)::value;
+        const __m128i group = _mm_and_si128(_mm_srli_epi32(b2, position), _mm_set1_epi32(7));
+        const __m256i index = _mm256_castsi128_si256(group);
+        const __m128i shift = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(shift_of, index));
+        const __m128i negative = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(negative_of, index));
+        row[position / 2] = _mm_slli_epi32(_mm_xor_si128(_mm_sllv_epi32(a, shift), negative), position);
+        correction[position / 2] = _mm_and_si128(negative, _mm_set1_epi32(1 << position));
+    };
+    build(std::integral_constant<int, 0>{});
+    build(std::integral_constant<int, 2>{});
+    build(std::integral_constant<int, 4>{});
+    build(std::integral_constant<int, 6>{});
+    build(std::integral_constant<int, 8>{});
+    build(std::integral_constant<int, 10>{});
+    build(std::integral_constant<int, 12>{});
+    build(std::integral_constant<int, 14>{});
+    const auto word = [](u32 v) { return _mm_set1_epi32(static_cast<int>(v)); };
+    const Columns4 low = compress4(row[1], row[2], row[3]);
+    Columns4 high = compress4(_mm_and_si128(row[4], word(~0x7FFu)), _mm_and_si128(row[5], word(~0xFFFu)), row[6]);
+    high.carry = _mm_or_si128(high.carry, _mm_or_si128(correction[6], _mm_and_si128(row[5], word(0x800))));
+    row[7] = _mm_or_si128(row[7], _mm_add_epi32(correction[5], _mm_and_si128(row[5], word(0x400))));
+    const Columns4 left = compress4(row[0], low.sum, low.carry);
+    const Columns4 right = compress4(row[7], high.sum, high.carry);
+    const Columns4 middle = compress4(left.carry, right.sum, right.carry);
+    const Columns4 last = compress4(left.sum, middle.sum, middle.carry);
+    return _mm_xor_si128(last.sum, _mm_add_epi32(last.carry, correction[7]));
+}
+
+}  // namespace
+
+namespace detail {
+
+__m256i significand_product4(__m128i a, __m128i b) {
+    const __m256i product = _mm256_mul_epu32(_mm256_cvtepu32_epi64(a), _mm256_cvtepu32_epi64(b));
+    const __m128i low = _mm_mullo_epi32(a, b);  // the product's low 32 bits
+    const __m128i no_digits = _mm_cmpeq_epi32(_mm_and_si128(b, _mm_set1_epi32(0xFFFF)), _mm_setzero_si128());
+    const __m128i candidate = _mm_andnot_si128(
+        no_digits, _mm_cmpgt_epi32(_mm_set1_epi32(0x8000), _mm_and_si128(low, _mm_set1_epi32(0x7F'FFFF))));
+    if (_mm_testz_si128(candidate, candidate)) return product;
+    // A multiplicand whose low 16 bits are zero takes the carry from a table; the others from the Booth array.
+    const __m128i short_a = _mm_cmpeq_epi32(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), _mm_setzero_si128());
+    __m128i drop;
+    if (_mm_testz_si128(candidate, _mm_andnot_si128(short_a, candidate))) {
+        const __m128i b16 = _mm_and_si128(b, _mm_set1_epi32(0xFFFF));
+        const __m128i words = _mm_i32gather_epi32(reinterpret_cast<const int*>(ps2f::kBoothShort.words),
+                                                  _mm_srli_epi32(b16, 5), 4);
+        const __m128i bit = _mm_and_si128(_mm_srlv_epi32(words, _mm_and_si128(b16, _mm_set1_epi32(31))), _mm_set1_epi32(1));
+        drop = _mm_and_si128(candidate, _mm_slli_epi32(bit, 15));
+    } else {
+        drop = _mm_and_si128(candidate, _mm_and_si128(_mm_xor_si128(low, booth_retained(a, b)), _mm_set1_epi32(0x8000)));
+    }
+    return _mm256_sub_epi64(product, _mm256_cvtepu32_epi64(drop));
+}
+
+// ps2f::mul on four lanes in integer arithmetic: the significands' product with the dropped carry, its normalisation
+// and the exponent range.
+Lanes mul_exact(__m128i a, __m128i b) {
+    const __m128i fraction = _mm_set1_epi32(0x7F'FFFF), hidden = _mm_set1_epi32(0x80'0000);
+    const __m128i ea = _mm_and_si128(_mm_srli_epi32(a, 23), _mm_set1_epi32(255));
+    const __m128i eb = _mm_and_si128(_mm_srli_epi32(b, 23), _mm_set1_epi32(255));
+    const __m128i zero_a = _mm_cmpeq_epi32(ea, _mm_setzero_si128()), zero_b = _mm_cmpeq_epi32(eb, _mm_setzero_si128());
+    const __m128i zero = _mm_or_si128(zero_a, zero_b);
+    const __m128i ma = _mm_andnot_si128(zero_a, _mm_or_si128(_mm_and_si128(a, fraction), hidden));
+    const __m128i mb = _mm_andnot_si128(zero_b, _mm_or_si128(_mm_and_si128(b, fraction), hidden));
+    // A zero lane's product is zero (the model never multiplies it); without this its dropped carry would wrap.
+    const __m256i product = _mm256_andnot_si256(_mm256_cvtepi32_epi64(zero), significand_product4(ma, mb));
+    const __m256i high = _mm256_srli_epi64(product, 47);  // the product has 48 bits: 1 when its top bit is set
+    const __m256i man = _mm256_srlv_epi64(product, _mm256_add_epi64(high, _mm256_set1_epi64x(23)));
+    const __m256i e = _mm256_add_epi64(
+        _mm256_cvtepi32_epi64(_mm_sub_epi32(_mm_add_epi32(ea, eb), _mm_set1_epi32(127))), high);
+    const __m256i over = _mm256_cmpgt_epi64(e, _mm256_set1_epi64x(255));
+    const __m256i under = _mm256_cmpgt_epi64(_mm256_set1_epi64x(1), e);
+    __m256i v = _mm256_or_si256(_mm256_slli_epi64(e, 23), _mm256_and_si256(man, _mm256_set1_epi64x(0x7F'FFFF)));
+    v = _mm256_blendv_epi8(v, _mm256_set1_epi64x(0x7FFF'FFFF), over);
+    v = _mm256_andnot_si256(under, v);
+    const __m128i sign = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi32(INT32_MIN));
+    Lanes out;
+    out.bits = _mm_or_si128(_mm_andnot_si128(zero, narrow_lanes(v)), sign);
+    out.over = static_cast<unsigned>(_mm256_movemask_pd(_mm256_castsi256_pd(over)));
+    return out;
+}
+
+__m128i fmac_model(u8& acc_overflow, Fmac op, bool writes_acc, __m128i old_out, __m128i acc, __m128i s, __m128i t,
+                   u8 dest) {
+    alignas(16) u32 out[4], accumulator[4], x[4], y[4];
+    _mm_store_si128(reinterpret_cast<__m128i*>(out), old_out);
+    _mm_store_si128(reinterpret_cast<__m128i*>(accumulator), acc);
+    _mm_store_si128(reinterpret_cast<__m128i*>(x), s);
+    _mm_store_si128(reinterpret_cast<__m128i*>(y), t);
+    u32* target = writes_acc ? accumulator : out;  // the accumulator forms write the register they read
+    scalar_fmac(nullptr, acc_overflow, op, target, accumulator, x, y, dest);
+    return _mm_load_si128(reinterpret_cast<const __m128i*>(target));
+}
+
+}  // namespace detail
 void fmac(u8& acc_overflow, Fmac op, u32* P3FES_NOESCAPE out, const u32* P3FES_NOESCAPE acc, const u32* P3FES_NOESCAPE s,
           const u32* P3FES_NOESCAPE t, u8 dest) {
     run_fmac(nullptr, acc_overflow, op, out, acc, load4(s), load4(t), dest);

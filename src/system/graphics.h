@@ -160,14 +160,10 @@ struct GraphicsState {
     // Step 5 (RenderWare 3D, system/rw_pipelines.cpp): the PS2All bridge's meshes drawn, left undrawn because their
     // geometry is native (no vertex arrays), or because a pointer was not in guest memory; the triangles drawn.
     u64 ps2all_draws = 0, ps2all_native = 0, ps2all_skipped = 0, ps2all_triangles = 0;
-    // The decoded triangle lists of the meshes drawn, by a hash of their sources (system/rw_pipelines.cpp).
-    struct Ps2AllMesh {
-        std::vector<graphics::Vertex> vertices; // a triangle list
-        std::vector<float> normals;             // three floats a vertex, or empty
-        std::vector<u16> source;                // the geometry's vertex each one was made from (for skinning)
-        std::vector<float> uv2;                 // the second texture coordinate set, two floats a vertex, or empty
-        std::vector<graphics::SkinVertex> skin; // a skinned geometry's bones, one a vertex, or empty
-    };
+    // The decoded triangle lists of the meshes drawn, by a hash of their sources (system/rw_pipelines.cpp). A mesh's first
+    // sighting is copied into the draw list; every later one (a cache hit) refers to it (DrawList::draw_cached), and the
+    // renderer keeps its vertices on the GPU.
+    using Ps2AllMesh = graphics::CachedMesh;
     std::unordered_map<u64, std::shared_ptr<const Ps2AllMesh>> ps2all_cache;
     // Skinning (V-PS2ALL-SKIN): the atomic whose bone matrices RenderWare's skin set-up 0x0046b510 last put in the matrix
     // cache (observed), a serial of those set-ups, and where the last set's matrices went in the draw list's bone pool (the

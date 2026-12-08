@@ -1,4 +1,5 @@
 #include "cpu/ps2float.h"
+#include "cpu/fpfast.h"
 
 #include <bit>
 
@@ -47,6 +48,8 @@ Columns compress(u32 a, u32 b, u32 c) {
     return {a ^ b ^ c, ((a & b) | (b & c) | (a & c)) << 1};
 }
 
+}  // namespace
+
 // The multiplier drops the carry across column 15 in its radix-four Booth array.
 // Only the bottom eight multiplier digits can affect that column. Higher columns
 // and the final normalization are identical to an ordinary unsigned product.
@@ -75,6 +78,15 @@ u64 significand_product(u32 a, u32 b) {
     const u32 retained = last.sum ^ (last.carry + correction[7]);
     return product - ((product ^ retained) & 0x8000);
 }
+
+BoothShortTable::BoothShortTable() : words{} {
+    // A multiplier with no digits (low 16 bits zero) drops nothing.
+    for (u32 b = 1; b < 0x10000; ++b)
+        if (significand_product(0x80'0000, b) != static_cast<u64>(0x80'0000) * b) words[b >> 5] |= 1u << (b & 31);
+}
+const BoothShortTable kBoothShort;
+
+namespace {
 
 // The FDIV unit emits 25 signed radix-two digits. The trial digit sees the high
 // remainder columns and the OR of the low columns, before carry propagation.
@@ -204,6 +216,29 @@ u32 msub(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow) {
 }
 
 }  // namespace p3fes::cpu::ps2f
+
+namespace p3fes::cpu::fastf {
+
+u32 mul_candidate(u32 a, u32 b, u8& raised) {
+    if (a & 0xFFFF) return ps2f::mul(a, b, raised);
+    // Both exponents are not zero. The product and its normalisation are ps2f::mul's, with the carry from the table.
+    u64 product = static_cast<u64>((a & 0x7F'FFFF) | 0x80'0000) * ((b & 0x7F'FFFF) | 0x80'0000);
+    if (ps2f::booth_short_drops(b & 0xFFFF)) product -= 0x8000;
+    const u32 high = static_cast<u32>(product >> 47);
+    const s32 exponent = static_cast<s32>(((a >> 23) & 0xFF) + ((b >> 23) & 0xFF)) - 127 + static_cast<s32>(high);
+    const u32 sign = (a ^ b) & ps2f::kSignBit;
+    if (exponent > 255) {
+        raised |= ps2f::kOverflow;
+        return sign | ps2f::kMaxFloat;
+    }
+    if (exponent <= 0) {
+        raised |= ps2f::kUnderflow;
+        return sign;
+    }
+    return sign | (static_cast<u32>(exponent) << 23) | (static_cast<u32>(product >> (23 + high)) & 0x7F'FFFF);
+}
+
+}  // namespace p3fes::cpu::fastf
 
 namespace p3fes::cpu::fpu::exact {
 

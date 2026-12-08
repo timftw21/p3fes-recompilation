@@ -67,6 +67,7 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
             }
         }
         services.finish();
+        if (options.on_finish) options.on_finish(services);
         JsonWriter report;
         services.write_report(report);
         outcome.services_json = report.text();

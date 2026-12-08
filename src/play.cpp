@@ -14,7 +14,9 @@
 //                            data/local/reports/p3fes_smoke_test.json, then exit with 0, or 1 if the game stopped
 //   --user <folder>          keep settings and memory cards there instead of data/user
 //   --smoke-overlay <tab>    with --smoke-test: open the settings at tab 0-7 (display ... advanced) for the screenshot
-//   --smoke-captures         with --smoke-test of 8 seconds or more: take the F9 and F10 captures at second 1
+//   --smoke-captures         with --smoke-test of 8 seconds or more: take the F9 and F10 captures at second 1 (the game
+//                            has presented nothing before about second 6: --smoke-captures-at <seconds> takes them later,
+//                            and the test then needs that much plus 6)
 //   --mute                   the audio device runs at volume 0
 
 #include <cstdlib>
@@ -67,6 +69,8 @@ int main(int argc, char** argv) {
             options.smoke_overlay_tab = std::atoi(value("--smoke-overlay"));
         else if (arg == "--smoke-captures")
             options.smoke_captures = true;
+        else if (arg == "--smoke-captures-at")
+            options.smoke_captures_at = std::atof(value("--smoke-captures-at"));
         else if (arg == "--user")
             options.user_directory = utf8_path(value("--user"));
         else if (arg == "--mute")

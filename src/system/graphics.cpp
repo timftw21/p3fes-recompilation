@@ -20,7 +20,10 @@
 #include <fstream>
 #include <sstream>
 
+#include "common/fast_hash.h"
 #include "cpu/runtime.h"
+#include "diagnostics/perf_recorder.h"
+#include "diagnostics/perf_zones.h"
 #include "render/gs_layout.h"
 #include "recompiler/ps2_tables.h"
 #include "system/guest_memory.h"
@@ -217,7 +220,7 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
     f.cycles = k.now();
     f.vblank = k.display().fields;
     f.draws = g.list.draws;
-    f.vertices = static_cast<u32>(g.list.vertices.size());
+    f.vertices = static_cast<u32>(g.list.vertices.size() + g.list.cached_vertices);
     f.state_changes = g.list.state_changes;
     f.buffer = buffer;
     f.circuit = circuit;
@@ -243,7 +246,7 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
         for (const Command& c : g.list.commands) {
             if (c.op == Cmd::SetState) st = &g.list.states[c.handle];
             if (c.op == Cmd::Clear) std::fputs(std::format("clear frame {} depth {} colour {:08x} flags {} z {} rect {:08x} {:08x}\n", c.handle, c.d, c.a, c.b, c.c, c.address, c.reserved).c_str(), stderr);
-            if (c.op == Cmd::DrawMesh && st) std::fputs(std::format("mesh n {} tex {} ztest {} zmethod {} zmask {} frame {} depth {}\n", c.d, st->texture, st->depth_test, st->depth_method, st->depth_mask, st->frame, st->depth).c_str(), stderr);
+            if ((c.op == Cmd::DrawMesh || c.op == Cmd::DrawCached) && st) std::fputs(std::format("mesh n {} tex {} ztest {} zmethod {} zmask {} frame {} depth {}\n", c.d, st->texture, st->depth_test, st->depth_method, st->depth_mask, st->frame, st->depth).c_str(), stderr);
             if (c.op != Cmd::Draw || !st) continue;
             float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
             for (u32 i = 0; i < c.count; ++i) {
@@ -267,8 +270,14 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
     if (g.frames.size() < 5) g.frames.push_back(std::move(f));
     else g.frames.back() = std::move(f);
     g.current = FrameSummary{};
-    if (g.renderer) g.renderer->submit(std::move(g.list));
-    g.list.clear();
+    bool recycled = false;
+    if (g.renderer) {
+        perf::ZoneScope wait(perf::Zone::RenderWait); // blocks while the render thread has six lists queued
+        g.renderer->submit(std::move(g.list));
+        recycled = g.renderer->recycle(g.list); // a list the renderer drew, empty with its vectors' capacity
+    }
+    if (!recycled) g.list.clear();
+    if (perf::Recorder* recorder = perf::recorder()) recorder->on_present(g.presents, k.now());
     if (g.options.frame_limit && g.presents >= g.options.frame_limit) frame_limit_reached(g);
 }
 
@@ -502,6 +511,8 @@ u32 gs_offset(u32 address, u32 pc, u32 size, bool store) {
     return reg;
 }
 
+// (No zone scope on a load: they are the game polling the GS status register hundreds of times a frame, and the scope
+// would cost more than the load.)
 u64 hardware_load(Context&, u32 pc, u32 address, u32 size) {
     const u32 a = address & 0x1FFF'FFFFu;
     if (a >= kGsBase && a < kGsBase + 0x2000) {
@@ -511,6 +522,7 @@ u64 hardware_load(Context&, u32 pc, u32 address, u32 size) {
     return dmac_read(a, pc, size);
 }
 void hardware_store(Context&, u32 pc, u32 address, u32 size, u64 value) {
+    perf::ZoneScope zone(perf::Zone::Graphics);
     const u32 a = address & 0x1FFF'FFFFu;
     if (a >= kGsBase && a < kGsBase + 0x2000) {
         const u32 reg = gs_offset(a, pc, size, true);
@@ -579,6 +591,7 @@ void install_graphics_hooks(Services& s) {
         ro.screenshot_dir = s.options.screenshot_dir;
         ro.screenshot_frames = s.options.screenshot_frames;
         ro.screenshot_every = s.options.screenshot_every;
+        ro.hash_frames = s.options.hash_frames;
         std::string why;
         s.graphics.renderer = render::Renderer::create(ro, why);
         if (!s.graphics.renderer) fail("the renderer could not start: {}", why);
@@ -1057,11 +1070,9 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_re
         if (g.rw_texture_raster == r->address) g.rw_state.palette = r->palette;
     }
     const u32 layout = at_residency && entries == 256 && gs_ordered(*r) ? graphics::kCsm1 : 0;
-    std::vector<u32> words(entries);
-    std::memcpy(words.data(), guest_ptr(palette), words.size() * sizeof(u32));
     {
-        u64 h = 0xCBF29CE484222325ull ^ layout;
-        for (const u32 w : words) h = (h ^ w) * 0x100000001B3ull;
+        // The entries are hashed where they are and copied into the list only when they changed.
+        const u64 h = hash_wide(guest_ptr(palette), entries * size_t{4}, layout);
         if (h == r->palette_hash && r->palette) return;
         r->palette_hash = h;
     }
@@ -1071,7 +1082,7 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_re
     up.prim = static_cast<u8>(graphics::Kind::Palette);
     up.c = entries, up.d = 1;
     up.reserved = layout;
-    up.address = g.list.add_pixels(words.data(), words.size() * 4);
+    up.address = g.list.add_pixels(guest_ptr(palette), entries * size_t{4});
     add_command(g, up);
     ++g.current.uploads;
 }
@@ -1082,18 +1093,10 @@ void rw_raster_unlock_palette(Context& c) {
     record_palette(g, device_raster(g, c));
 }
 
-namespace {
-u64 fnv(const u8* p, size_t n) {
-    u64 h = 0xCBF29CE484222325ull;
-    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
-    return h;
-}
-} // namespace
-
 // The RenderWare driver's raster upload to GS memory (0x004efa00, (raster, GS address)): called by the residency functions
 // (0x004f1780 and 0x004f02e0, translated: their cache of GS pages is guest state) the first time a raster is used. There is no
 // GS memory here: the native records an Upload of the raster's pixels (and its palette) when they changed since the last one
-// (a hash of the bytes; G-RW-RESIDENT, UNVERIFIED that no guest write bypasses the residency call).
+// (a wide hash of the bytes, common/fast_hash.h; G-RW-RESIDENT, UNVERIFIED that no guest write bypasses the residency call).
 
 void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r) {
     if (r.is_target) return;
@@ -1102,7 +1105,7 @@ void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r) {
         const bool swizzled = gs_ordered(r);
         const size_t bytes = raster_bytes(r, swizzled);
         if (!guest_ram_range(pixels, bytes)) return;
-        const u64 h = fnv(guest_ptr(pixels), bytes) ^ static_cast<u64>(swizzled);
+        const u64 h = hash_wide(guest_ptr(pixels), bytes, swizzled ? 1 : 0);
         if (h != r.pixel_hash && bytes) {
             r.pixel_hash = h;
             Command cmd;

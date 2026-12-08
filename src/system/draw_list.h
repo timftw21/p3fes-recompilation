@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <atomic>
@@ -55,6 +56,10 @@ enum class Cmd : u8 {
               // in r, g, b, a in the GS's units), drawn as a triangle list under the state of the last SetState, with
               // DrawList::meshes[b] giving the transform and c the first of its normals in DrawList::normals
     DrawFill, // a DrawMesh using fills[handle] to shade a RenderWare 2D path
+    DrawCached, // a DrawMesh of a mesh the recorder keeps between frames (CachedMesh) and the list only refers to:
+                // a = its index in DrawList::cached, b = the transform (DrawList::meshes), c = 1 to take the second texture
+                // coordinate set for u and v, d = the vertex count, handle = the number of bones of a skinned draw (0: not
+                // skinned) and reserved = the first of them. Drawn exactly as the DrawMesh DrawList::resolve_cached makes of it
 };
 
 enum class Prim : u8 { Point, Line, LineStrip, Triangle, TriangleStrip, TriangleFan, Sprite };
@@ -93,6 +98,19 @@ struct SkinVertex {
     float weights[4] = {0, 0, 0, 0};
 };
 static_assert(sizeof(SkinVertex) == 20);
+
+// A decoded triangle list a recorder keeps between frames (system/rw_pipelines.cpp's mesh cache) and lists draw by
+// reference (DrawList::draw_cached) instead of copying its vertices into every list. Immutable once recorded: the renderer
+// keeps one GPU copy per id for as long as the mesh lives (a new mesh, even of the same contents, has a new id).
+struct CachedMesh {
+    std::vector<Vertex> vertices;           // a triangle list in model space
+    std::vector<float> normals;             // three floats a vertex, or empty
+    std::vector<SkinVertex> skin;           // a skinned geometry's bones, one a vertex, or empty
+    std::vector<u16> source;                // the geometry's vertex each one was made from (for the recorder)
+    std::vector<float> uv2;                 // the second texture coordinate set, two floats a vertex, or empty
+    inline static std::atomic<u64> next_id{0};
+    const u64 id = ++next_id;
+};
 
 // The GS state a draw needs (DESIGN.txt section 4, "GS semantics"). Field values are the GS's own codes (ALPHA's A, B,
 // C and D, TEST's methods), so that the renderer's mapping to D3D11 state is the table in knowledge/render_rules.md.
@@ -203,6 +221,9 @@ public:
     // added are still in this list.
     std::vector<SkinVertex> skin;
     std::vector<float> bones;
+    // The meshes DrawCached commands draw (Command::a), kept alive by the list; cached_vertices counts what they draw.
+    std::vector<std::shared_ptr<const CachedMesh>> cached;
+    u64 cached_vertices = 0;
     inline static std::atomic<u64> generations{0};
     u64 generation = ++generations;
     std::vector<u32> upload_ends; // one end offset per copied upload
@@ -279,6 +300,57 @@ public:
         ++draws;
     }
 
+    // The same draw of a mesh the caller keeps: the list refers to it (second_uv: the second texture coordinate set takes
+    // the place of the first; bone_count > 0: skinned with the matrices add_bones put at first_bone, the mesh's skin
+    // vertices). Nothing of the mesh is copied.
+    void draw_cached(const std::shared_ptr<const CachedMesh>& mesh, const MeshTransform& transform, bool second_uv = false,
+                     u32 first_bone = 0, u32 bone_count = 0) {
+        if (cached.empty() || cached.back() != mesh) cached.push_back(mesh);
+        const u32 count = static_cast<u32>(mesh->vertices.size());
+        Command c;
+        c.op = Cmd::DrawCached;
+        c.prim = static_cast<u8>(Prim::Triangle);
+        c.count = static_cast<u16>(std::min<u32>(count, 0xFFFF));
+        c.a = static_cast<u32>(cached.size() - 1);
+        c.b = static_cast<u32>(meshes.size());
+        c.c = second_uv ? 1 : 0;
+        c.d = count;
+        c.handle = bone_count, c.reserved = first_bone;
+        meshes.push_back(transform);
+        commands.push_back(c);
+        ++draws;
+        cached_vertices += count;
+    }
+
+    // Turns every DrawCached command into the DrawMesh it stands for, with the mesh's vertices, normals and bones copied into
+    // the list: a list that is kept (a frame capture) or compared must not depend on the recorder's meshes.
+    void resolve_cached() {
+        for (Command& c : commands) {
+            if (c.op != Cmd::DrawCached) continue;
+            const CachedMesh& m = *cached.at(c.a);
+            const u32 count = static_cast<u32>(m.vertices.size());
+            const bool second_uv = (c.c & 1) != 0 && m.uv2.size() == size_t{count} * 2;
+            c.op = Cmd::DrawMesh;
+            c.a = static_cast<u32>(vertices.size());
+            vertices.insert(vertices.end(), m.vertices.begin(), m.vertices.end());
+            if (second_uv)
+                for (u32 i = 0; i < count; ++i) vertices[c.a + i].u = m.uv2[2 * i], vertices[c.a + i].v = m.uv2[2 * i + 1];
+            c.c = kNoNormals;
+            if (m.normals.size() == size_t{count} * 3) {
+                c.c = static_cast<u32>(normals.size() / 3);
+                normals.insert(normals.end(), m.normals.begin(), m.normals.end());
+            }
+            if (c.handle && m.skin.size() == count) {
+                c.address = static_cast<u32>(skin.size()) + 1;
+                skin.insert(skin.end(), m.skin.begin(), m.skin.end());
+            } else {
+                c.address = 0, c.handle = 0, c.reserved = 0;
+            }
+        }
+        cached.clear();
+        cached_vertices = 0;
+    }
+
     void draw_fill(const Vertex* v, u32 count, const MeshTransform& transform, const FillBrush& brush) {
         draw_mesh(v, count, transform);
         commands.back().op = Cmd::DrawFill;
@@ -300,6 +372,8 @@ public:
         normals.clear();
         skin.clear();
         bones.clear();
+        cached.clear();
+        cached_vertices = 0;
         generation = ++generations;
         states.clear();
         vertices.clear();

@@ -8,7 +8,9 @@
 #include <cmath>
 #include <cstring>
 #include <print>
+#include <set>
 
+#include "common/fast_hash.h"
 #include "cpu/arena.h"
 #include "cpu/guest.h"
 #include "diagnostics/run.h"
@@ -511,6 +513,15 @@ void ps2all(Context& c) {
     natives::rw_probe_4a0e00(c);
     g_trace.counters[5] = g.ps2all_cache_hits;
     g_trace.counters[6] = g.ps2all_cache_misses;
+    {
+        // A hit is drawn by reference: the list holds the cached mesh, and resolved it is the first draw's vertices again.
+        graphics::DrawList resolved = g.list;
+        resolved.resolve_cached();
+        g_trace.values[7] = g.list.commands.back().op == graphics::Cmd::DrawCached && g.list.cached.size() == 1 &&
+                            g.list.vertices.size() == 6;
+        g_trace.values[8] = resolved.commands.back().op == graphics::Cmd::DrawMesh && resolved.vertices.size() == 12 &&
+                            std::memcmp(resolved.vertices.data(), resolved.vertices.data() + 6, 6 * sizeof(graphics::Vertex)) == 0;
+    }
     wf(positions + 12, -6.0f);
     natives::rw_probe_4a0e00(c);
     g_trace.counters[7] = g.ps2all_cache_hits;
@@ -863,6 +874,64 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
         const std::array<u8, 16> expected{179, 0, 0, 128, 254, 0, 0, 128, 179, 0, 0, 128, 255, 179, 178, 128};
         expect(rgba == expected, "movie conversion follows the IPU fixed-point stages and a bottom-up luma plane");
     }
+    {
+        // The wide hash (common/fast_hash.h) against a scalar statement of it, at every length around its steps (32 bytes,
+        // 128 bytes, the zero padded tail) and at unaligned addresses; then what a cache key needs of it.
+        std::vector<u8> data(1024 + 8);
+        u64 state = 0x9E3779B97F4A7C15ull;
+        for (u8& b : data) state ^= state << 13, state ^= state >> 7, state ^= state << 17, b = static_cast<u8>(state >> 24);
+        const auto reference = [](const u8* p, size_t size, u64 seed) {
+            u64 acc[4] = {};
+            const auto add_block = [&](const u8* q, u64 index) {
+                for (u32 j = 0; j < 4; ++j) {
+                    u64 x;
+                    std::memcpy(&x, q + 8 * j, 8);
+                    const u64 t = x ^ (fast_hash::kLaneKey[j] + index * fast_hash::kLaneStep[j]);
+                    acc[j] += (t & 0xFFFF'FFFFull) * (t >> 32) + std::rotl(x, 32);
+                }
+            };
+            u64 index = 0;
+            size_t left = size;
+            for (; left >= 32; left -= 32, p += 32) add_block(p, index++);
+            if (left) {
+                u8 tail[32] = {};
+                std::memcpy(tail, p, left);
+                add_block(tail, index);
+            }
+            return fast_hash::finish(seed, size, acc);
+        };
+        u32 mismatches = 0;
+        for (size_t size = 0; size <= 520; ++size)
+            for (const size_t skew : {size_t{0}, size_t{3}})
+                mismatches += hash_wide(data.data() + skew, size, size * 7) != reference(data.data() + skew, size, size * 7);
+        mismatches += hash_wide(data.data(), 1024) != reference(data.data(), 1024, 0);
+        expect(mismatches == 0, "the wide hash equals its scalar statement at every length to 520 bytes, aligned and not",
+               std::format("{} differences", mismatches));
+        u32 unchanged = 0;
+        u64 flipped_bits = 0, flips = 0;
+        const u64 base = hash_wide(data.data(), 300);
+        for (u32 bit = 0; bit < 300 * 8; ++bit) {
+            data[bit / 8] ^= static_cast<u8>(1u << (bit % 8));
+            const u64 h = hash_wide(data.data(), 300);
+            unchanged += h == base;
+            flipped_bits += static_cast<u64>(std::popcount(h ^ base)), ++flips;
+            data[bit / 8] ^= static_cast<u8>(1u << (bit % 8));
+        }
+        const double mean_flipped = double(flipped_bits) / double(flips);
+        expect(unchanged == 0 && mean_flipped > 31.0 && mean_flipped < 33.0,
+               "flipping any one bit of 300 bytes changes the hash, and a change flips half its bits (avalanche)",
+               std::format("{} unchanged, {:.2f} bits flipped on average", unchanged, mean_flipped));
+        std::vector<u8> swapped = data, swapped_same_lane = data; // blocks 3 and 9 (two accumulators), 3 and 7 (one)
+        std::swap_ranges(swapped.begin() + 96, swapped.begin() + 128, swapped.begin() + 288);
+        std::swap_ranges(swapped_same_lane.begin() + 96, swapped_same_lane.begin() + 128, swapped_same_lane.begin() + 224);
+        std::vector<u8> zeros(80);
+        std::set<u64> lengths;
+        for (size_t n = 0; n <= zeros.size(); ++n) lengths.insert(hash_wide(zeros.data(), n));
+        expect(hash_wide(swapped.data(), 400) != hash_wide(data.data(), 400) &&
+                   hash_wide(swapped_same_lane.data(), 400) != hash_wide(data.data(), 400) && lengths.size() == zeros.size() + 1 &&
+                   hash_wide(data.data(), 64, 1) != hash_wide(data.data(), 64, 2),
+               "two blocks that change places, a longer run of zeros and another seed all give another hash");
+    }
     const auto flush = [&] {
         for (const Result& r : results) {
             out.begin_object().field("check", r.name).field("ok", r.ok);
@@ -1151,6 +1220,8 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
             expect(t.counters[5] == 1 && t.counters[6] == 1 && t.counters[7] == 1 && t.counters[8] == 2,
                    "a mesh drawn again is decoded once (cache hit), and one whose vertex moved is decoded again",
                    std::format("{} {} {} {}", t.counters[5], t.counters[6], t.counters[7], t.counters[8]));
+            expect(t.values[7] == 1 && t.values[8] == 1,
+                   "a mesh drawn again is referenced by the list (DrawCached, no vertices copied) and resolves to the first draw's vertices");
             expect(t.counters[3] == 1 && t.counters[4] == 3,
                    "a native geometry (no vertex arrays) is counted and not drawn (three meshes were drawn before it)");
             flush();

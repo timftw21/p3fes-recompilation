@@ -584,7 +584,7 @@ int App::run_game_loop() {
             }
         }
 
-        if (options_.smoke_captures && !smoke_captured && seconds_since(started) >= 1.0) {
+        if (options_.smoke_captures && !smoke_captured && seconds_since(started) >= options_.smoke_captures_at) {
             smoke_captured = true;
             captures_.request_frame();
             captures_.request_performance();

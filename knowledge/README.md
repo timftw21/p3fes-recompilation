@@ -916,3 +916,111 @@ renderer tried to read each sector as an atomic and skipped it. Mitsuru's
 radio display uses a separate RenderWare path-fill callback that had no native
 draw. The corrected encounter shows the checkerboard, the floor emblem, the
 walls and Mitsuru's portrait with its green scan lines. [World sectors and 2D path fills](vu1_programs.md#battle-world-sectors-and-2d-path-fills)
+
+## Performance and the benchmark (2026-12-08)
+
+The measuring tools for DESIGN.txt section 7. The reference machine is the one the numbers below come from: Ryzen 5 5600X
+(TSC 3.69 GHz), GeForce RTX 5060 Ti, Windows 11, a release build.
+
+- **The capture** (`src/diagnostics/perf_capture.*`, `perf_recorder.*`, `perf_sampler.*`, `perf_zones.h`; schema `p3fes-perf`
+  version 1): `run --headless --perf-capture <first>[:<count>]` records one sample per present of a window: the wall time
+  since the previous present, the EE thread's own time split by zone (guest = translated code and the library helpers it calls,
+  kernel, graphics = the bindings that build draw lists, mesh = RenderWare's PS2All bridges, audio, movie, disc, other, and the
+  two waits: the render queue and the disc reader), the render thread's CPU time for the list, the GPU time, and the renderer's
+  draws, state changes, texture uploads and vertices. The window starts at the present before `first` (its baseline) and the run
+  ends at the last present. F10 in the game writes the same file through the same code (`ui/capture.cpp` fills `perf::Sample`
+  and calls `perf::capture_json`), without wall time, zones or a profile: its wall is the pacer's. `p3fes --smoke-test 16
+  --smoke-captures --smoke-captures-at 8` takes F10 once the game presents (it presents nothing before about second 6, so the
+  default second 1 gives an empty capture).
+- **Zones** are exclusive: one is current at any time and a scope (`perf::ZoneScope`) switches it with one time stamp read. The
+  recompiler wraps every bound native's thunk in a scope of the zone `zone_for_native` names (by its name in `natives.h`), the
+  kernel wraps kernel calls and safe points, and a handler runs in the guest zone. Off outside a capture window (a relaxed load).
+  Measured on `station`: 4.827 ms with zones, 4.836 ms without (`--no-zones`): below the noise.
+- **The profiler** (`--profile`, `--profile-hz`, default 1,000): a thread suspends the EE and render threads, reads the
+  instruction pointer and walks up to seven return addresses with the unwind data (`RtlVirtualUnwind`, structured exception
+  handling around it), buffer made beforehand. Addresses become a guest function (the generated function table's host
+  pointers; `knowledge/functions.tsv` names where it has them), a native function (dbghelp against `build/release/*.pdb`: the
+  build now has `/Z7` with line tables only and links with `/DEBUG /OPT:REF /OPT:NOICF`, which changes no code) or a module. The
+  report lists self samples, the "nearest guest frame" (`guest_inclusive`: the native time charged to the translated function
+  that called it) and, for each native, who called it (`from`). **A profiled run is slower**: each sample stands the thread
+  still about 20 microseconds and costs much more than that in lost cache and scheduling: +17% wall at 1 kHz, +12% at 250 Hz, +1%
+  at 50 Hz on `station`. Take timings from runs without it (bench does: its timed runs are unprofiled and one more run profiles).
+  Code with no debug records (the D3D driver, system libraries) shows as its module or the nearest export; `_NLG_Return2` in
+  VCRUNTIME140.dll is the C runtime's `memcpy`/`memset` (dbghelp names the export before it). `run --profile-lines <name>` also
+  lists the samples inside the native functions whose symbol contains `<name>` (`run_fmac`) or inside one translated function
+  (`f_0046b510`) by source line, from the PDB's line tables: inline helpers are charged to the line of the function they were
+  inlined into (the generated code's lines are the guest instructions' statements).
+- **The fingerprint** is what must stay identical when only speed changes: SHA-256 of the displayed image (RGBA8, 4:3 at the
+  buffer's width) at three presents of the window (`first + count/4`, `first + count/2`, the last) and of the mixer's 16-bit
+  output between the baseline present and the last one (`Mixer::set_hash_window`). The three presents are left out of the
+  statistics (reading an image back stalls the pipeline). Checked: every scenario's four runs (three timed, one profiled, in
+  separate processes) and a later `bench --baseline` run gave identical hashes. `bench` fails (exit 1) when runs of one scenario
+  disagree, and `bench --baseline <file>` / `perf --baseline <file>` fail when a fingerprint differs from the baseline's. The
+  hashes are of this GPU and driver: a different adapter may change the image hashes.
+- **bench** (`bench [--scenario <name>] [--quick] [--repeat <n>] [--warp] [--no-profile] [--baseline <file>] [--out <file>]`):
+  each run is a child process of `p3fes-tool run --headless --input <script> --perf-capture ...`, so every run starts from the
+  same state and has its own memory peak. `knowledge/bench_scenarios.tsv` (hand-written) names the scenarios; their input
+  scripts are local-only (`data/local/input/journey_to_lobby.txt`, not committed). The report is `data/local/reports/bench.json`
+  with a timestamped copy in `data/local/bench/`; each run's capture is `data/local/reports/perf_bench_<scenario>_<n>.json`
+  (`_profile` for the profiled one). Windows were found by running with `--screenshots` and looking at the pictures.
+  - `title` (quick): presents 1100-1399, the main menu over its animated background. `station` (quick): 24100-24499, the
+    dormitory entrance hall at night, the first real-time 3D scene after NEW GAME (the game does not open at Iwatodai station on
+    this path: the arrival is a movie). `movie` (quick): 7000-7299, the opening cutscene P3CT001_01.SFD. `lobby`: 36500-37099, the
+    school's main lobby (about 95 s of host time to reach).
+  - Gaps: no battle and no Tartarus floor (no short script reaches one), no walking scene (the scripts stand still), no first-versus-
+    repeated-run comparison, no movie-start or load-time scenario, F10 has no zones or profile.
+- **Baseline** (`data/local/reports/bench_baseline.json`, three repeats of all four, 2026-12-08, build of that day; ms per present,
+  median / 99th percentile):
+
+  | scenario | wall | EE thread | render CPU | GPU span | presents/s | draws | peak private | spread of the wall median |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | title | 1.234 / 1.272 | 1.230 / 1.267 | 0.191 / 0.219 | 0.708 / 0.850 | 810 | 111 | 548 MB | 0.13% |
+  | station | 4.845 / 5.551 | 4.840 / 5.546 | 1.118 / 1.527 | 1.169 / 1.399 | 206 | 275 | 866 MB | 0.8% |
+  | movie | 1.416 / 8.113 | 0.463 / 0.732 | 1.406 / 8.108 | 0.219 / 0.334 | 647 | 18 | 772 MB | 9.0% |
+  | lobby | 8.845 / 10.244 | 8.840 / 10.238 | 1.915 / 2.292 | 1.451 / 1.611 | 112 | 305 | 1,034 MB | 3.2% |
+
+  The target is 2.778 ms. `title` is under it; `station` is 1.7 times over and `lobby` 3.2 times; `movie` is under at the median but
+  its 99th percentile is 8 ms. VRAM in use at the end: 165-286 MB. Warm-up host time: 2.1, 25.6, 6.8 and 94.4 s. A change is
+  real when it is larger than the spread: about 1% for `title` and `station`, 4% for `lobby`, 10% for `movie` (its render thread
+  uploads each movie frame and is not steady). The 99th percentile varies by 3-7% between runs. GPU time is the span from a
+  list's first command to its last: a GPU that waits for the CPU to record counts the gaps, so it overstates the work.
+- **What limits the frame** (profile of `station` and `lobby`): the EE thread, in every 3D scene (render thread 80% idle, GPU
+  16-25% busy). Of its samples only 11-13% are inside translated guest functions; 87% are in host code the guest calls:
+  mesh recording (`ps2all_record` 15-25%, and the vertices it copies into the draw list, `memcpy` 12-24%), VU0 macro-mode float
+  arithmetic (`vu0::run_fmac` 15-20% plus `ps2f::mul`, `div` and `sqrt` 6-8%, called from the skin set-up 0x0046b510 and the
+  matrix code 0x004c2f30), and `record_raster_residency` (9-16%: a byte-at-a-time FNV hash of each raster's pixels at every
+  residency call, from 0x004f02e0). The audio mixer (4% in `station`, 15% in `title`) runs on the EE thread in headless runs and on
+  the audio thread in play, so the EE numbers over-count it. Zone shares (percent of EE time): `station` guest 35, mesh 42,
+  graphics 17, audio 4; `lobby` guest 42, mesh 44, graphics 10.5, audio 3.5. First targets: stop copying vertices into the draw
+  list each frame (draw cached meshes by handle), make the VU0 float helpers wide and exact (SIMD with a fast path when no operand
+  is denormal or near overflow), replace the residency hash with a dirty flag or a fast hash.
+- **Round 1: the mesh path and the residency hash** (2026-12-08, against the baseline above; ms per present, median / 99th
+  percentile, wall, unprofiled runs, three repeats, every fingerprint identical): `station` 4.845 / 5.551 to 2.121 / 2.254
+  (-56%), `lobby` 8.845 / 10.244 to 4.110 / 4.575 (-54%); `title` and `movie` unchanged (below the noise). Attribution (station,
+  lobby): the wide hash alone 3.113 and 7.113 ms, by-reference meshes 2.156 and 4.158, reused list buffers 2.110 (a further 2%,
+  station only). The render thread's CPU fell with it (station 1.118 to 0.406 ms, lobby 1.915 to 0.440: the list no longer
+  carries or expands each mesh's vertices). Costs: GPU memory for the meshes' vertex buffers (lobby VRAM 165 to 310 MB,
+  bounded at 256 MB of mesh buffers), 64 bytes a vertex. What stays: `station` and `lobby` are still limited by the EE thread, now
+  48% and 58% in the VU0 float helpers (`run_fmac`, `ps2f::mul`, `div`, called from the skin set-up 0x0046b510 and the matrix code
+  0x004c2f30), then the mixer in headless runs (6 to 7%) and the mesh key's hash (3 to 6%, `ps2all_record`). The rules the round
+  relies on: `graphics_bindings.md` G-RW-MESHCACHE and G-RW-RESIDENT.
+- **Round 2: the VU0 and FPU float helpers** (2026-12-08, against round 1's reports; wall median / 99th percentile, unprofiled
+  runs, three repeats, every fingerprint identical to the baseline's): `station` 2.121 / 2.254 to 1.589 / 1.848 ms (-25% / -18%),
+  `lobby` 4.110 / 4.575 to 2.766 / 4.020 (-33% median; the 99th percentile of three lobby runs spans 3.1 to 4.2 ms, so it is not
+  a result); `title` -3%, `movie` +10% in a scenario whose frame is the render thread's upload (render CPU 1.40 to 1.55 ms, EE
+  idle 68%: not the float code, unexplained). `run --profile-lines run_fmac` put the time in the multiply and add stages (22%
+  of the EE thread's samples), the entry of a function that takes vectors by pointer (6%: Windows x64 passes a `__m128i` by
+  reference and saves xmm6-15) and `ps2f::mul` for the Booth candidates (10%, four scalar calls per group of four lanes).
+  Changes: generated code calls header-inline templates (`vu0::fmac_inline<Op, Dest, WritesAcc>`, `src/cpu/vu0_fast.h`), so the
+  operation, the mask and the accumulator write fold at compile time, vector locals stay in registers and a VF0 destination emits
+  nothing (the flag-computing forms stay out of line: the plan proves the flags dead in all reached code); the multiply reads
+  the exact double product's exponent and fraction directly, the add aligns and adds the significands as integers and takes its
+  exponent from the float conversion of the truncated sum (both equal the model lane by lane: `cpu --model`, with coverage
+  counts); lanes where the Booth carry can matter go to `vu0::detail::mul_exact` (the multiplier in integer vector arithmetic),
+  operands with exponent field 0 never do (the model returns the signed zero first), and a multiplicand whose low 16 bits are
+  zero (1.0, 0.5, 129.5) reads the carry from `ps2f::kBoothShort` (F-MUL in `fp_semantics.md`); the scalar `fastf::mul` does the
+  same. `ps2f::div` and `sqrt` are unchanged: the trial digit reads the carry-save form of the remainder, which no value-only
+  formula reproduces. Costs: generated code +366 bytes and +2.7 ms of compile time per call site (2,274 sites; `p3fes.exe`
+  34.0 to 35.1 MB), a full rebuild is 115 s on three jobs. What stays: `lobby` is still the EE thread (guest 61%: the skin set-up
+  0x0046b510 13%, the scalar FPU code 0x004f7560 and 0x004f7470 12%, the matrix code 0x004c2f30 7.5%; `ps2f::div` 3%, the Booth
+  array 2%, the mixer 9% in headless runs).

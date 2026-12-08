@@ -22,6 +22,24 @@ inline constexpr u32 kMaxFloat = 0x7FFF'FFFF;  // the saturated magnitude
 // A denormal becomes a zero with the same sign.
 inline u32 flush(u32 v) { return ((v >> 23) & 0xFF) == 0 ? v & kSignBit : v; }
 
+// The 24 by 24 bit multiplier's product of two significands (F-MUL): the plain product, less the carry its
+// radix-four Booth array drops across column 15 when that carry would have changed the result.
+u64 significand_product(u32 a, u32 b);
+
+// Whether the dropped carry applies to a multiplicand whose low 16 bits are zero (a power of two, a short fraction:
+// 1.0, 0.5, 129.5), for each value of the multiplier's low 16 bits. Only the low 16 bits of both operands reach column
+// 15 of the Booth array, so the answer for such a multiplicand is the answer for 0x800000, which this table holds
+// (bit b of `words` is the value for a multiplier whose low 16 bits are b), built from significand_product when the
+// program starts. A product that satisfies significand_product's precondition loses 0x8000 exactly when the bit is set.
+struct BoothShortTable {
+    u32 words[2048];
+    BoothShortTable();
+};
+extern const BoothShortTable kBoothShort;
+inline bool booth_short_drops(u32 multiplier_low16) {
+    return (kBoothShort.words[multiplier_low16 >> 5] >> (multiplier_low16 & 31)) & 1;
+}
+
 // EE arithmetic on raw operands. Each operation ORs its exceptions into `raised`.
 u32 add(u32 a, u32 b, u8& raised);
 u32 sub(u32 a, u32 b, u8& raised);

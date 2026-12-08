@@ -21,6 +21,7 @@
 #include "cpu/runtime.h"
 #include "cpu/stop.h"
 #include "cpu/vu0.h"
+#include "cpu/vu0_fast.h"
 
 namespace p3fes::cpu {
 

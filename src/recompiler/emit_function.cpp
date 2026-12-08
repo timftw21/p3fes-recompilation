@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 
+#include "diagnostics/perf_zones.h"
 #include "recompiler/emit_internal.h"
 
 // Control flow. A guest function becomes one C++ function whose instructions follow in address order, with a
@@ -424,7 +425,9 @@ GeneratedFunction FunctionEmitter::run() {
     // An observed function calls its native first, with the registers it was called with (they are in the context).
     if (primary_ && entry_ == f_.start)
         if (const auto observed = info_.observed.find(f_.start); observed != info_.observed.end())
-            text += std::format("p3fes::system::natives::{}(c);\n", observed->second->native);
+            text += std::format("{{ p3fes::perf::ZoneScope zone_(p3fes::perf::Zone::{}); p3fes::system::natives::{}(c); }}\n",
+                                p3fes::perf::kZoneEnumerators[static_cast<size_t>(p3fes::perf::zone_for_native(observed->second->native))],
+                                observed->second->native);
     text += assembled.declarations;
     if (!primary_) {
         text += std::format("goto {};\n", label_name(entry_));
@@ -579,7 +582,9 @@ GeneratedFunction emit_thunk(const BindingRow& row, const Function& f, ProgramSt
     state.report.bound_instructions += f.instructions;
     std::string body;
     if (row.kind == "native" || row.kind == "iop")
-        body = std::format("    p3fes::system::natives::{}(c);\n", row.native);
+        body = std::format("    p3fes::perf::ZoneScope zone_(p3fes::perf::Zone::{});\n    p3fes::system::natives::{}(c);\n",
+                           p3fes::perf::kZoneEnumerators[static_cast<size_t>(p3fes::perf::zone_for_native(row.native))],
+                           row.native);
     else if (row.kind == "unbound")
         body = std::format("    unbound_function(c, {}, \"{}\");\n", hex32(f.start), row.name);
     else

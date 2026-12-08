@@ -10,6 +10,8 @@
 #include <cstring>
 #include <charconv>
 
+#include "diagnostics/perf_zones.h"
+
 #include "system/guest_memory.h"
 #include "system/natives.h"
 #include "system/services.h"
@@ -44,6 +46,7 @@ std::shared_ptr<DiscRequest> DiscReader::submit(u32 lsn, u32 sectors) {
 }
 
 void DiscReader::wait(DiscRequest& request) {
+    perf::ZoneScope zone(perf::Zone::DiscWait);
     std::unique_lock lock(mutex_);
     if (!request.done) ++host_waits;
     finished_.wait(lock, [&] { return request.done; });
@@ -96,6 +99,7 @@ void cdvd_complete(u64 generation, u64) {
     Services& s = services();
     CdvdState& cd = s.cdvd;
     if (generation != cd.generation || !cd.busy || !cd.pending) return; // aborted by sceCdBreak or a new sceCdInit
+    perf::ZoneScope zone(perf::Zone::Disc);
     s.disc->wait(*cd.pending);
     const DiscRequest& request = *cd.pending;
     if (!request.data.empty()) std::memcpy(guest_ptr(cd.pending_buffer), request.data.data(), request.data.size());
