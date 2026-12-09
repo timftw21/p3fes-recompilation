@@ -39,6 +39,7 @@ std::string memory_access(Spell& s, const Insn& in, u32 pc, const ConstantRef* r
     // An unaligned prediction must still use the instruction-specific alignment and fault rules.
     if (ref && !(ref->value & (access_size(in.op) - 1))) {
         if (const auto reg = ps2::hardware_register(ref->value)) {
+            if (reg->unit == "VU0") return body(address(s, in));  // Micro and data RAM are mapped in the arena.
             if (timer && reg->unit == "TIMER" && !reg->name.empty())
                 return std::format("{{ const u32 a = {}; if (a == {}) {{ {} }} else {{ {} }} }}", address(s, in),
                                    hex32(ref->value), timer("a"), body("a"));
@@ -122,6 +123,7 @@ bool context_form(const Spell& s) { return !s.ctx().promoted && s.ctx().exact_fl
 
 std::optional<std::string> emit_vu(Spell& s, const Insn& in, u32 pc) {
     const unsigned fd = in.sa, fs = in.rd, ft = in.rt;
+    const unsigned id = fd & 15, is = fs & 15, it = ft & 15;
     const std::string dest = dest_mask(in.dest);
     const EmitContext& ctx = s.ctx();
     if (const auto arith = vu_arith(in.op)) {
@@ -218,18 +220,18 @@ std::optional<std::string> emit_vu(Spell& s, const Insn& in, u32 pc) {
         }
         case Op::VWAITQ:  // Q is available at once
         case Op::VNOP: return std::string();
-        case Op::VIADD: return fd ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] + c.vi[{}]);", fd, fs, ft) : "";
-        case Op::VISUB: return fd ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] - c.vi[{}]);", fd, fs, ft) : "";
-        case Op::VIAND: return fd ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] & c.vi[{}]);", fd, fs, ft) : "";
-        case Op::VIOR: return fd ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] | c.vi[{}]);", fd, fs, ft) : "";
+        case Op::VIADD: return id ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] + c.vi[{}]);", id, is, it) : "";
+        case Op::VISUB: return id ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] - c.vi[{}]);", id, is, it) : "";
+        case Op::VIAND: return id ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] & c.vi[{}]);", id, is, it) : "";
+        case Op::VIOR: return id ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] | c.vi[{}]);", id, is, it) : "";
         case Op::VIADDI:
-            return ft ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] + ({}));", ft, fs, in.imm) : "";
+            return it ? std::format("c.vi[{}] = static_cast<u16>(c.vi[{}] + ({}));", it, is, in.imm) : "";
         case Op::VMTIR:
-            return ft ? std::format("c.vi[{}] = static_cast<u16>({}[{}]);", ft, s.vector(kResVf + fs), fsf) : "";
+            return it ? std::format("c.vi[{}] = static_cast<u16>({}[{}]);", it, s.vector(kResVf + fs), fsf) : "";
         case Op::VMFIR:
             return std::format(
                 "vu0::vbroadcast({}, static_cast<u32>(static_cast<s32>(static_cast<s16>(c.vi[{}]))), {});",
-                s.vector_out(kResVf + ft), fs, dest);
+                s.vector_out(kResVf + ft), is, dest);
         default: break;
     }
     (void)pc;
@@ -306,24 +308,6 @@ std::optional<std::string> emit_mmi(Spell& s, const Insn& in) {
 
 }  // namespace
 
-int gpr_dest(const Insn& in) {
-    switch (in.op) {
-        case Op::ADDI: case Op::ADDIU: case Op::SLTI: case Op::SLTIU: case Op::ANDI: case Op::ORI: case Op::XORI:
-        case Op::LUI: case Op::DADDI: case Op::DADDIU: case Op::LB: case Op::LBU: case Op::LH: case Op::LHU:
-        case Op::LW: case Op::LWU: case Op::LWL: case Op::LWR: case Op::LD: case Op::LDL: case Op::LDR: case Op::LQ:
-        case Op::MFC0: case Op::MFC1: case Op::CFC1: case Op::QMFC2: case Op::CFC2: case Op::VMFIR:
-            return in.rt;
-        case Op::JAL: case Op::BLTZAL: case Op::BGEZAL: case Op::BLTZALL: case Op::BGEZALL: return 31;
-        case Op::JALR: return in.rd;
-        case Op::PLZCW: return in.rd;
-        default: break;
-    }
-    switch (op_class(in.op)) {
-        case Class::Integer: case Class::MulDiv: case Class::Mmi: return in.rd;
-        default: return -1;
-    }
-}
-
 bool writes_fp_condition(const Insn& in) {
     switch (in.op) {
         case Op::CTC1: case Op::C_F_S: case Op::C_EQ_S: case Op::C_LT_S: case Op::C_LE_S: return true;
@@ -383,10 +367,12 @@ Condition branch_condition(const Insn& in, u32 pc, Spell& s) {
             break;
         case Op::BC2F:
         case Op::BC2FL:
+            c.through_hook = true;
             c.expr = "!vu1_busy()";
             break;
         case Op::BC2T:
         case Op::BC2TL:
+            c.through_hook = true;
             c.expr = "vu1_busy()";
             break;
         default: c.expr = "false"; break;
@@ -412,6 +398,10 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
     const auto fpr = [&](unsigned r) { return s.scalar(kResFpr + r); };
     const auto put_fpr = [&](unsigned r, const std::string& value) { return s.put_scalar(kResFpr + r, value); };
     const auto load = [&](const char* helper, bool needs_pc) {
+        const bool word = in.op == Op::LW || in.op == Op::LWU;
+        const auto word_result = [&](std::string value) {
+            return s.put_gpr(rt, in.op == Op::LW ? "sx32(" + value + ")" : value, true);
+        };
         return memory_access(
             s, in, pc, mem_ref, false, result.hardware,
             [&](const std::string& a) {
@@ -419,11 +409,11 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
                     needs_pc ? std::format("{}({}, {})", helper, a, P) : std::format("{}({})", helper, a);
                 return s.put_gpr(rt, call, true);
             },
-            in.op != Op::LW ? std::function<std::string(const std::string&)>() : [&](const std::string& a) {
-                return s.put_gpr(rt, std::format("sx32(timer_load(c, {}, {}))", P, a), true);
+            !word ? std::function<std::string(const std::string&)>() : [&](const std::string& a) {
+                return word_result(std::format("timer_load(c, {}, {})", P, a));
             },
-            in.op == Op::LW ? std::function<std::string(const std::string&)>([&](const std::string& a) {
-                return s.put_gpr(rt, std::format("sx32(hw_load32(c, {}, {}))", P, a), true);
+            word ? std::function<std::string(const std::string&)>([&](const std::string& a) {
+                return word_result(std::format("hw_load32(c, {}, {})", P, a));
             })
             : in.op == Op::LD ? std::function<std::string(const std::string&)>([&](const std::string& a) {
                 return s.put_gpr(rt, std::format("hw_load64(c, {}, {})", P, a), true);
@@ -618,11 +608,13 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case Op::LWC1:
             return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
                 return put_fpr(rt, std::format("lwc1({}, {})", a, P));
-            }));
+            }, [&](const std::string& a) { return put_fpr(rt, std::format("timer_load(c, {}, {})", P, a)); },
+               [&](const std::string& a) { return put_fpr(rt, std::format("hw_load32(c, {}, {})", P, a)); }));
         case Op::SWC1:
             return done(memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
                 return std::format("swc1({}, {}, {});", a, fpr(rt), P);
-            }));
+            }, [&](const std::string& a) { return std::format("timer_store(c, {}, {}, {});", P, a, fpr(rt)); },
+               [&](const std::string& a) { return std::format("hw_store32(c, {}, {}, {});", P, a, fpr(rt)); }));
         case Op::LQC2:
             return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
                 return rt ? std::format("write_vf({}, lqc2({}, {}));", s.vector_out(kResVf + rt), a, P)

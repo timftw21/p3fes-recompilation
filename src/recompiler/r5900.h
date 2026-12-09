@@ -177,6 +177,8 @@ u32 branch_target(const Insn& insn, u32 pc);  // conditional branches
 u32 jump_target(const Insn& insn, u32 pc);    // J, JAL
 // Memory access size in bytes for loads and stores (0 otherwise).
 unsigned access_size(Op op);
+// The integer register written by this instruction, or -1 for instructions with no GPR destination.
+int gpr_dest(const Insn& in);
 
 std::string disassemble(const Insn& insn, u32 pc);
 std::string_view gpr_name(unsigned r);

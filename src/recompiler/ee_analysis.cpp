@@ -5,30 +5,150 @@
 #include <set>
 #include <unordered_set>
 
+#include "recompiler/ps2_tables.h"
+
 namespace p3fes::ee {
 
 namespace {
 
 constexpr u32 kJrRa = 0x03e00008;
 constexpr u8 kGp = 28, kRa = 31;
+constexpr u8 kSlot = 1, kWalked = 2, kBlockEntry = 4;
 
-// The general-purpose register an instruction writes, or -1. Over-approximates: a constant is dropped
-// whenever its register may change.
-int gpr_written(const Insn& in) {
-    switch (in.op) {
-        case Op::ADDI: case Op::ADDIU: case Op::SLTI: case Op::SLTIU: case Op::ANDI: case Op::ORI: case Op::XORI:
-        case Op::LUI: case Op::DADDI: case Op::DADDIU: case Op::LB: case Op::LBU: case Op::LH: case Op::LHU:
-        case Op::LW: case Op::LWU: case Op::LWL: case Op::LWR: case Op::LD: case Op::LDL: case Op::LDR: case Op::LQ:
-        case Op::MFC0: case Op::MFC1: case Op::CFC1: case Op::QMFC2: case Op::CFC2:
-            return in.rt;
-        case Op::JAL: case Op::BLTZAL: case Op::BGEZAL: case Op::BLTZALL: case Op::BGEZALL: return kRa;
-        case Op::JALR: return in.rd;
-        default: break;
+// Follow the SLTIU result to the branch which sends out-of-range indices away from the JR.
+u32 switch_bound(const EeImage& image, u32 lowest, u32 jr, u32 shift, unsigned index) {
+    for (s64 cursor = s64{jr} - 4; cursor >= lowest; cursor -= 4) {
+        const u32 test_pc = static_cast<u32>(cursor);
+        const Insn test = decode(image.word(test_pc));
+        if (test.op != Op::SLTIU || test.rs != index || !test.rt || test.imm <= 0) continue;
+        for (u32 pc = test_pc + 4; pc < jr; pc += 4) {
+            const Insn guard = decode(image.word(pc));
+            if (!has_delay_slot(guard.op)) {
+                if (gpr_dest(guard) == test.rt || guard.op == Op::SYSCALL) return 0;
+                continue;
+            }
+            if ((guard.op != Op::BEQ && guard.op != Op::BEQL) ||
+                !((guard.rs == test.rt && guard.rt == 0) || (guard.rt == test.rt && guard.rs == 0))) return 0;
+            const u32 target = branch_target(guard, pc);
+            if (target > test_pc && target <= jr + 4) return 0;
+            for (u32 q = pc + 8; q < jr; q += 4)
+                if (has_delay_slot(decode(image.word(q)).op)) return 0;
+            // The tested index and the scaled index must be the same value. The likely branch's
+            // slot runs only on the default path (the game's switch at 0x00532340 does this).
+            for (u32 q = std::min(test_pc, shift); q < std::max(test_pc, shift); q += 4) {
+                if (is_likely(guard.op) && q == pc + 4) continue;
+                const Insn between = decode(image.word(q));
+                if (gpr_dest(between) == static_cast<int>(index) || is_link(between.op) || between.op == Op::SYSCALL)
+                    return 0;
+            }
+            return test.uimm;
+        }
+        break;
     }
-    switch (op_class(in.op)) {
-        case Class::Integer: case Class::MulDiv: case Class::Mmi: return in.rd;
-        default: return -1;
+    return 0;
+}
+
+using Regs = std::array<std::optional<u32>, 32>;
+
+Regs meet(const Regs& a, const Regs& b) {
+    Regs r;
+    for (size_t i = 0; i < 32; ++i) r[i] = a[i] == b[i] ? a[i] : std::nullopt;
+    return r;
+}
+
+bool call_preserves(unsigned i) {
+    return (i >= 16 && i <= 23) || i == 28 || i == 29 || i == 30;
+}
+
+Regs clobber_call(Regs r) {
+    for (unsigned i = 1; i < 32; ++i)
+        if (!call_preserves(i)) r[i] = std::nullopt;
+    return r;
+}
+
+void apply_constant(const EeImage& image, const Insn& in, Regs& r) {
+    if (in.op == Op::SYSCALL) {
+        r.fill(std::nullopt);
+        return;
     }
+    std::optional<u32> produced;
+    if (in.op == Op::LUI) produced = in.uimm << 16;
+    else if ((in.op == Op::ADDIU || in.op == Op::DADDIU) && in.rs == kGp && image.gp())
+        produced = image.gp() + static_cast<u32>(in.imm);
+    else if ((in.op == Op::ADDIU || in.op == Op::DADDIU) && r[in.rs])
+        produced = *r[in.rs] + static_cast<u32>(in.imm);
+    else if (in.op == Op::ORI && r[in.rs]) produced = *r[in.rs] | in.uimm;
+    else if (in.op == Op::ADDIU && in.rs == 0) produced = static_cast<u32>(in.imm);
+    else if ((in.op == Op::OR || in.op == Op::ADDU || in.op == Op::DADDU) && in.rt == 0)
+        produced = in.rs == 0 ? std::optional<u32>(0) : r[in.rs];
+    else if ((in.op == Op::OR || in.op == Op::ADDU || in.op == Op::DADDU) && in.rs == 0) produced = r[in.rt];
+    if (const int w = gpr_dest(in); w > 0) r[w] = produced;
+}
+
+// Propagate constants over reachable edges, including the delay slot and each verified switch case.
+template<class State, class Reachable, class Apply, class Meet, class Clobber>
+std::vector<std::optional<State>> flow_inputs(const EeImage& image, u32 start, u32 end,
+                                              const std::vector<JumpTable>& tables, Reachable reachable,
+                                              Apply apply, Meet merge, Clobber clobber) {
+    const u32 words = (end - start) / 4;
+    std::vector<std::optional<State>> in(words);
+    std::vector<u32> work;
+    const auto flow = [&](u32 pc, const State& r) {
+        if (pc < start || (pc - start) / 4 >= words || !reachable(pc)) return;
+        const u32 i = (pc - start) / 4;
+        if (!in[i]) {
+            in[i] = r;
+            work.push_back(i);
+        } else if (const State m = merge(*in[i], r); m != *in[i]) {
+            in[i] = m;
+            work.push_back(i);
+        }
+    };
+    flow(start, State{});
+    while (!work.empty()) {
+        const u32 i = work.back();
+        work.pop_back();
+        const u32 pc = start + i * 4;
+        State r = *in[i];
+        const Insn insn = decode(image.word(pc));
+        apply(pc, insn, r);
+        if (!has_delay_slot(insn.op)) {
+            if (insn.op != Op::ERET && insn.op != Op::BREAK) flow(pc + 4, r);
+            continue;
+        }
+        const u32 slot = pc + 4;
+        if (!image.contains(slot, 4)) continue;
+        const Insn ds = decode(image.word(slot));
+        State after = r;
+        apply(slot, ds, after);
+        switch (insn.op) {
+            case Op::J: flow(jump_target(insn, pc), after); break;
+            case Op::JAL: flow(pc + 8, clobber(after)); break;
+            case Op::JALR: if (insn.rd != 0) flow(pc + 8, clobber(after)); break;
+            case Op::JR:
+                if (insn.rs != kRa)
+                    for (const JumpTable& table : tables)
+                        if (table.jr_pc == pc)
+                            for (const u32 target : table.targets) flow(target, after);
+                break;
+            default:
+                if (is_link(insn.op)) {
+                    flow(pc + 8, merge(clobber(after), is_likely(insn.op) ? r : after));
+                } else if (is_conditional_branch(insn.op)) {
+                    flow(branch_target(insn, pc), after);
+                    if (!((insn.op == Op::BEQ || insn.op == Op::BEQL) && insn.rs == insn.rt))
+                        flow(pc + 8, is_likely(insn.op) ? r : after);
+                }
+                break;
+        }
+    }
+    return in;
+}
+
+template<class Reachable>
+auto constant_inputs(const EeImage& image, u32 start, u32 end, const std::vector<JumpTable>& tables, Reachable reached) {
+    return flow_inputs<Regs>(image, start, end, tables, reached,
+        [&](u32, const Insn& in, Regs& r) { apply_constant(image, in, r); }, meet, clobber_call);
 }
 
 struct Tracker {
@@ -50,23 +170,39 @@ std::string_view seed_name(Seed s) {
 }
 
 Analysis::Analysis(const EeImage& image) : image_(image), code_(image.image().size() / 4, 0) {
+    if ((image_.entry() & 3) || !image_.contains(image_.entry(), 4)) fail("invalid EE entry point 0x{:08x}", image_.entry());
     add_seed(image_.entry(), Seed::Entry);
     // Explore everything the seeds reach, then look for function starts held in code and data, until no
     // new function appears.
-    for (int round = 0; round < 64; ++round) {
+    for (;;) {
         while (!pending_.empty()) {
             // The lowest address first: a function is explored before the labels inside it that a table of code
             // pointers also names.
             const auto lowest = std::ranges::min_element(pending_);
             const u32 start = *lowest;
             pending_.erase(lowest);
-            explore(start);
+            if (seeds_.contains(start)) explore(start, start);
         }
         const size_t before = seeds_.size();
         scan_pointers();
-        if (seeds_.size() == before && pending_.empty()) break;
+        if (seeds_.size() != before || !pending_.empty()) continue;
+        // A nested dispatch can be reached first as a tentative callback, before its outer
+        // switch is known. Reconsider indirect jumps with the complete set of incoming edges.
+        const size_t tables_before = jump_tables_.size();
+        std::vector<u32> retry;
+        for (const auto& site : pointer_jumps_) retry.push_back(site.pc);
+        for (const auto& site : unresolved_) retry.push_back(site.pc);
+        pointer_jumps_.clear();
+        unresolved_.clear();
+        for (const u32 pc : retry) {
+            const auto next = seeds_.upper_bound(pc);
+            const u32 start = next == seeds_.begin() ? pc : std::prev(next)->first;
+            std::vector<u32> targets;
+            resolve_jump(pc, decode(image_.word(pc)), start, targets);
+            for (const u32 target : targets) explore(start, target);
+        }
+        if (jump_tables_.size() == tables_before && pending_.empty()) break;
     }
-    std::erase_if(data_pointers_, [&](const std::pair<u32, u32>& p) { return !seeds_.contains(p.second); });
     build_functions();
     find_flow_refs();
 }
@@ -75,10 +211,18 @@ bool Analysis::is_code(u32 va) const {
     return image_.contains(va, 4) && (va & 3) == 0 && code_[(va - image_.base()) / 4] != 0;
 }
 
+bool Analysis::is_block_entry(u32 va) const {
+    return is_code(va) && (code_[(va - image_.base()) / 4] & kBlockEntry);
+}
+
 void Analysis::add_seed(u32 va, Seed seed) {
     if (!image_.contains(va, 4) || (va & 3)) return;
     const auto [it, inserted] = seeds_.emplace(va, seed);
     if (inserted) pending_.push_back(va);
+    else if (seed == Seed::Call && (it->second == Seed::DataPointer || it->second == Seed::CodePointer)) {
+        table_seeds_.erase(va);
+        it->second = seed;
+    }
 }
 
 bool Analysis::plausible_function_start(u32 va, bool after_branch, bool slot_before) const {
@@ -120,12 +264,13 @@ bool Analysis::plausible_function_start(u32 va, bool after_branch, bool slot_bef
     return false;
 }
 
-void Analysis::explore(u32 fn_start) {
-    std::vector<u32> blocks{fn_start};
+void Analysis::explore(u32 fn_start, u32 entry) {
+    std::vector<u32> blocks{entry};
     Tracker t;
     while (!blocks.empty()) {
         u32 pc = blocks.back();
         blocks.pop_back();
+        if (image_.contains(pc, 4)) code_[(pc - image_.base()) / 4] |= kBlockEntry;
         t.clear();
         while (true) {
             if (!image_.contains(pc, 4)) {
@@ -133,13 +278,10 @@ void Analysis::explore(u32 fn_start) {
                 break;
             }
             const size_t index = (pc - image_.base()) / 4;
-            if (code_[index]) {
-                // A word of a table of function pointers that another function's flow reaches is a label inside that
-                // function, not a function (step 3, phase C): the table is a jump table after all.
-                if (table_seeds_.erase(pc)) seeds_.erase(pc);
-                break;
-            }
-            code_[index] = 1;
+            // An inferred table entry reached by another function's ordinary flow is an internal label.
+            if (pc != fn_start && table_seeds_.erase(pc)) seeds_.erase(pc);
+            if (code_[index] & kWalked) break;
+            code_[index] |= kWalked;
             const Insn in = decode(image_.word(pc));
             if (in.op == Op::Invalid) {
                 undecodable_.push_back({pc, in.word});
@@ -173,8 +315,9 @@ void Analysis::explore(u32 fn_start) {
             }
             if (in.op == Op::SYSCALL) {
                 syscalls_.push_back({pc, t.value[3] ? static_cast<s32>(*t.value[3]) : 0, t.value[3].has_value()});
+                t.clear();
             }
-            if (const int w = gpr_written(in); w > 0) t.value[w] = produced;
+            if (const int w = gpr_dest(in); w > 0) t.value[w] = produced;
 
             if (!has_delay_slot(in.op)) {
                 if (in.op == Op::ERET || in.op == Op::BREAK) break;
@@ -184,12 +327,18 @@ void Analysis::explore(u32 fn_start) {
 
             // Branches and jumps: the delay slot runs first (for branch-likely only when taken).
             const u32 slot = pc + 4;
-            if (image_.contains(slot, 4) && !code_[(slot - image_.base()) / 4]) {
+            if (!image_.contains(slot, 4)) {
+                bad_targets_.emplace_back(pc, slot);
+                break;
+            }
+            if (!(code_[(slot - image_.base()) / 4] & kSlot)) {
                 const Insn ds = decode(image_.word(slot));
-                code_[(slot - image_.base()) / 4] = 1;
+                code_[(slot - image_.base()) / 4] |= kSlot;
                 if (ds.op == Op::Invalid) undecodable_.push_back({slot, ds.word});
                 if (has_delay_slot(ds.op)) undecodable_.push_back({slot, ds.word});  // a jump in a delay slot
-                if (op_class(ds.op) == Class::Load) {
+                if (ds.op == Op::SYSCALL) {
+                    syscalls_.push_back({slot, t.value[3] ? static_cast<s32>(*t.value[3]) : 0, t.value[3].has_value()});
+                } else if (op_class(ds.op) == Class::Load) {
                     if (t.value[ds.rs])
                         constants_.push_back({slot, *t.value[ds.rs] + static_cast<u32>(ds.imm), RefKind::Load,
                                               static_cast<u8>(access_size(ds.op))});
@@ -230,7 +379,7 @@ void Analysis::explore(u32 fn_start) {
                 }
                 case Op::JALR:
                     indirect_calls_.push_back(pc);
-                    blocks.push_back(next);
+                    if (in.rd != 0) blocks.push_back(next);
                     break;
                 case Op::JR:
                     if (in.rs != kRa) {
@@ -243,7 +392,8 @@ void Analysis::explore(u32 fn_start) {
                     const u32 target = branch_target(in, pc);
                     if (is_link(in.op)) {
                         call_edges_.emplace_back(pc, target);
-                        add_seed(target, Seed::Call);
+                        if (image_.contains(target, 4)) add_seed(target, Seed::Call);
+                        else bad_targets_.emplace_back(pc, target);
                     } else if (image_.contains(target, 4)) {
                         blocks.push_back(target);
                     } else {
@@ -268,9 +418,18 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
     const u32 lowest = jr_pc >= image_.base() + 0x1000 ? jr_pc - 0x1000 : image_.base();
     const u32 origin = std::min(fn_start, lowest);
     const auto find_def = [&](u32 from, int reg, Insn& out) -> u32 {
-        for (u32 a = from; a >= lowest && a >= image_.base(); a -= 4) {
+        if (reg == 0) return 0;
+        for (s64 cursor = from; cursor >= lowest && cursor < jr_pc; cursor -= 4) {
+            const u32 a = static_cast<u32>(cursor);
             const Insn in = decode(image_.word(a));
-            if (gpr_written(in) == reg) {
+            if (is_link(in.op) || in.op == Op::J || in.op == Op::JR || in.op == Op::SYSCALL ||
+                in.op == Op::BREAK || in.op == Op::ERET) break;
+            if (a > image_.base()) {
+                const Op previous = decode(image_.word(a - 4)).op;
+                if (is_link(previous) || previous == Op::J || previous == Op::JR) break;
+                if (is_likely(previous)) continue;  // the fall-through path annulled this slot
+            }
+            if (gpr_dest(in) == reg) {
                 out = in;
                 return a;
             }
@@ -297,7 +456,8 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
         return;
     }
     std::optional<u32> base;
-    int index_reg = -1;
+    unsigned index_reg = 0;
+    u32 shift_pc = 0;
     if (sum_pc && (sum.op == Op::ADDU || sum.op == Op::DADDU)) {
         for (const auto [a, b] : {std::pair{sum.rs, sum.rt}, std::pair{sum.rt, sum.rs}}) {
             Insn d;
@@ -306,17 +466,55 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
             u32 value = 0;
             if (d.op == Op::LUI) {
                 value = d.uimm << 16;
-            } else if (d.op == Op::ADDIU) {
+            } else if (d.op == Op::ADDIU || d.op == Op::DADDIU || d.op == Op::ORI) {
                 Insn hi;
                 if (!find_def(dpc - 4, d.rs, hi) || hi.op != Op::LUI) continue;
-                value = (hi.uimm << 16) + static_cast<u32>(d.imm);
+                value = d.op == Op::ORI ? (hi.uimm << 16) | d.uimm : (hi.uimm << 16) + static_cast<u32>(d.imm);
             } else {
                 continue;
             }
-            base = value + static_cast<u32>(load.imm);
             Insn shift;
-            if (find_def(sum_pc - 4, b, shift) && shift.op == Op::SLL && shift.sa == 2) index_reg = shift.rt;
-            break;
+            shift_pc = find_def(sum_pc - 4, b, shift);
+            if (shift_pc && shift.op == Op::SLL && shift.sa == 2) {
+                base = value + static_cast<u32>(load.imm);
+                index_reg = shift.rt;
+                break;
+            }
+        }
+    }
+    // Optimized loops hoist bases across basic blocks and calls. Nested switches can reuse
+    // the outer switch's scaled index. Recover both only when incoming paths agree.
+    if (!base && fn_start <= sum_pc && jr_pc - fn_start < 0x10000u) {
+        const u32 end = static_cast<u32>(std::min<u64>(u64{jr_pc} + 0x1000,
+                                                       u64{image_.base()} + image_.image().size()));
+        const auto reached = [&](u32 pc) {
+            const auto it = seeds_.find(pc);
+            return pc == fn_start || it == seeds_.end() || it->second == Seed::DataPointer;
+        };
+        const auto values = constant_inputs(image_, fn_start, end, jump_tables_, reached);
+        const auto& state = values[(sum_pc - fn_start) / 4];
+        for (const auto [a, b] : {std::pair{sum.rs, sum.rt}, std::pair{sum.rt, sum.rs}}) {
+            if (!state || !(*state)[a] || b == 0) continue;
+            struct Shift {
+                u32 pc = 0;
+                unsigned index = 0;
+                bool operator==(const Shift&) const = default;
+            };
+            const auto apply = [&](u32 pc, const Insn& in, Shift& s) {
+                const int dest = gpr_dest(in);
+                if (dest == b && in.op == Op::SLL && in.sa == 2) s = {pc, in.rt};
+                else if (in.op == Op::SYSCALL || dest == b || (s.pc && dest == static_cast<int>(s.index))) s = {};
+            };
+            const auto shifts = flow_inputs<Shift>(image_, fn_start, end, jump_tables_, reached, apply,
+                [](Shift l, Shift r) { return l == r ? l : Shift{}; },
+                [&](Shift s) { return call_preserves(b) && call_preserves(s.index) ? s : Shift{}; });
+            const auto& shift = shifts[(sum_pc - fn_start) / 4];
+            if (shift && shift->pc) {
+                shift_pc = shift->pc;
+                index_reg = shift->index;
+                base = *(*state)[a] + static_cast<u32>(load.imm);
+                break;
+            }
         }
     }
     if (!base) {
@@ -335,32 +533,30 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
         return;
     }
     JumpTable table;
+    if (*base & 3) {
+        unresolved_.push_back({jr_pc, std::format("unaligned table address 0x{:08x}", *base)});
+        return;
+    }
     table.jr_pc = jr_pc;
     table.table = *base;
-    u32 count = 0;
-    if (index_reg >= 0) {
-        for (u32 a = jr_pc - 4; a >= lowest && a >= image_.base(); a -= 4) {
-            const Insn in = decode(image_.word(a));
-            if (in.op == Op::SLTIU && in.rs == index_reg) {
-                count = in.uimm;
-                table.bounded = true;
-                break;
-            }
-        }
+    const u32 count = switch_bound(image_, lowest, jr_pc, shift_pc, index_reg);
+    if (!count) {
+        unresolved_.push_back({jr_pc, std::format("table 0x{:08x} has no verified index bound", *base)});
+        return;
     }
-    const u32 limit = table.bounded ? count : 1024;
-    for (u32 i = 0; i < limit; ++i) {
+    table.bounded = true;
+    for (u32 i = 0; i < count; ++i) {
         const u32 entry = *base + i * 4;
-        if (!image_.contains(entry, 4)) break;
+        if (entry < *base || !image_.contains(entry, 4)) {
+            unresolved_.push_back({jr_pc, std::format("table 0x{:08x} ends before entry {}", *base, i)});
+            return;
+        }
         const u32 target = image_.word(entry);
         const bool plausible = (target & 3) == 0 && image_.contains(target, 4) && target >= origin &&
                                target - origin < 0x40000 && decode(image_.word(target)).op != Op::Invalid;
         if (!plausible) {
-            if (table.bounded) {
-                unresolved_.push_back({jr_pc, std::format("table 0x{:08x} entry {} is 0x{:08x}", *base, i, target)});
-                return;
-            }
-            break;
+            unresolved_.push_back({jr_pc, std::format("table 0x{:08x} entry {} is 0x{:08x}", *base, i, target)});
+            return;
         }
         table.targets.push_back(target);
     }
@@ -405,13 +601,19 @@ void Analysis::scan_pointers() {
     // Words in data.
     data_pointers_.clear();
     const auto img = image_.image();
+    std::vector<bool> switch_word(code_.size());
+    for (const JumpTable& table : jump_tables_) {
+        const size_t first = (table.table - image_.base()) / 4;
+        std::fill_n(switch_word.begin() + first, table.targets.size(), true);
+    }
+    const auto data_word = [&](size_t i) { return i < code_.size() && !code_[i] && !switch_word[i]; };
     // A word is a candidate code pointer when it is aligned and inside the code range. A run of at least four in a row
     // is a table of function pointers (RenderWare's and the Atlus engine's callback tables), and there a function that
     // follows one the analysis never reached is accepted by the rule for addresses built in code (its predecessor's
     // delay slot is the zero word before it): the table at 0x007c9fc0 holds the engine's plug-in callbacks, among them
     // 0x0058c308 (step 3, phase C). A single such word is still not taken: float tables are full of them.
     const auto candidate = [&](size_t i) {
-        if (i >= code_.size() || code_[i]) return false;
+        if (!data_word(i)) return false;
         const u32 v = load<u32>(img, i * 4);
         return v >= lo && v < hi && !(v & 3);
     };
@@ -421,7 +623,7 @@ void Analysis::scan_pointers() {
     // three in a row) may separate the entries: the method tables of CRI's objects and the engine's structures hold
     // pointers with gaps (0x007a79b0), and a run needs four entries.
     const auto member = [&](size_t i) {
-        return i < code_.size() && !code_[i] && (candidate(i) || load<u32>(img, i * 4) == 0);
+        return data_word(i) && (candidate(i) || load<u32>(img, i * 4) == 0);
     };
     const auto extend = [&](size_t from, bool forward) {
         size_t at = from, zeros = 0;
@@ -472,7 +674,8 @@ void Analysis::scan_pointers() {
     // at 0x0069c520 is {function, function, size, size}. At least four records, each pointer a known function or a
     // plausible start, and no more than one pointer in four that is neither (a function may follow data or end in a
     // branch). Step 5 (RenderWare 3D): the script's command functions around 0x001c2160 and the second function of the
-    // 0x0069c520 records were found by nothing else. The pipelines' tables at 0x006b4fb0 are eight-word records {0x131, kind,\n    // function, 0, 0, 0, 0, 0}: the callbacks of RenderWare's PS2All pipelines (0x004a2560 ...).
+    // 0x0069c520 records were found by nothing else. The pipelines' tables at 0x006b4fb0 are eight-word records {0x131, kind,
+    // function, 0, 0, 0, 0, 0}: the callbacks of RenderWare's PS2All pipelines (0x004a2560 ...).
     // The other words of a record are small numbers or the address of something in the image outside the code range (a
     // name: the game's state table at 0x006939f0 is {enter, leave, flag, flag, name string}, 20 bytes, and its functions
     // are called through 0x002a3a54 and nothing else names them).
@@ -482,7 +685,7 @@ void Analysis::scan_pointers() {
         if (k + stride > code_.size()) return 0;
         bool empty = true, pointer = false;
         for (u32 j = 0; j < stride; ++j) {
-            if (code_[k + j]) return 0;
+            if (!data_word(k + j)) return 0;
             const u32 w = load<u32>(img, (k + j) * 4);
             if (w) empty = false;
             if ((mask >> j) & 1) {
@@ -556,7 +759,7 @@ void Analysis::scan_pointers() {
     const auto isolated_callback = [&](size_t i, u32 value) {
         if (i < 2 || i + 2 >= code_.size()) return false;
         for (const size_t k : {i - 2, i - 1, i + 1, i + 2})
-            if (code_[k] || load<u32>(img, k * 4) >= 0x10000) return false;
+            if (!data_word(k) || load<u32>(img, k * 4) >= 0x10000) return false;
         // At least one of the neighbours is a number rather than padding.
         if (load<u32>(img, (i - 2) * 4) == 0 && load<u32>(img, (i - 1) * 4) == 0) return false;
         return !is_code(value) && plausible_function_start(value, false, true);
@@ -567,7 +770,7 @@ void Analysis::scan_pointers() {
     for (size_t i = 0; i < code_.size(); ++i)
         if (candidate(i)) (void)in_record_table(i);
     for (size_t i = 0; i < code_.size(); ++i) {
-        if (code_[i]) continue;
+        if (!data_word(i)) continue;
         const u32 value = load<u32>(img, i * 4);
         if (value < lo || value >= hi || (value & 3)) continue;
         const u32 word_va = image_.base() + static_cast<u32>(i * 4);
@@ -590,6 +793,19 @@ void Analysis::scan_pointers() {
             data_pointers_.emplace_back(word_va, value);
         }
     }
+    std::erase_if(data_pointers_, [&](const std::pair<u32, u32>& p) { return !seeds_.contains(p.second); });
+    // Some tables are recognized only after a tentative callback has been explored. A case
+    // address found solely in its own switch table is a label, even when it follows JR's slot.
+    std::set<u32> independent_entries;
+    for (const auto& [word, target] : data_pointers_) independent_entries.insert(target);
+    for (const ConstantRef& ref : constants_)
+        if (ref.kind == RefKind::Address && seeds_.contains(ref.value)) independent_entries.insert(ref.value);
+    for (const JumpTable& table : jump_tables_)
+        for (const u32 target : table.targets) {
+            const auto it = seeds_.find(target);
+            if (it != seeds_.end() && it->second == Seed::DataPointer && !independent_entries.contains(target))
+                seeds_.erase(it);
+        }
 }
 
 void Analysis::build_functions() {
@@ -633,6 +849,30 @@ void Analysis::build_functions() {
         if (const Function* f = function_containing(pc)) edges[f->start].push_back(target);
     for (const auto& [pc, target] : jump_edges_)
         if (const Function* f = function_containing(pc)) edges[f->start].push_back(target);
+    // Function boundaries can be discovered after a branch was followed as local flow.
+    // Map such edges (including fall-through and jump-table cases) to their final owners.
+    for (const auto& [start, f] : functions_) {
+        const auto connect = [&](u32 target) {
+            if (target >= start && target < f.end) return;
+            if (const Function* to = function_containing(target); to && is_code(target))
+                edges[start].push_back(to->start);
+        };
+        for (u32 pc = start; pc < f.end; pc += 4) {
+            if (!(code_[(pc - image_.base()) / 4] & kWalked)) continue;
+            const Insn in = decode(image_.word(pc));
+            if (in.op == Op::J) connect(jump_target(in, pc));
+            if (is_conditional_branch(in.op)) connect(branch_target(in, pc));
+            if (in.op == Op::J || in.op == Op::JR || in.op == Op::ERET || in.op == Op::BREAK ||
+                (in.op == Op::JALR && in.rd == 0) ||
+                ((in.op == Op::BEQ || in.op == Op::BEQL) && in.rs == in.rt)) continue;
+            connect(pc + (has_delay_slot(in.op) ? 8 : 4));
+        }
+    }
+    for (const JumpTable& t : jump_tables_)
+        if (const Function* from = function_containing(t.jr_pc))
+            for (const u32 target : t.targets)
+                if (const Function* to = function_containing(target); to && to != from)
+                    edges[from->start].push_back(to->start);
     for (const ConstantRef& c : constants_)
         if (c.kind == RefKind::Address && functions_.contains(c.value))
             if (const Function* f = function_containing(c.pc)) edges[f->start].push_back(c.value);
@@ -675,94 +915,36 @@ namespace p3fes::ee {
 // are hardware registers. The generated code compares the real address with the constant before it takes the
 // hardware path, so a constant that is wrong could only cost a missed hook, never a wrong access.
 void Analysis::find_flow_refs() {
-    using Regs = std::array<std::optional<u32>, 32>;
     std::set<u32> known;
     for (const ConstantRef& c : constants_)
         if (c.kind != RefKind::Address) known.insert(c.pc);
-    const auto meet = [](const Regs& a, const Regs& b) {
-        Regs r;
-        for (size_t i = 0; i < 32; ++i) r[i] = a[i] == b[i] ? a[i] : std::nullopt;
-        return r;
-    };
-    const auto clobber_call = [](Regs r) {
-        for (unsigned i = 1; i < 32; ++i)
-            if (!((i >= 16 && i <= 23) || i == 28 || i == 29 || i == 30)) r[i] = std::nullopt;
-        return r;
-    };
-    const auto apply = [&](const Insn& in, Regs& r) {
-        std::optional<u32> produced;
-        if (in.op == Op::LUI) produced = in.uimm << 16;
-        else if ((in.op == Op::ADDIU || in.op == Op::DADDIU) && in.rs == kGp && image_.gp())
-            produced = image_.gp() + static_cast<u32>(in.imm);
-        else if ((in.op == Op::ADDIU || in.op == Op::DADDIU) && r[in.rs])
-            produced = *r[in.rs] + static_cast<u32>(in.imm);
-        else if (in.op == Op::ORI && r[in.rs]) produced = *r[in.rs] | in.uimm;
-        else if (in.op == Op::ADDIU && in.rs == 0) produced = static_cast<u32>(in.imm);
-        else if ((in.op == Op::OR || in.op == Op::ADDU || in.op == Op::DADDU) && in.rt == 0)
-            produced = in.rs == 0 ? std::optional<u32>(0) : r[in.rs];
-        else if ((in.op == Op::OR || in.op == Op::ADDU || in.op == Op::DADDU) && in.rs == 0) produced = r[in.rt];
-        if (const int w = gpr_written(in); w > 0) r[w] = produced;
-    };
     for (const auto& [start, f] : functions_) {
         const u32 words = (f.end - f.start) / 4;
         if (words == 0 || words > 40000) continue;
-        std::vector<std::optional<Regs>> in(words);
-        std::vector<u32> work;
-        const auto flow = [&](u32 pc, const Regs& r) {
-            if (pc < f.start || pc >= f.end || !is_code(pc)) return;
-            const u32 i = (pc - f.start) / 4;
-            if (!in[i]) {
-                in[i] = r;
-                work.push_back(i);
-            } else if (const Regs m = meet(*in[i], r); m != *in[i]) {
-                in[i] = m;
-                work.push_back(i);
-            }
-        };
-        for (const JumpTable& t : jump_tables_)
-            if (t.jr_pc >= f.start && t.jr_pc < f.end)
-                for (const u32 target : t.targets) flow(target, Regs{});
-        flow(f.start, Regs{});
+        const auto in = constant_inputs(image_, start, f.end, jump_tables_, [&](u32 pc) { return is_code(pc); });
         const auto note = [&](u32 pc, const Insn& insn, const Regs& r) {
             const Class cls = op_class(insn.op);
             if ((cls != Class::Load && cls != Class::Store) || !r[insn.rs] || known.contains(pc)) return;
             const u32 value = *r[insn.rs] + static_cast<u32>(insn.imm);
-            if (value < 0x10000000u || value >= 0x14000000u) return;
+            const u32 physical = value >= 0x80000000u && value < 0xc0000000u ? value & 0x1fffffffu : value;
+            if (physical < 0x10000000u || physical >= 0x20000000u || !ps2::hardware_register(value)) return;
             flow_refs_.push_back({pc, value, cls == Class::Load ? RefKind::Load : RefKind::Store,
                                   static_cast<u8>(access_size(insn.op))});
             known.insert(pc);
         };
-        while (!work.empty()) {
-            const u32 i = work.back();
-            work.pop_back();
+        // Record stable input values only. An early visit can precede another incoming edge
+        // which invalidates the apparent constant. A delay slot can also be entered directly.
+        for (u32 i = 0; i < words; ++i) {
             const u32 pc = f.start + i * 4;
-            Regs r = *in[i];
+            if (!in[i]) continue;
             const Insn insn = decode(image_.word(pc));
-            note(pc, insn, r);
-            apply(insn, r);
-            if (!has_delay_slot(insn.op)) {
-                if (insn.op != Op::ERET && insn.op != Op::BREAK) flow(pc + 4, r);
-                continue;
-            }
-            const u32 slot = pc + 4;
-            if (!image_.contains(slot, 4)) continue;
-            const Insn ds = decode(image_.word(slot));
-            Regs after = r;
-            note(slot, ds, r);
-            apply(ds, after);
-            switch (insn.op) {
-                case Op::J: flow(jump_target(insn, pc), after); break;
-                case Op::JAL: case Op::JALR: flow(pc + 8, clobber_call(after)); break;
-                case Op::JR: break;
-                default:
-                    if (is_link(insn.op)) {
-                        flow(pc + 8, clobber_call(after));
-                    } else if (is_conditional_branch(insn.op)) {
-                        flow(branch_target(insn, pc), after);
-                        flow(pc + 8, is_likely(insn.op) ? r : after);
-                    }
-                    break;
-            }
+            if (i == 0 || !in[i - 1] || !has_delay_slot(decode(image_.word(pc - 4)).op))
+                note(pc, insn, *in[i]);
+            if (!has_delay_slot(insn.op) || !image_.contains(pc + 4, 4)) continue;
+            Regs slot_regs = *in[i];
+            apply_constant(image_, insn, slot_regs);
+            if (i + 1 < words && in[i + 1]) slot_regs = meet(slot_regs, *in[i + 1]);
+            note(pc + 4, decode(image_.word(pc + 4)), slot_regs);
         }
     }
 }

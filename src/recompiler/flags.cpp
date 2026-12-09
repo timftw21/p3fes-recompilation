@@ -6,34 +6,31 @@ namespace p3fes::ee {
 
 namespace {
 
-// Whether the instruction reads general register `r` (its rs or rt field as a source).
+// Use the translator's operand roles. The same bit fields also encode FP and vector registers,
+// immediates and destinations, none of which reads the corresponding integer register.
 bool reads_register(const Insn& in, unsigned r) {
-    switch (in.op) {
-        case Op::SLL: case Op::SRL: case Op::SRA: case Op::DSLL: case Op::DSRL: case Op::DSRA: case Op::DSLL32:
-        case Op::DSRL32: case Op::DSRA32: case Op::MTC1: case Op::CTC1: case Op::QMTC2: case Op::CTC2:
-            return in.rt == r;
-        case Op::ADDI: case Op::ADDIU: case Op::SLTI: case Op::SLTIU: case Op::ANDI: case Op::ORI: case Op::XORI:
-        case Op::DADDI: case Op::DADDIU: case Op::JR: case Op::MTHI: case Op::MTLO: case Op::BLEZ: case Op::BGTZ:
-        case Op::BLTZ: case Op::BGEZ: case Op::BLEZL: case Op::BGTZL: case Op::BLTZL: case Op::BGEZL:
-        case Op::LB: case Op::LBU: case Op::LH: case Op::LHU: case Op::LW: case Op::LWU: case Op::LD: case Op::LQ:
-        case Op::LWC1: case Op::SWC1: case Op::LQC2: case Op::SQC2: case Op::JALR:
-            return in.rs == r;
-        case Op::SB: case Op::SH: case Op::SW: case Op::SD: case Op::SQ: case Op::SWL: case Op::SWR: case Op::SDL:
-        case Op::SDR: case Op::BEQ: case Op::BNE: case Op::BEQL: case Op::BNEL:
-        default:
-            return in.rs == r || in.rt == r;
+    if (in.op == Op::JR || in.op == Op::JALR) return in.rs == r;
+    EmitContext ctx;
+    if (is_conditional_branch(in.op)) {
+        Spell spell(ctx);
+        const auto condition = branch_condition(in, 0, spell);
+        return std::ranges::find(condition.reads, r) != condition.reads.end();
     }
+    const auto text = emit_insn(ctx, in, 0, nullptr);
+    return text && text->fx.reads.test(r);
 }
 
 // What the first instruction that reads `reg` after `pc` does with it, looking at straight-line code only.
 std::string first_use(const Analysis& a, u32 pc, unsigned reg, u32 end) {
+    if (reg == 0) return "discarded";
     const EeImage& image = a.image();
+    if (pc >= 4 && a.is_code(pc - 4) && has_delay_slot(decode(image.word(pc - 4)).op)) return "read in a delay slot";
     for (u32 q = pc + 4; q < end && q < pc + 4 + 4 * 12; q += 4) {
         if (!a.is_code(q)) break;
         const Insn in = decode(image.word(q));
         if (reads_register(in, reg) && in.op != Op::Invalid) {
             if (in.op == Op::ANDI) return std::format("andi 0x{:x}", in.uimm);
-            if (in.op == Op::SB || in.op == Op::SH || in.op == Op::SW || in.op == Op::SD) return "stored";
+            if ((in.op == Op::SB || in.op == Op::SH || in.op == Op::SW || in.op == Op::SD) && in.rt == reg) return "stored";
             if (in.op == Op::SLL || in.op == Op::SRL || in.op == Op::SRA)
                 return std::format("{} {}", mnemonic(in), in.sa);
             return mnemonic(in);
@@ -69,7 +66,7 @@ FlagConsumers find_flag_consumers(const Analysis& a) {
             };
             switch (in.op) {
                 case Op::CFC1:
-                    if (in.rd >= 16) out.fcr31_reads.push_back(with_use(site));
+                    if (in.rd >= 16 && in.rt != 0) out.fcr31_reads.push_back(with_use(site));
                     break;
                 case Op::CTC1:
                     if (in.rd == 31) out.fcr31_writes.push_back(site);
@@ -86,6 +83,7 @@ FlagConsumers find_flag_consumers(const Analysis& a) {
                     break;
                 case Op::CFC2:
                     ++out.cfc2_by_register[in.rd];
+                    if (in.rt == 0) break;
                     if (in.rd == 16) out.vu_status_reads.push_back(with_use(site));
                     else if (in.rd == 17) out.vu_mac_reads.push_back(with_use(site));
                     else if (in.rd == 18) out.vu_clip_reads.push_back(with_use(site));

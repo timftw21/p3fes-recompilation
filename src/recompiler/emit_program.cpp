@@ -22,14 +22,10 @@ ProgramInfo::ProgramInfo(const Analysis& a, const EmitOptions& options) : analys
 
 RegSet ProgramInfo::writes_of_call(u32 target) const {
     if (const auto it = callee_writes.find(target); it != callee_writes.end()) return it->second;
-    // An address inside a function's body (an extra entry) runs that function's code.
-    // (Not for an address inside a bound function: the thunk's declared writes belong to the function's start.)
+    // An extra entry can execute a delay slot as an ordinary instruction and then take a different path.
+    // Only a summary for the actual entry is sufficient to omit reloads.
     RegSet all;
     all.set();
-    if (const Function* owner = analysis.function_containing(target))
-        if (const auto it = callee_writes.find(owner->start);
-            it != callee_writes.end() && !bound.contains(owner->start))
-            return it->second;
     return all;
 }
 
@@ -45,12 +41,12 @@ Program emit_program(const Analysis& analysis, const EmitOptions& options) {
         program.functions.push_back(emit_function(info, state, f, start));
 
     // Addresses inside a function's body that something branches, jumps or calls to get a function of their own: a
-    // copy of the body that begins with a jump to that address. A copy reaches only what its original does, so one
-    // pass finds them all.
-    const std::map<u32, ExtraRef> extras = state.extras;
-    for (const auto& [address, ref] : extras)
-        program.functions.push_back(emit_function(info, state, analysis.functions().at(ref.container), address));
-    if (state.extras.size() != extras.size()) fail("internal error: an extra entry reached another extra entry");
+    // copy of the body that begins at that address. Entering a replaced body or a delay slot can expose more.
+    std::set<u32> emitted_extras;
+    while (emitted_extras.size() < state.extras.size())
+        for (const auto& [address, ref] : state.extras)
+            if (emitted_extras.insert(address).second)
+                program.functions.push_back(emit_function(info, state, analysis.functions().at(ref.container), address));
 
     // A function's extra entries follow it, so they land in its shard.
     std::ranges::sort(program.functions, [](const GeneratedFunction& a, const GeneratedFunction& b) {
@@ -67,7 +63,7 @@ Program emit_program(const Analysis& analysis, const EmitOptions& options) {
     }
     for (auto& [name, form] : state.unsupported) report.unsupported.push_back(form);
     for (auto& [name, form] : state.by_design) report.stops_by_design.push_back(form);
-    for (const auto& [address, ref] : extras) report.extra_entries.push_back(address);
+    for (const u32 address : emitted_extras) report.extra_entries.push_back(address);
     std::ranges::sort(report.landings, [](const Landing& a, const Landing& b) {
         return std::pair{a.pc, a.target} < std::pair{b.pc, b.target};
     });
@@ -167,7 +163,10 @@ WriteStats write_program(const Program& program, const fs::path& dir, const Emit
     // Shards of an earlier run that no longer exist.
     for (const auto& entry : fs::directory_iterator(dir)) {
         const std::string name = entry.path().filename().string();
-        if (name.starts_with("shard_") && name.ends_with(".cpp") && !keep.contains(name)) {
+        if (!name.starts_with("shard_") || !name.ends_with(".cpp") || name.size() < 14) continue;
+        const std::string_view digits = std::string_view(name).substr(6, name.size() - 10);
+        if (digits.find_first_not_of("0123456789") == std::string_view::npos &&
+            entry.is_regular_file() && !keep.contains(name)) {
             fs::remove(entry.path());
             ++stats.files_removed;
         }

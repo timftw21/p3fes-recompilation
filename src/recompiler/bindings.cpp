@@ -1,5 +1,6 @@
 #include "recompiler/bindings.h"
 
+#include <charconv>
 #include <sstream>
 
 #include "recompiler/ps2_tables.h"
@@ -20,12 +21,10 @@ bool register_by_name(std::string_view name, unsigned& resource) {
     if (name == "facc") return resource = ee::kResFpuAcc, true;
     if (name == "fcr31") return resource = ee::kResFcr, true;
     if (name.size() >= 2 && name[0] == 'f') {
-        unsigned n = 0;
-        for (const char ch : name.substr(1)) {
-            if (ch < '0' || ch > '9') return false;
-            n = n * 10 + static_cast<unsigned>(ch - '0');
-        }
-        if (n < 32) return resource = ee::kResFpr + n, true;
+        unsigned n;
+        const auto [end, error] = std::from_chars(name.data() + 1, name.data() + name.size(), n);
+        if (error == std::errc{} && end == name.data() + name.size() && n < 32)
+            return resource = ee::kResFpr + n, true;
     }
     return false;
 }
@@ -69,7 +68,7 @@ Bindings load_bindings(const fs::path& file) {
         if (stripped.empty() || stripped[0] == '#') continue;
         if (header) { // the column names
             header = false;
-            if (!stripped.starts_with("target\t"))
+            if (stripped != "target\tname\tlibrary\tkind\tnative\twrites\tevidence")
                 fail("{}:{}: the first line must be the column names", display(file), number);
             continue;
         }
@@ -84,15 +83,20 @@ Bindings load_bindings(const fs::path& file) {
         row.native = trim(cells[4]);
         row.writes_text = trim(cells[5]);
         row.evidence = trim(cells[6]);
-        if (row.target.starts_with("syscall:")) {
+        std::string_view target = row.target;
+        const auto parse = [&](auto& value, int base) {
+            const auto [end, error] = std::from_chars(target.data(), target.data() + target.size(), value, base);
+            if (error != std::errc{} || end != target.data() + target.size())
+                fail("{}:{}: invalid target '{}'", display(file), number, row.target);
+        };
+        if (target.starts_with("syscall:")) {
             row.is_kernel_call = true;
-            row.call_number = std::stoi(row.target.substr(8));
+            target.remove_prefix(8);
+            parse(row.call_number, 10);
         } else {
-            try {
-                row.address = static_cast<u32>(std::stoul(row.target, nullptr, 16));
-            } catch (const std::exception&) {
-                fail("{}:{}: the target '{}' is neither an address nor syscall:N", display(file), number, row.target);
-            }
+            if (target.starts_with("0x") || target.starts_with("0X")) target.remove_prefix(2);
+            parse(row.address, 16);
+            if (row.address & 3) fail("{}:{}: unaligned function address {}", display(file), number, row.target);
         }
         if (std::ranges::find(kBindingKinds, std::string_view(row.kind)) == std::end(kBindingKinds))
             fail("{}:{}: unknown kind '{}'", display(file), number, row.kind);
@@ -120,6 +124,10 @@ Bindings load_bindings(const fs::path& file) {
                 fail("{}:{}: kernel call {} is called {} in PS2SDK, not {}", display(file), number, row.call_number,
                      expected, row.name);
         }
+        if (row.writes_text.empty() || row.writes_text.ends_with(','))
+            fail("{}:{}: missing register declaration", display(file), number);
+        if (row.kind == "observe" && (row.is_kernel_call || row.writes_text != "none"))
+            fail("{}:{}: an observer must be a guest function with writes=none", display(file), number);
         if (row.writes_text == "all") {
             row.writes_all = true;
         } else {
@@ -139,6 +147,7 @@ Bindings load_bindings(const fs::path& file) {
         if (row.kind == "observe") row.writes_all = false;                       // an observer changes no register
         out.rows.push_back(std::move(row));
     }
+    if (header) fail("{} has no binding table header", display(file));
     for (const BindingRow& row : out.rows) {
         const bool fresh = row.is_kernel_call ? out.by_call.emplace(row.call_number, &row).second
                                               : out.by_address.emplace(row.address, &row).second;

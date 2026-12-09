@@ -39,6 +39,9 @@ struct BindingRow {
 };
 
 struct Bindings {
+    Bindings() = default;
+    Bindings(Bindings&&) noexcept = default;
+    Bindings& operator=(Bindings&&) noexcept = default;
     std::vector<BindingRow> rows;
     std::map<u32, const BindingRow*> by_address;
     std::map<s32, const BindingRow*> by_call;

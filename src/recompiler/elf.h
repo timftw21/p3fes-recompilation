@@ -29,18 +29,18 @@ public:
 
     // The loaded image (the LOAD segment with file data).
     u32 base() const { return base_; }
-    u32 end() const { return base_ + static_cast<u32>(image_.size()); }
+    u32 end() const { return base_ + size_; }
     bool contains(u32 va, u32 size = 1) const {
-        return va >= base_ && va - base_ <= image_.size() && image_.size() - (va - base_) >= size;
+        return va >= base_ && va - base_ <= size_ && size <= size_ - (va - base_);
     }
-    std::span<const u8> image() const { return image_; }
-    u32 word(u32 va) const { return load<u32>(image_, va - base_); }
+    std::span<const u8> image() const { return slice(bytes_, offset_, size_); }
+    u32 word(u32 va) const { return load<u32>(image(), va - base_); }
     // NUL-terminated printable text at va, or empty.
     std::string_view text_at(u32 va, size_t max_length = 512) const;
 
 private:
     std::vector<u8> bytes_;
-    std::span<const u8> image_;
+    u32 offset_ = 0, size_ = 0;
     u32 base_ = 0, entry_ = 0, flags_ = 0, gp_ = 0;
     std::string comment_;
     std::vector<ElfSegment> segments_;

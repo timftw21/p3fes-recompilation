@@ -9,7 +9,7 @@ struct Syscall {
     std::string_view name;
 };
 
-// PS2SDK ee/kernel/include/syscallnr.h (aliases omitted: the first name of each number is used).
+// PS2SDK ee/kernel/include/syscallnr.h, using the named calls for the RFU060 and RFU061 aliases.
 constexpr Syscall kSyscalls[] = {
     {1, "ResetEE"}, {2, "SetGsCrt"}, {4, "KExit"}, {5, "ResumeIntrDispatch"}, {6, "_LoadExecPS2"},
     {7, "_ExecPS2"}, {8, "ResumeT3IntrDispatch"}, {9, "RFU009"}, {10, "AddSbusIntcHandler"},
@@ -93,8 +93,8 @@ std::optional<HardwareRegister> hardware_register(u32 address) {
         static constexpr std::string_view regs[4] = {"COUNT", "MODE", "COMP", "HOLD"};
         const u32 timer = (a - 0x10000000) / 0x800;
         const u32 r = (a & 0x7ff) / 0x10;
-        return HardwareRegister{"TIMER",
-                                r < 4 && (a & 0xf) == 0 ? std::format("T{}_{}", timer, regs[r]) : std::string()};
+        const bool present = r < (timer < 2 ? 4u : 3u) && (a & 0xf) == 0;
+        return HardwareRegister{"TIMER", present ? std::format("T{}_{}", timer, regs[r]) : std::string()};
     }
     if (a >= 0x10002000 && a < 0x10003000) {
         static constexpr Named ipu[] = {{0x00, "IPU_CMD"}, {0x10, "IPU_CTRL"}, {0x20, "IPU_BP"}, {0x30, "IPU_TOP"}};
@@ -103,7 +103,8 @@ std::optional<HardwareRegister> hardware_register(u32 address) {
     if (a >= 0x10003000 && a < 0x10003800)
         return HardwareRegister{"GIF", std::string(find_named(kGif, align - 0x10003000))};
     if (a >= 0x10003800 && a < 0x10003c00) {
-        const std::string_view n = find_named(kVif, align - 0x10003800);
+        const u32 offset = align - 0x10003800;
+        const auto n = (offset >= 0xa0 && offset <= 0xc0) || offset == 0xe0 ? std::string_view{} : find_named(kVif, offset);
         return HardwareRegister{"VIF0", n.empty() ? std::string() : "VIF0_" + std::string(n)};
     }
     if (a >= 0x10003c00 && a < 0x10004000) {
@@ -126,7 +127,11 @@ std::optional<HardwareRegister> hardware_register(u32 address) {
                                                {0x1000d400, "D9"}};
         for (int i = 9; i >= 0; --i)
             if (a >= channels[i].base) {
-                const std::string_view r = find_named(kDmaChannelRegs, align - channels[i].base);
+                const u32 offset = align - channels[i].base;
+                if ((offset == 0x30 && !(i <= 2 || i == 4 || i == 6 || i == 9)) ||
+                    ((offset == 0x40 || offset == 0x50) && i > 2) || (offset == 0x80 && i < 8))
+                    return HardwareRegister{"DMAC", ""};
+                const std::string_view r = find_named(kDmaChannelRegs, offset);
                 return HardwareRegister{"DMAC",
                                         r.empty() ? std::string() : std::format("{}_{}", channels[i].prefix, r)};
             }

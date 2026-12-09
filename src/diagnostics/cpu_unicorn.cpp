@@ -427,14 +427,6 @@ void check_branch_tests(Engines& engines, const CpuOptions& options, Findings& f
         const bool uses_unicorn = !(kind == K::Bc1f || kind == K::Bc1t || kind == K::Bc1fl || kind == K::Bc1tl);
         Rng rng(options.seed * 1000 + index);
         ++report.branch_tests;
-        // The entry and the callee are the only call targets; indirect calls go through this table.
-        FunctionEntry table[2];
-        size_t entries = 0;
-        table[entries++] = {test.entry, test.function};
-        if (test.callee) table[entries++] = {test.callee, test.callee_function};
-        std::ranges::sort(table, table + entries,
-                          [](const FunctionEntry& l, const FunctionEntry& r) { return l.address < r.address; });
-        set_function_table(table, entries);
         for (const BranchCase& in : branch_cases(kind, rng, options.cases, test.callee)) {
             Context c;
             seed_registers(c, rng);
@@ -484,7 +476,10 @@ void check_branch_tests(Engines& engines, const CpuOptions& options, Findings& f
             }
             switch (kind) {
                 case K::Jal: case K::Jalr: t1 = 2; t2 = 1; t3 = base + (kind == K::Jal ? 12 : 20); break;
-                case K::JalrOtherLink: t1 = 2; t4 = base + 20; break;
+                case K::JalrOtherLink:
+                    t1 = 2; t4 = base + 20;
+                    if (test.variant == 1) { t2 = 1; t3 = ee::kTestExit; }
+                    break;
                 case K::JrRegister: t1 = 2; break;
                 case K::J: t1 = 2; break;
                 case K::JrTable: t1 = in.a0 < 3 ? 3 + in.a0 : 9; break;

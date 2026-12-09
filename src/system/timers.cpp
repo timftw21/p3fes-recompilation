@@ -55,7 +55,7 @@ bool decode(u32 address, size_t& index, u32& reg) {
     const u32 relative = address - 0x1000'0000;
     index = relative >> 11;
     reg = relative & 0x7FF;
-    return index < 4 && (reg == 0x00 || reg == 0x10 || reg == 0x20 || reg == 0x30);
+    return reg == 0x00 || reg == 0x10 || reg == 0x20 || (reg == 0x30 && index < 2);
 }
 
 } // namespace

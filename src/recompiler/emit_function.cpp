@@ -131,7 +131,7 @@ Reach FunctionEmitter::reach(u32 target, u32 from) {
     if (info_.starts.contains(target)) return Reach::Start;
     const Function* owner = analysis_.function_containing(target);
     if (!owner || !analysis_.is_code(target)) {
-        if (primary_) state_.report.unknown_targets.push_back(target);
+        state_.report.unknown_targets.push_back(target);
         return Reach::Unknown;
     }
     if (primary_ && info_.bound.contains(owner->start))
@@ -199,7 +199,7 @@ void FunctionEmitter::tally(const Insn& in, u32 pc, bool supported) {
 std::string FunctionEmitter::insn_statement(u32 pc, const Insn& in, bool count, bool top_level) {
     if (in.word == 0) return {};
     const auto result = emit_insn(ctx_, in, pc, mem_ref(pc));
-    if (count && primary_) {
+    if (count && (primary_ || (!result && info_.bound.contains(f_.start)))) {
         tally(in, pc, result.has_value());
         if (result && result->hardware) ++state_.report.hardware_sites;
     }
@@ -255,6 +255,10 @@ std::string FunctionEmitter::jump_register_group(u32 pc, const Insn& in, const s
 
 std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
     const u32 slot_pc = pc + 4;
+    if (!image_.contains(slot_pc, 4)) {
+        falls = false;
+        return std::format("stop_unsupported({}, {}, \"missing delay slot\");\n", hex32(pc), hex32(in.word));
+    }
     const Insn slot_insn = insn_at(slot_pc);
     std::string slot = has_delay_slot(slot_insn.op)
                            ? std::format("stop_unsupported({}, {}, \"a jump in a delay slot\");", hex32(slot_pc),
@@ -296,7 +300,9 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
                 node_.clears = true;
                 lines.push_back(std::format("{}resolve_function(t, {})(c);{} }}", kWriteBack, hex32(pc), kReload));
             } else {
-                // A link register other than $ra: the callee returns through $ra, to this function's caller.
+                // Returning through the alternate link dispatches to PC+8. Returning through $ra goes
+                // directly to our caller. Both transfers reuse the current host call frame.
+                if (in.rd != 0 && analysis_.is_code(pc + 8)) reach(pc + 8, pc);
                 lines.push_back(std::format("{}[[clang::musttail]] return resolve_function(t, {})(c); }}", kWriteBack,
                                             hex32(pc)));
             }
@@ -307,7 +313,7 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
             if (in.rs == 31) {
                 uses_ra0_ = true;
                 if (primary_) ++state_.report.return_sites;
-                if (gpr_dest(slot_insn) == 31)
+                if (gpr_dest(slot_insn) == 31 || slot_insn.op == Op::SYSCALL)
                     return join({std::format("{{ const u64 t = {};", spell_.gpr(31)) + comment, slot,
                                  std::format("P3FES_CHECK_RETURN({}, t);", hex32(pc)),
                                  std::string(kWriteBack) + "return; }"});
@@ -388,7 +394,10 @@ GeneratedFunction FunctionEmitter::run() {
         std::string text;
         if (!has_delay_slot(in.op)) {
             text = insn_statement(a, in, !is_slot(a), true);
-            if (in.op != Op::BREAK && in.op != Op::ERET) text += flow_to(a + 4, a, i);
+            if (in.op != Op::BREAK && in.op != Op::ERET) {
+                const std::string next = flow_to(a + 4, a, i);
+                if (!next.empty()) text += "\n" + next;
+            }
         } else {
             bool falls = false;
             text = branch_group(a, in, falls);
@@ -586,7 +595,7 @@ GeneratedFunction emit_thunk(const BindingRow& row, const Function& f, ProgramSt
                            p3fes::perf::kZoneEnumerators[static_cast<size_t>(p3fes::perf::zone_for_native(row.native))],
                            row.native);
     else if (row.kind == "unbound")
-        body = std::format("    unbound_function(c, {}, \"{}\");\n", hex32(f.start), row.name);
+        body = std::format("    unbound_function(c, {}, {:?});\n", hex32(f.start), row.name);
     else
         body = "    // intentionally empty (knowledge/platform-bindings.tsv)\n    (void)c;\n";
     out.text = std::format("// guest function 0x{:08x} bound: {} ({}, {})\nvoid {}(Context& c) {{\n{}}}\n", f.start,

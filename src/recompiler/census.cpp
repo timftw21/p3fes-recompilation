@@ -267,8 +267,8 @@ std::vector<VuUpload> find_vu_uploads(const Analysis& a) {
         u.load_end = u.load_start;
         u32 at = q;
         Sha256 hash;
-        while (p) {
-            consumed.insert(at);
+        std::set<u32> chain;
+        while (p && chain.insert(at).second) {
             u.dma_ids += ids[p->dma_id];
             for (const MpgChunk& c : p->chunks) {
                 ++u.chunks;
@@ -289,12 +289,15 @@ std::vector<VuUpload> find_vu_uploads(const Analysis& a) {
                 hash.update(img.image().subspan(c.code - img.base(), c.count * 8));
             }
             if (p->dma_id == 6 || p->dma_id == 7) break;  // ret and end close the chain
-            at += 16 + p->qwc * 16;
+            at = p->dma_id == 2 ? img.word(at + 4) : at + 16 + p->qwc * 16;
             p = code_packet(a, at);
         }
         u.sha256 = hex(hash.finish());
         // Real microcode decodes cleanly; a header-shaped accident in data does not.
-        if (u.invalid * 50 <= u.instructions && u.e_bits > 0) uploads.push_back(std::move(u));
+        if (p && (p->dma_id == 6 || p->dma_id == 7) && u.invalid * 50 <= u.instructions && u.e_bits > 0) {
+            consumed.insert(chain.begin(), chain.end());
+            uploads.push_back(std::move(u));
+        }
     }
     std::map<std::string, u32> first;
     for (VuUpload& u : uploads) {
@@ -309,13 +312,18 @@ std::vector<VuUpload> find_vu_uploads(const Analysis& a) {
 std::array<std::optional<u32>, 8> call_arguments(const Analysis& a, u32 call_pc) {
     std::array<std::optional<u32>, 32> v{};
     const Function* f = a.function_containing(call_pc);
-    u32 from = call_pc >= 64 ? call_pc - 64 : 0;
+    u32 from = std::max(a.image().base(), call_pc >= 64 ? call_pc - 64 : 0);
     if (f) from = std::max(from, f->start);
     for (u32 pc = from; pc <= call_pc + 4; pc += 4) {
-        if (pc == call_pc) continue;
+        if (!a.image().contains(pc, 4)) break;
+        if (pc <= call_pc && (a.is_block_entry(pc) || !a.is_code(pc))) v.fill(std::nullopt);
         const ee::Insn in = ee::decode(a.image().word(pc));
-        if (ee::has_delay_slot(in.op) && pc != call_pc) {
-            v.fill(std::nullopt);  // another branch: what follows may come from elsewhere
+        if (pc == call_pc) {
+            if (ee::is_link(in.op)) v[ee::gpr_dest(in)] = pc + 8;
+            continue;
+        }
+        if (ee::has_delay_slot(in.op) || in.op == ee::Op::SYSCALL || !a.is_code(pc)) {
+            v.fill(std::nullopt);
             continue;
         }
         std::optional<u32> produced;
@@ -339,12 +347,7 @@ std::array<std::optional<u32>, 8> call_arguments(const Analysis& a, u32 call_pc)
                 else if (in.rs == 0 && in.rt == 0) produced = 0;
                 break;
             default:
-                if (ee::op_class(in.op) == ee::Class::Load || ee::op_class(in.op) == ee::Class::Integer ||
-                    ee::op_class(in.op) == ee::Class::Mmi || ee::op_class(in.op) == ee::Class::MulDiv)
-                    dest = (ee::op_class(in.op) == ee::Class::Load) ? in.rt : in.rd;
-                if (in.op == ee::Op::ADDI || in.op == ee::Op::SLTI || in.op == ee::Op::SLTIU || in.op == ee::Op::ANDI ||
-                    in.op == ee::Op::XORI || in.op == ee::Op::DADDI)
-                    dest = in.rt;
+                dest = ee::gpr_dest(in);
                 break;
         }
         if (dest > 0) v[dest] = produced;

@@ -244,6 +244,7 @@ int selftest(JsonWriter& out) {
         {0x42000039, 0x100000, "di"},                   {0x0000040f, 0x100000, "sync.p"},
         {0x10000003, 0x100000, "b 0x00100010"},         {0x4c000000, 0x100000, ".word 0x4c000000"},
         {0x00000000, 0x100000, "nop"},                  {0x0085102d, 0x100000, "daddu v0, a0, a1"},
+        {0x4be3106f, 0x100000, "vmini.xyzw $vf1, $vf2, $vf3"},
     };
     for (const Case& c : cases) {
         const std::string text = ee::disassemble(ee::decode(c.word), c.pc);
@@ -259,6 +260,8 @@ int selftest(JsonWriter& out) {
         all &= check(out, "vu xgkick", kick.lower == vu::Lower::XGKICK, vu::disassemble(kick, 0));
         const vu::Pair loi = vu::decode(0x3f800000, 0x800002ff);
         all &= check(out, "vu loi", loi.i && loi.lower == vu::Lower::LoiImmediate, vu::disassemble(loi, 0));
+        const auto mini = vu::decode(0x8000033c, 0x01e3106f);
+        all &= check(out, "vu mini reads the second vector", vu::disassemble(mini, 0).starts_with("mini.xyzw vf1, vf2, vf3"));
     }
     // Tables.
     all &= check(out, "syscall names", ps2::syscall_name(2) == "SetGsCrt" && ps2::syscall_name(-67) == "iSignalSema");
@@ -266,6 +269,11 @@ int selftest(JsonWriter& out) {
         const auto r = ps2::hardware_register(0x10009000);
         all &= check(out, "hardware register names",
                      r && r->name == "D1_CHCR" && ps2::hardware_register(0x12001000)->name == "CSR");
+        all &= check(out, "unit-specific registers through a kernel mirror",
+                     ps2::hardware_register(0xb0000830)->name == "T1_HOLD" &&
+                     ps2::hardware_register(0xb0001030)->name.empty() &&
+                     ps2::hardware_register(0xb00038a0)->name.empty() &&
+                     ps2::hardware_register(0xb0003ca0)->name == "VIF1_BASE");
     }
     // Disc helpers.
     all &= check(out, "SYSTEM.CNF boot line",

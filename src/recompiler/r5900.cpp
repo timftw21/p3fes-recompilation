@@ -259,6 +259,26 @@ Insn decode(u32 word) {
 }
 
 std::string_view op_name(Op op) { return kOps[static_cast<size_t>(op)].text; }
+
+int gpr_dest(const Insn& in) {
+    switch (in.op) {
+        case Op::ADDI: case Op::ADDIU: case Op::SLTI: case Op::SLTIU: case Op::ANDI: case Op::ORI: case Op::XORI:
+        case Op::LUI: case Op::DADDI: case Op::DADDIU: case Op::LB: case Op::LBU: case Op::LH: case Op::LHU:
+        case Op::LW: case Op::LWU: case Op::LWL: case Op::LWR: case Op::LD: case Op::LDL: case Op::LDR: case Op::LQ:
+        case Op::MFC0: case Op::MFC1: case Op::CFC1: case Op::QMFC2: case Op::CFC2:
+            return in.rt;
+        case Op::JAL: case Op::BLTZAL: case Op::BGEZAL: case Op::BLTZALL: case Op::BGEZALL: return 31;
+        case Op::JALR: return in.rd;
+        case Op::MTHI: case Op::MTLO: case Op::MTHI1: case Op::MTLO1: case Op::MTSA: case Op::MTSAB: case Op::MTSAH:
+        case Op::DIV: case Op::DIVU: case Op::DIV1: case Op::DIVU1: case Op::PDIVW: case Op::PDIVUW: case Op::PDIVBW:
+        case Op::PMTHI: case Op::PMTLO: case Op::PMTHL_LW: return -1;
+        default: break;
+    }
+    switch (op_class(in.op)) {
+        case Class::Integer: case Class::MulDiv: case Class::Mmi: return in.rd;
+        default: return -1;
+    }
+}
 Class op_class(Op op) { return kOps[static_cast<size_t>(op)].cls; }
 
 std::string_view class_name(Class c) {
@@ -431,22 +451,22 @@ std::string disassemble(const Insn& in, u32 pc) {
         case Op::C_EQ_S: case Op::C_LT_S: case Op::C_LE_S:
             return std::format("{} $f{}, $f{}", m, in.rd, in.rt);
         case Op::VIADD: case Op::VISUB: case Op::VIAND: case Op::VIOR:
-            return std::format("{} $vi{}, $vi{}, $vi{}", m, in.sa, in.rd, in.rt);
-        case Op::VIADDI: return std::format("{} $vi{}, $vi{}, {}", m, in.rt, in.rd, in.imm);
+            return std::format("{} $vi{}, $vi{}, $vi{}", m, in.sa & 15, in.rd & 15, in.rt & 15);
+        case Op::VIADDI: return std::format("{} $vi{}, $vi{}, {}", m, in.rt & 15, in.rd & 15, in.imm);
         case Op::VCALLMS: return std::format("{} 0x{:x}", m, in.uimm * 8);
         case Op::VCALLMSR: return std::format("{} $vi27", m);
         case Op::VDIV: case Op::VRSQRT:
             return std::format("{} $Q, $vf{}{}, $vf{}{}", m, in.rd, "xyzw"[(in.word >> 21) & 3], in.rt,
                                "xyzw"[(in.word >> 23) & 3]);
         case Op::VSQRT: return std::format("{} $Q, $vf{}{}", m, in.rt, "xyzw"[(in.word >> 23) & 3]);
-        case Op::VMTIR: return std::format("{} $vi{}, $vf{}{}", m, in.rt, in.rd, "xyzw"[(in.word >> 21) & 3]);
-        case Op::VMFIR: return std::format("{}{} $vf{}, $vi{}", m, dest_suffix(in.dest), in.rt, in.rd);
+        case Op::VMTIR: return std::format("{} $vi{}, $vf{}{}", m, in.rt & 15, in.rd, "xyzw"[(in.word >> 21) & 3]);
+        case Op::VMFIR: return std::format("{}{} $vf{}, $vi{}", m, dest_suffix(in.dest), in.rt, in.rd & 15);
         case Op::VILWR: case Op::VISWR:
-            return std::format("{}{} $vi{}, ($vi{})", m, dest_suffix(in.dest), in.rt, in.rd);
-        case Op::VLQI: return std::format("{}{} $vf{}, ($vi{}++)", m, dest_suffix(in.dest), in.rt, in.rd);
-        case Op::VSQI: return std::format("{}{} $vf{}, ($vi{}++)", m, dest_suffix(in.dest), in.rd, in.rt);
-        case Op::VLQD: return std::format("{}{} $vf{}, (--$vi{})", m, dest_suffix(in.dest), in.rt, in.rd);
-        case Op::VSQD: return std::format("{}{} $vf{}, (--$vi{})", m, dest_suffix(in.dest), in.rd, in.rt);
+            return std::format("{}{} $vi{}, ($vi{})", m, dest_suffix(in.dest), in.rt & 15, in.rd & 15);
+        case Op::VLQI: return std::format("{}{} $vf{}, ($vi{}++)", m, dest_suffix(in.dest), in.rt, in.rd & 15);
+        case Op::VSQI: return std::format("{}{} $vf{}, ($vi{}++)", m, dest_suffix(in.dest), in.rd, in.rt & 15);
+        case Op::VLQD: return std::format("{}{} $vf{}, (--$vi{})", m, dest_suffix(in.dest), in.rt, in.rd & 15);
+        case Op::VSQD: return std::format("{}{} $vf{}, (--$vi{})", m, dest_suffix(in.dest), in.rd, in.rt & 15);
         case Op::VRNEXT: case Op::VRGET: return std::format("{}{} $vf{}, $R", m, dest_suffix(in.dest), in.rt);
         case Op::VRINIT: case Op::VRXOR:
             return std::format("{} $R, $vf{}{}", m, in.rd, "xyzw"[(in.word >> 21) & 3]);
@@ -474,7 +494,7 @@ std::string disassemble(const Insn& in, u32 pc) {
         std::string third;
         if (vu_has_bc(in.op)) third = std::format("$vf{}{}", in.rt, "xyzw"[in.bc]);
         else if (name.ends_with('q')) third = "$Q";
-        else if (name.ends_with('i')) third = "$I";
+        else if (in.op != Op::VMINI && name.ends_with('i')) third = "$I";
         else third = std::format("$vf{}", in.rt);
         return std::format("{}{} {}, $vf{}, {}", m, dest_suffix(in.dest), dst, in.rd, third);
     }

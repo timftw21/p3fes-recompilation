@@ -88,7 +88,9 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     const EeImage elf = load_executable(paths);
     std::println(stderr, "Analysing the executable");
     const ee::Analysis analysis(elf);
-    if (options.tests) {
+    const bool reached_ok = analysis.undecodable().empty() && analysis.unresolved_jumps().empty() &&
+                            analysis.bad_targets().empty();
+    if (options.tests && reached_ok) {
         std::println(stderr, "Writing data/local/generated_tests ({:.1f} s)", seconds());
         const ee::TestStats stats = ee::write_tests(analysis, paths.local / "generated_tests", emit_options);
         out.begin_object().field("ok", true).field("stage", "tests");
@@ -108,16 +110,14 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     for (const ee::JumpTable& t : analysis.jump_tables()) jump_table_entries += t.targets.size();
 
     ee::WriteStats written;
-    if (options.generate) {
+    const bool ok = reached_ok && r.unsupported.empty() && r.unknown_targets.empty() && r.bindings_not_functions.empty();
+    if (options.generate && ok) {
         std::println(stderr, "Writing data/local/generated ({:.1f} s)", seconds());
         written = ee::write_program(program, paths.local / "generated", emit_options);
     }
 
-    const bool ok = r.unsupported.empty() && r.unknown_targets.empty() && analysis.undecodable().empty() &&
-                    analysis.unresolved_jumps().empty() && analysis.bad_targets().empty() &&
-                    r.bindings_not_functions.empty();
     out.begin_object();
-    out.field("ok", ok).field("stage", options.generate ? "all" : "analysis");
+    out.field("ok", ok).field("stage", options.tests ? "tests" : options.generate ? "all" : "analysis");
     out.field("executable_sha256", supported::kElfSha256);
 
     // Binding coverage is reported apart from the translated code: how much of the executable native code
@@ -154,6 +154,17 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     out.field("jump_tables", analysis.jump_tables().size()).field("jump_table_entries", jump_table_entries);
     out.field("jalr_sites", analysis.indirect_calls().size()).field("syscall_sites", analysis.syscalls().size());
     out.field("undecodable", analysis.undecodable().size()).field("bad_targets", analysis.bad_targets().size());
+    out.key("undecodable_sites").begin_array();
+    for (const auto& site : analysis.undecodable())
+        out.begin_object().field("pc", address(site.pc)).field("word", address(site.word)).end_object();
+    out.end_array();
+    out.key("bad_target_sites").begin_array();
+    for (const auto& [pc, target] : analysis.bad_targets()) {
+        out.begin_object().field("pc", address(pc)).field("target", address(target));
+        if (elf.contains(pc, 4)) out.field("word", address(elf.word(pc)));
+        out.end_object();
+    }
+    out.end_array();
     out.key("pointer_jumps").begin_array();
     for (const ee::PointerJump& p : analysis.pointer_jumps()) {
         out.begin_object().field("pc", address(p.pc));
@@ -164,7 +175,7 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     out.end_array();
     out.key("unresolved_jumps").begin_array();
     for (const ee::UnresolvedJump& u : analysis.unresolved_jumps())
-        out.begin_object().field("pc", address(u.pc)).field("reason", u.reason).end_object();
+        out.begin_object().field("pc", address(u.pc)).field("word", address(elf.word(u.pc))).field("reason", u.reason).end_object();
     out.end_array();
     out.end_object();
 
@@ -210,7 +221,7 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     out.field("seconds", analysed);
     out.end_object();
 
-    if (options.generate) {
+    if (options.generate && ok) {
         out.key("generated").begin_object();
         out.field("directory", display(paths.local / "generated")).field("shard_kib", options.shard_kib);
         out.field("shards", written.shards).field("functions", program.functions.size());

@@ -70,8 +70,8 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00103f50	0x00104034	57	code_pointer	yes			
 0x00104040	0x001040e4	41	code_pointer	yes			
 0x001040f0	0x00104140	20	call	yes			
-0x00104140	0x0010427c	79	code_pointer	yes			
-0x00104280	0x001042dc	23	code_pointer	yes			
+0x00104140	0x0010427c	79	call	yes			
+0x00104280	0x001042dc	23	call	yes			
 0x001042e0	0x001043a8	50	call	yes			
 0x001043b0	0x00104418	26	call	yes			
 0x00104420	0x00104710	188	call	yes			
@@ -921,7 +921,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0017e5d0	0x0017e67c	43	call	yes			
 0x0017e680	0x0017f8cc	1171	code_pointer	yes			
 0x0017f8d0	0x0017f984	45	call	yes			
-0x0017f990	0x0017fa0c	31	data_pointer	yes			
+0x0017f990	0x0017fa0c	31	call	yes			
 0x0017fa10	0x0017fa9c	35	call	no			
 0x0017faa0	0x0017fad0	12	code_pointer	yes			
 0x0017fad0	0x0017fb8c	47	call	yes			
@@ -1255,7 +1255,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0019fe70	0x0019feb4	17	call	yes			
 0x0019fec0	0x0019ff04	17	call	yes			
 0x0019ff10	0x001a0034	73	call	yes			
-0x001a0040	0x001a0150	68	data_pointer	yes			
+0x001a0040	0x001a0150	68	call	yes			
 0x001a0150	0x001a01b4	25	call	yes			
 0x001a01c0	0x001a0248	34	call	yes			
 0x001a0250	0x001a02b8	26	call	yes			
@@ -1314,7 +1314,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x001a44a0	0x001a4504	25	call	yes			
 0x001a4510	0x001a4574	25	call	yes			
 0x001a4580	0x001a4600	32	call	yes			
-0x001a4600	0x001a4654	21	data_pointer	yes			
+0x001a4600	0x001a4654	21	call	yes			
 0x001a4660	0x001a46b4	21	code_pointer	yes			
 0x001a46c0	0x001a46ec	11	code_pointer	yes			
 0x001a46f0	0x001a4770	32	call	yes			
@@ -1905,7 +1905,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x001e14e0	0x001e158c	43	call	yes			
 0x001e1590	0x001e181c	163	call	yes			
 0x001e1820	0x001e1838	6	call	yes			
-0x001e1840	0x001e184c	3	data_pointer	yes			
+0x001e1840	0x001e184c	3	call	yes			
 0x001e1850	0x001e22fc	683	code_pointer	yes			
 0x001e2300	0x001e2364	25	code_pointer	yes			
 0x001e2370	0x001e242c	47	call	yes			
@@ -3319,7 +3319,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002812b0	0x002812c4	5	call	no			
 0x002812d0	0x002813d0	64	call	no			
 0x002813d0	0x002813e8	6	code_pointer	no			
-0x002813f0	0x002819b0	368	code_pointer	no			
+0x002813f0	0x002819b0	368	call	no			
 0x002819b0	0x002819c8	6	code_pointer	no			
 0x002819d0	0x00281aa8	54	call	no			
 0x00281ab0	0x00281ac8	6	code_pointer	no			
@@ -3693,7 +3693,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002a5460	0x002a54f0	36	data_pointer	no			
 0x002a54f0	0x002a5edc	635	call	no			
 0x002a5ee0	0x002a5f34	21	data_pointer	no			
-0x002a5f40	0x002a5fd0	36	data_pointer	no			
+0x002a5f40	0x002a5fd0	36	call	no			
 0x002a5fd0	0x002a6560	356	data_pointer	no			
 0x002a6560	0x002a65f0	36	data_pointer	no			
 0x002a65f0	0x002a6ec4	565	data_pointer	no			
@@ -3710,7 +3710,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002aa2b0	0x002ab2a0	1020	call	no			
 0x002ab2a0	0x002ab32c	35	call	no			
 0x002ab330	0x002ac538	1154	call	no			
-0x002ac540	0x002ac6d8	102	data_pointer	no			
+0x002ac540	0x002ac6d8	102	call	no			
 0x002ac6e0	0x002ac914	141	data_pointer	no			
 0x002ac920	0x002acf90	412	call	no			
 0x002acf90	0x002ad67c	443	call	no			
@@ -3734,8 +3734,8 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002aef80	0x002af7e8	538	call	no			
 0x002af7f0	0x002af850	24	data_pointer	no			
 0x002af850	0x002af960	68	data_pointer	no			
-0x002af960	0x002b020c	555	data_pointer	no			
-0x002b0210	0x002b0280	28	data_pointer	no			
+0x002af960	0x002b020c	555	call	no			
+0x002b0210	0x002b0280	28	call	no			
 0x002b0280	0x002b1020	872	call	no			
 0x002b1020	0x002b1050	12	data_pointer	no			
 0x002b1050	0x002b1058	2	data_pointer	no			
@@ -3743,11 +3743,11 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002b17a0	0x002b1bbc	263	call	no			
 0x002b1bc0	0x002b1cf0	76	data_pointer	no			
 0x002b1cf0	0x002b1dfc	67	data_pointer	no			
-0x002b1e00	0x002b2058	150	data_pointer	no			
-0x002b2060	0x002b21ec	99	data_pointer	no			
+0x002b1e00	0x002b2058	150	call	no			
+0x002b2060	0x002b21ec	99	call	no			
 0x002b21f0	0x002b27f4	385	call	no			
-0x002b2800	0x002b2880	32	data_pointer	no			
-0x002b2880	0x002b293c	47	data_pointer	no			
+0x002b2800	0x002b2880	32	call	no			
+0x002b2880	0x002b293c	47	call	no			
 0x002b2940	0x002b2e9c	343	data_pointer	no			
 0x002b2ea0	0x002b2ea8	2	data_pointer	no			
 0x002b2eb0	0x002b32b4	257	call	no			
@@ -3765,7 +3765,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002b4bc0	0x002b4bf4	13	data_pointer	no			
 0x002b4c00	0x002b4dac	107	data_pointer	no			
 0x002b4db0	0x002b4f40	100	call	no			
-0x002b4f40	0x002b4fc8	34	data_pointer	no			
+0x002b4f40	0x002b4fc8	34	call	no			
 0x002b4fd0	0x002b4ff4	9	data_pointer	no			
 0x002b5000	0x002b523c	143	data_pointer	no			
 0x002b5240	0x002b55d0	228	data_pointer	no			
@@ -3776,7 +3776,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002b58f0	0x002b5cd0	248	data_pointer	no			
 0x002b5cd0	0x002b6068	230	data_pointer	no			
 0x002b6070	0x002b645c	251	call	no			
-0x002b6460	0x002b6488	10	data_pointer	no			
+0x002b6460	0x002b6488	10	call	no			
 0x002b6490	0x002b64c4	13	call	yes			
 0x002b64d0	0x002b6bc8	446	call	no			
 0x002b6bd0	0x002b6be4	5	call	no			
@@ -3971,7 +3971,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002c1a30	0x002c1b0c	55	data_pointer	no			
 0x002c1b10	0x002c1be8	54	data_pointer	no			
 0x002c1bf0	0x002c1cd8	58	data_pointer	no			
-0x002c1ce0	0x002c1d78	38	data_pointer	yes			
+0x002c1ce0	0x002c1d78	38	call	yes			
 0x002c1d80	0x002c1d8c	3	data_pointer	no			
 0x002c1d90	0x002c1e08	30	data_pointer	no			
 0x002c1e10	0x002c1e4c	15	data_pointer	no			
@@ -4027,7 +4027,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002c3300	0x002c33f8	62	data_pointer	no			
 0x002c3400	0x002c342c	11	data_pointer	no			
 0x002c3430	0x002c3768	206	call	no			
-0x002c3770	0x002c3bd4	281	data_pointer	no			
+0x002c3770	0x002c3bd4	281	call	no			
 0x002c3be0	0x002c3cd4	61	data_pointer	no			
 0x002c3ce0	0x002c3e0c	75	data_pointer	no			
 0x002c3e10	0x002c3e1c	3	data_pointer	no			
@@ -4509,7 +4509,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002e0350	0x002e0538	122	data_pointer	no			
 0x002e0540	0x002e0620	56	data_pointer	no			
 0x002e0620	0x002e0f70	596	data_pointer	no			
-0x002e0f70	0x002e12cc	215	data_pointer	no			
+0x002e0f70	0x002e12cc	215	call	no			
 0x002e12d0	0x002e14f4	137	data_pointer	no			
 0x002e1500	0x002e1bf0	444	data_pointer	no			
 0x002e1bf0	0x002e1cd0	56	data_pointer	no			
@@ -4590,14 +4590,14 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002e47a0	0x002e490c	91	call	no			
 0x002e4910	0x002e4a30	72	call	no			
 0x002e4a30	0x002e4a38	2	data_pointer	no			
-0x002e4a40	0x002e4f50	324	data_pointer	no			
+0x002e4a40	0x002e4f50	324	call	no			
 0x002e4f50	0x002e5040	60	data_pointer	no			
 0x002e5040	0x002e5060	8	data_pointer	no			
 0x002e5060	0x002e5898	526	data_pointer	no			
 0x002e58a0	0x002e6128	546	data_pointer	no			
 0x002e6130	0x002e6a20	572	call	no			
 0x002e6a20	0x002e70a8	418	call	no			
-0x002e70b0	0x002e71c0	68	data_pointer	no			
+0x002e70b0	0x002e71c0	68	call	no			
 0x002e71c0	0x002e7210	20	data_pointer	no			
 0x002e7210	0x002e731c	67	data_pointer	no			
 0x002e7320	0x002e7328	2	data_pointer	no			
@@ -4619,8 +4619,8 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x002e8d20	0x002e8d40	8	data_pointer	no			
 0x002e8d40	0x002e8d64	9	data_pointer	no			
 0x002e8d70	0x002e8e18	42	data_pointer	no			
-0x002e8e20	0x002e8f34	69	data_pointer	no			
-0x002e8f40	0x002e9054	69	data_pointer	no			
+0x002e8e20	0x002e8f34	69	call	no			
+0x002e8f40	0x002e9054	69	call	no			
 0x002e9060	0x002e9164	65	data_pointer	no			
 0x002e9170	0x002e92b4	81	call	no			
 0x002e92c0	0x002e944c	99	call	no			
@@ -4976,7 +4976,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00312d40	0x00312e78	78	call	yes			
 0x00312e80	0x00312f90	68	call	yes			
 0x00312f90	0x0031308c	63	code_pointer	yes			
-0x00313090	0x00313230	104	code_pointer	yes			
+0x00313090	0x00313230	104	call	yes			
 0x00313230	0x003132c0	36	call	yes			
 0x003132c0	0x00313484	113	call	yes			
 0x00313490	0x003138dc	275	call	yes			
@@ -5134,7 +5134,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0031f870	0x0031f9c4	85	data_pointer	no			
 0x0031f9d0	0x0031fae4	69	data_pointer	no			
 0x0031faf0	0x0031fbc8	54	data_pointer	no			
-0x0031fbd0	0x0031fcfc	75	data_pointer	no			
+0x0031fbd0	0x0031fcfc	75	call	no			
 0x0031fd00	0x0031fdd8	54	data_pointer	no			
 0x0031fde0	0x0031ff3c	87	data_pointer	no			
 0x0031ff40	0x00320060	72	data_pointer	no			
@@ -5261,9 +5261,9 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x003263b0	0x00326490	56	call	yes			
 0x00326490	0x00326504	29	call	no			
 0x00326510	0x00326738	138	data_pointer	no			
-0x00326740	0x003268c0	96	data_pointer	no			
+0x00326740	0x003268c0	96	call	no			
 0x003268c0	0x003269dc	71	data_pointer	no			
-0x003269e0	0x00326c6c	163	data_pointer	no			
+0x003269e0	0x00326c6c	163	call	no			
 0x00326c70	0x00326ce4	29	call	no			
 0x00326cf0	0x00326db0	48	call	no			
 0x00326db0	0x00326e44	37	call	no			
@@ -5281,7 +5281,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x003293d0	0x00329430	24	data_pointer	no			
 0x00329430	0x00329454	9	data_pointer	no			
 0x00329460	0x00329484	9	data_pointer	no			
-0x00329490	0x0032949c	3	data_pointer	no			
+0x00329490	0x0032949c	3	call	no			
 0x003294a0	0x003294c8	10	data_pointer	no			
 0x003294d0	0x00329544	29	call	yes			
 0x00329550	0x003295b4	25	call	yes			
@@ -5342,7 +5342,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00332a30	0x00332ab8	34	call	no			
 0x00332ac0	0x00332b28	26	call	no			
 0x00332b30	0x00332b5c	11	data_pointer	no			
-0x00332b60	0x00332e10	172	data_pointer	no			
+0x00332b60	0x00332e10	172	call	no			
 0x00332e10	0x00332f10	64	data_pointer	no			
 0x00332f10	0x00333018	66	data_pointer	no			
 0x00333020	0x00333044	9	data_pointer	no			
@@ -5404,11 +5404,11 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00339200	0x003393d0	116	data_pointer	no			
 0x003393d0	0x003394e8	70	call	no			
 0x003394f0	0x0033952c	15	data_pointer	no			
-0x00339530	0x00339594	25	data_pointer	no			
+0x00339530	0x00339594	25	call	no			
 0x003395a0	0x003395cc	11	data_pointer	no			
-0x003395d0	0x00339620	20	data_pointer	no			
-0x00339620	0x00339678	22	data_pointer	no			
-0x00339680	0x003396cc	19	data_pointer	no			
+0x003395d0	0x00339620	20	call	no			
+0x00339620	0x00339678	22	call	no			
+0x00339680	0x003396cc	19	call	no			
 0x003396d0	0x0033975c	35	data_pointer	no			
 0x00339760	0x00339770	4	data_pointer	no			
 0x00339770	0x00339780	4	data_pointer	no			
@@ -5517,13 +5517,13 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00346150	0x0034615c	3	data_pointer	no			
 0x00346160	0x00346174	5	data_pointer	no			
 0x00346180	0x003461a0	8	data_pointer	no			
-0x003461a0	0x00346350	108	data_pointer	no			
+0x003461a0	0x00346350	108	call	no			
 0x00346350	0x003463bc	27	data_pointer	no			
 0x003463c0	0x00346454	37	data_pointer	no			
-0x00346460	0x003464f8	38	data_pointer	no			
+0x00346460	0x003464f8	38	call	no			
 0x00346500	0x0034650c	3	data_pointer	no			
 0x00346510	0x00346524	5	data_pointer	no			
-0x00346530	0x00347100	756	data_pointer	no			
+0x00346530	0x00347100	756	call	no			
 0x00347100	0x0034712c	11	data_pointer	no			
 0x00347130	0x00347140	4	data_pointer	no			
 0x00347140	0x00347150	4	data_pointer	no			
@@ -5535,7 +5535,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00347350	0x00347374	9	data_pointer	no			
 0x00347380	0x0034738c	3	data_pointer	no			
 0x00347390	0x003473a4	5	data_pointer	no			
-0x003473b0	0x00347ca4	573	data_pointer	no			
+0x003473b0	0x00347ca4	573	call	no			
 0x00347cb0	0x00347cdc	11	data_pointer	no			
 0x00347ce0	0x00347cf0	4	data_pointer	no			
 0x00347cf0	0x00347cfc	3	data_pointer	no			
@@ -5615,7 +5615,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0034bfc0	0x0034c154	101	data_pointer	no			
 0x0034c160	0x0034c1ac	19	data_pointer	no			
 0x0034c1b0	0x0034c250	40	data_pointer	no			
-0x0034c250	0x0034c318	50	data_pointer	no			
+0x0034c250	0x0034c318	50	call	no			
 0x0034c320	0x0034c34c	11	data_pointer	no			
 0x0034c350	0x0034c388	14	data_pointer	no			
 0x0034c390	0x0034c59c	131	call	yes			
@@ -5625,13 +5625,13 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0034c640	0x0034c650	4	data_pointer	no			
 0x0034c650	0x0034c65c	3	data_pointer	no			
 0x0034c660	0x0034c66c	3	data_pointer	no			
-0x0034c670	0x0034c88c	135	data_pointer	no			
+0x0034c670	0x0034c88c	135	call	no			
 0x0034c890	0x0034c93c	43	data_pointer	no			
 0x0034c940	0x0034c9a4	25	data_pointer	no			
-0x0034c9b0	0x0034cb60	108	data_pointer	no			
+0x0034c9b0	0x0034cb60	108	call	no			
 0x0034cb60	0x0034cbf4	37	data_pointer	no			
-0x0034cc00	0x0034cf28	202	data_pointer	no			
-0x0034cf30	0x0034d04c	71	data_pointer	no			
+0x0034cc00	0x0034cf28	202	call	no			
+0x0034cf30	0x0034d04c	71	call	no			
 0x0034d050	0x0034d088	14	data_pointer	no			
 0x0034d090	0x0034d0a0	4	data_pointer	no			
 0x0034d0a0	0x0034d0b0	4	data_pointer	no			
@@ -5644,11 +5644,11 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0034d510	0x0034d664	85	data_pointer	no			
 0x0034d670	0x0034d6ec	31	data_pointer	no			
 0x0034d6f0	0x0034d80c	71	data_pointer	no			
-0x0034d810	0x0034d89c	35	data_pointer	no			
+0x0034d810	0x0034d89c	35	call	no			
 0x0034d8a0	0x0034d990	60	call	no			
 0x0034d990	0x0034daf8	90	call	no			
 0x0034db00	0x0034db2c	11	data_pointer	no			
-0x0034db30	0x0034dbfc	51	data_pointer	no			
+0x0034db30	0x0034dbfc	51	call	no			
 0x0034dc00	0x0034e388	482	call	yes			
 0x0034e390	0x0034e3c4	13	data_pointer	no			
 0x0034e3d0	0x0034e41c	19	data_pointer	no			
@@ -5660,12 +5660,12 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0034e610	0x0034e68c	31	data_pointer	no			
 0x0034e690	0x0034e7b4	73	data_pointer	no			
 0x0034e7c0	0x0034e7f4	13	call	no			
-0x0034e800	0x0034e81c	7	data_pointer	no			
+0x0034e800	0x0034e81c	7	call	no			
 0x0034e820	0x0034e910	60	call	no			
 0x0034e910	0x0034e93c	11	data_pointer	no			
 0x0034e940	0x0034ead4	101	call	no			
 0x0034eae0	0x0034f6a8	754	call	yes			
-0x0034f6b0	0x0034f904	149	data_pointer	no			
+0x0034f6b0	0x0034f904	149	call	no			
 0x0034f910	0x0034fb40	140	call	yes			
 0x0034fb40	0x0034fb64	9	call	yes			
 0x0034fb70	0x0034fb94	9	call	yes			
@@ -5697,13 +5697,14 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00350110	0x00350184	29	call	yes			
 0x00350190	0x003501f8	26	data_pointer	no			
 0x00350200	0x00350228	10	data_pointer	no			
-0x0035022c	0x003503e0	109	data_pointer	no			
+0x0035022c	0x00350230	1	data_pointer	no			
+0x00350230	0x003503e0	108	call	no			
 0x003503e0	0x0035044c	27	data_pointer	no			
 0x00350450	0x003504f4	41	data_pointer	no			
-0x00350500	0x00350598	38	data_pointer	no			
+0x00350500	0x00350598	38	call	no			
 0x003505a0	0x003505ac	3	data_pointer	no			
 0x003505b0	0x003505c4	5	data_pointer	no			
-0x003505d0	0x00351250	800	data_pointer	no			
+0x003505d0	0x00351250	800	call	no			
 0x00351250	0x0035127c	11	data_pointer	no			
 0x00351280	0x0035128c	3	data_pointer	no			
 0x00351290	0x00351508	158	call	yes			
@@ -5796,7 +5797,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00359b40	0x00359e50	196	call	yes			
 0x00359e50	0x0035a284	269	call	yes			
 0x0035a290	0x0035a3ec	87	code_pointer	yes			
-0x0035a3f0	0x0035a618	138	code_pointer	yes			
+0x0035a3f0	0x0035a618	138	call	yes			
 0x0035a620	0x0035a694	29	code_pointer	yes			
 0x0035a6a0	0x0035a770	52	code_pointer	yes			
 0x0035a770	0x0035a848	54	code_pointer	yes			
@@ -7032,7 +7033,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x003c5760	0x003c57d8	30	call	no			
 0x003c57e0	0x003c580c	11	code_pointer	no			
 0x003c5810	0x003c583c	11	code_pointer	no			
-0x003c5840	0x003c5868	10	code_pointer	no			
+0x003c5840	0x003c5868	10	call	no			
 0x003c5870	0x003c589c	11	call	no			
 0x003c58a0	0x003c58a8	2	code_pointer	yes			
 0x003c58b0	0x003c58b8	2	code_pointer	yes			
@@ -8407,10 +8408,10 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0046bd00	0x0046bfa4	169	call	yes			
 0x0046bfb0	0x0046c330	223	code_pointer	yes			
 0x0046c330	0x0046c5a8	158	call	no			
-0x0046c5b0	0x0046cd8c	503	data_pointer	no			
-0x0046cd90	0x0046d6ec	599	data_pointer	no			
-0x0046d6f0	0x0046e168	670	data_pointer	no			
-0x0046e170	0x0046ea78	578	data_pointer	no			
+0x0046c5b0	0x0046cd8c	503	call	no			
+0x0046cd90	0x0046d6ec	599	call	no			
+0x0046d6f0	0x0046e168	670	call	no			
+0x0046e170	0x0046ea78	578	call	no			
 0x0046ea80	0x0046eb04	33	data_pointer	no			
 0x0046eb10	0x0046eb90	32	data_pointer	no			
 0x0046eb90	0x0046f3f4	537	data_pointer	no			
@@ -8432,8 +8433,8 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004721b0	0x004721ec	15	data_pointer	no			
 0x004721f0	0x0047222c	15	data_pointer	no			
 0x00472230	0x0047226c	15	data_pointer	no			
-0x00472270	0x00472970	448	data_pointer	no			
-0x00472970	0x0047333c	627	data_pointer	no			
+0x00472270	0x00472970	448	call	no			
+0x00472970	0x0047333c	627	call	no			
 0x00473340	0x0047337c	15	data_pointer	no			
 0x00473380	0x004733bc	15	data_pointer	no			
 0x004733c0	0x004734b0	60	call	no			
@@ -8521,7 +8522,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00485ef0	0x00485ff0	64	code_pointer	no			
 0x00485ff0	0x004860f8	66	code_pointer	no			
 0x00486100	0x004861a8	42	code_pointer	no			
-0x004861b0	0x00486340	100	data_pointer	yes			
+0x004861b0	0x00486340	100	call	yes			
 0x00486340	0x004866b8	222	call	no			
 0x004866c0	0x00486980	176	call	no			
 0x00486980	0x00486ad8	86	code_pointer	no			
@@ -8886,7 +8887,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004a0c20	0x004a0cdc	47	data_pointer	no			
 0x004a0ce0	0x004a0dc0	56	data_pointer	yes			
 0x004a0dc0	0x004a0e00	16	data_pointer	no			
-0x004a0e00	0x004a1424	393	data_pointer	no			
+0x004a0e00	0x004a1424	393	call	no			
 0x004a1430	0x004a2494	1039	call	no			
 0x004a24a0	0x004a2558	46	call	no			
 0x004a2560	0x004a26d0	92	data_pointer	no			
@@ -8927,7 +8928,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004a5400	0x004a5464	25	call	yes			
 0x004a5470	0x004a553c	51	call	yes			
 0x004a5540	0x004a55a8	26	call	yes			
-0x004a55b0	0x004a5dc4	517	call	no			
+0x004a55b0	0x004a5dc4	517	call	yes			
 0x004a5dd0	0x004a6200	268	call	yes			
 0x004a6200	0x004a62d4	53	call	yes			
 0x004a62e0	0x004a635c	31	call	yes			
@@ -8950,7 +8951,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004a96b0	0x004a97c0	68	call	yes			
 0x004a97c0	0x004a9898	53	call	yes			
 0x004a98a0	0x004a9a64	113	code_pointer	yes			
-0x004a9a70	0x004a9a7c	3	call	no			
+0x004a9a70	0x004a9a7c	3	call	yes			
 0x004a9a80	0x004a9bcc	83	call	yes			
 0x004a9bd0	0x004a9be0	4	call	yes			
 0x004a9be0	0x004a9bf0	4	code_pointer	yes			
@@ -9007,7 +9008,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004ad5b0	0x004ad6a0	60	call	yes			
 0x004ad6a0	0x004ad700	24	call	yes			
 0x004ad700	0x004ad750	20	call	yes			
-0x004ad750	0x004ad940	124	call	no			
+0x004ad750	0x004ad940	124	call	yes			
 0x004ad940	0x004adb4c	131	call	yes			
 0x004adb50	0x004adb78	10	call	yes			
 0x004adb80	0x004adbc4	17	call	yes			
@@ -9018,7 +9019,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004adcc0	0x004addac	59	call	yes			
 0x004addb0	0x004ade8c	55	call	yes			
 0x004ade90	0x004adf24	37	call	yes			
-0x004adf30	0x004adfcc	39	call	no			
+0x004adf30	0x004adfcc	39	call	yes			
 0x004adfd0	0x004ae004	13	call	yes			
 0x004ae010	0x004ae01c	3	call	yes			
 0x004ae020	0x004ae05c	15	call	yes			
@@ -9031,7 +9032,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004ae1e0	0x004ae1e8	2	call	yes			
 0x004ae1f0	0x004ae268	30	call	yes			
 0x004ae270	0x004ae2ec	31	call	yes			
-0x004ae2f0	0x004ae3a4	45	call	no			
+0x004ae2f0	0x004ae3a4	45	call	yes			
 0x004ae3b0	0x004ae4d4	73	call	yes			
 0x004ae4e0	0x004ae59c	47	call	yes			
 0x004ae5a0	0x004ae688	58	call	yes			
@@ -9040,7 +9041,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004ae8f0	0x004ae8f8	2	call	yes			
 0x004ae900	0x004ae940	16	call	yes			
 0x004ae940	0x004ae954	5	call	yes			
-0x004ae960	0x004aeb54	124	call	no			
+0x004ae960	0x004aeb54	124	call	yes			
 0x004aeb60	0x004aebec	35	call	yes			
 0x004aebf0	0x004aee9c	169	call	yes			
 0x004aeea0	0x004aef4c	43	call	yes			
@@ -9051,7 +9052,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004af340	0x004af760	263	call	yes			
 0x004af760	0x004af934	117	call	yes			
 0x004af940	0x004af9c4	33	call	yes			
-0x004af9d0	0x004affd4	385	call	no			
+0x004af9d0	0x004affd4	385	call	yes			
 0x004affe0	0x004b0354	221	call	yes			
 0x004b0360	0x004b0430	52	call	yes			
 0x004b0430	0x004b0560	76	call	yes			
@@ -9171,7 +9172,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004b69b0	0x004b6a38	34	call	yes			
 0x004b6a40	0x004b6c80	144	call	yes			
 0x004b6c80	0x004b6d8c	67	data_pointer	no			
-0x004b6d90	0x004b6dc8	14	data_pointer	no			
+0x004b6d90	0x004b6dc8	14	call	no			
 0x004b6dd0	0x004b6e10	16	call	yes			
 0x004b6e10	0x004b6eac	39	call	yes			
 0x004b6eb0	0x004b6ec0	4	call	yes			
@@ -9226,7 +9227,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004b92d0	0x004b9348	30	call	yes			
 0x004b9350	0x004b9368	6	call	yes			
 0x004b9370	0x004b96d8	218	call	yes			
-0x004b96e0	0x004b96e8	2	data_pointer	yes			
+0x004b96e0	0x004b96e8	2	call	yes			
 0x004b96f0	0x004b97ac	47	call	yes			
 0x004b97b0	0x004b97c8	6	call	yes			
 0x004b97d0	0x004b97ec	7	call	yes			
@@ -9238,7 +9239,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004b9d40	0x004b9e00	48	call	yes			
 0x004b9e00	0x004ba294	292	call	yes			
 0x004ba2a0	0x004bad4c	682	code_pointer	yes			
-0x004bad50	0x004badfc	43	code_pointer	yes			
+0x004bad50	0x004badfc	43	call	yes			
 0x004bae00	0x004bb5c4	497	call	yes			
 0x004bb5d0	0x004bc824	1173	call	yes			
 0x004bc830	0x004bca00	116	call	yes			
@@ -9297,7 +9298,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004c0a80	0x004c0c44	113	code_pointer	yes			
 0x004c0c50	0x004c0cf0	40	code_pointer	yes			
 0x004c0cf0	0x004c0e64	93	code_pointer	yes			
-0x004c0e70	0x004c0f5c	59	code_pointer	yes			
+0x004c0e70	0x004c0f5c	59	call	yes			
 0x004c0f60	0x004c0f6c	3	code_pointer	yes			
 0x004c0f70	0x004c0fb4	17	code_pointer	yes			
 0x004c0fc0	0x004c0fc8	2	code_pointer	yes			
@@ -9710,7 +9711,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x004e4420	0x004e4560	80	call	no			
 0x004e4560	0x004e46c0	88	call	no			
 0x004e46c0	0x004e47f8	78	call	no			
-0x004e4800	0x004e4a90	162	data_pointer	no			
+0x004e4800	0x004e4a90	162	call	no			
 0x004e4a90	0x004e4c20	100	call	no			
 0x004e4c20	0x004e4e34	133	call	no			
 0x004e4e40	0x004e4e84	17	data_pointer	no			
@@ -10387,7 +10388,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00520580	0x005205d8	22	call	yes			
 0x005205d8	0x00520724	83	call	yes			
 0x00520728	0x00520748	8	call	yes			
-0x00520748	0x00520768	8	code_pointer	yes			
+0x00520748	0x00520768	8	call	yes			
 0x00520768	0x005209bc	149	call	yes			
 0x005209c0	0x005210a8	441	call	yes			
 0x005210a8	0x005210d8	12	call	yes			
@@ -10401,7 +10402,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00521578	0x00521620	42	call	yes			
 0x00521620	0x0052164c	11	call	yes			
 0x00521650	0x00521754	65	call	yes			
-0x00521758	0x00521884	75	call	no			
+0x00521758	0x00521884	75	call	yes			
 0x00521888	0x00521904	31	call	yes			
 0x00521908	0x005219c4	47	call	yes			
 0x005219c8	0x005219fc	13	call	yes			
@@ -10410,10 +10411,10 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00521d10	0x00521e6c	87	call	yes			
 0x00521e70	0x00521ed4	25	call	yes			
 0x00521ed8	0x00522054	95	call	yes			
-0x00522058	0x00522114	47	call	no			
-0x00522118	0x005222c0	106	call	no			
+0x00522058	0x00522114	47	call	yes			
+0x00522118	0x005222c0	106	call	yes			
 0x005222c0	0x0052243c	95	call	yes			
-0x00522440	0x005224f4	45	call	no			
+0x00522440	0x005224f4	45	call	yes			
 0x005225a8	0x005225f4	19	call	yes			
 0x005225f8	0x00522f34	584	call	yes			
 0x00522f38	0x00522f94	23	call	yes			
@@ -10429,7 +10430,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x005239a8	0x00523a54	43	call	yes			
 0x00523ac8	0x00523b38	28	call	yes			
 0x00523b38	0x00523b40	2	code_pointer	yes			
-0x00523b40	0x00523bc8	34	code_pointer	yes			
+0x00523b40	0x00523bc8	34	call	yes			
 0x00523c60	0x00523cc0	24	code_pointer	yes			
 0x00523cc0	0x00523d40	32	code_pointer	yes			
 0x00523d40	0x00523da4	25	code_pointer	yes			
@@ -10444,8 +10445,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00524828	0x005249e4	111	call	yes			
 0x005249e8	0x00524a4c	25	call	yes			
 0x00524a50	0x00524aa4	21	call	yes			
-0x00524aa8	0x00524b98	60	call	yes			
-0x00524b98	0x005258f8	853	data_pointer	no			
+0x00524aa8	0x005258f8	913	call	yes			
 0x00525958	0x00525a10	45	code_pointer	yes			
 0x00525a10	0x00525c50	144	tail_jump	yes			
 0x00525c50	0x00525c80	12	call	yes			
@@ -10506,7 +10506,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0052eac8	0x0052eb60	38	call	yes			
 0x0052eb60	0x0052ec28	50	call	yes			
 0x0052ec28	0x0052ed30	66	call	yes			
-0x0052ed30	0x0052ed9c	27	call	no			
+0x0052ed30	0x0052ed9c	27	call	yes			
 0x0052eeb0	0x0052efd8	74	call	yes			
 0x0052efd8	0x0052f6a0	434	call	yes			
 0x0052f6a0	0x0052f7d0	76	call	yes			
@@ -10585,7 +10585,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00532670	0x00532688	6	data_pointer	no			
 0x00532688	0x005326f0	26	data_pointer	no			
 0x005326f0	0x00532714	9	data_pointer	no			
-0x00532718	0x0053273c	9	data_pointer	no			
+0x00532718	0x0053273c	9	call	no			
 0x00532740	0x00532748	2	data_pointer	no			
 0x00532748	0x00532760	6	data_pointer	no			
 0x00532760	0x00532768	2	data_pointer	no			
@@ -10735,10 +10735,10 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x005386d8	0x00538860	97	call	yes			
 0x00538860	0x005389b0	83	call	yes			
 0x005389b0	0x00538afc	81	call	yes			
-0x00538b60	0x00538d74	131	call	no			
+0x00538b60	0x00538d74	131	call	yes			
 0x00538d78	0x00538eec	92	call	yes			
 0x00538ef0	0x00538f18	10	call	yes			
-0x00538f18	0x00539244	202	call	no			
+0x00538f18	0x00539244	202	call	yes			
 0x00539248	0x005393bc	92	tail_jump	yes			
 0x005393c0	0x00539554	100	tail_jump	yes			
 0x00539558	0x005396f4	102	tail_jump	yes			
@@ -11079,7 +11079,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00548f40	0x00548f78	14	call	no			
 0x00548f78	0x00548fc4	19	call	no	adxt_GetSfreq	CRI ADX	message: E02080819 adxt_GetSfreq: parameter error
 0x00548fc8	0x00549000	14	call	yes			
-0x00549000	0x0054904c	19	data_pointer	yes	adxt_GetNumChan	CRI ADX	message: E02080820 adxt_GetNumChan: parameter error
+0x00549000	0x0054904c	19	call	yes	adxt_GetNumChan	CRI ADX	message: E02080820 adxt_GetNumChan: parameter error
 0x00549160	0x005491ac	19	tail_jump	yes			
 0x005491b0	0x005492c4	67	call	yes	adxt_SetOutPan	CRI ADX	message: E02080825 adxt_SetOutPan: parameter error
 0x005492c8	0x00549310	18	tail_jump	no			
@@ -11413,7 +11413,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00559da8	0x00559dd8	12	call	no			
 0x00559dd8	0x00559e30	22	call	no			
 0x00559e80	0x00559f44	46	call	no			
-0x00559f48	0x00559fc0	30	data_pointer	no			
+0x00559f48	0x00559fc0	30	call	no			
 0x00559fc0	0x00559fd4	5	data_pointer	no			
 0x00559fd8	0x0055a050	30	tail_jump	no			
 0x0055a050	0x0055a0d8	34	data_pointer	no			
@@ -11425,8 +11425,8 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0055a3c0	0x0055a454	36	data_pointer	no			
 0x0055a458	0x0055a490	13	data_pointer	no			
 0x0055a490	0x0055a634	103	data_pointer	no	dvCiReqRd	CRI CVFS	message: E0092914:buf is null.(dvCiReqRd)
-0x0055a638	0x0055a71c	57	data_pointer	no			
-0x0055a720	0x0055a758	13	data_pointer	no			
+0x0055a638	0x0055a71c	57	call	no			
+0x0055a720	0x0055a758	13	call	no			
 0x0055a758	0x0055a760	2	data_pointer	no			
 0x0055a760	0x0055a7ac	18	data_pointer	no			
 0x0055a800	0x0055a898	38	tail_jump	no			
@@ -11450,7 +11450,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0055b7f8	0x0055b848	20	call	no			
 0x0055b8b0	0x0055b910	24	call	no			
 0x0055b910	0x0055b9d4	46	call	no			
-0x0055b9d8	0x0055ba50	30	data_pointer	no			
+0x0055b9d8	0x0055ba50	30	call	no			
 0x0055ba50	0x0055ba64	5	data_pointer	no			
 0x0055ba68	0x0055bb08	40	data_pointer	no			
 0x0055bb08	0x0055bb2c	9	data_pointer	no			
@@ -11462,8 +11462,8 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0055bfe0	0x0055c074	36	data_pointer	no			
 0x0055c078	0x0055c0b0	13	data_pointer	no			
 0x0055c0b0	0x0055c240	97	data_pointer	no			
-0x0055c240	0x0055c334	60	data_pointer	no			
-0x0055c338	0x0055c370	13	data_pointer	no			
+0x0055c240	0x0055c334	60	call	no			
+0x0055c338	0x0055c370	13	call	no			
 0x0055c370	0x0055c378	2	data_pointer	no			
 0x0055c378	0x0055c3c4	18	data_pointer	no			
 0x0055c3c8	0x0055c3dc	5	call	no			
@@ -11516,7 +11516,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0055e318	0x0055e320	2	call	no			
 0x0055e320	0x0055e374	21	data_pointer	no			
 0x0055e378	0x0055e38c	5	data_pointer	no			
-0x0055e390	0x0055e3b0	8	data_pointer	no			
+0x0055e390	0x0055e3b0	8	call	no			
 0x0055e3b0	0x0055e408	22	call	no			
 0x0055e408	0x0055e424	7	call	no			
 0x0055e428	0x0055e494	27	call	no			
@@ -11525,11 +11525,11 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0055e580	0x0055e63c	47	data_pointer	no			
 0x0055e640	0x0055e678	13	data_pointer	no			
 0x0055e678	0x0055e800	95	data_pointer	no			
-0x0055e800	0x0055e84c	18	data_pointer	no			
+0x0055e800	0x0055e84c	18	call	no			
 0x0055e850	0x0055e888	13	data_pointer	no			
 0x0055e888	0x0055e8c0	13	data_pointer	no			
 0x0055e8c0	0x0055e93c	30	data_pointer	no			
-0x0055e940	0x0055e978	13	data_pointer	no			
+0x0055e940	0x0055e978	13	call	no			
 0x0055ea00	0x0055ea7c	30	data_pointer	no			
 0x0055ea80	0x0055ea94	5	call	no			
 0x0055ea98	0x0055eaac	5	tail_jump	no			
@@ -11618,7 +11618,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00561fd8	0x005620d4	63	call	no			
 0x005620d8	0x00562140	26	data_pointer	no			
 0x00562140	0x00562210	49	call	no			
-0x00562218	0x00562220	2	call	no			
+0x00562218	0x00562220	2	call	yes			
 0x00562220	0x0056223c	7	code_pointer	yes			
 0x00562240	0x00562284	17	tail_jump	yes			
 0x00562288	0x005622b4	11	call	yes			
@@ -11645,7 +11645,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00562de0	0x00562de8	2	call	no			
 0x00562de8	0x00562df0	2	call	no			
 0x00562df0	0x00562df8	2	call	no			
-0x00562e10	0x00562e28	6	call	no			
+0x00562e10	0x00562e28	6	call	yes			
 0x00562e28	0x00562e44	7	code_pointer	yes			
 0x00562e48	0x00562e8c	17	tail_jump	yes			
 0x00562e90	0x00562ebc	11	call	yes			
@@ -11732,7 +11732,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x005657b8	0x005657cc	5	data_pointer	no			
 0x005657d0	0x0056581c	17	data_pointer	no			
 0x00565820	0x00565834	5	data_pointer	no			
-0x00565838	0x0056584c	5	data_pointer	no			
+0x00565838	0x0056584c	5	call	no			
 0x00565850	0x00565884	13	data_pointer	no			
 0x00565888	0x005658a4	7	data_pointer	no			
 0x005658a8	0x005658b4	3	call	no			
@@ -11786,13 +11786,13 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00567810	0x0056781c	3	call	yes			
 0x00567820	0x00567858	14	call	yes			
 0x00567858	0x00567aec	164	data_pointer	no			
-0x00567af0	0x00567be0	60	data_pointer	no			
-0x00567be0	0x00567c58	30	data_pointer	no			
+0x00567af0	0x00567be0	60	call	no			
+0x00567be0	0x00567c58	30	call	no			
 0x00567c58	0x00568094	268	data_pointer	no			
 0x00568098	0x005680d8	16	call	no			
 0x005680d8	0x0056827c	102	data_pointer	no			
 0x00568280	0x00568364	56	data_pointer	no			
-0x00568368	0x00568384	7	data_pointer	no			
+0x00568368	0x00568384	7	call	no			
 0x00568388	0x005685b4	136	data_pointer	no			
 0x005685b8	0x0056870c	82	data_pointer	no			
 0x00568710	0x00568938	134	call	no			
@@ -11800,7 +11800,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00568a78	0x00568abc	17	call	no			
 0x00568ac0	0x00568b80	48	call	no			
 0x00568b80	0x00568bc4	17	data_pointer	no			
-0x00568bc8	0x00568c14	19	data_pointer	no			
+0x00568bc8	0x00568c14	19	call	no			
 0x00568c18	0x00568dac	101	call	no			
 0x00568db0	0x00568e34	33	data_pointer	no			
 0x00568e38	0x00569054	132	data_pointer	no			
@@ -11813,7 +11813,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00569538	0x00569700	111	call	no			
 0x00569700	0x00569714	5	call	no			
 0x00569718	0x0056972c	5	call	no			
-0x00569730	0x0056980c	55	call	no			
+0x00569730	0x0056980c	55	call	yes			
 0x00569810	0x0056981c	3	call	yes			
 0x00569848	0x005698b0	26	call	no			
 0x00569960	0x00569af0	99	call	no			
@@ -11830,18 +11830,18 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0056a4f8	0x0056a52c	13	call	no			
 0x0056a530	0x0056a538	2	data_pointer	no			
 0x0056a538	0x0056a540	2	data_pointer	no			
-0x0056a540	0x0056a5a0	23	data_pointer	no			
+0x0056a540	0x0056a5a0	23	call	no			
 0x0056a5a0	0x0056a600	23	data_pointer	no			
-0x0056a600	0x0056a660	23	data_pointer	no			
+0x0056a600	0x0056a660	23	call	no			
 0x0056a660	0x0056a694	13	data_pointer	no			
-0x0056a698	0x0056a6cc	13	data_pointer	no			
-0x0056a6d0	0x0056a730	24	data_pointer	no			
-0x0056a730	0x0056a790	23	data_pointer	no			
-0x0056a790	0x0056a7f0	23	data_pointer	no			
+0x0056a698	0x0056a6cc	13	call	no			
+0x0056a6d0	0x0056a730	24	call	no			
+0x0056a730	0x0056a790	23	call	no			
+0x0056a790	0x0056a7f0	23	call	no			
 0x0056a7f0	0x0056a860	28	data_pointer	no			
-0x0056a860	0x0056a9dc	92	data_pointer	no			
+0x0056a860	0x0056a9dc	92	call	no			
 0x0056a9e0	0x0056aa98	46	data_pointer	no			
-0x0056aa98	0x0056aac0	10	data_pointer	no			
+0x0056aa98	0x0056aac0	10	call	no			
 0x0056aac0	0x0056ab78	46	data_pointer	no			
 0x0056ab78	0x0056ab8c	5	call	no			
 0x0056ab90	0x0056abe0	20	call	no			
@@ -12121,8 +12121,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0057c800	0x0057c90c	66	call	yes			
 0x0057c910	0x0057ca74	87	call	yes			
 0x0057ca78	0x0057d1cc	463	call	yes	mwPlyCreateSofdec	CRI Sofdec	message: E20010703C mwPlyCreateSofdec: create error
-0x0057d1d0	0x0057d200	11	call	yes			
-0x0057d200	0x0057d208	2	data_pointer	no			
+0x0057d1d0	0x0057d208	13	call	yes			
 0x0057d208	0x0057d220	6	call	yes			
 0x0057d220	0x0057d308	57	call	yes	mwsfcre_AttachPicUsrBuf	CRI Sofdec	message: E02120502: mwsfcre_AttachPicUsrBuf(): usrdatbuf is short.
 0x0057d380	0x0057d3c4	16	call	yes	MWSFCRE_DestroySfd	CRI Sofdec	message: E20010703E MWSFCRE_DestroySfd: 
@@ -12334,7 +12333,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00587db0	0x00587dc0	4	call	no			
 0x00587dc0	0x00587dc8	2	data_pointer	no			
 0x00587dc8	0x00587de8	8	data_pointer	no			
-0x00587de8	0x00587e0c	9	data_pointer	no			
+0x00587de8	0x00587e0c	9	call	no			
 0x00587e10	0x00587f00	59	data_pointer	no			
 0x00587f00	0x00587f50	19	call	no			
 0x00587f50	0x00587fd4	33	call	no			
@@ -12401,9 +12400,9 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00589cf0	0x00589d10	8	call	yes			
 0x00589d10	0x00589d30	8	call	yes			
 0x00589d30	0x00589d58	10	call	yes			
-0x00589d80	0x00589ec8	82	call	no			
-0x00589ec8	0x00589efc	13	call	no			
-0x00589f00	0x00589f34	13	call	no			
+0x00589d80	0x00589ec8	82	call	yes			
+0x00589ec8	0x00589efc	13	call	yes			
+0x00589f00	0x00589f34	13	call	yes			
 0x00589f38	0x00589f6c	13	call	no			
 0x00589f70	0x00589fcc	22	call	yes			
 0x00589fd0	0x00589ff0	8	call	yes			
@@ -12464,7 +12463,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0058c1b8	0x0058c1dc	9	data_pointer	no			
 0x0058c1e0	0x0058c1fc	7	data_pointer	no			
 0x0058c200	0x0058c21c	7	data_pointer	no			
-0x0058c220	0x0058c2d8	45	data_pointer	no			
+0x0058c220	0x0058c2d8	45	data_pointer	yes			
 0x0058c308	0x0058c378	27	data_pointer	no			
 0x0058c378	0x0058c380	2	call	no			
 0x0058c380	0x0058c3a0	8	data_pointer	no			
@@ -12780,11 +12779,11 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00599a30	0x00599a74	17	call	yes			
 0x00599a78	0x00599aa0	10	call	yes			
 0x00599aa0	0x00599b3c	37	call	no			
-0x00599b40	0x00599c04	48	call	no			
-0x00599c08	0x00599c58	19	call	no			
-0x00599c58	0x00599cc4	27	call	no			
+0x00599b40	0x00599c04	48	call	yes			
+0x00599c08	0x00599c58	19	call	yes			
+0x00599c58	0x00599cc4	27	call	yes			
 0x00599cc8	0x00599cfc	13	call	yes			
-0x00599d00	0x00599d24	9	call	no			
+0x00599d00	0x00599d24	9	call	yes			
 0x00599d28	0x00599d70	18	call	yes			
 0x00599d70	0x00599e04	36	call	yes			
 0x00599e08	0x00599e44	15	call	yes			
@@ -12807,7 +12806,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0059a600	0x0059a85c	90	call	yes			
 0x0059a860	0x0059a870	4	call	yes			
 0x0059a870	0x0059a910	39	call	no			
-0x0059a910	0x0059a99c	35	data_pointer	no			
+0x0059a910	0x0059a99c	35	call	no			
 0x0059a9a0	0x0059a9d8	14	data_pointer	no			
 0x0059a9d8	0x0059aa10	14	data_pointer	no			
 0x0059aa10	0x0059aa48	14	data_pointer	no			
@@ -12936,7 +12935,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0059dbb0	0x0059dc18	26	call	no			
 0x0059dc18	0x0059dc64	19	code_pointer	no			
 0x0059dc68	0x0059dcb4	19	code_pointer	no			
-0x0059dcb8	0x0059dd04	19	code_pointer	yes			
+0x0059dcb8	0x0059dd04	19	call	yes			
 0x0059de68	0x0059debc	20	call	yes			
 0x0059dec0	0x0059df30	28	code_pointer	no			
 0x0059df30	0x0059dfb0	32	code_pointer	no			
@@ -12946,7 +12945,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0059e100	0x0059e174	29	code_pointer	no			
 0x0059e178	0x0059e228	44	call	no			
 0x0059e228	0x0059e298	28	code_pointer	no			
-0x0059e298	0x0059e308	28	code_pointer	yes			
+0x0059e298	0x0059e308	28	call	yes			
 0x0059e308	0x0059e378	28	code_pointer	no			
 0x0059e378	0x0059e3e8	28	code_pointer	no			
 0x0059e3e8	0x0059e45c	29	code_pointer	no			
@@ -12954,14 +12953,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0059e4d0	0x0059e554	33	code_pointer	no			
 0x0059e558	0x0059e5dc	33	code_pointer	no			
 0x0059e5e0	0x0059e66c	35	call	yes			
-0x0059e670	0x0059e6a0	12	call	no			
-0x0059e6a0	0x0059e6a8	2	data_pointer	no			
-0x0059e6a8	0x0059e6b0	2	data_pointer	no			
-0x0059e6b0	0x0059e6b8	2	data_pointer	no			
-0x0059e6b8	0x0059e6c0	2	data_pointer	no			
-0x0059e6c0	0x0059e6c8	2	data_pointer	no			
-0x0059e6c8	0x0059e6d0	2	data_pointer	no			
-0x0059e6d0	0x0059e6e0	4	data_pointer	no			
+0x0059e670	0x0059e6e0	28	call	no			
 0x0059e6e0	0x0059e720	16	call	no			
 0x0059e720	0x0059e760	16	call	yes			
 0x0059e760	0x0059e7a4	17	call	yes			
@@ -13000,12 +12992,12 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x005a0370	0x005a0388	6	call	yes			
 0x005a0388	0x005a03b0	10	call	yes			
 0x005a03b0	0x005a04c0	68	call	yes			
-0x005a04f0	0x005a0604	69	call	no			
-0x005a0608	0x005a0688	31	call	no			
-0x005a0688	0x005a082c	102	call	no			
-0x005a0830	0x005a0bec	178	call	no			
-0x005a0bf0	0x005a1154	22	call	no			
-0x005a1158	0x005a1164	3	call	no			
+0x005a04f0	0x005a0604	69	call	yes			
+0x005a0608	0x005a0688	31	call	yes			
+0x005a0688	0x005a082c	102	call	yes			
+0x005a0830	0x005a0bec	178	call	yes			
+0x005a0bf0	0x005a1154	22	call	yes			
+0x005a1158	0x005a1164	3	call	yes			
 0x005a1340	0x005a1380	15	call	yes			
 0x005a1790	0x005a1858	50	call	yes			
 0x005a1858	0x005a1864	3	call	yes			

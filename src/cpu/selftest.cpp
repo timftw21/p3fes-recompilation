@@ -144,7 +144,8 @@ void test_arena(Cases& t, const fs::path& executable) {
     // A four-byte LOAD with a BSS tail, followed by a separate zero-fill LOAD.
     std::vector<u8> elf(120);
     const auto put = [&]<class T>(size_t at, T value) { std::memcpy(elf.data() + at, &value, sizeof value); };
-    std::memcpy(elf.data(), "\x7F" "ELF\1\1", 6);
+    std::memcpy(elf.data(), "\x7F" "ELF\1\1\1", 7);
+    put(20, u32{1}); put(40, u16{52});
     put(16, u16{2}); put(18, u16{8}); put(28, u32{52}); put(42, u16{32}); put(44, u16{2});
     put(52, u32{1}); put(56, u32{116}); put(60, u32{0x4000}); put(68, u32{4}); put(72, u32{8});
     put(84, u32{1}); put(92, u32{0x5000}); put(104, u32{4}); put(116, u32{0xABCD});

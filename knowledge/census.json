@@ -7,14 +7,14 @@
     "code_start": "0x00100008",
     "code_end": "0x005a1cec",
     "code_words": 1162354,
-    "functions": 13016,
-    "functions_reached_from_entry": 6752,
+    "functions": 13008,
+    "functions_reached_from_entry": 6783,
     "functions_by_seed": {
       "entry": 1,
-      "call": 8989,
+      "call": 9084,
       "tail_jump": 293,
-      "code_pointer": 1482,
-      "data_pointer": 2251
+      "code_pointer": 1470,
+      "data_pointer": 2160
     },
     "named_functions": 210,
     "named_by_library": {
@@ -48,7 +48,7 @@
     "indirect_call_sites": 5047,
     "undecodable_reached_words": 0,
     "branch_targets_outside_image": 0,
-    "data_words_holding_function_starts": 2980,
+    "data_words_holding_function_starts": 2933,
     "syscall_sites": 68,
     "syscall_numbers": 59,
     "hardware_sites": 1253,

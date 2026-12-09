@@ -78,8 +78,6 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
 // True for instructions whose translation always stops the run or calls a hook that does.
 bool stop_by_design(Op op);
 
-// The general-purpose register the instruction writes, or -1.
-int gpr_dest(const Insn& in);
 // True when the instruction can change FCR31's condition bit.
 bool writes_fp_condition(const Insn& in);
 

@@ -154,7 +154,8 @@ u32 canonical_word(const Insn& in) {
     const auto renumber = [&](F kind, int shift) {
         if (kind == F::None || kind == F::Keep) return;
         Pool& pool = kind == F::Gpr ? gpr : kind == F::Fpr ? fpr : kind == F::Vf ? vf : vi;
-        w = with_field(w, shift, pool.pick(field(in.word, shift)));
+        const u32 value = field(in.word, shift);
+        w = with_field(w, shift, pool.pick(kind == F::Vi ? value & 15 : value));
     };
     renumber(r.rs, 21);
     renumber(r.rt, 16);
@@ -216,10 +217,13 @@ std::vector<u8> make_elf(const Image& image, u32 entry) {
     std::memcpy(elf.data(), "\x7f" "ELF", 4);
     elf[4] = 1;
     elf[5] = 1;
+    elf[6] = 1;
     put16(16, 2);
     put16(18, 8);
+    put32(20, 1);
     put32(24, entry);
     put32(28, 52);
+    put16(40, 52);
     put16(42, 32);
     put16(44, 1);
     put32(52, 1);       // PT_LOAD
@@ -346,6 +350,7 @@ BranchTestSource make_branch_test(BranchKind kind, u32 variant, u32 index) {
         im.at(14, jr(kRa));
         im.at(15, 0);
         put_callee(im);
+        if (kind == BranchKind::JalrOtherLink && variant == 1) im.at(kCalleeIndex + 1, jr(kT4));
         t.callee = im.address(kCalleeIndex);
     } else if (kind == BranchKind::JrRegister) {
         im.at(0, or_(kS7, kRa, 0));
@@ -359,15 +364,34 @@ BranchTestSource make_branch_test(BranchKind kind, u32 variant, u32 index) {
         im.at(15, 0);
         put_callee(im);
         t.callee = im.address(kCalleeIndex);
-    } else if (kind == BranchKind::J) {
+    } else if (kind == BranchKind::J && variant == 0) {
+        // The call marks word 9 as a separate function. Word 8 must write back and tail-call it.
         im.at(0, or_(kS7, kRa, 0));
         im.at(1, j(im.address(6)));
         im.at(2, slot);
-        im.at(3, addiu(kT1, 0, 1));
-        im.at(6, addiu(kT1, 0, 2));
-        im.at(7, or_(kRa, kS7, 0));
-        im.at(8, jr(kRa));
-        im.at(9, 0);
+        im.at(6, branch_to(5, 0, 0, 6, 12));
+        im.at(7, 0);
+        im.at(8, addiu(kT1, 0, 1));
+        im.at(9, addiu(kT1, kT1, 1));
+        im.at(10, jr(kRa));
+        im.at(11, 0);
+        im.at(12, jal(im.address(9)));
+        im.at(13, 0);
+        im.at(14, jr(kRa));
+        im.at(15, 0);
+    } else if (kind == BranchKind::J) {
+        // Word 7 is first discovered as a return's delay slot. Jumping directly to it also reaches word 8.
+        im.at(0, branch_to(4, kA0, kA0, 0, 12));
+        im.at(1, or_(kS7, kRa, 0));
+        im.at(2, j(im.address(6)));
+        im.at(3, 0);
+        im.at(6, jr(kRa));
+        im.at(7, addiu(kT1, 0, 1));
+        im.at(8, addiu(kT1, kT1, 1));
+        im.at(9, jr(kRa));
+        im.at(10, 0);
+        im.at(12, j(im.address(7)));
+        im.at(13, slot);
     } else {  // a jump table of three entries and a default
         const u32 table = im.address(24);
         const u32 hi = (table + 0x8000) >> 16;
@@ -492,8 +516,10 @@ TestStats write_tests(const Analysis& analysis, const fs::path& dir, const EmitO
     body += "\n";
     table += std::format("}};\nconst unsigned long long kFormCount = {};\n\n", n);
 
-    // The branch tests: each image is analysed and translated like the executable.
+    // Each branch fixture installs its own verified targets, including alternate-link continuations.
     std::string branches;
+    EmitOptions branch_options = options;
+    branch_options.bindings = nullptr;  // Synthetic code can share addresses with bindings in the game.
     std::string branch_table = "const BranchTest kBranches[] = {\n";
     u32 index = 0;
     for (u32 kind = 0; kind < static_cast<u32>(BranchKind::Count); ++kind)
@@ -501,15 +527,19 @@ TestStats write_tests(const Analysis& analysis, const fs::path& dir, const EmitO
             const BranchTestSource t = make_branch_test(static_cast<BranchKind>(kind), variant, index);
             const EeImage fake(make_elf(t.image, t.image.base));
             const Analysis a(fake);
-            const Program p = emit_program(a, options);
+            const Program p = emit_program(a, branch_options);
             for (const GeneratedFunction& f : p.functions) branches += f.text + "\n";
+            branches += std::format("void branch_{}(Context& c) {{\n    static constexpr FunctionEntry targets[] = {{\n", index);
+            for (const GeneratedFunction& f : p.functions)
+                branches += std::format("        {{{}, {}}},\n", hex32(f.address), function_name(f.address));
+            branches += std::format("    }};\n    set_function_table(targets, std::size(targets));\n    {}(c);\n}}\n",
+                                    function_name(t.image.base));
             branches += std::format("const unsigned code_{}[] = {{", index);
             for (const u32 w : t.image.words) branches += std::format("0x{:08x}u,", w);
             branches += "};\n\n";
             branch_table +=
-                std::format("    {{{}, {}, {}, 0x{:x}u, 0x{:x}u, 0x{:x}u, code_{}, {}, {}, {}}},\n", c_string(t.name),
-                            kind, variant, t.image.base, t.image.base, t.callee, index, t.image.words.size(),
-                            function_name(t.image.base), t.callee ? function_name(t.callee) : "nullptr");
+                std::format("    {{{}, {}, {}, 0x{:x}u, 0x{:x}u, 0x{:x}u, code_{}, {}, branch_{}}},\n", c_string(t.name),
+                            kind, variant, t.image.base, t.image.base, t.callee, index, t.image.words.size(), index);
             ++index;
         }
     stats.branch_tests = index;
@@ -526,7 +556,7 @@ TestStats write_tests(const Analysis& analysis, const fs::path& dir, const EmitO
         " unsigned entry;\n"
         "    unsigned callee;\n    const unsigned* code;\n    unsigned long long words;\n    p3fes::cpu::GuestFn "
         "function;\n"
-        "    p3fes::cpu::GuestFn callee_function;\n};\n"
+        "};\n"
         "extern const FormTest kForms[];\nextern const unsigned long long kFormCount;\n"
         "extern const BranchTest kBranches[];\nextern const unsigned long long kBranchCount;\n}  // namespace "
         "guest_tests\n";

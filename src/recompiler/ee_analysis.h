@@ -76,6 +76,7 @@ public:
 
     const EeImage& image() const { return image_; }
     bool is_code(u32 va) const;
+    bool is_block_entry(u32 va) const;
     const std::map<u32, Function>& functions() const { return functions_; }
     const Function* function_containing(u32 va) const;
     u32 code_start() const { return code_start_; }
@@ -98,7 +99,7 @@ public:
     const std::vector<std::pair<u32, u32>>& data_pointers() const { return data_pointers_; }
 
 private:
-    void explore(u32 start);
+    void explore(u32 fn_start, u32 entry);
     // `after_branch` also accepts a function that follows an unconditional branch and its delay slot.
     // `slot_before` also accepts a zero word before `va` as the delay slot of the previous function's return (the rule
     // for addresses built in code, without the unconditional-branch ending): a word in a table of code pointers.
@@ -110,7 +111,7 @@ private:
     void find_flow_refs();
 
     const EeImage& image_;
-    std::vector<u8> code_;  // per word of the image: 1 when reached as code
+    std::vector<u8> code_;  // per word: visited as a delay slot, ordinary instruction, or block entry
     std::map<u32, Seed> seeds_;
     std::vector<u32> pending_;
     std::map<u32, Function> functions_;

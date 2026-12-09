@@ -216,24 +216,25 @@ std::string disassemble(const Pair& p, u32 index) {
             std::string third;
             if (upper_has_bc(p.upper)) third = std::format("vf{}{}", ft, "xyzw"[p.upper_bc]);
             else if (base.ends_with('q')) third = "Q";
-            else if (base.ends_with('i')) third = "I";
+            else if (p.upper != U::MINI && base.ends_with('i')) third = "I";
             else third = std::format("vf{}", ft);
             up = std::format("{} {}, vf{}, {}", m, acc ? std::string("ACC") : std::format("vf{}", fd), fs, third);
         }
     }
 
     std::string lo;
-    const unsigned it = (l >> 16) & 31, is = (l >> 11) & 31, id = (l >> 6) & 31;
+    const unsigned ft = (l >> 16) & 31, fs = (l >> 11) & 31, imm5 = (l >> 6) & 31;
+    const unsigned it = ft & 15, is = fs & 15, id = imm5 & 15;
     switch (p.lower) {
         case L::LoiImmediate: {
-            float value;
-            std::memcpy(&value, &l, 4);
-            lo = std::format("loi {}", value);
+            const u32 exp = (l >> 23) & 255;
+            lo = exp == 255 || (exp == 0 && (l & 0x7fffff)) ? std::format("loi 0x{:08x}", l)
+                                                            : std::format("loi {}", std::bit_cast<float>(l));
             break;
         }
         case L::LInvalid: lo = std::format(".word 0x{:08x}", l); break;
         case L::MOVE:
-            lo = (l == 0x8000033c) ? std::string("nop") : std::format("move{} vf{}, vf{}", dest_text(l), it, is);
+            lo = (l == 0x8000033c) ? std::string("nop") : std::format("move{} vf{}, vf{}", dest_text(l), ft, fs);
             break;
         case L::B: case L::BAL:
             lo = std::format("{} {}0x{:x}", lower_mnemonic(p.lower), p.lower == L::BAL ? std::format("vi{}, ", it) : "",
@@ -253,13 +254,13 @@ std::string disassemble(const Pair& p, u32 index) {
         case L::IADD: case L::ISUB: case L::IAND: case L::IOR:
             lo = std::format("{} vi{}, vi{}, vi{}", lower_mnemonic(p.lower), id, is, it);
             break;
-        case L::IADDI: lo = std::format("iaddi vi{}, vi{}, {}", it, is, sext(id, 5)); break;
+        case L::IADDI: lo = std::format("iaddi vi{}, vi{}, {}", it, is, sext(imm5, 5)); break;
         case L::IADDIU: case L::ISUBIU:
             lo = std::format("{} vi{}, vi{}, 0x{:x}", lower_mnemonic(p.lower), it, is,
                              ((l >> 10) & 0x7800) | (l & 0x7ff));
             break;
-        case L::LQ: lo = std::format("lq{} vf{}, {}(vi{})", dest_text(l), it, sext(l & 0x7ff, 11), is); break;
-        case L::SQ: lo = std::format("sq{} vf{}, {}(vi{})", dest_text(l), is, sext(l & 0x7ff, 11), it); break;
+        case L::LQ: lo = std::format("lq{} vf{}, {}(vi{})", dest_text(l), ft, sext(l & 0x7ff, 11), is); break;
+        case L::SQ: lo = std::format("sq{} vf{}, {}(vi{})", dest_text(l), fs, sext(l & 0x7ff, 11), it); break;
         case L::ILW: case L::ISW:
             lo = std::format("{}{} vi{}, {}(vi{})", lower_mnemonic(p.lower), dest_text(l), it, sext(l & 0x7ff, 11), is);
             break;

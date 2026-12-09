@@ -26,7 +26,7 @@ struct FlagConsumers {
     std::vector<FlagSite> vu_status_reads;    // CFC2 status (16)
     std::vector<FlagSite> vu_mac_reads;       // CFC2 MAC (17)
     std::vector<FlagSite> vu_clip_reads;      // CFC2 clip (18)
-    std::vector<FlagSite> vu_status_writes;   // CTC2 16, 17 and 18
+    std::vector<FlagSite> vu_status_writes;   // CTC2 status, clip or FBRST (reset)
     std::map<unsigned, u32> cfc2_by_register;  // every CFC2 and CTC2 site, by control register number
     std::map<unsigned, u32> ctc2_by_register;
     u32 fp_condition_writes = 0;              // C.cond.S sites
