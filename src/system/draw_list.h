@@ -38,7 +38,7 @@ enum class Cmd : u8 {
     CreatePalette, // handle, a = entries (16 or 256), c = pixel format of an entry (PSMCT32 or PSMCT16)
     Destroy,       // handle, prim = Kind: the render target, texture or palette is gone
     Upload,        // handle, prim = Kind, a = x, b = y, c = width, d = height of the rectangle, address = the pixels'
-                   // offset in DrawList::pool (rows packed), reserved = the pixel format of the data
+                   // offset in DrawList::pool (rows packed), reserved = the pixel format, count = texture mip level
     Readback,      // handle (target): the game read these pixels back (the renderer's service answers; counted here)
     Clear,    // handle = the frame target (0: none), d = the depth target (0: none), a = RGBA8 colour in the GS's
               // units, b = flags (1 colour, 2 depth), c = depth, address = x | y << 16 and reserved = w | h << 16
@@ -144,6 +144,8 @@ struct GsState {
     u16 region[4] = {};        // MINU, MAXU, MINV, MAXV
     bool bilinear = false;
     u8 mip_levels = 1;
+    u8 mip_filter = 0; // 0 uses level zero, 1 selects the nearest level, 2 blends adjacent levels
+    float lod_bias = 0, lod_scale = 1; // TEX1.K / 16 and 2^L (zero for fixed LOD)
     u8 ta0 = 0x00,
        ta1 = 0x80;       // TEXA.TA0 and TA1: the alpha of a 24-bit texel, and of a 16-bit texel with the bit clear/set
                          // (the values the driver's start-up packet sets: knowledge/graphics_bindings.md G-GS-DEFAULTS)

@@ -497,3 +497,19 @@ Mitsuru's tutorial portrait uses three fills in order. The first paints the
 monitor outline. The next two use textures for the portrait and scan lines.
 `run --selftest render` checks the shader's textured pixels against the C++
 brush model with colours varying along both axes.
+
+### Battle particle tanks
+
+RenderWare submits the All-Out Attack's smoke clouds and impact words through
+the particle tank material bridge at `0x00479900`. The expanding ring uses a
+separate mesh. At the bridge, pipe data +8 holds the atomic and +0x40 holds
+its material texture. The atomic plugin offset at gp -0x4580 leads to a tank
+with a live particle count at +4 and cluster data at +0x50.
+
+The position callback at `0x0047e9e0` builds four corners from each particle's
+center, size and rotation. The setup at `0x00479590` supplies the camera's
+negated right axis and positive up axis for camera-facing particles.
+The colour callback is `0x004838e0`. The UV callback selects a rectangle per
+particle (`0x00485750`) or one shared by the tank (`0x00485ef0`). The native
+bridge reads those clusters with their individual strides and submits textured
+quads in particle order, using the particle material's blend and test state.

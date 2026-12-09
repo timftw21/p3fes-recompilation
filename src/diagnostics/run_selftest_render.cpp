@@ -69,10 +69,11 @@ public:
         std::vector<u32> words(size_t(width) * height, value);
         upload(Kind::Target, target, 0, 0, width, height, psm::CT32, words.data(), words.size() * 4);
     }
-    void upload(Kind kind, Handle h, u32 x, u32 y, u32 w, u32 hh, u32 format, const void* data, size_t bytes) {
+    void upload(Kind kind, Handle h, u32 x, u32 y, u32 w, u32 hh, u32 format, const void* data, size_t bytes, u16 level = 0) {
         Command c;
         c.op = Cmd::Upload;
         c.prim = u8(kind);
+        c.count = level;
         c.handle = h, c.a = x, c.b = y, c.c = w, c.d = hh, c.reserved = format;
         c.address = list.add_pixels(data, bytes);
         list.add(c);
@@ -1245,6 +1246,8 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         Scene sc(16, 16);
         const u32 texels[4] = {word(200, 100, 50, 0x80), word(10, 20, 30, 0x80), word(40, 50, 60, 0x80), word(120, 240, 80, 0x80)};
         sc.texture(1, 2, 2, psm::CT32, texels, sizeof texels);
+        const u32 mip = word(40, 80, 160, 0x80);
+        sc.upload(Kind::Texture, 1, 0, 0, 1, 1, psm::CT32, &mip, sizeof mip, 1);
         GsState st = sc.base();
         st.textured = true, st.texture = 1, st.function = 0, st.tcc = true, st.bilinear = false;
         sc.set(st);
@@ -1265,6 +1268,11 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         sc.list.draw_mesh(v, 3, t, n1);
         graphics::MeshTransform t2 = t;
         t2.model_view[14] = 10.0f; // further away: smaller and up to the left
+        sc.list.draw_mesh(v, 3, t2, n2);
+        // At camera depth 20, log2(20) - 3.8125 selects a half blend after quantization to four fractional bits.
+        st.mip_levels = 2, st.mip_filter = 2, st.lod_bias = -3.8125f;
+        sc.set(st);
+        t2.model_view[12] += 10;
         sc.list.draw_mesh(v, 3, t2, n2);
         std::vector<u32> f;
         const bool ok = run_scene(sc, f, nullptr);
@@ -1287,6 +1295,8 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
                    "the GPU's environment pass samples texel (0, 0) for the first normal at half colour", hex8(a));
             expect((b & 255) == mod(texels[3], 0) && ((b >> 8) & 255) == mod(texels[3], 8) && ((b >> 16) & 255) == mod(texels[3], 16),
                    "and texel (1, 1) for the opposite normal", hex8(b));
+            expect(at(f, 16, 12, 3) == word(40, 80, 60, 128),
+                   "the reflection blends the two authored mip levels at the mesh's camera depth", hex8(at(f, 16, 12, 3)));
         }
     }
     // ---- a mesh drawn by reference (Cmd::DrawCached, one immutable GPU buffer per mesh) against the same mesh copied ----

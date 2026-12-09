@@ -28,6 +28,8 @@ cbuffer Draw : register(b0)
     uint g_minu, g_maxu, g_minv, g_maxv;
     uint g_targetw, g_targeth, g_zbits, g_fbfmt;
     uint g_constant_depth, g_dimx_lo, g_dimx_hi, g_index_shift;
+    uint g_max_level, g_mip_filter;
+    float g_lod_bias, g_lod_scale;
 };
 
 cbuffer Mesh : register(b1)

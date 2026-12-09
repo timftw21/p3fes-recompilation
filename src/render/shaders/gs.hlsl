@@ -39,6 +39,8 @@ cbuffer Draw : register(b0)
     uint g_minu, g_maxu, g_minv, g_maxv;
     uint g_targetw, g_targeth, g_zbits, g_fbfmt;
     uint g_constant_depth, g_dimx_lo, g_dimx_hi, g_index_shift;
+    uint g_max_level, g_mip_filter;
+    float g_lod_bias, g_lod_scale;
 };
 
 Texture2D<uint> tex : register(t0);
@@ -117,11 +119,11 @@ int address(int v, int size, uint mode, uint mn, uint mx)
     return int((uint(v) & mn) | mx);                    // REGION_REPEAT
 }
 
-int4 fetch(int x, int y)
+int4 fetch(int x, int y, uint level)
 {
-    x = address(x, int(g_texw), g_wms, g_minu, g_maxu);
-    y = address(y, int(g_texh), g_wmt, g_minv, g_maxv);
-    uint raw = tex.Load(int3(x, y, 0)).x;
+    x = address(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level);
+    y = address(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level);
+    uint raw = tex.Load(int3(x, y, level)).x;
     uint format = g_texfmt;
     if ((g_flags & F_PACKED16) != 0u) {
         raw = ((raw & 0x1fu) << 3) | ((raw & 0x3e0u) << 6) |
@@ -143,22 +145,36 @@ int4 fetch(int x, int y)
     return c;
 }
 
-int4 sample(float2 st)
+int4 sample_level(float2 st, uint level)
 {
-    float2 coord = st * float2(g_texw, g_texh) * 16.0;
+    float2 coord = st * float2(max(1u, g_texw >> level), max(1u, g_texh >> level)) * 16.0;
     bool linear_filter = (g_flags & F_BILINEAR) != 0u;
     int2 uv = int2(clamp(coord, -32767.0, 32767.0)) - (linear_filter ? 8 : 0);
     // The GS saturates each STQ coordinate before applying the filter offset.
     uv = coord >= 32768.0 ? int2(32767, 32767) : (coord <= -32768.0 ? int2(0, 0) : uv);
-    if (linear_filter) {
-        int2 i = uv >> 4;
-        int2 f = uv & 15;
-        int4 top = (fetch(i.x, i.y) * (16 - f.x) + fetch(i.x + 1, i.y) * f.x) >> 4;
-        int4 bottom = (fetch(i.x, i.y + 1) * (16 - f.x) + fetch(i.x + 1, i.y + 1) * f.x) >> 4;
-        return (top * (16 - f.y) + bottom * f.y) >> 4;
-    }
     int2 i = uv >> 4;
-    return fetch(i.x, i.y);
+    int4 colour = fetch(i.x, i.y, level);
+    if (linear_filter) {
+        int2 f = uv & 15;
+        int4 top = (colour * (16 - f.x) + fetch(i.x + 1, i.y, level) * f.x) >> 4;
+        int4 bottom = (fetch(i.x, i.y + 1, level) * (16 - f.x) + fetch(i.x + 1, i.y + 1, level) * f.x) >> 4;
+        colour = (top * (16 - f.y) + bottom * f.y) >> 4;
+    }
+    return colour;
+}
+
+int4 sample_texture(float2 st, float q)
+{
+    uint level = 0;
+    int fraction = 0;
+    if (g_max_level != 0 && g_mip_filter != 0) {
+        float lod = clamp(g_lod_bias - g_lod_scale * log2(max(abs(q), 1.0e-30)), 0.0, float(g_max_level));
+        level = uint(g_mip_filter == 1 ? lod + 0.5 : lod);
+        if (g_mip_filter == 2) fraction = int(frac(lod) * 16.0);
+    }
+    int4 colour = sample_level(st, level);
+    if (fraction != 0) colour = (colour * (16 - fraction) + sample_level(st, level + 1) * fraction) >> 4;
+    return colour;
 }
 
 int3 limit3(int3 v)
@@ -177,7 +193,9 @@ void PSMain(PSIn i)
     if ((g_flags & F_TEXTURED) != 0u) {
         float q = i.zqf.y;
         float2 st = (q != 0.0) ? i.st / q : float2(0.0, 0.0);
-        int4 ct = sample(i.zflat.y < 0.0 ? i.mesh_uvz.xy : st);
+        bool mesh = i.zflat.y < 0.0;
+        float texture_q = i.zflat.y == -1.0 ? rcp(i.mesh_uvz.z) : q;
+        int4 ct = sample_texture(mesh ? i.mesh_uvz.xy : st, texture_q);
         bool tcc = (g_flags & F_TCC) != 0u;
         if (g_tfx == 0u) {         // MODULATE
             c.xyz = min((ct.xyz * cf.xyz) >> 7, 255);

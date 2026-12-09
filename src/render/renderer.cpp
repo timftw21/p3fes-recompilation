@@ -87,10 +87,17 @@ struct GpuTexture {
 
 struct TextureRes {
     u32 w = 0, h = 0, psm = 0;
+    u32 levels = 1;
     bool indexed = false, palette4 = false;
     std::vector<u8> shadow; // the texels in the storage format (4 bytes each, or 1 for an index)
     std::shared_ptr<GpuTexture> gpu;
     bool dirty = true;
+
+    size_t level_offset(u32 level) const {
+        size_t texels = 0;
+        for (u32 i = 0; i < level; ++i) texels += size_t{std::max(1u, w >> i)} * std::max(1u, h >> i);
+        return texels * (indexed ? 1 : 4);
+    }
 };
 
 struct PaletteRes {
@@ -645,15 +652,17 @@ struct Renderer::Impl {
         auto g = std::make_shared<GpuTexture>();
         D3D11_TEXTURE2D_DESC td{};
         td.Width = std::max(t.w, 1u), td.Height = std::max(t.h, 1u);
-        td.MipLevels = td.ArraySize = 1;
+        td.MipLevels = t.levels, td.ArraySize = 1;
         td.Format = t.indexed ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_IMMUTABLE;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA sd{};
-        sd.pSysMem = t.shadow.data();
-        sd.SysMemPitch = td.Width * (t.indexed ? 1 : 4);
-        if (FAILED(dev->CreateTexture2D(&td, &sd, &g->tex)) ||
+        std::array<D3D11_SUBRESOURCE_DATA, 7> sd{};
+        for (u32 level = 0; level < t.levels; ++level) {
+            sd[level].pSysMem = t.shadow.data() + t.level_offset(level);
+            sd[level].SysMemPitch = std::max(1u, td.Width >> level) * (t.indexed ? 1 : 4);
+        }
+        if (FAILED(dev->CreateTexture2D(&td, sd.data(), &g->tex)) ||
             FAILED(dev->CreateShaderResourceView(g->tex.Get(), nullptr, &g->srv)))
             return false;
         g->width = t.w, g->height = t.h, g->indexed = t.indexed;
@@ -692,7 +701,7 @@ struct Renderer::Impl {
 
     // Converts `src` (w x h of pixel format `format`, rows packed) into `dst` words or indexes for a texture or target
     // and writes it at (x, y). The destination format selects byte or word storage.
-    static void convert_into(std::vector<u8>& dst, u32 dst_w, u32 dst_h, u32 dst_format, u32 x, u32 y, u32 w, u32 h,
+    static void convert_into(std::span<u8> dst, u32 dst_w, u32 dst_h, u32 dst_format, u32 x, u32 y, u32 w, u32 h,
                              u32 format, const u8* src, size_t src_size) {
         if (x >= dst_w || y >= dst_h) return;
         const bool indexed_dst = psm::indexed(dst_format);
@@ -745,11 +754,14 @@ struct Renderer::Impl {
             const auto it = textures.find(c.handle);
             if (it == textures.end()) return;
             TextureRes& t = it->second;
-            if (t.shadow.empty()) {
-                if (t.gpu && (c.a || c.b || c.c < t.w || c.d < t.h)) t.shadow = t.gpu->pixels;
-                else t.shadow.resize(size_t(t.w) * t.h * (t.indexed ? 1 : 4));
-            }
-            convert_into(t.shadow, t.w, t.h, t.psm, c.a, c.b, c.c, c.d, c.reserved, src, size);
+            const u32 level = c.count;
+            if (level > 6 || !(std::max(t.w, t.h) >> level)) throw std::runtime_error("invalid texture mip level");
+            const bool replace_all = t.levels == 1 && level == 0 && !c.a && !c.b && c.c >= t.w && c.d >= t.h;
+            if (t.shadow.empty() && t.gpu && !replace_all) t.shadow = t.gpu->pixels;
+            t.levels = std::max(t.levels, level + 1);
+            t.shadow.resize(t.level_offset(t.levels));
+            convert_into(std::span(t.shadow).subspan(t.level_offset(level)), std::max(1u, t.w >> level),
+                         std::max(1u, t.h >> level), t.psm, c.a, c.b, c.c, c.d, c.reserved, src, size);
             t.dirty = true;
         } else if (kind == Kind::Palette) {
             const auto it = palettes.find(c.handle);
@@ -957,6 +969,7 @@ struct Renderer::Impl {
                 if (!sync_texture(t)) return false;
                 ti.width = t.w, ti.height = t.h, ti.format = psm::class_of(t.psm), ti.indexed = t.indexed,
                 ti.palette4 = t.palette4;
+                ti.levels = t.levels;
                 texture_info = &ti;
                 tex_srv = t.gpu->srv.Get();
             }

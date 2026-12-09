@@ -389,6 +389,24 @@ rules); this section is what the bindings record for it.
   and the same alpha factor. The Im2D VU program multiplies the vertex colour
   by that vector and truncates each component before rasterization. White
   therefore contributes 128 to texture modulation and 255 to an untextured draw.
+- **G-RW-TEX0** The texture setter at `0x004f1250` takes TEX0 from words +8
+  and +12 of the selected raster's driver extension. Bit 34 selects RGB or
+  RGBA and bits 35–36 select the texture function. The Tartarus encounter
+  blur samples alternating display buffers with RGB modulation. Its first
+  quad uses vertex alpha 128 to copy the previous picture. Two enlarged
+  quads blend that picture back at lower vertex alpha. Using the sampled
+  framebuffer alpha for these passes erased the field image.
+- **G-RW-MIP** RenderWare's level-count query at `0x004df0e0` checks the
+  raster's mipmap flag and returns one plus MXL from extension byte +0x16.
+  The texture-state helper at `0x004f1e40` combines that byte, the K and L
+  fields at +0x14, and the RwTexture filter mode. Mode 6 blends both
+  neighbouring texels and neighbouring mip levels.
+  The raster lock at `0x004de38c` selects the storage layout from extension
+  flag bit 0. Its native level walk at `0x004deb60` uses the minimum storage
+  rectangle from `0x004db200`, rounds the byte count to 16 and skips 0x50
+  bytes before the next level's texels. For the classroom's 64 × 64 PSMT4
+  reflection the logical levels are 64, 32, 16 and 8 pixels square. The two
+  smallest occupy 32-pixel-wide storage. Each level shares the material palette.
 - **G-EFFECT-MASK** Atlus uses two draws for the Dark Hour's moving shadows.
   Before the mask draw, 0x003294d0 sets the low 24 bits of FBMSK in the
   driver's FRAME_1 image (gp - 0x42b8), preserving all destination RGB.

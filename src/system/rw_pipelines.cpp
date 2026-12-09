@@ -161,7 +161,7 @@ void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r);
 graphics::GsState rw_draw_state(GraphicsState& g); // system/graphics.cpp
 graphics::GsState rw_mesh_state(GraphicsState& g); // system/graphics.cpp
 GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster); // system/graphics.cpp (G-RW-ADOPT)
-graphics::Handle raster_texture_handle(GraphicsState& g, u32 raster, graphics::Handle own, u16 size[2], std::optional<u32>& view_psm); // system/graphics.cpp (G-RW-CAMTEX)
+void bind_raster_texture(GraphicsState& g, const GraphicsState::RasterRecord& raster, graphics::GsState& state); // system/graphics.cpp (G-RW-CAMTEX)
 }
 
 namespace {
@@ -247,6 +247,29 @@ graphics::MeshTransform camera_transform(u32 camera, u32 ltm) {
     if (const u32 raster = rd32(camera + 0x60); guest_ok(raster))
         t.raster_w = static_cast<float>(rd32(raster + 0xC)), t.raster_h = static_cast<float>(rd32(raster + 0x10));
     return t;
+}
+
+bool use_texture(GraphicsState& g, graphics::GsState& st, u32 texture) {
+    if (!guest_ok(texture)) return false;
+    const u32 raster = rd32(texture);
+    auto it = g.rasters.find(raster);
+    if (it == g.rasters.end() && natives::adopt_raster(g, raster)) it = g.rasters.find(raster);
+    if (it == g.rasters.end()) return false;
+    auto& resource = it->second;
+    natives::bind_raster_texture(g, resource, st);
+    // The native bridge replaces the driver call that makes the material raster resident.
+    const bool indexed = resource.psm == 0x13 || resource.psm == 0x14;
+    const u32 needed = (1u << st.mip_levels) - 1;
+    if (!resource.is_target && ((resource.available_levels & needed) != needed || (indexed && !resource.palette))) {
+        natives::record_raster_residency(g, resource);
+        st.palette = resource.palette;
+    }
+    const u32 modes = rd32(texture + 0x50);
+    st.wrap_s = ((modes >> 8) & 0xF) == 3 ? 1 : 0, st.wrap_t = ((modes >> 12) & 0xF) == 3 ? 1 : 0;
+    const u32 filter = modes & 0xFF;
+    st.bilinear = rw_bilinear(filter);
+    st.mip_filter = rw_mip_filter(filter);
+    return true;
 }
 
 } // namespace
@@ -494,28 +517,7 @@ void ps2all_record(Context& c) {
     // A texture's raster (the RwTexture's word +0) as the renderer's handle, and its own addressing and filter: the bridges
     // set CLAMP from the RwTexture's address modes (+0x50 bits 8-11 for U, 12-15 for V; 3 is clamp) and TEX1 from its
     // filter mode (the low byte of +0x50, through 0x0049ca50 or 0x004f1e40), not from the render states.
-    const auto use_texture = [&](graphics::GsState& st, u32 texture) {
-        if (!guest_ok(texture)) return false;
-        const u32 raster = rd32(texture);
-        auto it = g.rasters.find(raster);
-        if (it == g.rasters.end() && natives::adopt_raster(g, raster)) it = g.rasters.find(raster);
-        if (it == g.rasters.end()) return false;
-        auto& resource = it->second;
-        // The native bridge replaces the driver call that makes the material raster resident.
-        const bool indexed = resource.psm == 0x13 || resource.psm == 0x14;
-        if (!resource.is_target && ((!resource.uploaded && !resource.pixel_hash) || (indexed && !resource.palette))) {
-            natives::record_raster_residency(g, resource);
-        }
-        st.textured = true, st.palette = resource.palette;
-        st.texture = natives::raster_texture_handle(g, raster, it->second.handle, st.target_texture_size, st.target_texture_psm);
-        st.texture_is_target = it->second.is_target;
-        const u32 modes = rd32(texture + 0x50);
-        st.wrap_s = ((modes >> 8) & 0xF) == 3 ? 1 : 0, st.wrap_t = ((modes >> 12) & 0xF) == 3 ? 1 : 0;
-        const u32 filter = modes & 0xFF;
-        st.bilinear = rw_bilinear(filter);
-        return true;
-    };
-    if (textured) use_texture(s, rd32(material));
+    if (textured) use_texture(g, s, rd32(material));
     if (static const bool ext_debug = std::getenv("P3FES_EXT_DEBUG") != nullptr; ext_debug) {
         const u32 ext_offset = rd32(0x007D'2CF0 - 0x45B8), ext = ext_offset ? rd32(material + ext_offset) : 0;
         static std::map<u32, int> seen_ext;
@@ -637,7 +639,7 @@ void ps2all_record(Context& c) {
     if ((effect == 4 || effect == 6) && textured2 && cached->uv2.size() == cached->vertices.size() * 2) {
         const u32 slot = effect == 4 ? fx : fx + 0x40, dual_matrix = effect == 6 ? rd32(fx + 4) : 0;
         graphics::GsState s2 = s;
-        if (use_texture(s2, rd32(slot))) {
+        if (use_texture(g, s2, rd32(slot))) {
             const u64 alpha = rd64(slot + 0x28), fogcol = rd64(slot + 0x30);
             const u64 test = rd64(slot + 0x38) | (rd64(kGpWord - 0x42B0) & 0x70000ull);
             s2.blend = true;
@@ -679,7 +681,7 @@ void ps2all_record(Context& c) {
             if (const u32 cam = rd32(0x0096'0070); guest_ok(cam)) env_frame = rd32(cam + 4);
         graphics::MeshTransform te = t;
         float m[9];
-        if (guest_ok(env_frame) && use_texture(s2, rd32(fx + 4)) &&
+        if (guest_ok(env_frame) && use_texture(g, s2, rd32(fx + 4)) &&
             env_matrix(frame + 0x50, env_frame + 0x50, !is_sector, m)) {
             for (u32 r = 0; r < 3; ++r)
                 for (u32 c3 = 0; c3 < 3; ++c3) te.env[r * 4 + c3] = m[r * 3 + c3];
@@ -723,6 +725,122 @@ void ps2all_record(Context& c) {
     }
     ++g.ps2all_draws;
     g.ps2all_triangles += triangles->size() / 3;
+}
+
+// The PTank position instancer (0x0047fa00) uses the same odd polynomial for
+// sine and cosine on angles folded into the interval from -pi/2 to pi/2.
+static float ptank_sine(float x) {
+    const float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4;
+    return std::bit_cast<float>(0xbe2aaaa4u) * x * x2 + std::bit_cast<float>(0xb94fb21fu) * x * x2 * x4
+         + std::bit_cast<float>(0x3c08873eu) * x * x4 + x + std::bit_cast<float>(0x362e9c14u) * x * x8;
+}
+
+void natives::rw_bridge_ptank(Context& c) {
+    GraphicsState& g = graphics_state();
+    const u32 pd = arg32(c, 0), camera = g.camera.address;
+    if (!guest_ok(pd) || !guest_ok(camera)) return;
+    const u32 atomic = rd32(pd + 8);
+    if (!guest_ok(atomic)) return;
+    const u32 tank = rd32(atomic + rd32(0x007D'2CF0 - 0x4580));
+    if (!guest_ok(tank)) return;
+    const u32 count = rd32(tank + 4), data = tank + 0x50;
+    if (!count || count > rd32(tank) || count > 0xffff) return;
+
+    // These instancers build camera-facing quads with a position, size,
+    // rotation and RGBA per particle, and a shared or per-particle UV rectangle.
+    const u32 flags = rd32(data + 0x58);
+    const bool shared_uv = rd32(tank + 0x2c) == 0x0048'5ef0;
+    if (rd32(tank + 0x28) != 0x0047'e9e0 || rd32(tank + 0x30) != 0x0048'38e0 ||
+        (!shared_uv && rd32(tank + 0x2c) != 0x0048'5750)) return;
+    struct Cluster {
+        u32 base, stride;
+        u32 at(u32 i) const { return base + stride * i; }
+    };
+    const auto cluster = [&](u32 offset) { return Cluster{rd32(data + offset), rd32(data + offset + 4)}; };
+    const Cluster pos = cluster(4), size = cluster(0x1c), colour = cluster(0x24), rotation = cluster(0x34);
+    const Cluster uv = shared_uv ? Cluster{data + 0x90, 0} : cluster(0x3c);
+    const auto valid = [count](Cluster src, u32 bytes) {
+        return src.base && guest_ram_range(src.base, u64{count - 1} * src.stride + bytes);
+    };
+    if (!valid(pos, 12) || !valid(size, 8) || !valid(colour, 4) || !valid(rotation, 4) || !valid(uv, 16)) return;
+
+    // 0x00479590 prepares the horizontal and vertical axes for the position callback.
+    const bool fixed_axes = (flags & 0x8000) != 0;
+    const u32 basis = fixed_axes ? data + 0xb0 : rd32(camera + 4) + 0x50;
+    float right[3], up[3];
+    for (u32 k = 0; k < 3; ++k) {
+        right[k] = rdf(basis + 4 * k) * (fixed_axes ? 0.5f : -0.5f);
+        up[k] = rdf(basis + 0x10 + 4 * k) * 0.5f;
+    }
+
+    auto state = rw_draw_state(g);
+    state.textured = false, state.texture = state.palette = 0, state.texture_is_target = false;
+    const u32 texture = rd32(pd + 0x40);
+    if (texture && !use_texture(g, state, texture)) return;
+    const u32 driver = rd32(data + 0x4c);
+    if (!guest_ok(driver)) return;
+    const u64 alpha = rd64(driver + 0xb8);
+    const u64 test = rd64(driver + 0xc8) | (rd64(0x007D'2CF0 - 0x42b0) & 0x70000);
+    state.blend = rd32(data + 0x64) == 1;
+    state.blend_a = alpha & 3, state.blend_b = (alpha >> 2) & 3, state.blend_c = (alpha >> 4) & 3;
+    state.blend_d = (alpha >> 6) & 3, state.blend_fix = static_cast<u8>(alpha >> 32);
+    state.alpha_test = texture && (guest_read<u8>(rd32(texture) + 0x23) & 15) != 6;
+    state.alpha_method = (test >> 1) & 7, state.alpha_ref = static_cast<u8>(test >> 4), state.alpha_fail = (test >> 12) & 3;
+    state.dest_alpha_test = (test >> 14) & 1, state.dest_alpha_method = (test >> 15) & 1;
+    state.depth_test = (test >> 16) & 1, state.depth_method = (test >> 17) & 3;
+    state.depth_mask = (rd64(0x007D'2CF0 - 0x42c0) >> 32) & 1;
+    state.fog = (guest_read<u8>(pd + 0x28) & 1) != 0;
+    auto transform = camera_transform(camera, 0);
+    if (state.fog) {
+        const float end = rd32(0x007D'2CF0 - 0x41dc) ? rdf(camera + 0x84) : rdf(0x007D'2CF0 - 0x41e0);
+        const float range = end - rdf(camera + 0x88);
+        if (range != 0.0f) {
+            transform.colour_unit[1] = 1.0f;
+            transform.colour_unit[2] = end;
+            transform.colour_unit[3] = -255.0f / range;
+        }
+    }
+    transform.colour_unit[0] = state.textured ? 128.0f : 255.0f;
+    for (u32 k = 0; k < 4; ++k) transform.colour_scale[k] = guest_read<u8>(pd + 0x44 + k) / 255.0f;
+
+    auto& vertices = g.im3d_vertices;
+    vertices.clear();
+    vertices.reserve(size_t{count} * 6);
+    for (u32 i = 0; i < count; ++i) {
+        constexpr float pi = 3.14159265358979323846f;
+        const float angle = rdf(rotation.at(i));
+        const float cs = ptank_sine(pi * 0.5f - std::abs(angle));
+        const float sn = ptank_sine(std::max(-pi - angle, std::min(angle, pi - angle)));
+        const float width = rdf(size.at(i)), height = rdf(size.at(i) + 4);
+        float center[3], horizontal[3], vertical[3];
+        for (u32 k = 0; k < 3; ++k) {
+            center[k] = rdf(pos.at(i) + 4 * k);
+            horizontal[k] = (right[k] * cs - up[k] * sn) * width;
+            vertical[k] = (up[k] * cs + right[k] * sn) * height;
+        }
+        graphics::Vertex vertex;
+        constexpr float unit = 128.0f / 255.0f;
+        const u32 rgba = rd32(colour.at(i));
+        vertex.r = (rgba & 255) * unit;
+        vertex.g = ((rgba >> 8) & 255) * unit;
+        vertex.b = ((rgba >> 16) & 255) * unit;
+        vertex.a = (rgba >> 24) * unit;
+        vertex.fog = 255.0f;
+        graphics::Vertex corners[4];
+        for (u32 j = 0; j < 4; ++j) {
+            auto& v = corners[j];
+            v = vertex;
+            const bool plus_x = j == 1 || j == 2, plus_y = j >= 2;
+            const auto coord = [&](u32 k) {
+                return center[k] + (plus_x ? horizontal[k] : -horizontal[k]) + (plus_y ? vertical[k] : -vertical[k]);
+            };
+            v.x = coord(0), v.y = coord(1), v.z = coord(2);
+            v.u = rdf(uv.at(i) + (plus_x ? 8 : 0)), v.v = rdf(uv.at(i) + (plus_y ? 4 : 12));
+        }
+        for (u32 j : {0u, 1u, 2u, 0u, 2u, 3u}) vertices.push_back(corners[j]);
+    }
+    g.list.set_state(state);
+    g.list.draw_mesh(vertices.data(), static_cast<u32>(vertices.size()), transform);
 }
 
 // Rt2dPathFill's PS2fill bridge. The instancer (0x00470e10) walks the two ends of the flattened path

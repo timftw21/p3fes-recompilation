@@ -47,8 +47,10 @@ struct DrawConstants {
     u32 minu = 0, maxu = 0, minv = 0, maxv = 0;
     u32 targetw = 1, targeth = 1, zbits = 32, fbfmt = 0;
     u32 constant_depth = 0, dimx_lo = 0, dimx_hi = 0, index_shift = 0;
+    u32 max_level = 0, mip_filter = 0;
+    float lod_bias = 0, lod_scale = 1;
 };
-static_assert(sizeof(DrawConstants) == 128);
+static_assert(sizeof(DrawConstants) == 144);
 
 // What the renderer knows about the texture and palette a draw samples.
 struct TextureInfo {
@@ -56,6 +58,7 @@ struct TextureInfo {
     u32 format = 0; // 0 PSMCT32, 1 PSMCT24, 2 PSMCT16 (the alpha rule of the texels, or of the palette's entries)
     bool indexed = false, palette4 = false, packed16 = false;
     u32 index_shift = 0; // high-byte and high-nibble views of word targets
+    u32 levels = 1;
 };
 
 inline DrawConstants make_constants(const graphics::GsState& s, const TextureInfo* texture, u32 palette_format,
@@ -73,6 +76,9 @@ inline DrawConstants make_constants(const graphics::GsState& s, const TextureInf
         k.texfmt = texture->format;
         k.palfmt = palette_format;
         k.index_shift = texture->index_shift;
+        k.max_level = std::min<u32>(texture->levels, s.mip_levels) - 1;
+        k.mip_filter = s.mip_filter;
+        k.lod_bias = s.lod_bias, k.lod_scale = s.lod_scale;
     }
     if (s.blend) f |= flag::Blend;
     if (s.alpha_test) f |= flag::AlphaTest;

@@ -917,6 +917,31 @@ radio display uses a separate RenderWare path-fill callback that had no native
 draw. The corrected encounter shows the checkerboard, the floor emblem, the
 walls and Mitsuru's portrait with its green scan lines. [World sectors and 2D path fills](vu1_programs.md#battle-world-sectors-and-2d-path-fills)
 
+On the 4/20 Tartarus 2F route, the encounter transition copies the field image
+and blends enlarged copies over it. Reading the display buffer's alpha erased
+the picture during those draws. Honouring the raster's RGB texture mode keeps
+the strike, floor and HUD visible through the blur. [Texture state](graphics_bindings.md)
+
+Capture `frame_20261209_154245` shows the All-Out Attack's expanding ring
+without its central smoke or lettering. The particle tank bridge submitted
+no native draw. In a replay of the third encounter the corrected bridge drew
+the overlapping clouds, stars and animated THUMP and WHAM textures together
+with the ring. [Battle particle tanks](vu1_programs.md#battle-particle-tanks)
+
+## Classroom 2-F window reflections
+
+In capture `frame_20261209_161356`, draw 143 paints the hall-side panes
+and draw 145 adds the reflection. The reflection texture `f006_003env01`
+has four authored mip levels. The renderer always sampled the 64 × 64 image,
+so small camera turns swept its contrasting details across an entire pane.
+The material requests trilinear filtering with a bias of −4. At the replayed
+camera distance this selects the 8 × 8 level.
+
+Replaying the 4/23 after-school camera turn, a 5 × 5 patch tracked on the
+same pane peaked at a red-channel change of 28 between samples taken every
+two presents from 9656 to 9674. With the authored mip levels, the largest
+change was 10. The reflection still moves as the camera turns. [Raster storage and filtering](graphics_bindings.md)
+
 ## Performance and the benchmark (2026-12-08)
 
 The measuring tools for DESIGN.txt section 7. The reference machine is the one the numbers below come from: Ryzen 5 5600X

@@ -98,7 +98,13 @@ rest.
 - **R-SAMPLING** Texel coordinates use four fractional bits. Bilinear filtering subtracts a half texel
   and truncates each horizontal interpolation and the vertical interpolation. Point sampling uses the
   integer part. Perspective division precision at extreme STQ values remains unverified.
-  The census found single-level rasters. Mipmap LOD selection is pending.
+  For mipmapped RenderWare textures, TEX1 selects the level from
+  `K / 16 - (1 << L) * log2(abs(Q))`, clamped to 0 through MXL. Fixed LOD
+  uses the bias alone. Perspective meshes use reciprocal camera depth for Q.
+  Nearest-level filtering rounds the level. Linear mip filtering blends the
+  two levels' sampled colours after palette lookup. The classroom window
+  uses this last mode. The exact hardware logarithm at level boundaries
+  remains unverified.
   [Filter reconstruction and comparisons](https://github.com/ran-j/PS2Recomp/issues/425)
 - **R-ADDRESS** CLAMP.WMS and WMT: REPEAT wraps the integer texel coordinate
   by the texture's size (any size, not only powers of two); CLAMP clamps it to
@@ -190,7 +196,7 @@ rest.
 
 ## Remaining implementation work
 
-Fixed-function mapping, a hardware fallback on adapters without ROVs, mipmapping and the
+Fixed-function mapping, a hardware fallback on adapters without ROVs and the
 individual VU1 program equivalents remain open. The window and swap chain are in `src/ui/`.
 [RenderWare and Atlus microprogram status](vu1_programs.md)
 

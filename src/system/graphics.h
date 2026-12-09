@@ -23,6 +23,7 @@ class Services;
 
 // TEX1 filtering selected by the device table at 0x007bccc0 and the PS2All helper at 0x0049ca50.
 constexpr bool rw_bilinear(u32 mode) { return mode == 2 || mode == 4 || mode == 6; }
+constexpr u8 rw_mip_filter(u32 mode) { return mode == 3 || mode == 4 ? 1 : mode == 5 || mode == 6 ? 2 : 0; }
 
 // The GS's privileged registers (ps2tek): what the game wrote, and what a read answers.
 struct GsRegisters {
@@ -128,8 +129,10 @@ struct GraphicsState {
         u32 address = 0;              // the RwRaster in guest memory
         graphics::Handle palette = 0; // the palette made for a PAL8 or PAL4 raster (0 until its first palette unlock)
         bool is_target = false;       // a camera, depth or camera texture raster: a render target handle, not a texture
-        u64 pixel_hash = 0, palette_hash = 0; // of the pixels and palette last uploaded (rw_raster_resident)
-        bool uploaded = false;                // the pixels reached the renderer at a write unlock (the driver converts them in place afterwards)
+        std::array<u64, 7> pixel_hash{}; // last residency upload of each mip level
+        u64 palette_hash = 0;
+        u8 available_levels = 0; // levels supplied to the renderer
+        u8 written_levels = 0; // a write unlock already supplied these levels before the driver converted them in place
     };
     std::map<u32, RasterRecord> rasters;
     graphics::GsState rw_state;

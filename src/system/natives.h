@@ -145,6 +145,7 @@
     X(rw_bridge_46cd90)                                                                                                \
     X(rw_bridge_46d6f0)                                                                                                \
     X(rw_bridge_4a2790) /* the bridge of the second PS2All callback set (0x006b5060, 0x006b50f0) */                \
+    X(rw_bridge_ptank)                                                                                             \
     X(rw_2d_fill) /* RenderWare's PS2fill path bridge */                                                         \
     X(skin_matrices_observe) /* RenderWare's skin set-up 0x0046b510, observed: whose bones the matrix cache holds */ \
 
