@@ -97,7 +97,11 @@ rest.
   use the high byte or its low or high nibble when a 32-bit target supplies palette indexes.
 - **R-SAMPLING** Texel coordinates use four fractional bits. Bilinear filtering subtracts a half texel
   and truncates each horizontal interpolation and the vertical interpolation. Point sampling uses the
-  integer part. Perspective division precision at extreme STQ values remains unverified.
+  integer part. For screen-space draws, the vertex shader discards the low eight mantissa bits
+  of S, T and Q before interpolation, as specified in section 3.4.4 of the GS manual. The pixel
+  shader multiplies S and T by a reciprocal with a 16-bit significand. For the minimap's Q
+  (about 0.01), this gives a reciprocal of 100. The shader approximates the divider's lookup
+  table with a truncated GPU reciprocal. [Reference texture divider](https://github.com/aap/libgpu2/blob/master/src/txm_div.c)
   For mipmapped RenderWare textures, TEX1 selects the level from
   `K / 16 - (1 << L) * log2(abs(Q))`, clamped to 0 through MXL. Fixed LOD
   uses the bias alone. Perspective meshes use reciprocal camera depth for Q.
@@ -203,7 +207,8 @@ rest.
   - Sample points: the GS samples pixel (x, y) at the integer point (R-COVERAGE); scaled pixel (X, Y) samples (X / s,
     Y / s), so the top left pixel of each block is the GS's own sample. Both vertex shaders multiply the window position
     by s (the 2D one after its sixteenth-pixel snap, which stays the GS's) before D3D's half-pixel offset. An edge on a
-    whole pixel (all 2D the game draws) covers whole blocks; the scissor is the GS's times s.
+    whole pixel covers whole blocks; the scissor is the GS's times s. For nearest-filtered
+    2D artwork, each block samples its native pixel's STQ so adjoining tiles keep their shared edge.
   - A render target read as a texture is sampled at its own resolution: nearest takes the scaled texel under
     u x s, bilinear subtracts half a GS texel (s / 2 scaled texels), not half a scaled one. Then a 1:1 copy with the
     GS's half-texel offset stays exact and a chain of screen passes does not drift by (s - 1) / 2 pixels a pass.
@@ -238,12 +243,19 @@ rest.
   picture keeps the native density across. It is presented at 16:9 (640 x 448 at 1x: 854 x 480; `_native.png` 854 x
   448). A list says whether it is widescreen (`DrawList::widescreen`), so the targets change mode with the frames
   recorded in it and are resampled like a change of scale.
-  - 2D into a display buffer (a target a present showed) is placed by element (`anchor_elements`, once per list). The
-    game draws its HUD, menus and text boxes as runs of 2D draws, each run ended by a clear (one comes before each HUD
-    element in the dormitory, the school and Tartarus), 3D, a present or a draw into another target. In a run, draws
-    whose boxes touch (16 GS pixels apart at most), directly or through others, are one element: a text box's frame
-    pieces (the game draws its top and bottom edges before the sides that join them), its glyphs and icons. A draw across
-    the whole display width is an element of its own.
+  - 2D into a display buffer (a target a present showed) is placed by element (`anchor_elements` cuts a list into runs,
+    `render/wide_layout.h` places each). The game draws its HUD, menus and text boxes as runs of 2D draws, each run ended
+    by a clear (one comes before each HUD element in the dormitory, the school and Tartarus; none in a battle's command
+    phase), 3D, a present or a draw into another target. In a run:
+    - A transparent depth mask begins a new group with the artwork it clips. Tartarus draws four such rectangles
+      around the minimap immediately after the Dark Hour shadow passes. The rectangles and floor tiles share the left anchor.
+    - Visible untextured draws are grouped among themselves first. A group that spans the display width (the dims the game tiles
+      8 x 7 at 80 x 64, a fade) or is wider than a quarter of it (the battle help bar's band) is a backdrop: it stays in
+      the 4:3 area's middle and never joins the elements drawn over it. (Before this, a battle's tiled dim joined its
+      command wheel, help text and party panel into one element across the display, kept in the middle.)
+    - Draws whose boxes touch (6 GS pixels apart at most), directly or through others, are one element: a text box's
+      frame pieces (the game draws its top and bottom edges before the sides that join them), its glyphs and icons, the
+      command wheel and its button icon. The battle's wheel ends 15 pixels left of its help text.
     - An element that reads the screen (a display buffer, or a target a 2D draw copied one into) is a screen effect,
       anamorphic across the whole picture: the screen's own passes, and the Dark Hour's moving shadows (pairs of a mask
       and a pass over the frame buffer, scattered over the screen and past its sides).
@@ -253,14 +265,17 @@ rest.
       when it lies in the display's left third (its middle) and reaches within an eighth of the left edge, to the
       right edge likewise, else to the middle of the 4:3 area. So the date and moon phase panel and the party panel sit
       at the right edge, the location label ("1F, Entrance", "1st Floor, Main Lobby") at the left edge, a dialogue box
-      in the middle, and a bust-up portrait that reaches the right edge at the right edge.
+      in the middle, a bust-up portrait that reaches the right edge at the right edge, and in a battle the command wheel
+      at the left edge, the party panel at the right and the help bar in the middle.
     - An untextured element (fades, dimmed screens, boxes) also has its vertices on the display's edges (x <= 0,
       x >= the display width) moved to the picture's: the dialogue screen dims with 8 x 7 untextured tiles of 80 x 64,
       whose edge tiles reach the sides. Movies are pillarboxed over what the game drew behind them (the movie's own
       letterbox colour). The scissor of a 2D draw moves with it.
   - 3D (DrawMesh, Im3D, the Rt2d fills) and 2D into targets no present showed (render-to-texture) are anamorphic.
-  - Not checked: menus (the in-field menu, shops, the Velvet Room), battles (the navigator's Rt2d portrait follows the
-    widened camera), and 2D the game places by projecting 3D positions (markers over characters), which is anchored like
+  - `run --selftest render` places whole runs taken from the game's frames (a battle's command phase from an F9
+    capture, the dormitory, Tartarus, the title) and checks each element's anchor.
+  - Not checked: menus (the in-field menu, shops, the Velvet Room), the rest of a battle (its other phases; the
+    navigator's Rt2d portrait follows the widened camera), and 2D the game places by projecting 3D positions (markers over characters), which is anchored like
     the HUD and so drifts toward the edge it is anchored to. An element whose pieces are drawn in two runs, or near
     another element, can be placed apart from them: the rule has no knowledge of the game's own layout.
   - Shaders: the 2D vertex shader takes sx (4 s / 3, or s in the 4:3 area), the area's offset and the edges; the mesh

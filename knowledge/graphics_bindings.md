@@ -455,7 +455,10 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   `RenderTriangle` 0x004ecce0, `RenderPrimitive` 0x004edba0 and
   `RenderIndexedPrimitive` 0x004eeb50, are native and record a Draw. The
   vertex is the PS2 driver's RwIm2DVertex, 0x40 bytes: x, y, z at +0, +4, +8,
-  u and v at +0x10 and +0x14, the colour as four floats of 0 to 255 at +0x20.
+  u and v at +0x10 and +0x14, reciprocal camera depth Q at +0x18, and
+  colour as four floats of 0 to 255 at +0x20. Both Im2D triangle programs
+  multiply u and v by Q (MULz.xy at 0x005cda08 and 0x005cd660) and send
+  the products and Q to the GS. The binding records those three values.
   The draw uses `rw_draw_state` (the draw environment's state with RenderWare's
   render states on top) and the camera's targets when a camera update is
   open. **observed** (the movie manager's quad, the menus' sprites).

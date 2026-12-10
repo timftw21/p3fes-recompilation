@@ -22,6 +22,7 @@
 #include <sstream>
 
 #include "common/fast_hash.h"
+#include "cpu/fpfast.h"
 #include "cpu/runtime.h"
 #include "diagnostics/perf_recorder.h"
 #include "diagnostics/perf_zones.h"
@@ -1252,7 +1253,11 @@ graphics::Vertex im2d_vertex(u32 p) {
     const float rgb_scale = (rd64(kRwPrim) & 0x10) ? kAlphaScale : std::bit_cast<float>(0x3F800149u);
     graphics::Vertex o;
     o.x = guest_read<float>(p), o.y = guest_read<float>(p + 4), o.z = guest_read<float>(p + 8);
-    o.u = guest_read<float>(p + 0x10), o.v = guest_read<float>(p + 0x14);
+    // Both Im2D programs send (u*q, v*q, q) to the GS (MULz.xy at 0x005cda08 and 0x005cd660).
+    const u32 q = rd32(p + 0x18);
+    o.w = std::bit_cast<float>(q);
+    o.u = std::bit_cast<float>(cpu::fpu::mul_v(rd32(p + 0x10), q));
+    o.v = std::bit_cast<float>(cpu::fpu::mul_v(rd32(p + 0x14), q));
     o.r = std::trunc(guest_read<float>(p + 0x20) * rgb_scale);
     o.g = std::trunc(guest_read<float>(p + 0x24) * rgb_scale);
     o.b = std::trunc(guest_read<float>(p + 0x28) * rgb_scale);

@@ -629,7 +629,7 @@ void args(Context& c, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 t0 = 0
 }
 void write_vertex(u32 p, float x, float y, float u, float v, float r, float g, float b, float a) {
     guest_write<float>(p, x), guest_write<float>(p + 4, y), guest_write<float>(p + 8, 65535.0f);
-    guest_write<float>(p + 0x10, u), guest_write<float>(p + 0x14, v);
+    guest_write<float>(p + 0x10, u), guest_write<float>(p + 0x14, v), guest_write<float>(p + 0x18, 0.5f);
     guest_write<float>(p + 0x20, r), guest_write<float>(p + 0x24, g), guest_write<float>(p + 0x28, b), guest_write<float>(p + 0x2C, a);
 }
 void draw2d(Context& c) {
@@ -684,8 +684,9 @@ void draw2d(Context& c) {
     g_trace.values[2] = static_cast<u32>(c.gpr[2].lo);
     g_trace.counters[1] = g.list.draws - draws_before;
     const graphics::Command& d = g.list.commands.back();
-    g_trace.values[3] = d.op == graphics::Cmd::Draw && d.count == 4 && d.prim == static_cast<u8>(graphics::Prim::TriangleStrip);
     const graphics::Vertex& last = g.list.vertices[d.a + 3];
+    g_trace.values[3] = d.op == graphics::Cmd::Draw && d.count == 4 && d.prim == static_cast<u8>(graphics::Prim::TriangleStrip) &&
+                        last.u == 0.3125f && last.v == 0.4375f && last.w == 0.5f;
     g_trace.values[4] = static_cast<u32>(last.r) | static_cast<u32>(last.a) << 8; // 255 -> 128, 128 -> 64
     {
         const graphics::GsState& cs = g.list.current_state();
@@ -1158,7 +1159,7 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
             expect(t.values[1] == 1 && t.counters[0] == 1,
                    "the Atlus image upload (0x00191d70) records an Upload of width/16 x 16 by height/16 x 16 PSMCT32 pixels");
             expect(t.values[2] == 1 && t.counters[1] == 1 && t.values[3] == 1,
-                   "RwIm2DRenderPrimitive records one strip Draw of four vertices and returns 1");
+                   "RwIm2DRenderPrimitive records one four-vertex strip with Q-weighted texture coordinates and returns 1");
             expect(t.values[4] == (128u | 64u << 8) && t.values[13] == (255u | 64u << 8),
                    "Im2D white is 128 with a texture and 255 without one, with the same alpha",
                    std::format("0x{:x}, 0x{:x}", t.values[4], t.values[13]));

@@ -11,6 +11,7 @@
 #include "render/gs_layout.h"
 #include "render/renderer.h"
 #include "render/vu1_model.h"
+#include "render/wide_layout.h"
 
 namespace p3fes {
 
@@ -1739,6 +1740,84 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             expect(eok && right && left && middle && effect,
                    "widescreen anchors HUD elements to the picture's edges and keeps a screen effect anamorphic",
                    std::format("right {} left {} middle {} effect {}", right, left, middle, effect));
+        }
+        // The placement of whole runs of the game's 2D (render/wide_layout.h), on boxes taken from its own frames.
+        {
+            using render::wide::Draw;
+            const auto tex = [](float x0, float y0, float x1, float y1) { return Draw{x0, x1, y0, y1, true, false}; };
+            const auto flat = [](float x0, float y0, float x1, float y1) { return Draw{x0, x1, y0, y1, false, false}; };
+            const auto place = [](const std::vector<Draw>& run) {
+                std::vector<u8> a(run.size(), 0);
+                render::wide::place_run(run, 640.0f, a);
+                return a;
+            };
+            const auto all = [](const std::vector<u8>& a, size_t from, size_t to, u8 want) {
+                for (size_t i = from; i < to; ++i)
+                    if (a[i] != want) return false;
+                return true;
+            };
+            // A battle (the command phase, one run: the screen's dim in 8 x 7 untextured tiles, the help bar's untextured
+            // band, its text, the command wheel, the party panel, the wheel's button icon).
+            std::vector<Draw> battle;
+            for (int y = 0; y < 448; y += 64)
+                for (int x = 0; x < 640; x += 80) battle.push_back(flat(float(x), float(y), float(x + 80), float(y + 64)));
+            const size_t band = battle.size();
+            for (const auto& b : {flat(233, 379, 485, 448), flat(98, 379, 233, 448), flat(485, 379, 620, 448)}) battle.push_back(b);
+            const size_t text = battle.size();
+            for (float x = 251; x <= 478; x += 10) battle.push_back(tex(x, 381, x + 26, 407));
+            const size_t wheel = battle.size();
+            for (const auto& b : {tex(41, 299, 167, 425), tex(12, 271, 169, 387), tex(24, 276, 141, 344), tex(49, 325, 157, 418),
+                                  tex(14, 346, 85, 368), tex(126, 352, 198, 370), tex(100, 382, 149, 431), tex(79, 337, 128, 386),
+                                  tex(100, 292, 149, 341), tex(149, 281, 198, 330), tex(187, 312, 236, 361), tex(187, 362, 236, 411),
+                                  tex(149, 393, 198, 442)})
+                battle.push_back(b);
+            const size_t party = battle.size();
+            for (const auto& b : {tex(476, 19, 567, 113), tex(506, 83, 603, 119), tex(582, 76, 600, 93), tex(566, 76, 584, 93),
+                                  tex(511, 87, 548, 109), tex(506, 119, 597, 213), tex(536, 183, 633, 219), tex(612, 176, 630, 193),
+                                  tex(541, 187, 578, 209), tex(506, 219, 597, 313), tex(536, 283, 633, 319), tex(612, 276, 630, 293),
+                                  tex(541, 287, 578, 315)})
+                battle.push_back(b);
+            const size_t icon = battle.size();
+            battle.push_back(tex(45, 383, 67, 404));
+            battle.push_back(tex(41, 379, 121, 407));
+            const auto a = place(battle);
+            using namespace render::wide;
+            expect(all(a, 0, text, kMiddle) && all(a, text, wheel, kMiddle) && all(a, wheel, party, kLeft) &&
+                       all(a, party, icon, kRight) && all(a, icon, battle.size(), kLeft),
+                   "widescreen: a battle's command wheel goes to the left edge and its party panel to the right, over the "
+                   "screen's tiled dim and the help bar");
+            // The dormitory's dialogue (a box in 12 pieces, its name's glyphs) and the date panel, one run.
+            std::vector<Draw> dorm{tex(20, 320, 273, 342), tex(273, 320, 367, 342), tex(20, 418, 273, 440), tex(273, 418, 367, 440),
+                                   tex(367, 320, 620, 342), tex(367, 418, 620, 440), tex(20, 342, 31, 380), tex(31, 342, 610, 380),
+                                   tex(20, 380, 31, 418), tex(31, 380, 610, 418), tex(610, 342, 620, 380), tex(610, 380, 620, 418)};
+            for (float x = 33; x <= 125; x += 15) dorm.push_back(tex(x, 329, x + 32, 361));
+            const size_t date = dorm.size();
+            for (const auto& b : {tex(514, 23, 640, 147), tex(390, -8, 646, 73), tex(584, 57, 636, 105), tex(595, 67, 625, 95),
+                                  tex(532, 15, 549, 28), tex(491, 29, 622, 56), tex(514, 66, 562, 80), tex(571, 67, 588, 80)})
+                dorm.push_back(b);
+            const auto d = place(dorm);
+            expect(all(d, 0, date, kMiddle) && all(d, date, dorm.size(), kRight),
+                   "widescreen: a dialogue box stays whole in the middle and the date panel goes to the right edge");
+            // Tartarus: the location label, the party panel and the date panel, one run.
+            std::vector<Draw> tartarus{tex(194, 399, 321, 434), tex(-206, 399, 194, 434), tex(14, 415, 23, 423)};
+            for (float x = 24; x <= 153; x += 12) tartarus.push_back(tex(x, 403, x + 28, 431));
+            const size_t panel = tartarus.size();
+            for (const auto& b : {tex(554, 252, 608, 308), tex(578, 273, 629, 312), tex(554, 312, 608, 368), tex(578, 333, 629, 372),
+                                  tex(554, 372, 608, 428), tex(578, 393, 629, 432)})
+                tartarus.push_back(b);
+            const size_t tdate = tartarus.size();
+            for (size_t k = date; k < dorm.size(); ++k) tartarus.push_back(dorm[k]);
+            const auto t = place(tartarus);
+            expect(all(t, 0, panel, kLeft) && all(t, panel, tartarus.size(), kRight) && tdate > panel,
+                   "widescreen: Tartarus's location label goes to the left edge, its party and date panels to the right");
+            // The title: full-width art makes the run one composition in the middle; a screen effect is anamorphic.
+            const auto title = place({tex(0, 0, 640, 448), tex(0, 100, 250, 448), tex(60, 330, 200, 420), tex(500, 20, 630, 120)});
+            Draw shadow = tex(438, 339, 648, 549);
+            Draw pass = shadow;
+            pass.reads_screen = true;
+            const auto effect = place({shadow, pass});
+            expect(all(title, 0, 4, kMiddle) && all(effect, 0, 2, kWide),
+                   "widescreen: the title stays one composition and a screen effect covers the picture");
         }
         // Back to 4:3: the next list without widescreen makes the targets the GS's size again, keeping what they hold.
         Scene d(8, 8);

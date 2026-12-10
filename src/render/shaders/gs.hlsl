@@ -82,8 +82,9 @@ PSIn VSMain(VSIn v)
         else if (v.pos.x >= g_edge_hi) xy.x = float(g_pw) + 0.5;
     }
     o.pos = float4(xy.x * 2.0 / float(g_pw) - 1.0, 1.0 - xy.y * 2.0 / float(g_ph), 0.5, 1.0);
-    o.zqf = float4(v.pos.z, v.pos.w, v.fog, 0.0);
-    o.st = v.st;
+    // The GS discards the low eight mantissa bits of each STQ input before interpolation.
+    o.zqf = float4(v.pos.z, asfloat(asuint(v.pos.w) & 0xffffff00u), v.fog, 0.0);
+    o.st = asfloat(asuint(v.st) & 0xffffff00u);
     o.col = v.col;
     o.zflat = float3(v.pos.z, v.zconst, 0.0);
     o.mesh_uvz = 0.0;
@@ -245,9 +246,20 @@ void pixel(PSIn i, bool scaled)
 
     // Texture mapping: the texture function (TFX) and the texture colour component (TCC).
     if ((g_flags & F_TEXTURED) != 0u) {
-        float q = i.zqf.y;
-        float2 st = (q != 0.0) ? i.st / q : float2(0.0, 0.0);
         bool mesh = i.zflat.y < 0.0;
+        float3 stq = float3(i.st, i.zqf.y);
+        // Nearest-filtered 2D art uses the native pixel's texel throughout its enlarged block.
+        // Sampling between native pixels can expose a tile's transparent border when it is flipped.
+        if (scaled && !mesh && g_sy > 1.0 && g_tsy == 1u && (g_flags & F_BILINEAR) == 0u) {
+            float2 scale = float2(g_sx, g_sy);
+            float2 xy = float2(p) - float2(g_ox, 0.0);
+            float2 offset = xy - floor(xy / scale) * scale;
+            stq -= ddx_fine(stq) * offset.x + ddy_fine(stq) * offset.y;
+        }
+        float q = stq.z;
+        // The texture divider multiplies by a reciprocal with a 16-bit significand.
+        float inv_q = q != 0.0 ? asfloat(asuint(rcp(q)) & 0xffffff00u) : 0.0;
+        float2 st = stq.xy * inv_q;
         float texture_q = i.zflat.y == -1.0 ? rcp(i.mesh_uvz.z) : q;
         int4 ct = sample_texture(mesh ? i.mesh_uvz.xy : st, texture_q, scaled);
         bool tcc = (g_flags & F_TCC) != 0u;

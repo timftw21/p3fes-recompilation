@@ -27,6 +27,7 @@
 
 #include "common/sha256.h"
 #include "render/gs.h"
+#include "render/wide_layout.h"
 
 #include "gs_ps_main.h"
 #include "gs_ps_main_scaled.h"
@@ -217,7 +218,8 @@ struct Renderer::Impl {
     std::set<Handle> screen_copies;
     // Where widescreen puts an element of 2D drawn into a display buffer (R-WIDE): across the whole 16:9 picture (a screen
     // effect), or in the 4:3 area flush with the picture's left edge, at the middle, or flush with its right edge.
-    enum Anchor : u8 { kNoAnchor = 0, kWide, kLeft, kMiddle, kRight };
+    static constexpr u8 kNoAnchor = wide::kNone, kWide = wide::kWide, kLeft = wide::kLeft, kMiddle = wide::kMiddle,
+                        kRight = wide::kRight;
     static constexpr u32 kMaxScale = 8;
     static constexpr u32 kMaxTextureSize = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION; // 16,384
 
@@ -1249,71 +1251,23 @@ struct Renderer::Impl {
 
     Target* bound_frame = nullptr;
 
-    // Widescreen (R-WIDE): the elements of a list's 2D. The game draws its HUD, menus and text boxes as runs of 2D draws
-    // into a display buffer, each run ended by a clear, 3D, a present or a draw into another target. In a run, draws whose
-    // boxes touch (16 pixels apart at most), directly or through others, are one element: a text box's frame, its glyphs
-    // and its icons, though the game draws a frame's top and bottom edges before the sides that join them. A draw across
-    // the whole display width (a fade, a row of the game's tiled dims) is an element of its own. A run with full-width
-    // art in it (a textured draw across the display from the disc: the title screen's layers) is one composition, kept in
-    // the middle of the 4:3 area as a whole. An element that reads the screen (a display buffer, or a target holding a
-    // copy of it: the Dark Hour's shadows) is a screen effect, drawn across the whole picture. Any other is anchored: to the left edge when it lies in the display's left third and
-    // reaches within an eighth of the left edge, to the right edge likewise, else to the middle of the 4:3 area. Decided
-    // once per list, before drawing.
+    // Widescreen (R-WIDE): where each 2D draw into a display buffer goes. The draws are cut into runs (a clear, 3D, a
+    // present, a draw into another target or another display buffer ends one) and each run is placed by
+    // render/wide_layout.h. Decided once per list, before drawing; a target a 2D draw copies the screen into is a copy of
+    // the screen from then on (screen_copies).
     void anchor_elements(const DrawList& list) {
         float W = float(display_w);
-        constexpr float kSlack = 16.0f;
-        constexpr size_t kLargestRun = 1024; // a longer run is one element (anchored to the middle)
         std::set<Handle> shown = displays;
-        struct Member {
-            size_t command = 0;
-            float x0 = 0, x1 = 0, y0 = 0, y1 = 0;
-            Handle frame = 0;
-            bool screen = false, layer = false, art = false;
-        };
-        std::vector<Member> run;
-        std::vector<size_t> parent;
-        const auto find = [&](size_t i) {
-            while (parent[i] != i) i = parent[i] = parent[parent[i]];
-            return i;
-        };
+        std::vector<wide::Draw> run;
+        std::vector<size_t> commands;
+        std::vector<u8> anchors;
+        Handle run_frame = 0;
         const auto close = [&] {
-            const size_t n = run.size();
-            if (!n) return;
-            parent.resize(n);
-            for (size_t i = 0; i < n; ++i) parent[i] = i;
-            const auto touching = [&](const Member& a, const Member& b) {
-                return a.frame == b.frame && !a.layer && !b.layer && a.x0 <= b.x1 + kSlack && a.x1 >= b.x0 - kSlack &&
-                       a.y0 <= b.y1 + kSlack && a.y1 >= b.y0 - kSlack;
-            };
-            if (n > kLargestRun) {
-                for (size_t i = 1; i < n; ++i) parent[i] = 0;
-            } else {
-                for (size_t i = 0; i < n; ++i)
-                    for (size_t j = i + 1; j < n; ++j)
-                        if (touching(run[i], run[j])) parent[find(j)] = find(i);
-            }
-            // Each element's box and whether it reads the screen, then its anchor.
-            struct Box {
-                float x0 = std::numeric_limits<float>::max(), x1 = std::numeric_limits<float>::lowest();
-                bool screen = false, layer = false;
-            };
-            std::unordered_map<size_t, Box> boxes;
-            const bool composition = std::ranges::any_of(run, [](const Member& m) { return m.art; });
-            for (size_t i = 0; i < n; ++i) {
-                Box& b = boxes[find(i)];
-                b.x0 = std::min(b.x0, run[i].x0), b.x1 = std::max(b.x1, run[i].x1);
-                b.screen |= run[i].screen, b.layer |= run[i].layer || n > kLargestRun || composition;
-            }
-            for (size_t i = 0; i < n; ++i) {
-                const Box& b = boxes[find(i)];
-                const float cx = (b.x0 + b.x1) * 0.5f;
-                u8 anchor = kMiddle;
-                if (b.screen) anchor = kWide;
-                else if (!b.layer && cx <= W / 3 && b.x0 <= W / 8) anchor = kLeft;
-                else if (!b.layer && cx >= W * 2 / 3 && b.x1 >= W - W / 8) anchor = kRight;
-                ranges[run[i].command].anchor = anchor;
-            }
-            run.clear();
+            if (run.empty()) return;
+            anchors.assign(run.size(), kMiddle);
+            wide::place_run(run, W, anchors);
+            for (size_t k = 0; k < run.size(); ++k) ranges[commands[k]].anchor = anchors[k];
+            run.clear(), commands.clear();
         };
         u32 state_index = ~0u;
         for (size_t i = 0; i < list.commands.size(); ++i) {
@@ -1349,16 +1303,22 @@ struct Renderer::Impl {
                 if (s.frame && reads_screen) screen_copies.insert(s.frame);
                 continue;
             }
-            Member m;
-            m.command = i, m.frame = s.frame, m.screen = reads_screen;
-            m.x0 = m.y0 = std::numeric_limits<float>::max(), m.x1 = m.y1 = std::numeric_limits<float>::lowest();
+            if (s.frame != run_frame) close(), run_frame = s.frame;
+            wide::Draw d;
+            d.textured = s.textured && s.texture;
+            d.depth_only = !d.textured && s.depth && s.depth_test && !s.depth_mask && s.blend && !s.alpha_blend_per_pixel &&
+                           s.blend_c == 0 && s.blend_d == 1;
+            d.x0 = d.y0 = std::numeric_limits<float>::max(), d.x1 = d.y1 = std::numeric_limits<float>::lowest();
             for (u32 k = r.first; k < r.first + r.count; ++k) {
                 const Vertex& v = expanded[k].v;
-                m.x0 = std::min(m.x0, v.x), m.x1 = std::max(m.x1, v.x), m.y0 = std::min(m.y0, v.y), m.y1 = std::max(m.y1, v.y);
+                d.depth_only &= v.a == 0.0f;
+                d.x0 = std::min(d.x0, v.x), d.x1 = std::max(d.x1, v.x), d.y0 = std::min(d.y0, v.y), d.y1 = std::max(d.y1, v.y);
             }
-            m.layer = m.x0 <= 1.0f && m.x1 >= W - 1.0f;
-            m.art = m.layer && s.textured && s.texture && !s.texture_is_target;
-            run.push_back(m);
+            d.reads_screen = reads_screen;
+            // A depth mask clips subsequent artwork. Earlier draws that overlap it can belong to a screen effect.
+            if (d.depth_only && !run.empty() && !run.back().depth_only) close();
+            run.push_back(d);
+            commands.push_back(i);
         }
         close();
     }

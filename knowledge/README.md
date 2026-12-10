@@ -366,6 +366,10 @@ Bound at the library functions the game calls (`iop_services.md`; rows in `platf
   / 255 (G-IM2D-COLOUR) except for untextured quads, which take full vertex colour (the Dark Hour note). Blend and
   alpha test follow the driver's register images (G-RW-BLEND), which supersede G-BLEND-UNMAPPED and the blend half of
   G-RW-VERTEXALPHA.
+- **Tartarus minimap:** The floor tiles advance by 18 pixels. The game draws a 19-pixel quad
+  for each, rotating the same artwork for different corridor directions. The Im2D vertices carry
+  Q = 1/100. Discarding Q made flipped tiles sample transparent padding and shifted the walls by
+  one pixel. G-IM2D and R-SAMPLING keep the driver's texture coordinates and their GS precision.
 - **Palettes** (G-RW-PALETTE, G-RW-PAL-CSM1): the driver copies the entries verbatim (0x004f0c70); the game's palettes
   already hold the GS's 0 to 0x80 alpha, and values above it survive. Halving the alpha (step 5's first rule) dimmed
   every blended indexed texture. The map and character textures' 256-entry palettes are CSM1-ordered like their pixels;
