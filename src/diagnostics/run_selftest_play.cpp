@@ -744,6 +744,7 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.display.mode = ui::WindowMode::Borderless;
         s.display.monitor = 1;
         s.display.vsync = false;
+        s.display.stats_overlay = true;
         s.display.window_width = 1600;
         s.system.time_zone_from_host = false;
         s.system.time_zone_minutes = -300;

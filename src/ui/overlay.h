@@ -45,6 +45,7 @@ private:
     void draw_settings();
     void draw_stop();
     void draw_toast();
+    void draw_stats();
     void tab_display();
     void tab_system();
     void tab_enhancements();

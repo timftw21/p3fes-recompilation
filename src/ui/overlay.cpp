@@ -15,11 +15,60 @@ namespace p3fes::ui {
 
 namespace {
 
-bool combo(const char* label, int& index, const std::vector<std::string>& items) {
+// Layout in units of the current font's height, so it follows the font and the display's scale.
+float em() { return ImGui::GetFontSize(); }
+float label_width() { return 11.0f * em(); }
+
+const ImVec4 kGood(0.47f, 0.82f, 0.55f, 1.0f), kBad(0.95f, 0.50f, 0.42f, 1.0f), kNotice(0.95f, 0.82f, 0.45f, 1.0f);
+
+// A section's heading: semibold text over a rule.
+void section(const char* title) {
+    ImGui::Dummy(ImVec2(0, em() * 0.2f));
+    ImFont* font = heading_font();
+    if (font) ImGui::PushFont(font, 0.0f);
+    ImGui::SeparatorText(title);
+    if (font) ImGui::PopFont();
+}
+
+// A form row: the label in the left column; the next widget follows in the right one, at most 22 em wide.
+void row(const char* label) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(label_width());
+    ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x, 22.0f * em()));
+}
+
+// A read-only row: the label and its value.
+void value_row(const char* label, const std::string& value) {
+    row(label);
+    ImGui::TextUnformatted(value.c_str());
+}
+
+// Help text under a field, in the right column.
+void note(const std::string& s) {
+    ImGui::Indent(label_width());
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", s.c_str());
+    ImGui::PopStyleColor();
+    ImGui::Unindent(label_width());
+}
+
+// The button that puts a tab's settings back, at the end of the tab.
+bool restore_button(const char* label) {
+    ImGui::Dummy(ImVec2(0, em() * 0.4f));
+    return ImGui::Button(label);
+}
+
+bool combo(const char* id, int& index, const std::vector<std::string>& items) {
     bool changed = false;
     const char* preview =
         index >= 0 && index < static_cast<int>(items.size()) ? items[static_cast<size_t>(index)].c_str() : "";
-    if (ImGui::BeginCombo(label, preview)) {
+    // The arrow sits on the field's own colour rather than a button's.
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgHovered));
+    const bool open = ImGui::BeginCombo(id, preview);
+    ImGui::PopStyleColor(2);
+    if (open) {
         for (int i = 0; i < static_cast<int>(items.size()); ++i) {
             const bool selected = i == index;
             if (ImGui::Selectable(items[static_cast<size_t>(i)].c_str(), selected)) {
@@ -35,12 +84,29 @@ bool combo(const char* label, int& index, const std::vector<std::string>& items)
 
 void text(const std::string& s) { ImGui::TextUnformatted(s.c_str()); }
 void wrapped(const std::string& s) { ImGui::TextWrapped("%s", s.c_str()); }
+void muted(const std::string& s) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", s.c_str());
+    ImGui::PopStyleColor();
+}
 
 void yes_no(const char* label, bool value) {
-    ImGui::Text("%s", label);
-    ImGui::SameLine(ImGui::GetWindowWidth() * 0.45f);
-    ImGui::TextColored(value ? ImVec4(0.4f, 0.9f, 0.4f, 1) : ImVec4(0.95f, 0.45f, 0.35f, 1), "%s",
-                       value ? "yes" : "no");
+    row(label);
+    ImGui::TextColored(value ? kGood : kBad, "%s", value ? "Yes" : "No");
+}
+
+std::string utc_offset(int minutes) {
+    return std::format("UTC{}{:02}:{:02}", minutes < 0 ? '-' : '+', std::abs(minutes) / 60, std::abs(minutes) % 60);
+}
+
+// The main action of a row of buttons: in the accent colour.
+bool primary_button(const char* label) {
+    const ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(accent.x * 0.75f, accent.y * 0.75f, accent.z * 0.75f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, accent);
+    const bool pressed = ImGui::Button(label);
+    ImGui::PopStyleColor(2);
+    return pressed;
 }
 
 } // namespace
@@ -62,9 +128,13 @@ void Overlay::shutdown() { host_.shutdown(); }
 void Overlay::process_event(const SDL_Event& event) { host_.process_event(event); }
 
 void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, u32, u32) {
-    if (!wants_frames()) return;
+    // The technical overlay is drawn with each composition but asks for none of its own (wants_frames): it never adds
+    // frames to the game's.
+    const bool stats = app_.settings().display.stats_overlay;
+    if (!wants_frames() && !stats) return;
     if (!host_.ready() && !host_.init(app_.window(), device, context)) return;
     host_.begin_frame();
+    if (stats) draw_stats();
     if (open_.load()) draw_settings();
     if (stop_visible_.load()) draw_stop();
     draw_toast();
@@ -79,13 +149,78 @@ void Overlay::draw_toast() {
         message = toast_;
     }
     ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 12.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.85f);
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 16.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.92f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
     ImGui::Begin("##toast", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings);
     text(message);
     ImGui::End();
+    ImGui::PopStyleVar();
+}
+
+// The technical overlay (F3): the game's frame rate and frame times, the time each part of a frame took, what the
+// renderer drew and at what size, the display's pace. Top left, over the game; it takes no input and the game keeps
+// running.
+void Overlay::draw_stats() {
+    const LiveStats& s = app_.presenter().live_stats();
+    system::FramePacer& pacer = app_.pacer();
+    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.72f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 2));
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.82f);
+    ImGui::Begin("##stats", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+    // The frame rate over the last second of presents (the game shows a new frame every second blank: 29.97).
+    double sum = 0, worst = 0;
+    size_t n = 0;
+    for (size_t i = s.count; i > 0 && sum < 1000.0; --i, ++n) {
+        sum += s.interval_ms[i - 1];
+        worst = std::max(worst, static_cast<double>(s.interval_ms[i - 1]));
+    }
+    const double avg = n ? sum / static_cast<double>(n) : 0;
+    ImFont* heading = heading_font();
+    if (heading) ImGui::PushFont(heading, 0.0f);
+    if (avg > 0) ImGui::Text("%.2f fps", 1000.0 / avg);
+    else ImGui::TextUnformatted("-- fps");
+    if (heading) ImGui::PopFont();
+    if (avg > 0) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%.1f ms a frame, worst %.1f", avg, worst);
+    }
+    if (s.count > 1)
+        ImGui::PlotLines("##frames", s.interval_ms.data(), static_cast<int>(s.count), 0, nullptr, 0.0f, 66.7f,
+                         ImVec2(17.0f * em(), 2.4f * em()));
+    const float column = 5.2f * em();
+    const auto line = [&](const char* label, const std::string& value) {
+        ImGui::TextDisabled("%s", label);
+        ImGui::SameLine(column);
+        ImGui::TextUnformatted(value.c_str());
+    };
+    line("EE", std::format("{:.2f} ms a blank", pacer.last().ee_ms));
+    line("Render", s.gpu_ms >= 0 ? std::format("{:.2f} ms CPU, {:.2f} ms GPU", s.render_ms, s.gpu_ms)
+                                 : std::format("{:.2f} ms CPU", s.render_ms));
+    line("Draws", std::format("{} ({} meshes), {}", s.draws, s.mesh_draws,
+                              s.vertices < 10000 ? std::format("{} vertices", s.vertices)
+                                                 : std::format("{:.1f}k vertices", static_cast<double>(s.vertices) / 1000.0)));
+    line("State", std::format("{} changes, {} targets, {} uploads", s.state_changes, s.target_switches, s.texture_uploads));
+    const auto span = pacer.span();
+    const double seconds = span.last_ns > span.first_ns ? static_cast<double>(span.last_ns - span.first_ns) / 1e9 : 0;
+    line("Display", seconds > 1.0 ? std::format("{:.2f} blanks/s, {} hitches",
+                                                static_cast<double>(span.last_field - span.first_field) / seconds, pacer.hitches())
+                                  : std::format("{} hitches", pacer.hitches()));
+    line("Picture", s.image_w ? std::format("{} x {}, {}x, {}", s.image_w, s.image_h, s.scale, s.widescreen ? "16:9" : "4:3")
+                              : std::string("--"));
+    line("GPU", s.adapter.empty() ? std::string("--")
+                                  : s.adapter + (s.warp ? " (WARP)" : "") +
+                                        (s.video_memory ? std::format(", {:.0f} MB", static_cast<double>(s.video_memory) / (1 << 20)) : ""));
+    ImGui::End();
+    ImGui::PopFont();
+    ImGui::PopStyleVar(2);
 }
 
 void Overlay::draw_stop() {
@@ -93,80 +228,65 @@ void Overlay::draw_stop() {
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(std::min(io.DisplaySize.x * 0.9f, 900.0f * ImGui::GetStyle().FontScaleMain), 0));
-    ImGui::SetNextWindowBgAlpha(0.96f);
+    ImGui::SetNextWindowSize(ImVec2(std::min(io.DisplaySize.x * 0.9f, 46.0f * em()), 0));
+    ImGui::SetNextWindowBgAlpha(0.97f);
     ImGui::Begin("The game stopped", nullptr,
                  ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
     wrapped("The recompiled game stopped on purpose at a point this build does not support yet. Nothing crashed; the "
             "reason is below, and the same text is in data/local/reports.");
-    ImGui::Separator();
-    text("Stop: " + stop.reason);
-    if (!stop.text.empty()) wrapped(stop.text);
-    if (!stop.function.empty()) wrapped(stop.function);
-    ImGui::Separator();
-    if (ImGui::Button("Quit")) app_.request_quit();
+    section("Stop");
+    text(stop.reason);
+    if (!stop.text.empty()) muted(stop.text);
+    if (!stop.function.empty()) muted(stop.function);
+    ImGui::Dummy(ImVec2(0, em() * 0.4f));
+    if (primary_button("Quit")) app_.request_quit();
     ImGui::SameLine();
     if (ImGui::Button("Copy the stop to the clipboard"))
         SDL_SetClipboardText((stop.reason + "\n" + stop.text + "\n" + stop.function).c_str());
     ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("F1 opens the settings");
     ImGui::End();
 }
 
 void Overlay::draw_settings() {
     ImGuiIO& io = ImGui::GetIO();
-    const float scale = ImGui::GetStyle().FontScaleMain;
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(
-        ImVec2(std::min(io.DisplaySize.x * 0.94f, 980.0f * scale), std::min(io.DisplaySize.y * 0.9f, 640.0f * scale)));
+        ImVec2(std::min(io.DisplaySize.x * 0.94f, 50.0f * em()), std::min(io.DisplaySize.y * 0.9f, 36.0f * em())));
     bool open = true;
     const Settings before = app_.settings();
-    ImGui::Begin("New Moon: settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::Begin("New Moon \xe2\x80\x94 Settings###settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    // The tabs' contents scroll in a region of their own above the footer, which stays at the bottom.
+    const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2 + 1;
     if (ImGui::BeginTabBar("sections", ImGuiTabBarFlags_FittingPolicyScroll)) {
         const int selected = selected_tab_.exchange(-1);
-        const auto flags = [&](int index) {
-            return selected == index ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+        const auto tab = [&](const char* name, int index, void (Overlay::*body)()) {
+            if (!ImGui::BeginTabItem(name, nullptr, selected == index ? ImGuiTabItemFlags_SetSelected : 0)) return;
+            ImGui::BeginChild("content", ImVec2(0, -footer), ImGuiChildFlags_None, ImGuiWindowFlags_None);
+            ImGui::Dummy(ImVec2(0, em() * 0.1f));
+            (this->*body)();
+            ImGui::EndChild();
+            ImGui::EndTabItem();
         };
-        if (ImGui::BeginTabItem("Display", nullptr, flags(0))) {
-            tab_display();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("System", nullptr, flags(1))) {
-            tab_system();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Enhancements", nullptr, flags(2))) {
-            tab_enhancements();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Audio", nullptr, flags(3))) {
-            tab_audio();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Controls", nullptr, flags(4))) {
-            tab_controls();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Memory cards", nullptr, flags(5))) {
-            tab_cards();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Game files", nullptr, flags(6))) {
-            tab_files();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Advanced", nullptr, flags(7))) {
-            tab_advanced();
-            ImGui::EndTabItem();
-        }
+        tab("Display", 0, &Overlay::tab_display);
+        tab("System", 1, &Overlay::tab_system);
+        tab("Enhancements", 2, &Overlay::tab_enhancements);
+        tab("Audio", 3, &Overlay::tab_audio);
+        tab("Controls", 4, &Overlay::tab_controls);
+        tab("Memory cards", 5, &Overlay::tab_cards);
+        tab("Game files", 6, &Overlay::tab_files);
+        tab("Advanced", 7, &Overlay::tab_advanced);
         ImGui::EndTabBar();
     }
     ImGui::Separator();
+    const float right_edge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
     if (ImGui::Button("Restore all defaults")) ImGui::OpenPopup("Restore all defaults?");
     if (ImGui::BeginPopupModal("Restore all defaults?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         text("Every setting goes back to its default, including the controls.");
-        if (ImGui::Button("Restore")) {
+        ImGui::Dummy(ImVec2(0, em() * 0.3f));
+        if (primary_button("Restore")) {
             app_.restore_defaults(0);
             ImGui::CloseCurrentPopup();
         }
@@ -175,11 +295,17 @@ void Overlay::draw_settings() {
         ImGui::EndPopup();
     }
     ImGui::SameLine();
-    if (ImGui::Button("Resume (F1)")) open = false;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("The game is paused while this is open.");
+    // Quit and Resume at the right.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float quit_w = ImGui::CalcTextSize("Quit the game").x + style.FramePadding.x * 2;
+    const float resume_w = ImGui::CalcTextSize("Resume (F1)").x + style.FramePadding.x * 2;
     ImGui::SameLine();
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right_edge - quit_w - resume_w - style.ItemSpacing.x));
     if (ImGui::Button("Quit the game")) app_.request_quit();
     ImGui::SameLine();
-    ImGui::TextDisabled("The game is paused while this is open.");
+    if (primary_button("Resume (F1)")) open = false;
     ImGui::End();
     if (!(before == app_.settings())) app_.settings_changed();
     if (!open) app_.set_overlay_open(false);
@@ -187,42 +313,49 @@ void Overlay::draw_settings() {
 
 void Overlay::tab_display() {
     DisplaySettings& d = app_.settings().display;
+    section("Window");
     int mode = static_cast<int>(d.mode);
-    if (combo("Window mode", mode, {"Windowed", "Borderless fullscreen", "Fullscreen"}))
-        d.mode = static_cast<WindowMode>(mode);
+    row("Mode");
+    if (combo("##mode", mode, {"Windowed", "Borderless fullscreen", "Fullscreen"})) d.mode = static_cast<WindowMode>(mode);
     const auto& monitors = app_.monitors();
     if (!monitors.empty()) {
         d.monitor = std::clamp(d.monitor, 0, static_cast<int>(monitors.size()) - 1);
-        combo("Monitor", d.monitor, monitors);
+        row("Monitor");
+        combo("##monitor", d.monitor, monitors);
     }
-    const int scale = effective_resolution_scale(app_.settings().enhancements);
-    text(std::format("Internal resolution: {}x{}", scale,
-                     scale == 1 ? " (native, the reference)" : " (an enhancement: see the Enhancements tab)"));
-    ImGui::TextDisabled(effective_widescreen(app_.settings().enhancements) ? "The game is shown at 16:9 (widescreen)."
-                                                                              : "The game is shown at 4:3, pillarboxed.");
-    ImGui::Checkbox("VSync", &d.vsync);
-    ImGui::TextDisabled("The game's own pace is 59.94 frames a second on any monitor; VSync only decides tearing.");
+    row("VSync");
+    ImGui::Checkbox("##vsync", &d.vsync);
+    note("The game's own pace is 59.94 frames a second on any monitor; VSync only decides tearing.");
     u32 w = 0, h = 0;
     app_.window_pixel_size(w, h);
-    text(std::format("Window: {} x {} pixels", w, h));
-    if (ImGui::Button("Restore display defaults")) app_.restore_defaults(1);
+    value_row("Size", std::format("{} x {} pixels", w, h));
+
+    section("Picture");
+    const int scale = effective_resolution_scale(app_.settings().enhancements);
+    value_row("Internal resolution", scale == 1 ? std::string("1x (native, the reference)") : std::format("{}x", scale));
+    value_row("Aspect", effective_widescreen(app_.settings().enhancements) ? "16:9 (widescreen)" : "4:3, pillarboxed");
+    note("Both are enhancements: see the Enhancements tab.");
+    if (restore_button("Restore display defaults")) app_.restore_defaults(1);
 }
 
 void Overlay::tab_system() {
     SystemSettings& s = app_.settings().system;
-    ImGui::Checkbox("Use this computer's time zone", &s.time_zone_from_host);
+    section("Clock");
+    row("Time zone");
+    ImGui::Checkbox("Use this computer's##tz", &s.time_zone_from_host);
     if (s.time_zone_from_host) {
-        const int m = host_time_zone_minutes();
-        text(std::format("UTC{}{:02}:{:02}", m < 0 ? '-' : '+', std::abs(m) / 60, std::abs(m) % 60));
+        value_row("Offset", utc_offset(host_time_zone_minutes()));
     } else {
-        ImGui::SliderInt("Offset from UTC (minutes)", &s.time_zone_minutes, -12 * 60, 14 * 60);
-        const int m = s.time_zone_minutes;
-        text(std::format("UTC{}{:02}:{:02}", m < 0 ? '-' : '+', std::abs(m) / 60, std::abs(m) % 60));
+        row("Offset (minutes)");
+        ImGui::SliderInt("##offset", &s.time_zone_minutes, -12 * 60, 14 * 60);
+        note(utc_offset(s.time_zone_minutes));
     }
     int format = static_cast<int>(s.date_format);
-    if (combo("Date format", format, {"Year/Month/Day", "Month/Day/Year", "Day/Month/Year"}))
+    row("Date format");
+    if (combo("##date", format, {"Year/Month/Day", "Month/Day/Year", "Day/Month/Year"}))
         s.date_format = static_cast<DateFormat>(format);
-    ImGui::Checkbox("24-hour clock", &s.clock_24h);
+    row("24-hour clock");
+    ImGui::Checkbox("##24h", &s.clock_24h);
     const system::DateTime now = system::date_time_from_unix(system::host_unix_seconds(), time_zone_minutes(s));
     const std::string date =
         s.date_format == DateFormat::YearMonthDay   ? std::format("{:04}/{:02}/{:02}", now.year, now.month, now.day)
@@ -231,22 +364,24 @@ void Overlay::tab_system() {
     const int hour12 = now.hour % 12 == 0 ? 12 : now.hour % 12;
     const std::string clock = s.clock_24h ? std::format("{:02}:{:02}", now.hour, now.minute)
                                           : std::format("{}:{:02} {}", hour12, now.minute, now.hour < 12 ? "AM" : "PM");
-    text("The console would show: " + date + "  " + clock);
-    ImGui::Separator();
-    text("Language: English.   Screen: 4:3.");
-    ImGui::TextDisabled(
-        "The console answers these as its system configuration. They are read when the game starts, so a change");
-    ImGui::TextDisabled(
-        "takes effect the next time you start it. The time on memory card entries uses the host's clock.");
-    if (ImGui::Button("Restore system defaults")) app_.restore_defaults(2);
+    value_row("The console shows", date + "   " + clock);
+
+    section("Console");
+    value_row("Language", "English");
+    value_row("Screen", "4:3");
+    note("The console answers these as its system configuration. They are read when the game starts, so a change takes "
+         "effect the next time you start it. The time on memory card entries uses this computer's clock.");
+    if (restore_button("Restore system defaults")) app_.restore_defaults(2);
 }
 
 void Overlay::tab_enhancements() {
     EnhancementSettings& e = app_.settings().enhancements;
-    ImGui::Checkbox("Original (every enhancement off)", &e.original);
-    wrapped("Each enhancement is off by default and behind this one switch, which keeps their settings for when it is "
-            "turned off again. The accuracy checks always run with them off.");
-    ImGui::Separator();
+    row("Original");
+    ImGui::Checkbox("Every enhancement off##original", &e.original);
+    note("Each enhancement is off by default and behind this one switch, which keeps their settings for when it is "
+         "turned off again. The accuracy checks always run with them off.");
+
+    section("Internal resolution");
     ImGui::BeginDisabled(e.original);
     // The sizes shown are for the game's 640 x 448 display buffer (R-PRESENT).
     std::vector<std::string> scales;
@@ -254,63 +389,76 @@ void Overlay::tab_enhancements() {
         scales.push_back(s == 1 ? std::string("1x native, 640 x 448 (the reference)")
                                 : std::format("{}x, {} x {}", s, 640 * s, 448 * s));
     int index = std::clamp(e.resolution_scale, 1, 8) - 1;
-    if (combo("Internal resolution", index, scales)) e.resolution_scale = index + 1;
+    row("Scale");
+    if (combo("##scale", index, scales)) e.resolution_scale = index + 1;
     ImGui::EndDisabled();
-    wrapped("Draws the game's 2D and 3D at a multiple of its native resolution: sharper edges and geometry. Textures stay "
-            "as the disc has them, and the picture is averaged down to the window when it is larger. 3x suits a 1080p "
-            "screen and 5x a 4K one; each step costs the graphics card the square of the scale. It takes effect at the "
-            "next frame.");
-    ImGui::Separator();
+    note("Draws the game's 2D and 3D at a multiple of its native resolution: sharper edges and geometry. Textures stay as "
+         "the disc has them, and the picture is averaged down to the window when it is larger. 3x suits a 1080p screen "
+         "and 5x a 4K one; each step costs the graphics card the square of the scale.");
+
+    section("Widescreen");
     ImGui::BeginDisabled(e.original);
-    ImGui::Checkbox("Widescreen (16:9)", &e.widescreen);
+    row("16:9");
+    ImGui::Checkbox("##widescreen", &e.widescreen);
     ImGui::EndDisabled();
-    wrapped("Widens the game's 3D cameras to 16:9, so more of each scene is drawn at the sides. HUD panels at the "
-            "corners move out to the screen's edges; text boxes, menus and full-screen pictures stay in the middle, "
-            "and movies keep their 4:3 shape with black bars. It takes effect at the next frame.");
-    if (ImGui::Button("Restore enhancement defaults")) app_.restore_defaults(3);
+    note("Widens the game's 3D cameras to 16:9, so more of each scene is drawn at the sides. HUD panels at the corners "
+         "move out to the screen's edges; text boxes, menus and full-screen pictures stay in the middle, and movies keep "
+         "their 4:3 shape with black bars.");
+    ImGui::Dummy(ImVec2(0, em() * 0.2f));
+    muted("Changes take effect at the next frame.");
+    if (restore_button("Restore enhancement defaults")) app_.restore_defaults(3);
 }
 
 void Overlay::tab_audio() {
     AudioSettings& a = app_.settings().audio;
+    section("Output");
     int percent = static_cast<int>(a.volume * 100.0f + 0.5f);
-    if (ImGui::SliderInt("Volume", &percent, 0, 100, "%d%%")) a.volume = static_cast<float>(percent) / 100.0f;
+    row("Volume");
+    if (ImGui::SliderInt("##volume", &percent, 0, 100, "%d%%")) a.volume = static_cast<float>(percent) / 100.0f;
     std::vector<std::string> names{"System default"};
     for (const std::string& n : app_.audio_devices()) names.push_back(n);
     int index = 0;
     for (size_t i = 0; i < app_.audio_devices().size(); ++i)
         if (app_.audio_devices()[i] == a.device) index = static_cast<int>(i) + 1;
-    if (combo("Output device", index, names)) a.device = index == 0 ? std::string() : names[static_cast<size_t>(index)];
-    text(std::format("Playing on: {}", app_.audio().is_open()
-                                           ? app_.audio().device_name()
-                                           : std::string("no device (the game runs without sound)")));
-    ImGui::TextDisabled("Audio pauses with this window. The mixer is not connected yet: the device plays silence.");
-    if (ImGui::Button("Restore audio defaults")) app_.restore_defaults(4);
+    row("Device");
+    if (combo("##device", index, names)) a.device = index == 0 ? std::string() : names[static_cast<size_t>(index)];
+    value_row("Playing on", app_.audio().is_open() ? app_.audio().device_name()
+                                                   : std::string("no device (the game runs without sound)"));
+    note("Audio pauses while this window is open.");
+    if (restore_button("Restore audio defaults")) app_.restore_defaults(4);
 }
 
 void Overlay::tab_controls() {
     ControlSettings& c = app_.settings().controls;
     const bool ps = c.playstation_labels;
+    section("Pad");
     int labels = ps ? 0 : 1;
-    if (combo("Names", labels, {"PlayStation labels (Cross, Circle ...)", "Positions (South, East ...)"}))
+    row("Button names");
+    if (combo("##names", labels, {"PlayStation (Cross, Circle ...)", "Positions (South, East ...)"}))
         c.playstation_labels = labels == 0;
     int rumble = static_cast<int>(c.rumble * 100.0f + 0.5f);
-    if (ImGui::SliderInt("Rumble strength", &rumble, 0, 100, "%d%%")) c.rumble = static_cast<float>(rumble) / 100.0f;
+    row("Rumble strength");
+    if (ImGui::SliderInt("##rumble", &rumble, 0, 100, "%d%%")) c.rumble = static_cast<float>(rumble) / 100.0f;
     int dead = static_cast<int>(c.dead_zone * 100.0f + 0.5f);
-    if (ImGui::SliderInt("Stick dead zone", &dead, 0, 60, "%d%%")) c.dead_zone = static_cast<float>(dead) / 100.0f;
-    text(app_.input().gamepad_connected() ? "Gamepad: " + app_.input().gamepad_name()
-                                          : std::string("Gamepad: none (the keyboard drives the pad)"));
-    text(std::format("The game has the pad in {} mode.", app_.live_pad().mode.load() == 0x73 ? "analog" : "digital"));
-    ImGui::Separator();
+    row("Stick dead zone");
+    if (ImGui::SliderInt("##dead", &dead, 0, 60, "%d%%")) c.dead_zone = static_cast<float>(dead) / 100.0f;
+    value_row("Gamepad", app_.input().gamepad_connected() ? app_.input().gamepad_name()
+                                                          : std::string("none (the keyboard drives the pad)"));
+    value_row("Pad mode", app_.live_pad().mode.load() == 0x73 ? "analog (the game set it)" : "digital (the game set it)");
+
+    section("Buttons");
     const int active = app_.rebinding();
     if (active >= 0) {
-        text(std::format("Press a {} for {} ... (Escape cancels)", app_.rebinding_keyboard() ? "key" : "gamepad button",
-                         input::control_name(static_cast<input::Control>(active), ps)));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(kNotice, "Press a %s for %s ... (Escape cancels)",
+                           app_.rebinding_keyboard() ? "key" : "gamepad button",
+                           std::string(input::control_name(static_cast<input::Control>(active), ps)).c_str());
+        ImGui::SameLine();
         if (ImGui::Button("Cancel")) app_.cancel_rebind();
     }
+    // The whole tab scrolls; the table has no scrolling of its own.
     if (ImGui::BeginTable("bindings", 4,
-                          ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
-                          ImVec2(0, ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 2.2f))) {
-        ImGui::TableSetupScrollFreeze(0, 1);
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerH)) {
         ImGui::TableSetupColumn("Control");
         ImGui::TableSetupColumn("Keyboard");
         ImGui::TableSetupColumn("Gamepad");
@@ -322,6 +470,7 @@ void Overlay::tab_controls() {
             ImGui::PushID(static_cast<int>(i));
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
             text(std::string(input::control_name(control, ps)));
             ImGui::TableNextColumn();
             const bool key_active = active == static_cast<int>(i) && app_.rebinding_keyboard();
@@ -339,10 +488,11 @@ void Overlay::tab_controls() {
                                   ImVec2(-FLT_MIN, 0)))
                     app_.begin_rebind(control, false);
             } else {
+                ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("the stick");
             }
             ImGui::TableNextColumn();
-            if (ImGui::SmallButton("Clear")) {
+            if (ImGui::Button("Clear")) {
                 input::clear_key(c.bindings, control);
                 if (i < input::kButtonCount) input::clear_button(c.bindings, control);
             }
@@ -350,55 +500,65 @@ void Overlay::tab_controls() {
         }
         ImGui::EndTable();
     }
-    if (ImGui::Button("Restore control defaults")) app_.restore_defaults(5);
+    if (restore_button("Restore control defaults")) app_.restore_defaults(5);
 }
 
 void Overlay::tab_cards() {
-    wrapped(
-        "Each slot is a folder in data/user/memcards; each save is a folder in it. Import and export use .psu files "
-        "(uLaunchELF and mymc). A Persona 3 save (BASLUS-21569Save...) imported here is the one FES reads for its "
-        "carry-over.");
-    if (!app_.card_message().empty())
-        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.4f, 1), "%s", app_.card_message().c_str());
+    muted("Each slot is a folder in data/user/memcards; each save is a folder in it. Import and export use .psu files "
+          "(uLaunchELF and mymc). A Persona 3 save (BASLUS-21569Save...) imported here is the one FES reads for its "
+          "carry-over.");
+    if (!app_.card_message().empty()) ImGui::TextColored(kNotice, "%s", app_.card_message().c_str());
     for (int slot = 0; slot < static_cast<int>(memcard::kSlots); ++slot) {
         ImGui::PushID(slot);
-        ImGui::Separator();
         const auto& saves = app_.saves(slot);
         u64 used = 0;
         for (const auto& s : saves) used += s.clusters;
-        text(std::format("Slot {}: {} saves, about {} KB of {} KB used", slot + 1, saves.size(), used,
-                         memcard::kAllocatableClusters));
-        if (ImGui::SmallButton("Import a .psu save...")) app_.post_job({CardJob::Kind::Import, slot, {}, {}});
+        section(std::format("Slot {}", slot + 1).c_str());
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", std::format("{} save{}, about {} KB of {} KB used", saves.size(),
+                                              saves.size() == 1 ? "" : "s", used, memcard::kAllocatableClusters).c_str());
+        if (ImGui::Button("Import a .psu save...")) app_.post_job({CardJob::Kind::Import, slot, {}, {}});
         ImGui::SameLine();
-        if (ImGui::SmallButton("Import a card image...")) app_.post_job({CardJob::Kind::ImportImage, slot, {}, {}});
+        if (ImGui::Button("Import a card image...")) app_.post_job({CardJob::Kind::ImportImage, slot, {}, {}});
         ImGui::SameLine();
-        if (ImGui::SmallButton("Export as a card image...")) app_.post_job({CardJob::Kind::ExportImage, slot, {}, {}});
+        if (ImGui::Button("Export as a card image...")) app_.post_job({CardJob::Kind::ExportImage, slot, {}, {}});
         ImGui::SameLine();
-        if (ImGui::SmallButton("Refresh")) app_.request_refresh_lists();
-        if (saves.empty()) ImGui::TextDisabled("  no saves");
-        for (const memcard::SaveInfo& s : saves) {
-            ImGui::PushID(s.folder.c_str());
-            std::string line = s.folder;
-            if (!s.title.empty()) line += "   " + s.title;
-            if (s.carry_over) line += "   (Persona 3 carry-over)";
-            text("  " + line);
-            ImGui::SameLine();
-            ImGui::TextDisabled("%u files, %llu bytes", s.files, static_cast<unsigned long long>(s.bytes));
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Export .psu...")) app_.post_job({CardJob::Kind::Export, slot, s.folder, {}});
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Delete")) {
-                confirm_delete_ = s.folder;
-                confirm_slot_ = slot;
-                ImGui::OpenPopup("Delete this save?");
+        if (ImGui::Button("Refresh")) app_.request_refresh_lists();
+        if (!saves.empty() &&
+            ImGui::BeginTable("saves", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerH)) {
+            ImGui::TableSetupColumn("Save");
+            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed);
+            for (const memcard::SaveInfo& s : saves) {
+                ImGui::PushID(s.folder.c_str());
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                text(s.title.empty() ? s.folder : s.title);
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s%s", s.title.empty() ? "" : s.folder.c_str(), s.carry_over ? "   Persona 3 carry-over" : "");
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("%u files, %llu bytes", s.files, static_cast<unsigned long long>(s.bytes));
+                ImGui::TableNextColumn();
+                if (ImGui::Button("Export .psu...")) app_.post_job({CardJob::Kind::Export, slot, s.folder, {}});
+                ImGui::SameLine();
+                if (ImGui::Button("Delete")) {
+                    confirm_delete_ = s.folder;
+                    confirm_slot_ = slot;
+                    ImGui::OpenPopup("Delete this save?");
+                }
+                ImGui::PopID();
             }
-            ImGui::PopID();
+            ImGui::EndTable();
         }
+        if (saves.empty()) ImGui::TextDisabled("No saves.");
         ImGui::PopID();
     }
     if (ImGui::BeginPopupModal("Delete this save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         text(std::format("{} in slot {} will be deleted. This cannot be undone.", confirm_delete_, confirm_slot_ + 1));
-        if (ImGui::Button("Delete")) {
+        ImGui::Dummy(ImVec2(0, em() * 0.3f));
+        if (primary_button("Delete")) {
             app_.post_job({CardJob::Kind::Delete, confirm_slot_, confirm_delete_, {}});
             ImGui::CloseCurrentPopup();
         }
@@ -406,51 +566,55 @@ void Overlay::tab_cards() {
         if (ImGui::Button("Keep it")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
-    ImGui::Separator();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    wrapped("Card images are whole 8 MB .ps2 cards (PCSX2 and mymc). Importing one adds its saves to the slot and "
-            "replaces saves of the same name; exporting writes every save of the slot.");
-    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(0, em() * 0.3f));
+    muted("Card images are whole 8 MB .ps2 cards (PCSX2 and mymc). Importing one adds its saves to the slot and replaces "
+          "saves of the same name; exporting writes every save of the slot.");
 }
 
 void Overlay::tab_files() {
     const GameStatus& g = app_.game_status();
-    text("Game: Shin Megami Tensei: Persona 3 FES (USA), " + g.serial);
-    text("Disc image: " + (g.iso_found ? g.iso_path : std::string("not found")));
+    section("Game");
+    value_row("Title", "Shin Megami Tensei: Persona 3 FES (USA)");
+    value_row("Serial", g.serial);
+    section("Disc image");
+    value_row("File", g.iso_found ? g.iso_path : std::string("not found"));
     if (g.iso_found)
-        text(std::format("Size: {} ({})", format_size(g.iso_size),
-                         g.size_matches ? "as expected" : "NOT the supported size"));
+        value_row("Size", std::format("{} ({})", format_size(g.iso_size), g.size_matches ? "as expected" : "NOT the supported size"));
+    section("Checks");
     yes_no("Disc image found", g.iso_found);
-    yes_no("Disc image has the supported size", g.size_matches);
-    yes_no("Executable and disc index extracted", g.extracted);
-    yes_no("Recompiled game code built into this program", g.guest_built);
-    ImGui::Separator();
-    text("Supported disc SHA-256 (Redump 4125):");
+    yes_no("Supported size", g.size_matches);
+    yes_no("Executable and index extracted", g.extracted);
+    yes_no("Game code built in", g.guest_built);
+    row("Supported SHA-256");
     ImGui::TextDisabled("%s", g.expected_sha256.c_str());
-    wrapped("The full hash check runs in the installer (Install.cmd, or p3fes --install), which also explains a wrong "
-            "region, "
-            "a different game or a bad dump in plain words. The ISO is only ever read.");
+    note("Redump 4125. The full hash check runs in the installer (Install.cmd, or p3fes --install), which also explains a "
+         "wrong region, a different game or a bad dump in plain words. The ISO is only ever read.");
 }
 
 void Overlay::tab_advanced() {
     system::FramePacer& pacer = app_.pacer();
     const auto span = pacer.span();
     const double seconds = span.last_ns > span.first_ns ? static_cast<double>(span.last_ns - span.first_ns) / 1e9 : 0;
-    text(std::format("Blanks delivered: {}   hitches: {}   worst lateness: {:.2f} ms", pacer.vblanks(), pacer.hitches(),
-                     pacer.max_late_ms()));
+    section("Pacing");
+    value_row("Blanks delivered", std::format("{}", pacer.vblanks()));
+    value_row("Hitches", std::format("{}   (worst lateness {:.2f} ms)", pacer.hitches(), pacer.max_late_ms()));
     if (seconds > 1.0)
-        text(std::format("Measured rate: {:.2f} blanks a second (the display runs at 59.94)",
-                         static_cast<double>(span.last_field - span.first_field) / seconds));
-    text(std::format("EE time of the last frame: {:.2f} ms   render thread: {:.2f} ms",
-                     static_cast<double>(pacer.last().ee_ms), app_.presenter().last_render_ms()));
-    text(std::format("Audio: {} frames pulled from the mixer, {} of silence", app_.audio().frames_pulled(),
-                     app_.audio().frames_silent()));
-    text(std::format("Controller reads by the game: {}", app_.live_pad().reads.load()));
-    ImGui::Separator();
+        value_row("Measured rate", std::format("{:.2f} blanks a second (the display runs at 59.94)",
+                                               static_cast<double>(span.last_field - span.first_field) / seconds));
+    value_row("Last frame", std::format("EE {:.2f} ms, render thread {:.2f} ms", static_cast<double>(pacer.last().ee_ms),
+                                        app_.presenter().last_render_ms()));
+    value_row("Audio", std::format("{} frames from the mixer, {} of silence", app_.audio().frames_pulled(),
+                                   app_.audio().frames_silent()));
+    value_row("Pad reads", std::format("{}", app_.live_pad().reads.load()));
+    section("Overlay");
+    row("Technical overlay");
+    ImGui::Checkbox("Show over the game (F3)##stats", &app_.settings().display.stats_overlay);
+    note("Frame rate and frame times, the time each part of a frame takes, what the renderer drew and at what size.");
+    section("Captures");
     if (ImGui::Button("Capture the next frame (F9)")) app_.captures().request_frame();
     ImGui::SameLine();
     if (ImGui::Button("Capture 5 seconds of performance (F10)")) app_.captures().request_performance();
-    text("Captures go to data/local/debug. The game runs while one is taken, so close this window first.");
+    muted("Captures go to data/local/debug. The game runs while one is taken, so close this window first.");
 }
 
 } // namespace p3fes::ui

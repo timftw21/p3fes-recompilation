@@ -6,6 +6,7 @@
 // stopped and its services were torn down) the SDL thread composes from the presenter's own image.
 // One lock (App::mutex) covers the swap chain, the overlay and the settings.
 
+#include <array>
 #include <atomic>
 #include <string>
 #include <vector>
@@ -18,6 +19,22 @@ struct SDL_Window;
 namespace p3fes::ui {
 
 class App;
+
+// What the technical overlay (F3) shows of the renderer: kept by the render thread at each of the game's presents and
+// read by the overlay, both under App's lock.
+struct LiveStats {
+    static constexpr size_t kHistory = 120;
+    std::array<float, kHistory> interval_ms{}; // host time between the game's presents, oldest first
+    size_t count = 0;                          // intervals recorded so far (at most kHistory)
+    double last_present_ms = 0;
+    double render_ms = 0, gpu_ms = -1; // the render thread's time for the last list; the GPU's, a few lists back
+    u64 draws = 0, mesh_draws = 0, vertices = 0, state_changes = 0, texture_uploads = 0, target_switches = 0;
+    u32 scale = 1, image_w = 0, image_h = 0;
+    bool widescreen = false, warp = false;
+    std::string adapter;
+    u64 video_memory = 0;
+    double video_memory_at_ms = 0;
+};
 
 class Presenter final : public render::FrameSink {
 public:
@@ -48,6 +65,8 @@ public:
     // Compositions skipped because the display had not yet taken the previous frame.
     u64 frames_skipped() const { return skipped_.load(); }
     double last_render_ms() const { return last_render_ms_.load(); }
+    // Under App's lock.
+    const LiveStats& live_stats() const { return stats_; }
     std::string error() const;
 
 private:
@@ -76,6 +95,8 @@ private:
     u32 capture_w_ = 0, capture_h_ = 0;
     mutable std::string error_;
     double list_start_ms_ = 0;
+    LiveStats stats_;
+    void record_stats(render::Renderer& renderer, double render_ms);
 };
 
 } // namespace p3fes::ui

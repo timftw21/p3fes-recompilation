@@ -425,6 +425,12 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
     if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
         switch (e.key.scancode) {
         case SDL_SCANCODE_F1: set_overlay_open(!overlay_.is_open()); return;
+        case SDL_SCANCODE_F3: {
+            std::lock_guard lock(mutex_);
+            settings_.display.stats_overlay = !settings_.display.stats_overlay;
+            settings_changed();
+            return;
+        }
         case SDL_SCANCODE_F9:
             captures_.request_frame();
             overlay_.toast("Capturing the next frame ...");

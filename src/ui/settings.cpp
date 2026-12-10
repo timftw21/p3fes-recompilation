@@ -60,7 +60,7 @@ std::string settings_to_json(const Settings& s) {
     j.field("version", kSettingsVersion);
     j.key("display").begin_object();
     j.field("mode", window_mode_name(s.display.mode)).field("monitor", s.display.monitor);
-    j.field("vsync", s.display.vsync);
+    j.field("vsync", s.display.vsync).field("stats_overlay", s.display.stats_overlay);
     j.field("window_width", s.display.window_width).field("window_height", s.display.window_height);
     j.end_object();
     j.key("system").begin_object();
@@ -104,6 +104,7 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
                                                 : WindowMode::Windowed;
         s.display.monitor = clamp_to(d->number_or("monitor", 0), 0, 15);
         s.display.vsync = d->bool_or("vsync", true);
+        s.display.stats_overlay = d->bool_or("stats_overlay", false);
         s.display.window_width = clamp_to(d->number_or("window_width", 1280), 320, 16384);
         s.display.window_height = clamp_to(d->number_or("window_height", 960), 240, 16384);
     }

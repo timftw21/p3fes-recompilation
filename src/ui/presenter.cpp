@@ -1,5 +1,6 @@
 #include "ui/presenter.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -210,12 +211,37 @@ void Presenter::after_list(render::Renderer& renderer, const graphics::DrawList&
         std::lock_guard lock(app_.ui_mutex());
         alive_.store(true);
         if (!ensure_device(renderer)) return;
+        if (presented) record_stats(renderer, render_ms);
     }
     app_.captures().after_list(renderer, presented, render_ms);
     if (presented) {
         dirty_.store(false); // set again when the composition is skipped
         compose(&renderer, true);
     }
+}
+
+// The technical overlay's numbers at one of the game's presents (under App's lock). The adapter's memory is asked for once
+// a second.
+void Presenter::record_stats(render::Renderer& renderer, double render_ms) {
+    LiveStats& s = stats_;
+    const double now = now_ms();
+    if (s.last_present_ms > 0) {
+        if (s.count == LiveStats::kHistory)
+            std::rotate(s.interval_ms.begin(), s.interval_ms.begin() + 1, s.interval_ms.end());
+        else
+            ++s.count;
+        s.interval_ms[s.count - 1] = static_cast<float>(now - s.last_present_ms);
+    }
+    s.last_present_ms = now;
+    const render::FrameStats f = renderer.recent_stats(0);
+    s.render_ms = render_ms;
+    s.gpu_ms = renderer.recent_stats(3).gpu_ms; // a list's GPU time is known a few lists later
+    s.draws = f.draws, s.mesh_draws = f.mesh_draws, s.vertices = f.vertices, s.state_changes = f.state_changes;
+    s.texture_uploads = f.texture_uploads, s.target_switches = f.target_switches;
+    s.scale = renderer.scale(), s.widescreen = renderer.widescreen();
+    if (!renderer.presented_size(s.image_w, s.image_h)) s.image_w = s.image_h = 0;
+    if (s.adapter.empty()) s.adapter = renderer.device().adapter, s.warp = renderer.device().warp;
+    if (now - s.video_memory_at_ms > 1000.0) s.video_memory = renderer.video_memory_in_use(), s.video_memory_at_ms = now;
 }
 
 // Between lists: the overlay and any redraw the window asked for.
