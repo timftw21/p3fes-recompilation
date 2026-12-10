@@ -802,7 +802,7 @@ void spr_wait(Context&) {}
 //
 // The function stays translated (its bookkeeping of the raster and of the GS's memory is what the game's code reads
 // back); the native runs first, with the arguments the function was called with, and records what the call means in the
-// draw list. The standard function table is at 0x0077f040 (knowledge/renderware.tsv), RwStandardFunc being
+// draw list. The standard function table is at 0x0077f010 (knowledge/renderware.tsv), RwStandardFunc being
 // (void* pOut, void* pInOut, RwInt32 n). RwRaster's layout is RenderWare 3's (librw is the format reference): parent
 // +0, pixels +4, palette +8, width +0xc, height +0x10, depth +0x14, stride +0x18, type +0x20, flags +0x21, format
 // +0x23.
@@ -813,7 +813,7 @@ constexpr u32 kRasterWidth = 0x0C, kRasterHeight = 0x10, kRasterDepth = 0x14, kR
 constexpr u32 kRasterExtOffset = kGp - 0x4248;
 
 // The GS pixel format of a RenderWare raster: its palette bits and format nibble (rwRASTERFORMAT1555 0x100, 565 0x200,
-// 4444 0x300, LUM8 0x400, 8888 0x500, 888 0x600, 16 0x700, 24 0x800, 32 0x900, 555 0xA00; PAL4 0x2000, PAL8 0x4000)
+// 4444 0x300, LUM8 0x400, 8888 0x500, 888 0x600, 16 0x700, 24 0x800, 32 0x900, 555 0xA00; PAL8 0x2000, PAL4 0x4000)
 // as the game's rasters name them in the creation flags (G-RW-FORMAT, UNVERIFIED).
 u32 psm_of(u32 flags) {
     if (flags & 0x4000) return 0x14; // PSMT4 (rwRASTERFORMATPAL4)
