@@ -1,15 +1,34 @@
 @echo off
 rem Builds the project with Clang/LLVM, CMake and Ninja.
-rem Usage: Build.cmd [windows-release ^| windows-debug]
+rem Usage: Build.cmd [windows-release ^| windows-debug ^| pgo]
+rem   pgo: trains profile-guided optimization on the benchmark scenarios (DESIGN.txt section 7): builds the
+rem   instrumented windows-pgo-gen preset, runs `p3fes-tool bench` with it (the scenarios' input scripts are local:
+rem   knowledge/bench_scenarios.tsv), merges the profiles into data\local\pgo\p3fes.profdata and builds windows-release,
+rem   which uses that profile from then on. Train again after regenerating the guest code.
 setlocal
 set "PRESET=%~1"
 if "%PRESET%"=="" set "PRESET=windows-release"
 cd /d "%~dp0"
 
 if not defined VCToolsInstallDir call :vs_environment || exit /b 1
+if /i "%PRESET%"=="pgo" goto :pgo
 
 cmake --preset %PRESET% || exit /b 1
 cmake --build --preset %PRESET% || exit /b 1
+exit /b 0
+
+:pgo
+cmake --preset windows-pgo-gen || exit /b 1
+cmake --build --preset windows-pgo-gen || exit /b 1
+if exist "data\local\pgo\raw" rmdir /s /q "data\local\pgo\raw"
+mkdir "data\local\pgo\raw" || exit /b 1
+rem Each process of the benchmark writes its own profile (%%p is its process id).
+set "LLVM_PROFILE_FILE=%~dp0data\local\pgo\raw\p3fes-%%p.profraw"
+"build\pgo-gen\p3fes-tool.exe" bench --repeat 1 --no-profile --out "data\local\pgo\training_bench.json" || exit /b 1
+set "LLVM_PROFILE_FILE="
+llvm-profdata merge -o "data\local\pgo\p3fes.profdata" "data\local\pgo\raw" || exit /b 1
+cmake --preset windows-release -DP3FES_PGO=AUTO || exit /b 1
+cmake --build --preset windows-release || exit /b 1
 exit /b 0
 
 :vs_environment

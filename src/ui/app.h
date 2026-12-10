@@ -46,7 +46,9 @@ struct GameStatus {
 
 struct CardJob {
     // Import and Export ask for a file first (the dialog posts ImportFile or ExportFile when one is chosen).
-    enum class Kind { Import, Export, ImportFile, ExportFile, Delete, Refresh } kind = Kind::Refresh;
+    enum class Kind {
+        Import, Export, ImportFile, ExportFile, ImportImage, ExportImage, ImportImageFile, ExportImageFile, Delete, Refresh
+    } kind = Kind::Refresh;
     int slot = 0;
     std::string folder;
     fs::path file;

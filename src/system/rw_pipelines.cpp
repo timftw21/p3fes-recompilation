@@ -398,10 +398,14 @@ void ps2all_record(Context& c) {
                 built->uv2.push_back(rdf(texcoords2 + 8 * k)), built->uv2.push_back(rdf(texcoords2 + 8 * k + 4));
             }
             if (has_normals) {
+                // As the PS2 instance data holds them (V-PS2ALL-NORMALS): a signed byte, trunc(n * 127), which the programs
+                // scale by 1 / 128 (I = 0.0078125) and never renormalize. A world sector stores the byte already.
                 index = std::min(index, vertex_count - 1);
-                for (u32 k = 0; k < 3; ++k)
-                    out_normals.push_back(is_sector ? float(guest_read<s8>(normals + 4 * index + k)) / 128.0f
-                                                 : rdf(normals + 12 * index + 4 * k));
+                for (u32 k = 0; k < 3; ++k) {
+                    const float n = is_sector ? float(guest_read<s8>(normals + 4 * index + k))
+                                              : std::clamp(std::trunc(rdf(normals + 12 * index + 4 * k) * 127.0f), -128.0f, 127.0f);
+                    out_normals.push_back(n / 128.0f);
+                }
             }
         };
         const auto index_at = [&](u32 i) { return u32{guest_read<u16>(indices + 2 * i)}; };
@@ -467,8 +471,15 @@ void ps2all_record(Context& c) {
     if (lights) {
         t.lit = 1.0f;
         if (!is_sector) {
+            // The programs light in object space: the lights come in through M^T / s^2 (VU1 quadwords 976 to 978, each row
+            // 1 / s long) and are scaled back by s (quadword 979.w), so a scaled atomic is lit as if it were not scaled
+            // (V-PS2ALL-LIGHT-SCALE). s is the length of the LTM's up row (0.90218 for a character whose right row is
+            // 0.9499 long: the VU1 reference machine shows 0.9022). The normal matrix is therefore the LTM over s.
+            const float ux = rdf(frame + 0x60), uy = rdf(frame + 0x64), uz = rdf(frame + 0x68);
+            const float s = std::sqrt(ux * ux + uy * uy + uz * uz);
+            const float inv = s > 0.0f ? 1.0f / s : 1.0f;
             for (u32 r = 0; r < 3; ++r)
-                for (u32 k = 0; k < 3; ++k) t.normal_matrix[r * 4 + k] = rdf(frame + 0x50 + 16 * r + 4 * k);
+                for (u32 k = 0; k < 3; ++k) t.normal_matrix[r * 4 + k] = rdf(frame + 0x50 + 16 * r + 4 * k) * inv;
         }
         const float surface_ambient = rdf(material + 0xC), surface_diffuse = rdf(material + 0x14);
         u32 directional = 0;

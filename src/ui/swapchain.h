@@ -17,12 +17,19 @@ using Microsoft::WRL::ComPtr;
 
 class SwapChain {
 public:
-    // Creates the swap chain for `hwnd` at a size in pixels. False with a message when it cannot.
-    bool create(ID3D11Device* device, void* hwnd, u32 width, u32 height, std::string& error);
+    // Creates the swap chain for `hwnd` at a size in pixels. False with a message when it cannot. `non_blocking`:
+    // the caller asks ready() before each present, so a display slower than the caller's frames never holds the
+    // caller in Present (the game's presenter); otherwise Present blocks as DXGI does (the installer).
+    bool create(ID3D11Device* device, void* hwnd, u32 width, u32 height, std::string& error, bool non_blocking = false);
     // Resizes the buffers (the render target view is made again). False on failure.
     bool resize(u32 width, u32 height);
+    // A non-blocking chain: true when the display has taken the previous frame, so one may be presented now without
+    // waiting (the frame latency waitable object, polled). Every true must be followed by present(). A blocking chain:
+    // always true.
+    bool ready();
     // Presents the back buffer: with `vsync` after the next refresh, else at once (tearing where the system allows).
-    // Returns the HRESULT.
+    // Returns the HRESULT. P3FES_SYNC_INTERVAL=2..4 presents after that many refreshes instead, which stands in for a
+    // display slower than the game (a test of the pacing only).
     HRESULT present(bool vsync);
     void reset();
     // The back buffer as RGBA8 (a screenshot of what was just drawn, before the present). False on failure.
@@ -42,7 +49,10 @@ private:
     ComPtr<ID3D11RenderTargetView> rtv_;
     ComPtr<ID3D11Device> device_;
     u32 width_ = 0, height_ = 0;
-    bool tearing_ = false;
+    UINT flags() const;
+    bool tearing_ = false, non_blocking_ = false;
+    HANDLE latency_ = nullptr;
+    UINT interval_ = 1;
 };
 
 } // namespace p3fes::ui

@@ -39,9 +39,6 @@ This section describes the project's policy. It is not legal advice, and you are
 
 - Point and spot lights are not drawn yet, so scenes that use them are lit wrongly.
 - The game's 118 VU1 programs do not have shaders of their own yet. Its 3D is drawn through one shared shader, so effects that need a program's own maths can be missing or approximate.
-- Part of one school hallway is left undrawn, because the game submits nothing there.
-- Sound can drop briefly while a stream starts.
-- On a monitor slower than 59.94 Hz, VSync slows the game down. Turn VSync off there.
 - Bugs and stops in parts of the game that have not been played yet.
 
 ### What works
@@ -53,7 +50,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - The game's own pace: 30 frames a second on a virtual 59.94 Hz NTSC display, shown at 4:3 in any window size.
 - Sound: one native 48 kHz mixer with a synthesizer for the game's sound kit, ADX music and voices, and the game's Sofdec movies.
 - Keyboard and controller input with rebinding and rumble. A controller's round stick gate is mapped onto the DualShock 2's square one, so diagonals run as they do on the console.
-- Memory cards as folders, with `.psu` import and export.
+- Memory cards as folders, with `.psu` saves and whole 8 MB `.ps2` card images (the PCSX2 format) imported and exported. Card images have not yet been checked against ones made by PCSX2 or a console.
 - Frame captures and performance captures for bug reports.
 
 ### What still needs work
@@ -61,9 +58,8 @@ This section describes the project's policy. It is not legal advice, and you are
 - Testing the rest of both campaigns.
 - The rest of the renderer: point and spot lights, the game's own VU1 programs and native geometry.
 - Visual and audio comparisons against real-hardware footage across the game.
-- Performance across the game, toward the 360 fps benchmark target (2.778 ms a frame). The two benchmarked 3D scenes, the dormitory at night and the school lobby, take 1.6 and 2.8 ms on the reference machine.
+- Performance across the game, toward the 360 fps benchmark target (2.778 ms a frame). The two benchmarked 3D scenes, the dormitory at night and the school lobby, take 1.5 and 2.7 ms on the reference machine.
 - Enhancements, such as higher frame rates and widescreen.
-- Raw memory card images (`.ps2`).
 - Linux through Proton, later. Windows comes first.
 
 ## Building the game (Windows x64)

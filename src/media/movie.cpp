@@ -273,10 +273,10 @@ void MovieDecoder::run() {
         yuv420_to_rgba(f->data[0], f->linesize[0], f->data[1], f->linesize[1], f->data[2], f->linesize[2],
                        v.width, v.height, v.rgba.data());
         std::unique_lock lock(mutex_);
-        if (!stopping_ && ready_.size() >= ahead_) {
+        if (!stopping_ && ready_.size() >= limit()) {
             worker_full_ = true;
             wake_consumer_.notify_all(); // audio_reached() stops here
-            wake_worker_.wait(lock, [&] { return stopping_ || ready_.size() < ahead_; });
+            wake_worker_.wait(lock, [&] { return stopping_ || ready_.size() < limit(); });
             worker_full_ = false;
         }
         if (stopping_) return false;
@@ -410,9 +410,14 @@ bool MovieDecoder::reach_frame(u64 index, VideoFrame* out) {
 double MovieDecoder::audio_reached(double seconds) {
     if (!impl_ || !impl_->audio) return seconds;
     std::unique_lock lock(mutex_);
-    // A stale worker_full_ (set before the consumer took a frame) never counts: the queue has room again then.
+    if (seconds > audio_wanted_) {
+        audio_wanted_ = seconds;
+        wake_worker_.notify_all(); // a worker waiting at `ahead_` goes on while the audio is short
+    }
+    // A stale worker_full_ (set before the consumer took a frame, or before the audio fell short) never counts: the
+    // queue has room again then.
     wake_consumer_.wait(lock, [&] {
-        return audio_seconds_ >= seconds || finished_.load() || stopping_ || (worker_full_ && ready_.size() >= ahead_);
+        return audio_seconds_ >= seconds || finished_.load() || stopping_ || (worker_full_ && ready_.size() >= limit());
     });
     return audio_seconds_;
 }

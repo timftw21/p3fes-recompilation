@@ -6,6 +6,7 @@
 // CRI's MPV or M2V decoders, or any other hardware: the game's player API is bound natively on top of this
 // (system/movie.cpp).
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -70,9 +71,10 @@ public:
     bool frame(u64 index, VideoFrame& out) { return reach_frame(index, &out); }
     void discard_before(u64 index) { reach_frame(index, nullptr); }
     // Waits until the audio sent to the sink reaches `seconds` of movie time, the movie ends, or the worker waits for room
-    // for its next picture, and returns how far the audio reached (seconds; every block that starts earlier has been
-    // submitted). Each of the three is a point in the file's order and the frames taken so far, never in thread timing,
-    // so a caller that moves only the audio before min(`seconds`, the answer) does the same in every run.
+    // for its next picture with kMaxAhead queued (past `ahead`, it decodes on until the audio reaches `seconds`), and
+    // returns how far the audio reached (seconds; every block that starts earlier has been submitted). Each of the three
+    // is a point in the file's order and the frames taken so far, never in thread timing, so a caller that moves only
+    // the audio before min(`seconds`, the answer) does the same in every run.
     double audio_reached(double seconds);
     // True once the worker has decoded the last frame (frames_total() is then the frame count).
     bool finished() const { return finished_.load(); }
@@ -100,6 +102,11 @@ private:
     bool stopping_ = false, info_ready_ = false;
     bool worker_full_ = false;  // the worker waits for room in `ready_`
     double audio_seconds_ = 0;  // movie time the audio sent to the sink has reached
+    double audio_wanted_ = 0;   // the furthest movie time audio_reached() has asked for
+    // While the audio is short of what was asked for, the worker queues up to this many pictures instead of `ahead_`: a
+    // file whose audio is muxed behind its pictures otherwise stops the audio short and the movie's sound starves.
+    static constexpr size_t kMaxAhead = 90;
+    size_t limit() const { return audio_seconds_ < audio_wanted_ ? std::max(ahead_, kMaxAhead) : ahead_; }
     std::atomic<bool> finished_{false};
     std::atomic<u64> total_{0}, decoded_{0}, audio_samples_{0};
     std::string error_;

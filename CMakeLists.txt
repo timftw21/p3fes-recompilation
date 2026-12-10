@@ -23,6 +23,67 @@ else()
     set(P3FES_WARNINGS -Wall -Wextra)
 endif()
 
+# ThinLTO and PGO trained on the benchmark scenarios (DESIGN.txt section 7), for release builds with clang-cl.
+# P3FES_LTO: ThinLTO across every target, three backend jobs a link and a cache in the build folder.
+# P3FES_PGO: AUTO (the default: USE when data/local/pgo/p3fes.profdata exists, else OFF), OFF, GENERATE (an instrumented
+# build that writes .profraw files: the windows-pgo-gen preset, which `Build.cmd pgo` trains on the benchmark) or USE (that
+# merged profile). The profile describes the code it was trained on: after regenerating the guest code or changing the core,
+# train again (`Build.cmd pgo`); a stale profile only optimizes less (its warnings are silenced), it changes no results.
+set(P3FES_PGO_PROFILE ${CMAKE_SOURCE_DIR}/data/local/pgo/p3fes.profdata)
+set(P3FES_PGO AUTO CACHE STRING "Profile-guided optimization: AUTO, OFF, GENERATE or USE")
+set_property(CACHE P3FES_PGO PROPERTY STRINGS AUTO OFF GENERATE USE)
+set(P3FES_PGO_MODE ${P3FES_PGO})
+if(P3FES_PGO_MODE STREQUAL "AUTO")
+    if(EXISTS ${P3FES_PGO_PROFILE} AND CMAKE_BUILD_TYPE STREQUAL "Release")
+        set(P3FES_PGO_MODE USE)
+    else()
+        set(P3FES_PGO_MODE OFF)
+    endif()
+endif()
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(P3FES_LTO_DEFAULT ON)
+else()
+    set(P3FES_LTO_DEFAULT OFF)
+endif()
+option(P3FES_LTO "ThinLTO" ${P3FES_LTO_DEFAULT})
+if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    execute_process(COMMAND ${CMAKE_CXX_COMPILER} /clang:-print-resource-dir
+                    OUTPUT_VARIABLE P3FES_CLANG_RESOURCE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(P3FES_LTO)
+        add_compile_options(-flto=thin)
+        add_link_options(/opt:lldltojobs=3 /lldltocache:${CMAKE_BINARY_DIR}/lto-cache
+                         /lldltocachepolicy:cache_size_bytes=8g:prune_after=168h)
+    endif()
+    if(NOT P3FES_PGO_MODE STREQUAL "OFF" OR P3FES_LTO)
+        # Optimized with a profile or across modules, 128-bit division (unsigned __int128 in the pacer and the timers)
+        # can become a call to __udivti3, which only Clang's builtins provide (the MSVC runtime has no such helper).
+        set(P3FES_BUILTINS ${P3FES_CLANG_RESOURCE_DIR}/lib/windows/clang_rt.builtins-x86_64.lib)
+        if(EXISTS ${P3FES_BUILTINS})
+            link_libraries(${P3FES_BUILTINS})
+        endif()
+    endif()
+    if(P3FES_PGO_MODE STREQUAL "GENERATE")
+        set(P3FES_PROFILE_RUNTIME ${P3FES_CLANG_RESOURCE_DIR}/lib/windows/clang_rt.profile-x86_64.lib)
+        if(NOT EXISTS ${P3FES_PROFILE_RUNTIME})
+            message(FATAL_ERROR "P3FES_PGO=GENERATE needs Clang's profile runtime: ${P3FES_PROFILE_RUNTIME} was not found.")
+        endif()
+        add_compile_options(-fprofile-instr-generate)
+        link_libraries(${P3FES_PROFILE_RUNTIME})
+    elseif(P3FES_PGO_MODE STREQUAL "USE")
+        if(NOT EXISTS ${P3FES_PGO_PROFILE})
+            message(FATAL_ERROR "P3FES_PGO=USE needs ${P3FES_PGO_PROFILE}: run Build.cmd pgo.")
+        endif()
+        # A new profile changes the flags (its hash), so every object that uses it is compiled again.
+        file(SHA256 ${P3FES_PGO_PROFILE} P3FES_PGO_HASH)
+        string(SUBSTRING ${P3FES_PGO_HASH} 0 16 P3FES_PGO_HASH)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${P3FES_PGO_PROFILE})
+        add_compile_options(-fprofile-instr-use=${P3FES_PGO_PROFILE} -Wno-profile-instr-unprofiled
+                            -Wno-profile-instr-out-of-date -Wno-profile-instr-missing -Wno-backend-plugin)
+        add_compile_definitions(P3FES_PGO_PROFILE_HASH=${P3FES_PGO_HASH})
+    endif()
+    message(STATUS "p3fes: ThinLTO ${P3FES_LTO}, PGO ${P3FES_PGO_MODE}")
+endif()
+
 # Shared core: everything both executables use.
 add_library(p3fes_core STATIC
     src/audio/mixer.cpp
@@ -80,6 +141,7 @@ add_library(p3fes_core STATIC
     src/system/mc2.cpp
     src/system/movie.cpp
     src/system/memcard.cpp
+    src/system/memcard_image.cpp
     src/system/pacer.cpp
     src/system/natives.cpp
     src/system/pad.cpp
@@ -160,6 +222,8 @@ add_executable(p3fes-tool
     src/diagnostics/run_selftest_render.cpp
     src/diagnostics/run_selftest_services.cpp
     src/diagnostics/unicorn_oracle.cpp
+    src/diagnostics/vu1_compare.cpp
+    src/diagnostics/vu1_machine.cpp
 )
 target_link_libraries(p3fes-tool PRIVATE p3fes_core)
 target_compile_options(p3fes-tool PRIVATE ${P3FES_WARNINGS})

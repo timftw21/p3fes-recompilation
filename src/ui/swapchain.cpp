@@ -1,5 +1,7 @@
 #include "ui/swapchain.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 
@@ -10,9 +12,17 @@ constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr UINT kBuffers = 3;
 } // namespace
 
-bool SwapChain::create(ID3D11Device* device, void* hwnd, u32 width, u32 height, std::string& error) {
+UINT SwapChain::flags() const {
+    return (tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) |
+           (non_blocking_ ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0);
+}
+
+bool SwapChain::create(ID3D11Device* device, void* hwnd, u32 width, u32 height, std::string& error, bool non_blocking) {
     reset();
     device_ = device;
+    non_blocking_ = non_blocking;
+    interval_ = 1;
+    if (const char* v = std::getenv("P3FES_SYNC_INTERVAL")) interval_ = std::clamp<UINT>(std::atoi(v), 1, 4);
     ComPtr<IDXGIDevice1> dxgi_device;
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory2> factory;
@@ -35,14 +45,25 @@ bool SwapChain::create(ID3D11Device* device, void* hwnd, u32 width, u32 height, 
     d.BufferCount = kBuffers;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    d.Flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    d.Flags = flags();
     const HRESULT hr = factory->CreateSwapChainForHwnd(device, static_cast<HWND>(hwnd), &d, nullptr, nullptr, &chain_);
     if (FAILED(hr)) {
         error = std::format("the swap chain could not be created (HRESULT 0x{:08x})", static_cast<u32>(hr));
         return false;
     }
     factory->MakeWindowAssociation(static_cast<HWND>(hwnd), DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
-    dxgi_device->SetMaximumFrameLatency(1);
+    if (non_blocking_) {
+        // One frame queued at most; the semaphore counts the frames the display has taken.
+        ComPtr<IDXGISwapChain2> chain2;
+        if (FAILED(chain_.As(&chain2)) || FAILED(chain2->SetMaximumFrameLatency(1)) ||
+            !(latency_ = chain2->GetFrameLatencyWaitableObject())) {
+            error = "the swap chain has no frame latency waitable object";
+            reset();
+            return false;
+        }
+    } else {
+        dxgi_device->SetMaximumFrameLatency(1);
+    }
     width_ = d.Width, height_ = d.Height;
     if (!make_view()) {
         error = "the swap chain's back buffer could not be used";
@@ -68,16 +89,19 @@ bool SwapChain::resize(u32 width, u32 height) {
     rtv_.Reset();
     back_.Reset();
     ctx->Flush();
-    if (FAILED(
-            chain_->ResizeBuffers(kBuffers, width, height, kFormat, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0)))
-        return false;
+    if (FAILED(chain_->ResizeBuffers(kBuffers, width, height, kFormat, flags()))) return false;
     width_ = width, height_ = height;
     return make_view();
 }
 
+bool SwapChain::ready() {
+    if (!chain_ || !latency_) return chain_ != nullptr;
+    return WaitForSingleObjectEx(latency_, 0, FALSE) == WAIT_OBJECT_0;
+}
+
 HRESULT SwapChain::present(bool vsync) {
     if (!chain_) return E_FAIL;
-    return chain_->Present(vsync ? 1 : 0, (!vsync && tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    return chain_->Present(vsync ? interval_ : 0, (!vsync && tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0);
 }
 
 bool SwapChain::read_back(std::vector<u8>& rgba, u32& width, u32& height) {
@@ -106,6 +130,8 @@ bool SwapChain::read_back(std::vector<u8>& rgba, u32& width, u32& height) {
 }
 
 void SwapChain::reset() {
+    if (latency_) CloseHandle(latency_);
+    latency_ = nullptr;
     rtv_.Reset();
     back_.Reset();
     chain_.Reset();

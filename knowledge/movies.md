@@ -112,6 +112,15 @@ its table.
   including the partial final block. The first audio and video presentation
   timestamps agree in all 41 movies with audio. The other movie is silent.
   The inventory follows MPEG packet lengths to count audio stream IDs.
+  While the audio is short of the time asked for, the worker queues up to 90
+  pictures instead of 12 (`MovieDecoder::kMaxAhead`): P3CT002_00, the last movie of The Answer's
+  script, muxes its audio behind its pictures (inferred: queuing further removes
+  the starvation; the packet order was not dumped), so with 12 the drain stopped
+  short and the movie slot starved every half second (6 times in 4 s). When
+  the decoder has finished and every block has moved, or the movie ends, the
+  player tells the mixer (`Mixer::end_pcm`): a track that ends a little before
+  the last picture runs dry without counting as an underrun. Both campaigns'
+  37,000-present scripts now report 0 underruns in slot 16 (6 and 18 before).
   [FFmpeg decoder API](https://ffmpeg.org/doxygen/trunk/group__lavc__decoding.html)
 
 ## The game's movie draw

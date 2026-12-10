@@ -39,6 +39,44 @@ changed. Findings go in this README.
 | `movies.tsv` | every Sofdec movie: MPEG version, frame size, frame rate, audio streams, last GOP time code |
 | `references.json` | **hand-written:** the visual references (DESIGN.txt section 6): real-hardware videos, the frames taken from them (kept locally in `screenshots/references/`), the scene each shows and the input script and present that reach it |
 
+## Remaining work (audited 2026-12-09)
+
+Steps 1 to 5 of DESIGN.txt's implementation order are done; step 6 (both campaigns in scenarios, visual parity,
+performance, PGO) is under way and step 7 (enhancements) has not started. Checked against the build of 7b96056: the
+release build is current, `selftest` and `boot --plan` pass, and The Journey's script runs 37,000 presents to the
+school lobby with no stop. In order of work:
+
+1. **Done 2026-12-09: VSync never slows the game.** The presenter polls the swap chain's frame latency waitable object
+   and skips a frame the display is not ready for (section "Findings from step 5 (window, input, settings)").
+2. **Done 2026-12-09: streams no longer drop.** PS2RNA's PCM reaches the mixer as it is transferred and plays from
+   the play switch (`audio_rules.md` A-RNA-PCM); a movie whose audio is muxed late is decoded further ahead
+   (`movies.md` M-AUDIO). Both campaigns' scripts: 0 stream underruns (154 on the Journey's before).
+3. **Done 2026-12-09: ThinLTO and PGO** (DESIGN.txt section 7): release builds use ThinLTO, and `Build.cmd pgo` trains a
+   profile on the benchmark (station -4%, movie -5%, lobby -2.5%); see "Performance and the benchmark", round 3.
+4. **Settled 2026-12-09: the "undrawn" hallway region is correct.** The owner confirmed that the map's geometry cuts a
+   wall down when the camera is near it (`vu1_programs.md`, "A region nothing submits").
+5. **Point and spot lights** (`vu1_programs.md` V-PS2ALL-LIGHTING): counted, not applied. Neither campaign's
+   37,000-present script meets one (`ps2all_local_lights_not_applied` 0), so no scene yet shows what they do.
+6. **Scenario coverage** (step 6): `run --card-seed` starts a run from a copy of a save, and the bench now has `tartarus`
+   (the 1F Entrance from the owner's 4/20 save, with a walk). Still missing: a battle and a Tartarus floor (a save inside a
+   block would reach them), and the accuracy scenarios cover the two openings only. The movie scenario's 99th percentile (9 ms, the render thread's handling of each picture) is
+   fixed: 2.4 ms (round 3).
+7. **The 118 VU1 programs one by one** (DESIGN.txt section 4): one generic vertex shader stands in for PS2All and
+   the Atlus bridges. Since 2026-12-09 `run --vu-census` and `run --vu-check` run the game's own microprograms in a
+   tool-only reference machine and compare the shader with them vertex by vertex (`vu1_programs.md`, "Checks"). With the
+   rules it found (normals quantized to trunc(n * 127) / 128 and never renormalized, colours truncated as FTOI0) colour is
+   exact for 95% of vertices and within 1 for 99.9%, fog exact; the unmatched ones are the programs' near-plane clipper.
+   Checked through the dormitory, the walk to school, the school entrance, Tartarus and The Answer's opening; a scaled
+   atomic's lighting (V-PS2ALL-LIGHT-SCALE) was the last real difference found. What remains is matching noise. Open: a
+   program's own HLSL only where a later scene shows the generic shader cannot match; program 1121 (31,364 unmatched
+   vertices in The Answer) is still to be looked at. Native (instanced-only) geometry: none met yet.
+8. **A renderer without rasterizer ordered views** and the fixed-function mapping (`render_rules.md`, "Remaining
+   implementation work").
+9. **Done 2026-12-09, unverified: raw memory card images** (`.ps2`): import and export in the overlay, a round trip in
+   `run --selftest cards`; the format is recalled and no image made by PCSX2 or a console has been read yet
+   (`memory_cards.md` M-RAW-*).
+10. **Enhancements** (step 7: higher frame rates, widescreen), then the Proton decision.
+
 ## Findings from step 1 (2026-12-06)
 
 - **Integrity:** the image's SHA-256 is the supported one. Its size, MD5
@@ -543,7 +581,7 @@ changed. Findings go in this README.
   | `cpu --mmi` | 17,900 | 0 |
 
   `recompile --stage all` twice writes nothing the second time (123 files unchanged), and `run --headless --frames 1` twice gives the same report apart from `host_seconds` and the GPU time (`gpu_ms`, a host timing); it also matches the report from before this step. `p3fes --smoke-test` exits 0 with the pacing above; with 11 seconds it reaches the movie stop (`hardware_reached`, `IPU_CTRL` at 0x004ffdb8) and shows it in the window instead of crashing (exit code 1).
-- **Open for the owner:** the controller shortcut and F-keys are chosen here (F1, F9, F10 are DESIGN.txt's; F11 and Alt+Enter and the Guide button or Back + Start + L1 + R1 are mine). VSync on a monitor below 59.94 Hz holds the render thread to the monitor and, through the submit queue, slows the game: turn VSync off there. The real-hardware date format, 12-hour clock and daylight saving have no consumer in the executable (above).
+- **Open for the owner:** the controller shortcut and F-keys are chosen here (F1, F9, F10 are DESIGN.txt's; F11 and Alt+Enter and the Guide button or Back + Start + L1 + R1 are mine). VSync never holds the render thread (2026-12-09): the swap chain's frame latency waitable object is polled before each composition, and a frame the display is not ready for is skipped (`frames_skipped` in the smoke report) and the newest image composed at the next list or idle tick. Before, a display slower than the game's frames would have held the render thread in Present and, through the submit queue, the game. `P3FES_SYNC_INTERVAL=2..4` presents every second to fourth refresh to stand in for a slower display (on the 144 Hz reference display, 4 gives 36 Hz: 59.94 blanks a second, 415 frames composed in 20 s, 1 skipped). The real-hardware date format, 12-hour clock and daylight saving have no consumer in the executable (above).
 
 ## Findings from step 5 (text and the opening events) (2026-12-07)
 
@@ -991,9 +1029,14 @@ The measuring tools for DESIGN.txt section 7. The reference machine is the one t
   - `title` (quick): presents 1100-1399, the main menu over its animated background. `station` (quick): 24100-24499, the
     dormitory entrance hall at night, the first real-time 3D scene after NEW GAME (the game does not open at Iwatodai station on
     this path: the arrival is a movie). `movie` (quick): 7000-7299, the opening cutscene P3CT001_01.SFD. `lobby`: 36500-37099, the
-    school's main lobby (about 95 s of host time to reach).
-  - Gaps: no battle and no Tartarus floor (no short script reaches one), no walking scene (the scripts stand still), no first-versus-
-    repeated-run comparison, no movie-start or load-time scenario, F10 has no zones or profile.
+    school's main lobby (about 95 s of host time to reach). `tartarus` (quick, added 2026-12-09): 4230-4529, Tartarus's 1F
+    Entrance at the Dark Hour on 4/20, loaded from a save (`run --card-seed`, the scenario's `card` column: a copy of the
+    owner's saves in `data/local/cards/`; the script `tartarus_walk.txt` picks LOAD GAME, file 2), the party standing, then the
+    protagonist walking while the camera turns: 7 s of host time to reach, 2.26 / 2.66 ms, 311 draws, GPU 1.55 ms (the
+    heaviest GPU load of the five), limited by the EE thread (guest 76%).
+  - Gaps: no battle and no Tartarus floor (the stairs to the gate defeated a scripted walk: the camera turns as the player
+    moves; a save inside a block would reach one at once), no first-versus-repeated-run comparison, no movie-start or load-time
+    scenario, F10 has no zones or profile.
 - **Baseline** (`data/local/reports/bench_baseline.json`, three repeats of all four, 2026-12-08, build of that day; ms per present,
   median / 99th percentile):
 
@@ -1049,6 +1092,25 @@ The measuring tools for DESIGN.txt section 7. The reference machine is the one t
   34.0 to 35.1 MB), a full rebuild is 115 s on three jobs. What stays: `lobby` is still the EE thread (guest 61%: the skin set-up
   0x0046b510 13%, the scalar FPU code 0x004f7560 and 0x004f7470 12%, the matrix code 0x004c2f30 7.5%; `ps2f::div` 3%, the Booth
   array 2%, the mixer 9% in headless runs).
+- **Round 3: ThinLTO, PGO and streaming textures** (2026-12-09, the build after the recompiler audit, 7b96056, with the
+  stream fixes of the same day, which change the audio fingerprints of `title`, `station` and `lobby` and nothing else; wall
+  median / 99th percentile, three repeats, unprofiled, every image fingerprint identical to round 2's):
+  - ThinLTO alone (`-flto=thin`, three backend jobs a link, a cache in `build/release/lto-cache`) is inside the noise: `title`
+    -1%, `station` -0.3%, `movie` -4% (one run each). The hot helpers were already header-inline (round 2), so cross-module
+    inlining has little left to do. A full link of both executables is about 120 s; a relink after a small change takes
+    seconds, as the cache keeps every unchanged module's code.
+  - PGO on top (`Build.cmd pgo`: an instrumented build trained on the four scenarios, one run each, 4.3 MB of profile):
+    `title` 1.180 to 1.185 ms (noise), `station` 1.589 to 1.524 (-4%), `movie` 1.555 to 1.474 (-5%), `lobby` 2.765 / 3.260 to
+    2.697 / 3.056 (-2.5% / -6%). The executables shrink about 7% (cold code is optimized for size). With a profile or LTO,
+    clang turns some `unsigned __int128` divisions (the pacer, `timer_usec_to_bus`) into calls to `__udivti3`, which only
+    `clang_rt.builtins` provides: the build links it.
+  - `movie`'s 99th percentile (8 to 9 ms) was the render thread: each picture was a new immutable texture, found in the content
+    cache by a hash and a full comparison, after a copy of the previous texels for each partial upload (41% of its samples in
+    that copy, 21% in `sync_texture`, 8% in freeing). Spikes of 10 ms every 65 presents filled the submit queue and held the EE
+    thread. A texture whose content changes three times after reaching the GPU now streams: it keeps its texels and one
+    DEFAULT texture of its own, updated in place (`sync_streaming`), and a CT32 upload copies whole rows. `movie` 1.474 / 9.129
+    to 1.183 / 2.366 ms, render thread 1.468 to 0.223 ms, same fingerprints. It is now limited by the FFmpeg worker (61% of the
+    EE thread waits for its pictures: about 0.7 ms a picture at 640 x 448).
 
 ## Recompiler correctness audit
 

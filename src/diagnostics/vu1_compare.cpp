@@ -1,0 +1,353 @@
+#include "diagnostics/vu1_compare.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <format>
+
+#include "render/vu1_model.h"
+
+namespace p3fes::vu1check {
+
+namespace {
+
+constexpr float kCell = 16.0f;   // grid cell: one pixel
+constexpr float kMatch = 16.0f;  // a match is within one pixel on each axis
+constexpr float kMatchQ = 0.005f; // ... and within 0.5% in q (the depth tells meshes at the same place apart)
+
+size_t bucket(float diff) {
+    const u32 d = static_cast<u32>(std::min(std::abs(diff), 255.0f) + 0.5f);
+    if (d == 0) return 0;
+    return std::min<size_t>(std::bit_width(d), 7); // 1, 2-3, 4-7, ..., 64+
+}
+
+float word_float(u32 w) {
+    float f;
+    std::memcpy(&f, &w, 4);
+    return f;
+}
+
+} // namespace
+
+void Compare::add_frame(const graphics::DrawList& source) {
+    ++frames_seen_;
+    if (!active()) {
+        frames_.clear();
+        return;
+    }
+    graphics::DrawList list = source;
+    list.resolve_cached();
+    Frame f;
+    const graphics::GsState* state = nullptr;
+    u32 mesh_number = 0;
+    for (const graphics::Command& c : list.commands) {
+        if (c.op == graphics::Cmd::SetState) {
+            state = c.handle < list.states.size() ? &list.states[c.handle] : nullptr;
+            continue;
+        }
+        if (c.op != graphics::Cmd::DrawMesh || c.b >= list.meshes.size()) continue;
+        const graphics::MeshTransform& t = list.meshes[c.b];
+        const float ox = state ? static_cast<float>(state->offset[0]) : 0.0f, oy = state ? static_cast<float>(state->offset[1]) : 0.0f;
+        for (u32 i = 0; i < c.d && c.a + i < list.vertices.size(); ++i) {
+            const graphics::Vertex& v = list.vertices[c.a + i];
+            float p[3] = {v.x, v.y, v.z}, n[3] = {0, 0, 0};
+            const float* normal = c.c != graphics::DrawList::kNoNormals && size_t{c.c + i} * 3 + 2 < list.normals.size()
+                                      ? &list.normals[size_t{c.c + i} * 3]
+                                      : nullptr;
+            if (normal) n[0] = normal[0], n[1] = normal[1], n[2] = normal[2];
+            const float input_n[3] = {n[0], n[1], n[2]};
+            const bool skinned = c.address && c.handle && c.address - 1 + i < list.skin.size() &&
+                                 size_t{c.reserved + c.handle} * 12 <= list.bones.size();
+            if (skinned) {
+                const graphics::SkinVertex& s = list.skin[c.address - 1 + i];
+                float sp[3], sn[3];
+                render::vu1::ps2all_skin(&list.bones[size_t{c.reserved} * 12], c.handle, s.bones, s.weights, p, n, sp, sn);
+                std::copy_n(sp, 3, p), std::copy_n(sn, 3, n);
+            }
+            const render::vu1::ScreenVertex sv = render::vu1::ps2all_transform(t, p[0], p[1], p[2]);
+            const float colour[4] = {v.r, v.g, v.b, v.a};
+            float out[4];
+            render::vu1::ps2all_colour(t, n[0], n[1], n[2], colour, out);
+            Expected e;
+            e.skinned = skinned;
+            if (t.lit != 0.0f) {
+                const float* m = t.normal_matrix;
+                float w[3] = {n[0] * m[0] + n[1] * m[4] + n[2] * m[8], n[0] * m[1] + n[1] * m[5] + n[2] * m[9],
+                              n[0] * m[2] + n[1] * m[6] + n[2] * m[10]};
+                const float len = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+                for (u32 j = 0; j < 3; ++j) e.world_n[j] = len > 0 ? w[j] / len : 0, e.ambient[j] = t.ambient[j], e.light0[j] = t.light_colour[0][j];
+                const float* d = t.light_direction[0];
+                e.cos0 = t.ambient[3] >= 1.0f ? -(e.world_n[0] * d[0] + e.world_n[1] * d[1] + e.world_n[2] * d[2]) : 0.0f;
+            }
+            if (t.lit != 0.0f && normal) {
+                // The variants (kVariants): 0 as the shader (V-PS2ALL-NORMALS: the quantized normal, not renormalized), 1 the
+                // rule before 2026-12-09 (renormalized after the transform), kept to show what the change did.
+                for (u32 k = 0; k < kVariants; ++k) {
+                    float sn[3] = {input_n[0], input_n[1], input_n[2]}, o[4];
+                    if (skinned) {
+                        const graphics::SkinVertex& s = list.skin[c.address - 1 + i];
+                        float sp[3];
+                        render::vu1::ps2all_skin(&list.bones[size_t{c.reserved} * 12], c.handle, s.bones, s.weights, p, input_n, sp, sn);
+                    }
+                    render::vu1::ps2all_colour(t, sn[0], sn[1], sn[2], colour, o, k == 1);
+                    e.variant[k][0] = o[0], e.variant[k][1] = o[1], e.variant[k][2] = o[2];
+                }
+                e.has_variants = true;
+            }
+            e.x16 = sv.x * 16.0f, e.y16 = sv.y * 16.0f; // window position (the kicks are taken back by their XYOFFSET)
+            (void)ox, (void)oy;
+            e.r = out[0], e.g = out[1], e.b = out[2], e.a = out[3];
+            e.fog = render::vu1::ps2all_fog(t, sv.camera_z, v.fog);
+            e.q = sv.q;
+            e.mesh = mesh_number;
+            e.camera_z = sv.camera_z, e.fogged = t.colour_unit[1] != 0.0f, e.fog_end = t.colour_unit[2], e.fog_scale = t.colour_unit[3];
+            e.textured = state && state->textured;
+            const u32 index = static_cast<u32>(f.vertices.size());
+            f.vertices.push_back(e);
+            f.grid[cell(static_cast<s64>(std::floor(e.x16 / kCell)), static_cast<s64>(std::floor(e.y16 / kCell)))].push_back(index);
+        }
+        f.transforms.push_back(t);
+        ++mesh_number;
+    }
+    model_vertices_ += f.vertices.size();
+    frames_.push_back(std::move(f));
+    while (frames_.size() > 2) frames_.pop_front();
+}
+
+const Compare::Expected* Compare::match(const GifVertex& v, float x, float y, const Frame& f) const {
+    // x and y: the kicked position in window units (1/16 pixel), its XYOFFSET taken off
+    const s64 cx = static_cast<s64>(std::floor(x / kCell)), cy = static_cast<s64>(std::floor(y / kCell));
+    const Expected* best = nullptr;
+    float best_d = 1e30f;
+    for (s64 dx = -1; dx <= 1; ++dx)
+        for (s64 dy = -1; dy <= 1; ++dy) {
+            const auto it = f.grid.find(cell(cx + dx, cy + dy));
+            if (it == f.grid.end()) continue;
+            for (const u32 i : it->second) {
+                const Expected& e = f.vertices[i];
+                const float ex = std::abs(e.x16 - x), ey = std::abs(e.y16 - y);
+                if (ex > kMatch || ey > kMatch) continue;
+                const float qv = word_float(v.q);
+                const float dq = std::abs(e.q - qv) / std::max(std::abs(e.q), 1e-9f);
+                if (dq > kMatchQ) continue;
+                // The nearest in place and depth; among equals (shared corners of different meshes) the nearest colour.
+                // Within 1/16 pixel and 0.01% in q a vertex is at the same place (a seam: the same corner in two meshes),
+                // and then the colour decides.
+                const float d = std::max(ex - 1.0f, 0.0f) + std::max(ey - 1.0f, 0.0f) + 1000.0f * std::max(dq - 1e-4f, 0.0f) +
+                                0.1f * (std::abs(e.r - v.r) + std::abs(e.g - v.g) + std::abs(e.b - v.b) + std::abs(e.a - v.a));
+                if (d < best_d) best_d = d, best = &e;
+            }
+        }
+    return best;
+}
+
+void Compare::compare(const std::vector<Kick>& kicks) {
+    if (!active() || frames_.size() < 2) return; // outside the sample, or its first present (no previous list yet)
+    std::array<u64, 3>* bad = nullptr;
+    for (const Kick& k : kicks) {
+        ProgramResult& pr = programs_[k.program];
+        if (!k.xyoffset) { // no XYOFFSET write seen yet: its window position is not known
+            skipped_no_offset_ += k.vertices.size();
+            continue;
+        }
+        const float ox = static_cast<float>(k.xyoffset & 0xFFFF), oy = static_cast<float>((k.xyoffset >> 32) & 0xFFFF);
+        for (const GifVertex& v : k.vertices) {
+            if (!v.drawing) {
+                ++skipped_not_drawing_;
+                continue;
+            }
+            ++kicked_;
+            const float vx = static_cast<float>(v.x) - ox, vy = static_cast<float>(v.y) - oy;
+            const Expected* e = nullptr;
+            // The nearer of this frame's and the previous frame's candidates (animated meshes move between them).
+            const Expected* cur = frames_.empty() ? nullptr : match(v, vx, vy, frames_.back());
+            const Expected* prev = frames_.size() < 2 ? nullptr : match(v, vx, vy, frames_.front());
+            const auto dist = [&](const Expected* x) { return x ? std::abs(x->x16 - vx) + std::abs(x->y16 - vy) : 1e30f; };
+            e = dist(prev) < dist(cur) ? prev : cur;
+            if (e) ++(e == prev ? matched_previous_ : matched_current_);
+            if (!e) {
+                ++unmatched_, ++pr.unmatched;
+                if (unmatched_per_program_[k.program] < 6 && unmatched_examples_.size() < 200 && unmatched_keys_.insert((u64{k.program} << 32) | (u64{k.prim & 0xFFFF} << 16) | ((v.x / 1024u) & 0xFF) << 8 | ((v.y / 1024u) & 0xFF)).second &&
+                    !frames_.empty()) {
+                    // The nearest shader vertex at any depth in this frame's list, to tell a missing draw from a moved one.
+                    const Frame& f = frames_.back();
+                    const Expected* near = nullptr;
+                    float nd = 1e30f;
+                    for (const Expected& x : f.vertices) {
+                        const float d = std::abs(x.x16 - vx) + std::abs(x.y16 - vy);
+                        if (d < nd) nd = d, near = &x;
+                    }
+                    const float qv = word_float(v.q);
+                    // ... and the nearest at the same depth (within 0.5% in q), wherever it is: the offset of a moved draw.
+                    const Expected* same = nullptr;
+                    float sd = 1e30f;
+                    for (const Expected& x : f.vertices) {
+                        if (std::abs(x.q - qv) > kMatchQ * std::max(std::abs(qv), 1e-9f)) continue;
+                        const float d = std::abs(x.x16 - vx) + std::abs(x.y16 - vy);
+                        if (d < sd) sd = d, same = &x;
+                    }
+                    ++unmatched_per_program_[k.program];
+                    unmatched_examples_.push_back(std::format(
+                        "program {} prim 0x{:x} kick of {} vertices at ({:.1f}, {:.1f}) q {:.6g} rgba {} {} {} {}; nearest shader "
+                        "vertex {:.1f} px away{}{}",
+                        k.program, k.prim, k.vertices.size(), vx / 16.0, vy / 16.0, qv, v.r, v.g, v.b, v.a, nd / 16.0,
+                        near ? std::format(" (mesh {}, q {:.6g})", near->mesh, near->q) : std::string(),
+                        same ? std::format("; nearest at its depth: mesh {} at ({:.1f}, {:.1f}), rgba {:.0f} {:.0f} {:.0f} {:.0f}",
+                                           same->mesh, same->x16 / 16.0, same->y16 / 16.0, same->r, same->g, same->b, same->a)
+                             : std::string("; none at its depth")));
+                }
+                continue;
+            }
+            ++matched_, ++pr.matched;
+            const float dp = std::max(std::abs(e->x16 - vx), std::abs(e->y16 - vy)); // in 1/16 pixel
+            ++(e->skinned ? position_hist_skinned_ : position_hist_)[bucket(dp)];
+            const float dc = std::max({std::abs(e->r - v.r), std::abs(e->g - v.g), std::abs(e->b - v.b)});
+            ++colour_hist_[bucket(dc)];
+            if (dc >= 1.5f) {
+                if (!bad) bad = &bad_by_present_[frames_seen_];
+                ++(*bad)[0];
+                if (dc >= 3.5f) ++(*bad)[1];
+            }
+            ++colour_trunc_hist_[bucket(std::max({std::trunc(e->r) - v.r, std::trunc(e->g) - v.g, std::trunc(e->b) - v.b},
+                                                  [](float a, float b) { return std::abs(a) < std::abs(b); }))];
+            ++alpha_hist_[bucket(e->a - v.a)];
+            const bool fogging = (k.prim & 0x20) != 0; // PRIM.FGE: the GS uses F only then
+            if (fogging) ++fog_hist_[bucket(e->fog - v.fog)];
+            if (fogging && std::abs(e->fog - v.fog) >= 1.5f) {
+                if (!bad) bad = &bad_by_present_[frames_seen_];
+                ++(*bad)[2];
+            }
+            (dc < 1.5f ? pr.colour_exact : pr.colour_off) += 1;
+            if (e->has_variants) {
+                const size_t sk = e->skinned ? 1 : 0;
+                u32 best = 0;
+                float best_d = 1e30f;
+                for (u32 vi = 0; vi < kVariants; ++vi) {
+                    const auto& c3 = e->variant[vi];
+                    const float d = std::max({std::abs(c3[0] - v.r), std::abs(c3[1] - v.g), std::abs(c3[2] - v.b)});
+                    ++variant_hist_[sk][vi][bucket(d)];
+                    if (d + 0.25f < best_d) best_d = d, best = vi;
+                }
+                ++variant_best_[sk][best];
+            }
+            const float q = word_float(v.q);
+            const bool q_ok = std::abs(q - e->q) <= 1e-3f * std::max(std::abs(e->q), 1e-6f) + 1e-9f;
+            (q_ok ? q_close_ : q_far_) += 1;
+            if (fogging && std::abs(e->fog - v.fog) >= 3.5f && fog_examples_.size() < 20)
+                fog_examples_.push_back(std::format(
+                    "program {} mesh {} at ({:.1f}, {:.1f}): VU1 fog {}; shader fog {:.1f} (fogged {}, camera z {:.2f}, end {:.2f}, scale {:.4f}, textured {})",
+                    k.program, e->mesh, vx / 16.0, vy / 16.0, v.fog, e->fog, e->fogged, e->camera_z, e->fog_end,
+                    e->fog_scale, e->textured));
+            if (std::abs(e->a - v.a) >= 64.0f && alpha_examples_.size() < 20)
+                alpha_examples_.push_back(std::format("program {} mesh {} at ({:.1f}, {:.1f}): VU1 rgba {} {} {} {}; shader {:.1f} {:.1f} {:.1f} {:.1f} (textured {})",
+                                                      k.program, e->mesh, vx / 16.0, vy / 16.0, v.r, v.g, v.b, v.a, e->r,
+                                                      e->g, e->b, e->a, e->textured));
+            if (dc >= 3.5f && dc < 16.0f && examples_.size() < 40 && example_keys_.insert((u64{k.program} << 32) | e->mesh).second)
+                examples_.push_back(std::format(
+                    "program {} mesh {} at ({:.1f}, {:.1f}) prim 0x{:x}: VU1 rgba {} {} {} {} q {:.6g}; shader {:.1f} {:.1f} {:.1f} {:.1f} q {:.6g} (skinned {}, textured {}) normal {:.3f} {:.3f} {:.3f} cos0 {:.3f} ambient {:.3f} {:.3f} {:.3f} light0 {:.3f} {:.3f} {:.3f}",
+                    k.program, e->mesh, vx / 16.0, vy / 16.0, k.prim, v.r, v.g, v.b, v.a, q, e->r, e->g, e->b, e->a,
+                    e->q, e->skinned, e->textured, e->world_n[0], e->world_n[1], e->world_n[2], e->cos0, e->ambient[0],
+                    e->ambient[1], e->ambient[2], e->light0[0], e->light0[1], e->light0[2]));
+            // With --vu-dump-constants: what the program had in VU1 memory against the shader's lights, for a few such vertices.
+            if (dc >= 3.5f && !k.constants.empty() && constant_dumps_.size() < 6 && dump_keys_.insert(k.program).second) {
+                const Frame& ef = e == prev ? frames_.front() : frames_.back();
+                if (e->mesh < ef.transforms.size()) {
+                    const graphics::MeshTransform& t = ef.transforms[e->mesh];
+                    std::string s = std::format("program {} mesh {}: shader ambient {:.4f} {:.4f} {:.4f}, {} lights", k.program,
+                                                e->mesh, t.ambient[0], t.ambient[1], t.ambient[2], t.ambient[3]);
+                    for (u32 i = 0; i < 4 && static_cast<float>(i) < t.ambient[3]; ++i)
+                        s += std::format("; dir {:.4f} {:.4f} {:.4f} colour {:.4f} {:.4f} {:.4f}", t.light_direction[i][0],
+                                         t.light_direction[i][1], t.light_direction[i][2], t.light_colour[i][0],
+                                         t.light_colour[i][1], t.light_colour[i][2]);
+                    s += std::format("; normal matrix rows {:.4f} {:.4f} {:.4f} | {:.4f} {:.4f} {:.4f} | {:.4f} {:.4f} {:.4f}", t.normal_matrix[0],
+                                     t.normal_matrix[1], t.normal_matrix[2], t.normal_matrix[4], t.normal_matrix[5], t.normal_matrix[6],
+                                     t.normal_matrix[8], t.normal_matrix[9], t.normal_matrix[10]);
+                    s += std::format("; material {:.4f} {:.4f} {:.4f} {:.4f} unit {}; VU1 qwords:", t.colour_scale[0],
+                                     t.colour_scale[1], t.colour_scale[2], t.colour_scale[3], t.colour_unit[0]);
+                    for (u32 qw = 0; qw < 64; ++qw) {
+                        const u32* w = &k.constants[qw * 4];
+                        if (!(w[0] | w[1] | w[2] | w[3])) continue;
+                        s += std::format(" [{}] {:.4g} {:.4g} {:.4g} {:.4g}", 960 + qw, word_float(w[0]), word_float(w[1]),
+                                         word_float(w[2]), word_float(w[3]));
+                    }
+                    constant_dumps_.push_back(std::move(s));
+                }
+            }
+        }
+    }
+}
+
+void Compare::report(JsonWriter& out) const {
+    const auto hist = [&](std::string_view key, const std::array<u64, 8>& h) {
+        out.key(key).begin_object();
+        constexpr const char* names[] = {"0", "1", "2-3", "4-7", "8-15", "16-31", "32-63", "64+"};
+        for (size_t i = 0; i < h.size(); ++i) out.field(names[i], h[i]);
+        out.end_object();
+    };
+    out.begin_object();
+    out.field("frames", frames_seen_).field("shader_vertices", model_vertices_).field("vu1_vertices", kicked_);
+    out.field("matched", matched_).field("unmatched", unmatched_).field("not_drawing_kicks", skipped_not_drawing_);
+    hist("colour_difference", colour_hist_);
+    hist("colour_difference_if_truncated", colour_trunc_hist_);
+    hist("alpha_difference", alpha_hist_);
+    hist("fog_difference", fog_hist_);
+    hist("position_difference_sixteenths", position_hist_);
+    hist("position_difference_sixteenths_skinned", position_hist_skinned_);
+    out.field("matched_this_frame", matched_current_).field("matched_previous_frame", matched_previous_);
+    out.field("kick_vertices_before_any_xyoffset", skipped_no_offset_);
+    out.field("sample_from", from_).field("sample_every", every_).field("sample_length", length_);
+    {
+        // The presents with the most differences: colour off by 4 or more first, then fog off by 2 or more.
+        std::vector<std::pair<u64, std::array<u64, 3>>> worst(bad_by_present_.begin(), bad_by_present_.end());
+        std::ranges::sort(worst, [](const auto& a, const auto& b) {
+            return a.second[1] != b.second[1] ? a.second[1] > b.second[1] : a.second[2] > b.second[2];
+        });
+        if (worst.size() > 40) worst.resize(40);
+        std::ranges::sort(worst, {}, &std::pair<u64, std::array<u64, 3>>::first);
+        out.field("presents_with_differences", bad_by_present_.size());
+        out.key("worst_presents").begin_array();
+        for (const auto& [present, b] : worst)
+            out.begin_object().field("present", present).field("colour_2", b[0]).field("colour_4", b[1]).field("fog_2", b[2]).end_object();
+        out.end_array();
+    }
+    out.field("q_within_0_1_percent", q_close_).field("q_further", q_far_);
+    constexpr const char* variant_names[] = {"as the shader", "renormalized (the rule before 2026-12-09)"};
+    for (size_t sk = 0; sk < 2; ++sk) {
+        out.key(sk ? "skinned_normal_variants" : "unskinned_normal_variants").begin_array();
+        for (u32 vi = 0; vi < kVariants; ++vi) {
+            out.begin_object().field("variant", variant_names[vi]).field("nearest", variant_best_[sk][vi]);
+            hist("colour_difference", variant_hist_[sk][vi]);
+            out.end_object();
+        }
+        out.end_array();
+    }
+    out.key("programs").begin_array();
+    for (const auto& [program, r] : programs_)
+        out.begin_object()
+            .field("start", program)
+            .field("matched", r.matched)
+            .field("unmatched", r.unmatched)
+            .field("colour_within_1", r.colour_exact)
+            .field("colour_off", r.colour_off)
+            .end_object();
+    out.end_array();
+    out.key("examples").begin_array();
+    for (const std::string& e : examples_) out.value(e);
+    out.end_array();
+    out.key("constant_dumps").begin_array();
+    for (const std::string& e : constant_dumps_) out.value(e);
+    out.end_array();
+    out.key("unmatched_examples").begin_array();
+    for (const std::string& e : unmatched_examples_) out.value(e);
+    out.end_array();
+    out.key("fog_examples").begin_array();
+    for (const std::string& e : fog_examples_) out.value(e);
+    out.end_array();
+    out.key("alpha_examples").begin_array();
+    for (const std::string& e : alpha_examples_) out.value(e);
+    out.end_array();
+    out.end_object();
+}
+
+} // namespace p3fes::vu1check

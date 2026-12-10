@@ -88,10 +88,51 @@ The format of uLaunchELF, mymc and the EMS tools: one save in one file.
   and the save's own contents, which the overlay does not touch. observed
   (the serial), the rest chosen.
 
-## Not done
+## Raw card images (.ps2)
 
-- **M-RAW** Raw 8 MB card images (.ps2, with or without ECC) are not
-  supported in this build. A card image holds the same saves in the
-  console's own file system (superblock, FAT, clusters of 1,024 or 1,056
-  bytes); importing one needs a reader of that file system, exporting one
-  needs a writer, neither written.
+Added 2026-12-09 (`src/system/memcard_image.cpp`; the overlay's "Import a card
+image..." and "Export as a card image..."). Everything here is **recalled**
+from mymc (`ps2mc.py`, `ps2mc_ecc.py`) and [PlayStation 2 Memory Card File
+System](https://www.ps2savetools.com/ps2memcardformat.html), and UNVERIFIED
+until an image written by PCSX2 or a console is read: no card image was at
+hand. The selftest checks only that what is written reads back.
+
+- **M-RAW-PAGES** An image is 16,384 pages of 512 bytes, each followed by 16
+  spare bytes (8,650,752 bytes, PCSX2's format) or not (8,388,608). A
+  cluster is two pages. The spare bytes hold the ECC of the page's four
+  128-byte parts, three bytes each, then four zeros.
+- **M-RAW-ECC** Per 128 bytes: column parity starts at 0x77 and is XORed with
+  each byte's column mask (bit i the parity of the byte under 0x55, 0x33,
+  0x0F, 0x00, 0xAA, 0xCC, 0xF0); two line parities start at 0x7F and, for
+  each byte of odd parity at index i, take `~i` and `i`; the three bytes are
+  the column parity, the first line parity masked to 7 bits and the second.
+  128 zero bytes give 77 7F 7F, which matches the spare area of erased pages
+  in card dumps as remembered.
+- **M-RAW-SUPER** Page 0: "Sony PS2 Memory Card Format ", version
+  "1.2.0.0" at +0x1C, page length 512 (+0x28), 2 pages a cluster (+0x2A), 16
+  pages an erase block (+0x2C), 0xFF00 (+0x2E), 8,192 clusters (+0x30), the
+  allocatable area's offset 41 (+0x34) and length 8,135 (+0x38), the root
+  directory's cluster (+0x3C, relative to the area), the backup blocks 1023
+  and 1022 (+0x40, +0x44), the indirect FAT cluster list (32 words at +0x50:
+  8), the bad block list (32 words at +0xD0: -1), card type 2 (+0x150) and
+  flags 0x52 (+0x151). Import checks the page and cluster sizes, the cluster
+  count and the area's bounds and reads whatever list of FAT clusters the
+  card names; export writes this layout, with erased clusters as zeros.
+- **M-RAW-FAT** The FAT has a 32-bit entry per allocatable cluster (relative
+  to the area): bit 31 set when in use, the next cluster in the low 31 bits,
+  0xFFFFFFFF at the end of a chain, 0x7FFFFFFF when free. Entry k is word
+  k % 256 of the FAT cluster that word (k / 256) % 256 of indirect cluster
+  ifc[k / 65536] names. Import refuses a chain that leaves the area, passes a
+  free entry or is longer than the area (a loop).
+- **M-RAW-DIR** A directory is 512-byte entries in the .psu layout
+  (M-PSU-ENTRY), two a cluster. The root's "." entry holds the number of
+  entries; a save's count is in its entry in the root. A save's "." names the
+  root's cluster and the save's index in it; ".." is mode 0xA426. An entry
+  without bit 0x8000 is deleted and skipped. An empty file's cluster is
+  0xFFFFFFFF.
+- **M-RAW-IMPORT** Import adds every save in the root to the slot, replacing
+  one of the same name, as a .psu import does (M-PSU-IMPORT's name and size
+  rules apply). A file in the root, a save holding a folder or a name a card
+  folder cannot hold is left out and named in the message. Export writes all
+  of a slot's saves, with ECC, in name order, clusters allocated in order;
+  saves that need more than 8,135 clusters are refused.

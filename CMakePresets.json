@@ -25,6 +25,12 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     },
     {
+      "name": "windows-pgo-gen",
+      "inherits": "windows-base",
+      "binaryDir": "${sourceDir}/build/pgo-gen",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "P3FES_PGO": "GENERATE", "P3FES_LTO": "OFF" }
+    },
+    {
       "name": "linux-release",
       "generator": "Ninja",
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
@@ -40,6 +46,7 @@
   "buildPresets": [
     { "name": "windows-release", "configurePreset": "windows-release", "jobs": 3 },
     { "name": "windows-debug", "configurePreset": "windows-debug", "jobs": 3 },
+    { "name": "windows-pgo-gen", "configurePreset": "windows-pgo-gen", "jobs": 3 },
     { "name": "linux-release", "configurePreset": "linux-release", "jobs": 3 }
   ]
 }

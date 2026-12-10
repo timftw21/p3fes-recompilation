@@ -92,6 +92,12 @@ struct TextureRes {
     std::vector<u8> shadow; // the texels in the storage format (4 bytes each, or 1 for an index)
     std::shared_ptr<GpuTexture> gpu;
     bool dirty = true;
+    // A texture whose content keeps changing (a movie's picture, each frame) stops going through the content cache: it
+    // keeps its shadow and one GPU texture of its own, updated in place (Renderer::Impl::sync_streaming).
+    u32 changes = 0; // times the content changed after a GPU copy existed
+    bool streaming = false;
+    u32 stream_levels = 0;
+    std::shared_ptr<GpuTexture> stream;
 
     size_t level_offset(u32 level) const {
         size_t texels = 0;
@@ -181,6 +187,8 @@ struct Renderer::Impl {
     std::unordered_multimap<u64, std::shared_ptr<GpuTexture>> cache;
     u64 cache_bytes = 0;
     static constexpr u64 kCacheLimit = 512ull << 20;
+    // A texture whose content has changed this many times after reaching the GPU becomes a streaming one.
+    static constexpr u32 kStreamAfterChanges = 3;
 
     // The scratch copy of a target sampled as a texture while it is also the frame being drawn.
     ComPtr<ID3D11Texture2D> scratch_tex;
@@ -632,9 +640,48 @@ struct Renderer::Impl {
         }
     }
 
+    // A streaming texture (TextureRes::streaming) has one DEFAULT texture of its own, updated in place from the shadow it
+    // keeps: no hash, no comparison with the cache, no new texture and no copy of the old texels at each change. The
+    // commands run in order on the immediate context, so a draw issued before an update still samples the old texels.
+    bool sync_streaming(TextureRes& t) {
+        const size_t bytes = t.level_offset(t.levels);
+        if (t.shadow.size() < bytes) t.shadow.resize(bytes, 0);
+        const auto pitch = [&](u32 level) { return std::max(1u, std::max(t.w, 1u) >> level) * (t.indexed ? 1u : 4u); };
+        if (!t.stream || t.stream->width != t.w || t.stream->height != t.h || t.stream->indexed != t.indexed ||
+            t.stream_levels != t.levels) {
+            auto g = std::make_shared<GpuTexture>();
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = std::max(t.w, 1u), td.Height = std::max(t.h, 1u);
+            td.MipLevels = t.levels, td.ArraySize = 1;
+            td.Format = t.indexed ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            std::array<D3D11_SUBRESOURCE_DATA, 7> sd{};
+            for (u32 level = 0; level < t.levels; ++level)
+                sd[level].pSysMem = t.shadow.data() + t.level_offset(level), sd[level].SysMemPitch = pitch(level);
+            if (FAILED(dev->CreateTexture2D(&td, sd.data(), &g->tex)) ||
+                FAILED(dev->CreateShaderResourceView(g->tex.Get(), nullptr, &g->srv)))
+                return false;
+            g->width = t.w, g->height = t.h, g->indexed = t.indexed;
+            t.stream = std::move(g);
+            t.stream_levels = t.levels;
+        } else {
+            for (u32 level = 0; level < t.levels; ++level)
+                ctx->UpdateSubresource(t.stream->tex.Get(), level, nullptr, t.shadow.data() + t.level_offset(level),
+                                       pitch(level), 0);
+        }
+        t.gpu = t.stream;
+        t.dirty = false;
+        ++cur.texture_uploads;
+        return true;
+    }
+
     // Makes the GPU texture of a texture resource current (content hash lookup first: an identical texture is shared).
     bool sync_texture(TextureRes& t) {
         if (!t.dirty && t.gpu) return true;
+        if (t.gpu && !t.streaming && ++t.changes >= kStreamAfterChanges) t.streaming = true;
+        if (t.streaming) return sync_streaming(t);
         if (t.shadow.empty()) t.shadow.assign(size_t(t.w) * t.h * (t.indexed ? 1 : 4), 0);
         u64 h = hash_bytes(t.shadow.data(), t.shadow.size());
         h = hash_bytes(&t.w, 4, h), h = hash_bytes(&t.h, 4, h), h = hash_bytes(&t.indexed, 1, h);
@@ -709,6 +756,14 @@ struct Renderer::Impl {
         for (u32 r = 0; r < std::min(h, dst_h - y); ++r) {
             u8* row = dst.data() + (size_t(y + r) * dst_w + x) * texel;
             const u32 columns = std::min(w, dst_w - x);
+            if (!indexed_dst && (format == psm::CT32 || format == psm::Z32)) {
+                // Whole rows: the texels the source holds are copied and the rest read as 0, as texel by texel below.
+                const size_t first = size_t(r) * w * 4, want = size_t(columns) * 4;
+                const size_t have = first < src_size ? std::min((src_size - first) / 4 * 4, want) : 0;
+                if (have) std::memcpy(row, src + first, have);
+                if (have < want) std::memset(row + have, 0, want - have);
+                continue;
+            }
             for (u32 c = 0; c < columns; ++c) {
                 const size_t pixel = size_t(r) * w + c;
                 if (indexed_dst) {

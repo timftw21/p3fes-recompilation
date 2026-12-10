@@ -174,6 +174,15 @@ void Mixer::close_pcm(u32 slot) {
     pcm_channels_[slot] = pcm_rate_[slot] = 0;
 }
 
+void Mixer::end_pcm(u32 slot) {
+    if (slot >= kStreamSlots) return;
+    Command c;
+    c.at = position();
+    c.kind = CommandKind::StreamEnd;
+    c.slot = static_cast<u8>(slot);
+    post(c);
+}
+
 void Mixer::stream_flush(u64 at, u32 slot) {
     if (slot >= kStreamSlots) return;
     Command c;
@@ -181,6 +190,16 @@ void Mixer::stream_flush(u64 at, u32 slot) {
     c.kind = CommandKind::StreamFlush;
     for (unsigned ch = 0; ch < 2; ++ch) c.boundary[ch] = streams_[slot].channel[ch].written.load();
     c.slot = static_cast<u8>(slot);
+    post(c);
+}
+
+void Mixer::stream_play(u64 at, u32 slot, bool playing) {
+    if (slot >= kStreamSlots) return;
+    Command c;
+    c.at = at;
+    c.kind = CommandKind::StreamPlay;
+    c.slot = static_cast<u8>(slot);
+    c.a = playing ? 1 : 0;
     post(c);
 }
 
@@ -280,6 +299,7 @@ void Mixer::apply(const Command& c) {
     case CommandKind::StreamConfig: {
         StreamSlot& s = streams_[c.slot];
         s.open = true;
+        s.ended = false;
         s.channels = std::clamp<u32>(c.a, 1, 2);
         s.rate = c.rate ? c.rate : kSampleRate;
         for (u32 ch = 0; ch < 2; ++ch) {
@@ -288,10 +308,18 @@ void Mixer::apply(const Command& c) {
         }
         break;
     }
+    case CommandKind::StreamPlay:
+        streams_[c.slot].playing = c.a != 0;
+        break;
+    case CommandKind::StreamEnd:
+        streams_[c.slot].ended = true;
+        break;
     case CommandKind::StreamClose:
         streams_[c.slot].open = false;
+        streams_[c.slot].playing = true;
         [[fallthrough]];
     case CommandKind::StreamFlush:
+        streams_[c.slot].ended = false;
         for (unsigned ch = 0; ch < 2; ++ch) {
             auto& sc = streams_[c.slot].channel[ch];
             sc.pos = sc.history_start = c.boundary[ch];
@@ -333,7 +361,7 @@ void Mixer::apply(const Command& c) {
 void Mixer::mix_streams(float* l, float* r, u32 frames) {
     const KernelTable& k = kernel();
     for (StreamSlot& s : streams_) {
-        if (!s.open) continue;
+        if (!s.open || !s.playing) continue;
         u64 written[2]{}, skip = 0;
         for (u32 ch = 0; ch < s.channels; ++ch) {
             StreamChannel& sc = s.channel[ch];
@@ -352,7 +380,7 @@ void Mixer::mix_streams(float* l, float* r, u32 frames) {
             for (u32 ch = 0; ch < s.channels; ++ch) {
                 StreamChannel& sc = s.channel[ch];
                 if (sc.pos >= written[ch]) {
-                    if (!s.starved[ch] && written[ch] > sc.history_start) ++s.underruns;
+                    if (!s.starved[ch] && !s.ended && written[ch] > sc.history_start) ++s.underruns;
                     s.starved[ch] = true;
                     available = false;
                     continue;
@@ -528,6 +556,10 @@ void Mixer::write_report(JsonWriter& out) const {
               s.loud_frames ? std::sqrt(s.loud_sum_squares / (2.0 * static_cast<double>(s.loud_frames))) : 0.0);
     out.field("stream_samples_pushed", s.samples_pushed);
     out.field("stream_underruns", s.stream_underruns).field("stream_overruns", s.stream_overruns);
+    // Per slot (0-15 PS2RNA's handles, 16 the movie's audio): which streams starved.
+    out.key("stream_underruns_by_slot").begin_array();
+    for (const StreamSlot& slot : streams_) out.value(slot.underruns);
+    out.end_array();
     out.field("commands_late", s.commands_late).field("commands_dropped", s.commands_dropped);
     out.field("voices_started", s.voices_started).field("voices_stolen", s.voices_stolen);
     out.field("peak_voices", s.peak_voices);

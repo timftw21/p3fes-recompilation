@@ -171,6 +171,7 @@ bool open_decoder(Services& s, MoviePlayer& p, MovieRecord& record) {
         return n;
     };
     p.audio = std::make_unique<MovieAudioQueue>();
+    p.audio_ended = false;
     auto decoder = std::make_unique<media::MovieDecoder>(std::move(read), entry.size, 0, 12, s.audio ? p.audio.get() : nullptr);
     if (std::string why; !decoder->open(why)) {
         record.error = why;
@@ -204,6 +205,12 @@ void update(Services& s, MoviePlayer& p) {
             const double until = static_cast<double>(index) * info.fps_den / info.fps_num + kAudioLead;
             p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
                            std::min(until, p.decoder->audio_reached(until)));
+            // The audio track can end a little before the last picture: once the decoder has finished and every block
+            // has been moved, the mixer is told, so running dry there is not counted as a dropout.
+            if (!p.loop && !p.audio_ended && p.decoder->finished() && p.audio->empty()) {
+                s.audio->mixer.end_pcm(p.audio_slot);
+                p.audio_ended = true;
+            }
         }
     }
     if (!p.decoder->finished()) return;
@@ -234,8 +241,12 @@ void update(Services& s, MoviePlayer& p) {
         p.clock_index = p.last_index = -1;
         return;
     }
-    if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
-                                    std::numeric_limits<double>::infinity());
+    if (s.audio) {
+        p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
+                       std::numeric_limits<double>::infinity());
+        if (!p.audio_ended) s.audio->mixer.end_pcm(p.audio_slot); // its last samples run out at the end, not a dropout
+        p.audio_ended = true;
+    }
     finish_record(p);
     p.state = kPlayEnd;
 }

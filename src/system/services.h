@@ -12,6 +12,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,9 @@ namespace p3fes::system {
 struct ServiceOptions {
     fs::path iso;            // the verified disc image (read-only)
     fs::path card_directory; // the scratch memory cards' parent folder, made fresh for the run
+    // A folder of saves (one folder each, as data/user/memcards/slot1 holds them) copied into the scratch card's slot 1
+    // when the run starts (run --card-seed): a run can load a save without touching the original.
+    fs::path card_seed;
     // A fixed virtual latency per disc request (headless runs; `run --disc-timing` models the drive later).
     u64 disc_latency_cycles = kEeHz / 1000;
     fs::path knowledge;      // where knowledge/vu_code.tsv is (the microprogram uploads the graphics bindings recognise)
@@ -49,6 +53,8 @@ struct ServiceOptions {
     bool screenshot_last = false;                    // and the last one presented, when the run ends
     std::vector<u64> hash_frames;                    // the presents whose image the renderer hashes (the fingerprint)
     bool stop_on_opaque = false;                     // an opaque transfer ends the run (run --stop-on-opaque)
+    std::function<void(u32, u32, u32, u32)> transfer_observer; // p3fes-tool only: GraphicsOptions::transfer_observer
+    std::function<void(const graphics::DrawList&)> present_observer; // p3fes-tool only: GraphicsOptions::present_observer
     std::string input_script;                        // the text of run --input's file: port 1's scripted buttons
 
     // ---- play (the p3fes executable; src/play.cpp). Headless runs leave all of this off. ----
@@ -308,6 +314,10 @@ class MovieAudioQueue final : public media::AudioSink {
 public:
     void submit(const s16* interleaved, u32 frames, u32 rate, u32 channels, double time) override;
     void drain(audio::Mixer& mixer, u32 slot, double from, double until);
+    bool empty() {
+        std::lock_guard lock(mutex_);
+        return blocks_.empty();
+    }
 private:
     struct Block {
         double time;
@@ -328,6 +338,7 @@ struct MoviePlayer {
     std::string path;
     u32 audio_slot = 0;
     std::unique_ptr<MovieAudioQueue> audio;
+    bool audio_ended = false; // the mixer was told the movie's audio is all queued (Mixer::end_pcm)
     std::unique_ptr<media::MovieDecoder> decoder;
     u64 play_cycle = 0;   // the virtual time of frame 0 (the start of the movie)
     s64 clock_index = -1; // last frame reached by a status or picture request

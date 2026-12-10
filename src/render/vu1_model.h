@@ -90,13 +90,15 @@ inline float ps2all_fog(const graphics::MeshTransform& t, float camera_z, float 
 // The colour the PS2All program gives the GS (V-PS2ALL-LIGHTING), the shader's arithmetic in float: `colour` is the
 // draw list's vertex colour (0x80 is 1.0: the prelit colour, white, or 0 for a lit mesh without one) and `nx, ny, nz` its
 // model-space normal; the result is in the GS's units.
-inline void ps2all_colour(const graphics::MeshTransform& t, float nx, float ny, float nz, const float colour[4], float out[4]) {
+// The normal is used as it is, not renormalized (V-PS2ALL-NORMALS); `normalize` true gives the earlier rule, for comparison.
+inline void ps2all_colour(const graphics::MeshTransform& t, float nx, float ny, float nz, const float colour[4], float out[4],
+                          bool normalize = false) {
     float c[3] = {colour[0] / 128.0f, colour[1] / 128.0f, colour[2] / 128.0f};
     if (t.lit != 0.0f) {
         const float* m = t.normal_matrix;
         float n[3] = {nx * m[0] + ny * m[4] + nz * m[8], nx * m[1] + ny * m[5] + nz * m[9], nx * m[2] + ny * m[6] + nz * m[10]};
         const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-        if (len > 0.0f)
+        if (len > 0.0f && normalize)
             for (float& k : n) k /= len;
         for (int k = 0; k < 3; ++k) c[k] += t.ambient[k];
         for (int i = 0; i < 4; ++i) {
@@ -109,8 +111,8 @@ inline void ps2all_colour(const graphics::MeshTransform& t, float nx, float ny, 
     // The environment map pass multiplies the colour by the coefficient before the clamp (V-PS2ALL-ENVMAP).
     const float env = t.env[12] != 0.0f ? t.env[13] : 1.0f;
     for (int k = 0; k < 3; ++k)
-        out[k] = std::clamp(std::min(c[k], 1.0f) * t.colour_scale[k] * t.colour_unit[0] * env, 0.0f, 255.0f);
-    out[3] = std::clamp(colour[3] * t.colour_scale[3], 0.0f, 255.0f);
+        out[k] = std::trunc(std::clamp(std::min(c[k], 1.0f) * t.colour_scale[k] * t.colour_unit[0] * env, 0.0f, 255.0f));
+    out[3] = std::trunc(std::clamp(colour[3] * t.colour_scale[3], 0.0f, 255.0f)); // FTOI0 truncates
 }
 
 // The texture coordinates of the environment map pass (V-PS2ALL-ENVMAP), before the perspective divisor: the model-space

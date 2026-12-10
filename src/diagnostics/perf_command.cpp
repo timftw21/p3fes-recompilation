@@ -244,6 +244,7 @@ struct Scenario {
     std::string name;
     bool quick = false;
     std::string input; // relative to the project folder (local-only scripts under data/local/input)
+    std::string card;  // optional: a folder of saves the scratch card starts with (run --card-seed), local-only too
     u64 first = 0, count = 0;
     double seconds = 300;
     std::string description;
@@ -284,6 +285,7 @@ std::vector<Scenario> load_scenarios(const fs::path& file) {
         s.name = col("name");
         s.quick = col("quick") == "yes";
         s.input = col("input");
+        s.card = col("card");
         try {
             s.first = std::stoull(col("first"));
             s.count = std::stoull(col("count"));
@@ -373,6 +375,15 @@ RunOutcome run_scenario_once(const Paths& paths, const Scenario& s, const std::s
         args.push_back("--profile");
         args.push_back("--profile-hz");
         args.push_back(hz);
+    }
+    if (!s.card.empty()) {
+        const fs::path card = paths.root / utf8_path(s.card);
+        if (!fs::is_directory(card)) {
+            r.error = std::format("the card seed {} is missing (saves are local-only)", s.card);
+            return r;
+        }
+        args.push_back("--card-seed");
+        args.push_back(display(card));
     }
     if (warp) args.push_back("--warp");
     const ChildResult c = run_child(args, paths.local / "bench" / "logs" / (perf_name + ".log"), s.seconds + 180);

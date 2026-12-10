@@ -27,7 +27,9 @@ struct Checks {
     JsonWriter& out;
     bool all = true;
     explicit Checks(JsonWriter& o) : out(o) { out.begin_object().key("checks").begin_array(); }
-    void check(std::string_view name, bool ok, std::string_view detail = {}) {
+    // `detail` is a reference to the caller's string, read after `ok` was computed: clang-cl evaluates arguments right to
+    // left (as MSVC does), so a string_view of an `error` that the check itself rewrites would be a stale view.
+    void check(std::string_view name, bool ok, const std::string& detail = {}) {
         out.begin_object().field("check", name).field("ok", ok);
         if (!detail.empty()) out.field("detail", detail);
         out.end_object();
@@ -184,6 +186,84 @@ int cards_selftest(const Paths& paths, JsonWriter& out) {
             !valid_name("a/b") && !valid_name("a:b") && !valid_name("..") && !valid_name("") &&
                 !valid_name(std::string(32, 'x')) && valid_name("BASLUS-21621Save1") &&
                 valid_name(std::string(31, 'x')));
+
+    // Raw card images (.ps2, knowledge/memory_cards.md M-RAW-*): a card's saves go out and come back byte for byte.
+    {
+        std::vector<PsuSave> all;
+        for (const SaveInfo& s : list_saves(card)) {
+            PsuSave save;
+            if (read_save(card, s.folder, save, error)) all.push_back(std::move(save));
+        }
+        const auto same = [](const std::vector<PsuSave>& a, const std::vector<PsuSave>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].folder != b[i].folder || a[i].created != b[i].created || a[i].modified != b[i].modified ||
+                    a[i].files.size() != b[i].files.size())
+                    return false;
+                for (size_t j = 0; j < a[i].files.size(); ++j) {
+                    const PsuFile &x = a[i].files[j], &y = b[i].files[j];
+                    if (x.name != y.name || x.data != y.data || x.created != y.created || x.modified != y.modified)
+                        return false;
+                }
+            }
+            return true;
+        };
+        t.check("the ECC of 128 zero bytes is 77 7F 7F (the spare area of an erased page)", [] {
+            const std::array<u8, 128> zero{};
+            const auto e = card_ecc(zero);
+            return e[0] == 0x77 && e[1] == 0x7F && e[2] == 0x7F;
+        }());
+        const std::vector<u8> image = write_card_image(all, true, error);
+        t.check("a card's saves write as an 8,650,752-byte image (512-byte pages, each with 16 bytes of ECC)",
+                all.size() == 2 && image.size() == kCardImageBytes, error);
+        t.check("each page's spare area holds the ECC of its four 128-byte parts", [&] {
+            for (const u32 page : {0u, 18u, 82u, 83u, 16383u}) {
+                const u8* p = image.data() + size_t{page} * 528;
+                for (u32 c = 0; c < 4; ++c) {
+                    const auto e = card_ecc(std::span<const u8, 128>(p + c * 128, 128));
+                    if (std::memcmp(p + 512 + c * 3, e.data(), 3) != 0) return false;
+                }
+            }
+            return image.size() == kCardImageBytes;
+        }());
+        CardImageContents back;
+        const bool parsed_ok = parse_card_image(image, back, error);
+        t.check("the image reads back as the same saves, files and times", parsed_ok && same(all, back.saves) &&
+                back.skipped.empty(), error);
+        const std::vector<u8> plain = write_card_image(all, false, error);
+        CardImageContents back_plain;
+        t.check("an image without ECC (8,388,608 bytes) reads back the same",
+                plain.size() == kCardImageBytesNoEcc && parse_card_image(plain, back_plain, error) &&
+                    same(all, back_plain.saves),
+                error);
+        const fs::path image_file = work / "card.ps2", other = work / "slot2";
+        std::vector<std::string> imported_saves, skipped_saves;
+        std::vector<PsuSave> other_saves;
+        const bool through_files = export_card_image(card, image_file, error) &&
+                                   import_card_image(image_file, other, imported_saves, skipped_saves, error);
+        for (const SaveInfo& s : list_saves(other)) {
+            PsuSave save;
+            if (read_save(other, s.folder, save, error)) other_saves.push_back(std::move(save));
+        }
+        t.check("a card exported to a .ps2 file imports into an empty card with the same files and times",
+                through_files && imported_saves.size() == 2 && same(all, other_saves), error);
+        std::vector<u8> looped = image;
+        const u32 to_itself = 0x8000'0000; // the root's FAT entry points back at the root (FAT cluster 9 is page 18)
+        std::memcpy(looped.data() + 18 * 528, &to_itself, 4);
+        CardImageContents refused;
+        t.check("an image whose FAT loops is refused", !parse_card_image(looped, refused, error) &&
+                error.contains("chain"), error);
+        t.check("a file of another size and an unformatted image are refused",
+                !parse_card_image(pattern(1000, 4), refused, error) &&
+                    !parse_card_image(std::vector<u8>(kCardImageBytes, 0), refused, error) &&
+                    error.contains("superblock"),
+                error);
+        PsuSave big;
+        big.folder = "BIG";
+        big.files.push_back({"data", std::vector<u8>(8u << 20, 1), {}, {}});
+        t.check("saves that do not fit one card are refused",
+                write_card_image({big}, true, error).empty() && error.contains("more than"), error);
+    }
 
     // The clock helpers.
     const system::DateTime epoch = system::date_time_from_unix(0, 0);

@@ -80,6 +80,26 @@ bool valid_name(std::string_view name);
 bool read_save(const fs::path& card, std::string_view folder, PsuSave& save, std::string& error);
 bool write_save(const fs::path& card, const PsuSave& save, bool replace, std::string& error);
 
+// ---- raw 8 MB card images (.ps2: PCSX2's and mymc's format; knowledge/memory_cards.md M-RAW-*) ----
+// The console's card file system: 16,384 pages of 512 bytes, each followed by 16 spare bytes of ECC in an image of
+// 8,650,752 bytes (or without them in one of 8,388,608), a superblock, a two-level FAT and 1,024-byte clusters. A save is a
+// folder in the root holding only files.
+inline constexpr size_t kCardImageBytes = 16384 * 528, kCardImageBytesNoEcc = 16384 * 512;
+struct CardImageContents {
+    std::vector<PsuSave> saves;
+    std::vector<std::string> skipped; // root entries that are not saves this build can hold, with the reason
+};
+bool parse_card_image(std::span<const u8> bytes, CardImageContents& contents, std::string& error);
+// A formatted card holding `saves` (with ECC unless `ecc` is false). Empty, with `error`, when they do not fit.
+std::vector<u8> write_card_image(const std::vector<PsuSave>& saves, bool ecc, std::string& error);
+// The 3 ECC bytes of 128 bytes of a page (the card's Hamming code).
+std::array<u8, 3> card_ecc(std::span<const u8, 128> chunk);
+// Imports every save of an image into a card folder (a save of the same name is replaced, as a .psu import does) and
+// exports a card folder's saves as one image. False with a message in plain words.
+bool import_card_image(const fs::path& image, const fs::path& card, std::vector<std::string>& imported,
+                       std::vector<std::string>& skipped, std::string& error);
+bool export_card_image(const fs::path& card, const fs::path& image, std::string& error);
+
 bool export_psu(const fs::path& card, std::string_view folder, const fs::path& psu, std::string& error);
 bool import_psu(const fs::path& psu, const fs::path& card, bool replace, std::string& imported_folder,
                 std::string& error);

@@ -94,6 +94,12 @@ commands:
              --input <file>                  port 1's DualShock 2 follows a script (system/input_script.h):
                                              "<frame> press cross start for 3 frames", "<frame> hold up", "<frame> release
                                              up", "<frame> stick lx 255", "<frame> stick left 128 0"
+             --card-seed <folder>            the scratch memory card's slot 1 starts with a copy of the save folders
+                                             in <folder> (a copy of data/user/memcards/slot1): load a save headless
+             --vu-census                     run every VIF1 transfer through the tool-only VU1 reference machine and
+                                             list the microprograms that ran (knowledge/vu1_programs.md, "Checks")
+             --vu-check                      ... and compare each vertex they kicked with the vertex shader's model
+             --vu-check-from <n>, --vu-check-every <n>   compare only from present n on, or 12 presents in every n
              --stop-on-opaque                a transfer of GS packets whose builder is not bound ends the run naming
                                              its sender (the stop reason opaque_transfer)
              --no-render, --warp, --d3d-debug   skip the renderer, force WARP, enable the D3D11 debug layer

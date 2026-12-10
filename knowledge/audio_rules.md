@@ -58,13 +58,26 @@ every rule it can check (the case names say which).
 
 - **A-RNA-PCM** `PS2RNA_ExecServer` (S-RNA-EXEC in `iop_services.md`) still
   moves the decoder's PCM from the source ring to the output ring and
-  advances the consumption on the virtual clock; the samples it consumes are
-  now also pushed to the mixer, so the mixer plays exactly what the counter
-  says was consumed, at the stream's sample rate (`sfreq`), and
-  `PS2RNA_GetNumData` and `GetNumRoom` are unchanged. A flush drops what the
-  mixer holds. A stream that runs dry is silent until it has samples again;
-  the mixer counts each starvation once. Source: observed (0x00560f78,
-  0x00558dd0, 0x0054c100, 0x0054c370).
+  advances the consumption on the virtual clock. Each chunk goes to the mixer
+  when it is transferred, as it reaches the IOP's ring, and the mixer plays
+  the stream from the play switch on (a `StreamPlay` command at the virtual
+  time the switch is seen; a new handle is held until then) at the stream's
+  sample rate (`sfreq`). Counter and mixer start at the same time and run at
+  the same rate, so the mixer plays what the counter says was consumed, with
+  the ring's content (up to 8,192 samples) queued ahead of it; it starves only
+  when the IOP ring itself runs dry. `PS2RNA_GetNumData` and `GetNumRoom` are
+  unchanged. A flush drops what the mixer holds. A stream that runs dry is
+  silent until it has samples again; the mixer counts each starvation once.
+  Until 2026-12-09 the samples went to the mixer only as ExecServer counted
+  them consumed, so the mixer had no lead: every time it rendered past the
+  last ExecServer (the sound kit's calls advance it between them) the stream
+  starved, 154 times on the Journey script while the IOP side never ran dry
+  (`samples_underrun` 0). That was the short drop heard as a stream started.
+  With the rule: 0 starvations of PS2RNA's streams on either campaign's
+  37,000-present script (`stream_underruns_by_slot` in the run report; slot 16
+  is the movie's audio, M-AUDIO in `movies.md`), and the game's counters
+  (`samples_consumed` 28,333,852 on the Journey) are unchanged.
+  Source: observed (0x00560f78, 0x00558dd0, 0x0054c100, 0x0054c370).
 - **A-RNA-VOLUME** The handle's volume (+0x38) is clamped to -999..0 by the
   setter at 0x005612d0; the gain is 10 to the power volume / 200 (tenths of a
   decibel, 0 loudest). The clamp is observed; the unit is from CRI's ADX

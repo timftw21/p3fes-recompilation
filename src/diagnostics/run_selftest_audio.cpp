@@ -290,6 +290,28 @@ void mixer_cases() {
         const std::vector<float> o5 = render_stream(m5, 64);
         expect(o5[2 * 5] > 0.0f && o5[2 * 20] == 0.0f && m5.stats().stream_underruns == 1,
                "mixer: a stream that runs out of samples goes silent and the underrun is counted once");
+        // The play switch (A-RNA-PCM): samples pushed to a held stream wait, and play from their first at the stamped
+        // sample, so PS2RNA's transfers can run ahead of its consumption without being heard early or starving.
+        Mixer m7;
+        m7.stream_config(0, 0, 1, 48000, g3, c3);
+        m7.stream_play(0, 0, false);
+        std::vector<s16> ramp(200);
+        for (size_t i = 0; i < ramp.size(); ++i) ramp[i] = static_cast<s16>(100 * (i + 1));
+        m7.stream_push(0, 0, ramp.data(), static_cast<u32>(ramp.size()));
+        m7.stream_play(40, 0, true);
+        m7.stream_play(90, 0, false);
+        const std::vector<float> o7 = render_stream(m7, 120);
+        expect(o7[2 * 39] == 0.0f && near(o7[2 * 40], 100.0 / 32768.0, 1e-6) &&
+                   near(o7[2 * 89], 5000.0 / 32768.0, 1e-6) && o7[2 * 90] == 0.0f && m7.stats().stream_underruns == 0,
+               "mixer: a held stream keeps what was pushed and plays it from its first sample when switched on",
+               std::format("{} {} {} {}", o7[2 * 39], o7[2 * 40], o7[2 * 89], o7[2 * 90]));
+        // The end of a stream: once the producer says everything is queued, running dry is not an underrun.
+        Mixer m8;
+        m8.queue_pcm(kMovieSlot, 1, 48000, ten, 10);
+        m8.end_pcm(kMovieSlot);
+        const std::vector<float> o8 = render_stream(m8, 64);
+        expect(o8[2 * 5] > 0.0f && o8[2 * 20] == 0.0f && m8.stats().stream_underruns == 0,
+               "mixer: a stream that runs out after its producer ended it is not counted as an underrun");
         // queue_pcm: interleaved stereo at 24 kHz (left 16384, right -16384) and mono at 48 kHz, set up by the first
         // call.
         {

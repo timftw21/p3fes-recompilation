@@ -61,7 +61,7 @@
       "timestamp": "15:22",
       "scene": "4/7 Early Morning, school first-floor hallway, the end with the exit doors",
       "shows": "the tiled floor (white with black diamonds), the exit doors, the fire extinguisher, the nurse's office door on the left, a wall and a blue door on the right",
-      "reach": "data/local/input/lobby_walk_in21.txt, present 45,600: the same end of the hallway from a camera further right, whose right third nothing draws (vu1_programs.md)"
+      "reach": "data/local/input/lobby_walk_in21.txt, present 45,600: the same end of the hallway from a camera further right, near the right wall, which the map cuts down to a ledge as the console does (vu1_programs.md)"
     }
   ]
 }

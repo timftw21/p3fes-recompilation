@@ -48,6 +48,8 @@ enum class CommandKind : u8 {
     StreamConfig, // slot, channels (a), rate (rate), per-channel gain and pan (f)
     StreamFlush,  // slot: drop what is queued
     StreamClose,  // slot
+    StreamPlay,   // slot, a: 1 plays what is queued, 0 holds it (PS2RNA's play switch)
+    StreamEnd,    // slot: everything is queued, so running dry is the stream's end and not an underrun
     VoiceOn,
     VoiceOff,  // owner and tone
     StopOwner, // owner
@@ -111,6 +113,8 @@ struct StreamSlot {
     u32 channels = 0;
     u32 rate = kSampleRate;
     bool open = false;
+    bool playing = true; // a held stream keeps its position and is not starved
+    bool ended = false;  // the producer has finished (StreamEnd): running dry is not counted
     u64 underruns = 0; // how often a channel ran out of samples after it had some (not the frames it played nothing)
 };
 
@@ -162,11 +166,15 @@ public:
     void pull(float* out, u32 frames) { render(out, frames); }
     void queue_pcm(u32 slot, u32 channels, u32 rate, const s16* interleaved, u32 frames);
     void close_pcm(u32 slot);
+    // The producer has queued everything: running dry from here is the stream's end, not an underrun.
+    void end_pcm(u32 slot);
 
     // Stream configuration and the synthesizer's commands, as posted commands at `at` (a sample count).
     void stream_config(u64 at, u32 slot, u32 channels, u32 rate, const float gain[2], const float pan[2]);
     void stream_flush(u64 at, u32 slot);
     void stream_close(u64 at, u32 slot);
+    // At `at`, starts (true) or holds (false) a stream: what was pushed waits until it plays. A slot plays unless told.
+    void stream_play(u64 at, u32 slot, bool playing);
     void voice_on(u64 at, const VoiceStart& start);
     void voice_off(u64 at, u32 owner, u32 tone);
     void stop_owner(u64 at, u32 owner);

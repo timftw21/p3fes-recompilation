@@ -5,8 +5,9 @@
 // ADXT starts playback when enough is queued, computes the playback position from how much has been consumed, and
 // ends the stream when the queue has drained, so the native keeps one counter: the samples consumed, driven by the
 // virtual clock and published only when ExecServer runs, exactly as the EE would see them. The PCM is kept in native
-// rings, and what is consumed goes to the mixer (audio/mixer.h) at the stream's rate with the volume and pans
-// PS2RNA holds.
+// rings and goes to the mixer (audio/mixer.h) as it is transferred, as it reaches the IOP's ring; the mixer plays it
+// from the play switch on at the stream's rate with the volume and pans PS2RNA holds, so the output has the IOP ring's
+// lead over the counter and never waits for the next ExecServer.
 
 #include <algorithm>
 #include <cmath>
@@ -54,13 +55,6 @@ RnaHandle* handle_of(u32 pointer) {
 // The mixer's stream slot of a handle is its index in the handle table.
 u32 slot_of(const CriState& cri, const RnaHandle& h) { return static_cast<u32>(&h - cri.handles.data()); }
 
-// Hands the samples a channel consumed to the mixer (the ring may wrap).
-void push_consumed(Services& s, u32 slot, u32 channel, const RnaChannel& r, u32 take) {
-    const u32 first = std::min(take, kRingSamples - r.read);
-    s.audio->mixer.stream_push(slot, channel, r.ring.data() + r.read, first);
-    if (take > first) s.audio->mixer.stream_push(slot, channel, r.ring.data(), take - first);
-}
-
 // The previous transfer finishes: the source ring gets its space back (SJRBF PutChunk on the free area).
 void complete_transfer(RnaChannel& ch) {
     if (!ch.pending_free || !ch.source) return;
@@ -70,8 +64,9 @@ void complete_transfer(RnaChannel& ch) {
 }
 
 // The next transfer: one chunk (at most the source's contiguous data and the ring's contiguous free space, a multiple of
-// 64 bytes) from the head of the source's data area to the ring's tail. The fill counts it from now.
-u32 issue_transfer(Services& s, RnaChannel& ch) {
+// 64 bytes) from the head of the source's data area to the ring's tail. The fill counts it from now, and the mixer
+// gets the same samples now: they wait in its stream until the play switch and the clock reach them (A-RNA-PCM).
+u32 issue_transfer(Services& s, u32 slot, u32 channel, RnaChannel& ch) {
     const u32 sj = ch.source;
     if (!sj) return 0;
     const u32 data = rd32(sj + kDataBytes), offset = rd32(sj + kDataOffset), size = rd32(sj + kBufferSize),
@@ -82,6 +77,7 @@ u32 issue_transfer(Services& s, RnaChannel& ch) {
     u32 n = std::min(source_chunk, contiguous) / kUnit * kUnit;
     if (n == 0) return 0;
     std::memcpy(ch.ring.data() + ch.write, guest_ptr(buffer + offset), n);
+    s.audio->mixer.stream_push(slot, channel, ch.ring.data() + ch.write, n / 2);
     wr32(sj + kDataOffset, static_cast<u32>((u64{offset} + n) % size));
     wr32(sj + kDataBytes, data - n);
     wr32(sj + kDataHandedOut, rd32(sj + kDataHandedOut) + n);
@@ -174,6 +170,8 @@ void ps2rna_create(Context& c) {
     wr8(guest + 0x56, static_cast<u8>(rd32(kOutputMode)));
     wr8(guest + 0x57, static_cast<u8>(rd32(kOutputMode)));
     wr8(guest + kXferStopped, 1);
+    // The mixer holds what the transfers push until the play switch (a reused slot was closed and plays by default).
+    services().audio->mixer.stream_play(audio::Mixer::samples_at(services().kernel.now()), slot, false);
     wr8(guest + kUsed, 1);
     ++cri.creates;
     set_result(c, static_cast<s32>(guest));
@@ -249,7 +247,7 @@ void ps2rna_exec_server(Context&) {
         for (u32 ch = 0; ch < active; ++ch) {
             if (!h.ch[ch].running) continue;
             complete_transfer(h.ch[ch]);
-            issue_transfer(s, h.ch[ch]);
+            issue_transfer(s, slot_of(cri, h), ch, h.ch[ch]);
         }
         // (c) the IOP side: consumption since the last exchange under the state that held then, then the new commands
         if (h.playing && h.sfreq != 0) {
@@ -259,7 +257,6 @@ void ps2rna_exec_server(Context&) {
             for (u32 ch = 0; ch < active; ++ch) {
                 RnaChannel& r = h.ch[ch];
                 const u32 take = static_cast<u32>(std::min<u64>(samples, r.fill));
-                push_consumed(s, slot_of(cri, h), ch, r, take);
                 r.read = (r.read + take) % kRingSamples;
                 r.fill -= take;
                 if (ch == 0) {
@@ -286,6 +283,7 @@ void ps2rna_exec_server(Context&) {
             h.shadow_play = play;
             h.playing = play == 1;
             h.accumulator = 0;
+            s.audio->mixer.stream_play(audio::Mixer::samples_at(now), slot_of(cri, h), h.playing);
         }
         // What the mixer plays this stream with: the rate, the volume (the ADX library's tenths of a decibel, 0
         // loudest) and each channel's pan (-15 left to +15 right).

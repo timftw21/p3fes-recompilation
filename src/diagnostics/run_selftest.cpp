@@ -482,7 +482,7 @@ void main_io_pending(Context& c) {
 int thread_selftest(JsonWriter& out) {
     bool all = true;
     out.begin_object().key("checks").begin_array();
-    const auto check = [&](std::string_view name, bool ok, std::string_view detail = {}) {
+    const auto check = [&](std::string_view name, bool ok, const std::string& detail = {}) {
         out.begin_object().field("check", name).field("ok", ok);
         if (!detail.empty()) out.field("detail", detail);
         out.end_object();

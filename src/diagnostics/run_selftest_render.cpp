@@ -1161,8 +1161,9 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             const float in[4] = {0, 0, 0, 128};
             float out[4];
             render::vu1::ps2all_colour(t, 0, 0, -1, in, out);
-            // Green reaches 1.0 and blue reaches 1.25. Both cap at 1.0 before the half-strength material is applied.
-            const bool model_ok = std::abs(out[0] - 191.25f) < 1e-3f && out[1] == 127.5f && out[2] == 127.5f;
+            // Green reaches 1.0 and blue reaches 1.25. Both cap at 1.0 before the half-strength material is applied, and the
+            // result is truncated as the programs' FTOI0 does (191.25 and 127.5 become 191 and 127).
+            const bool model_ok = out[0] == 191.0f && out[1] == 127.0f && out[2] == 127.0f;
             expect(model_ok, "the model caps lighting before material modulation",
                    std::format("{} {} {}", out[0], out[1], out[2]));
             const u32 px = at(f, 16, 8, 10);

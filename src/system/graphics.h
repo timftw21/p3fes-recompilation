@@ -6,6 +6,7 @@
 // GIF and no microprogram here: a transfer of GS packets is a record of where it went and who sent it.
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -74,6 +75,11 @@ struct GraphicsOptions {
     u64 frame_limit = 0; // end the run after this many presents (run --frames), 0: none
     bool trace_calls = false;
     bool stop_on_opaque = false; // run --stop-on-opaque
+    // p3fes-tool only: told of every GIF or VIF1 transfer as it starts (path, address, quadwords given, sender), before the
+    // packets can change (the VU1 reference machine, src/diagnostics/vu1_machine.h). Never set in play.
+    std::function<void(u32, u32, u32, u32)> transfer_observer;
+    // p3fes-tool only: given each frame's draw list at its present, before the renderer takes it. Never set in play.
+    std::function<void(const graphics::DrawList&)> present_observer;
 };
 
 struct GraphicsState {

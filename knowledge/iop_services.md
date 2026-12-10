@@ -276,9 +276,10 @@ for the kernel. Hand-written; the generators never touch it.
   so the playback position ADXT computes advances at the sample rate exactly.
   Source: observed (0x00560f78, 0x00558dd0, 0x0054c100, 0x0054c370).
   UNVERIFIED: the IOP's start latency and the pan law.
-- **S-RNA-MIX** (step 5) The samples a channel consumes are pushed to the
-  mixer as they are consumed (A-RNA-PCM in `audio_rules.md`); the rings and
-  the consumption counter are as before. A stream that underruns is silent
+- **S-RNA-MIX** (step 5) The samples a channel transfers are pushed to the
+  mixer as they reach the IOP ring, and the mixer plays them from the play
+  switch on (A-RNA-PCM in `audio_rules.md`); the rings and the consumption
+  counter are as before. A stream that underruns is silent
   and the shortfall is counted; the EE's counters are not corrected, as on
   the IOP. This replaces S-RNA-MUTE.
 ## Determinism

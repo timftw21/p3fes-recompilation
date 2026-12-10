@@ -347,8 +347,11 @@ void Overlay::tab_cards() {
         for (const auto& s : saves) used += s.clusters;
         text(std::format("Slot {}: {} saves, about {} KB of {} KB used", slot + 1, saves.size(), used,
                          memcard::kAllocatableClusters));
-        ImGui::SameLine();
         if (ImGui::SmallButton("Import a .psu save...")) app_.post_job({CardJob::Kind::Import, slot, {}, {}});
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Import a card image...")) app_.post_job({CardJob::Kind::ImportImage, slot, {}, {}});
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Export as a card image...")) app_.post_job({CardJob::Kind::ExportImage, slot, {}, {}});
         ImGui::SameLine();
         if (ImGui::SmallButton("Refresh")) app_.request_refresh_lists();
         if (saves.empty()) ImGui::TextDisabled("  no saves");
@@ -383,7 +386,10 @@ void Overlay::tab_cards() {
         ImGui::EndPopup();
     }
     ImGui::Separator();
-    ImGui::TextDisabled("Raw 8 MB card images (.ps2) are not supported in this build.");
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    wrapped("Card images are whole 8 MB .ps2 cards (PCSX2 and mymc). Importing one adds its saves to the slot and "
+            "replaces saves of the same name; exporting writes every save of the slot.");
+    ImGui::PopStyleColor();
 }
 
 void Overlay::tab_files() {

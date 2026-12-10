@@ -8,7 +8,15 @@ Hand-written; the generators never touch it. `vu_code.tsv` lists the 118
 uploads (123,879 instructions, 505 XGKICKs), `vu_instructions.tsv` their
 instructions, `renderware.tsv` the pipelines.
 
-## State of this step: none of the 118 is implemented
+## State of this step (updated 2026-12-09)
+
+One generic vertex shader (`vu1_ps2all.hlsl`) stands in for PS2All and the
+Atlus bridges; no program has HLSL of its own yet. Since 2026-12-09 the game's
+own microprograms run in p3fes-tool's reference machine and the shader is
+compared with them vertex by vertex ("Checks", below). The rest of this
+section is the state of 2026-12-06, kept as it was.
+
+### State on 2026-12-06: none of the 118 is implemented
 
 **Done:** the grouping below (from `vu_code.tsv` alone), and the rule for
 what a program's HLSL is fed (the last section).
@@ -60,11 +68,109 @@ list's `Draw` commands: primitive type, the vertices after transform,
 lighting and fog, and the GS state (`SetState`) the program's PRIM, TEX0
 and ALPHA registers would set.
 
-## Checks
+## Checks: the reference machine (2026-12-09)
 
-The C++ models (`p3fes-tool vu --model`) and the comparison of the HLSL
-with them on captured draws (`vu --check`) come after the pixels are right
-(the brief of step 4 lets them slip): PENDING, with the programs above.
+The owner chose (2026-12-09) an interpreter of the game's own microprograms,
+in p3fes-tool only, as the model the HLSL is checked against
+(`src/diagnostics/vu1_machine.*`): never linked into p3fes, never run while
+the game plays, the same standing as Unicorn for the CPU. `run --headless
+--vu-census` hands it every VIF1 transfer the driver's queue starts (the
+game's packets, which nothing else reads): it walks the DMA chain as the DMAC
+does (tags with their upper half as VIF codes), runs VIF1's codes (STCYCL,
+OFFSET, BASE, ITOP, STMOD, STMASK, STROW, STCOL, MPG, DIRECT skipped, every
+UNPACK form with masks and modes, double buffering through TOPS), runs each
+MSCAL'd program on its VU1 state and decodes what XGKICK sends to the GS
+(GIF tags in PACKED, REGLIST and IMAGE mode). The upper instructions use the
+exact float model of `cpu/vu0.h` (the same code `cpu --model` checks); an
+upper result is written after its pair's lower one; MAC, status and clip
+flags become visible four cycles after issue, Q seven (RSQRT 13), with stalls
+on VF registers not yet written. UNVERIFIED (recalled, not read): V2 unpack
+fills z and w with x and y, V3 takes w from the next element, a filling
+write's extra quadwords, the EFU (computed in double precision), RNEXT's
+generator, the latencies of lower VF writes. `run --vu-check` also compares,
+at each present, every vertex the programs kicked with what
+`render/vu1_model.h` (the vertex shader's C++ model) gives for the frame's
+meshes (`src/diagnostics/vu1_compare.*`): matched by screen position within
+1/8 pixel (XYOFFSET from the draw's state), then colour, alpha, fog and q.
+
+First results, The Journey's script to present 24,500 (the dormitory at
+night): 24,501 VIF1 transfers, no VIF code left unhandled, no program past
+its instruction limit. Eight entry points of three uploads ran:
+0x0074b110 at 0, 1282, 1365, 1779, 1837 and 1858, 0x006f8b10 at 1927 and
+0x007634a0 at 1948 (instruction indices in micro memory). Of 6,742,625
+vertices kicked, 6,490,692 matched one of the shader model's: colour within
+1 for 98% (2,048,128 equal, 4,302,893 off by 1), off by 32 or more for
+11,824. Fog is compared only where PRIM.FGE is set (the GS ignores F
+else): 5,902,980 equal and 431,904 off by 1, none further. Alpha off by 64 or
+more for 3,630 and q within 0.1% for 99.5%. Program 1927 is the skinned path
+(per-vertex bone matrices at VU addresses 696 to 699 through four `ilw`
+indices, then MULA/MADD chains): 3% of its vertices (115,806 of 3,903,993)
+differ by 2 or more, some lit colours 4 to 8% darker on the console (VU1 109
+90 84, shader 113.4 94.2 87.3); the largest differences pair vertices of
+different passes at the same place (a known limit of matching by position).
+Unmatched: 13% of program 1837's vertices (174,359), not yet explained
+(clipping makes vertices the shader has no copy of). Open: program 1927's
+lighting, 1837's unmatched vertices, the 1,282 and 1,365 entries (no match).
+
+### What the comparison found (2026-12-09)
+
+- **The queue sends a frame's packets after its present.** 54% of the kicks
+  match the previous frame's list; compared with the nearer of the two frames,
+  skinned positions agree within 1/16 pixel for 99.9% (the apparent drift of
+  up to a pixel was an animated character compared one frame off).
+- **Unmatched vertices are the programs' clipper.** They lie on the near plane
+  (q = 1/100 for the camera of 0x00c36880) or just outside the screen's edges
+  (window x 645, y -5): the programs clip triangles that cross the near plane
+  or the guard band into new vertices; the shader leaves clipping to D3D11,
+  which makes no such vertices. Nothing the console draws is missing.
+- **Each kick carries the GS's XYOFFSET.** The reference machine also reads
+  the register writes of DIRECT (PATH2) and GIF-path (PATH3) packets, so a
+  kick is taken back to window pixels by the XYOFFSET the GS held; the draw
+  state's offset is only informational in the renderer and was wrong for the
+  shadow camera (its 128 x 128 raster). With it, program 1575 (the field
+  shadow's parallel camera, q = 1, colour 0 0 0) matches all 3,927,902 of its
+  vertices exactly in Tartarus.
+- **V-PS2ALL-NORMALS** The programs read the normal from the instance data as
+  integers (`itof0`) times I = 1/128 (0.0078125, program 1927 at 0x006f8d60),
+  blend it through the skin's weighted bone matrices and light with it as it
+  is: no renormalization anywhere. Fitting the quantization to the kicked
+  colours over 6.5 million vertices: trunc(n * 127) / 128 leaves 1,896 skinned
+  and 148 unskinned vertices off by 2 or more, against 50,961 for trunc(n *
+  128), 94,749 for round(n * 127) and 101,249 for the float normal
+  normalized (the rule before). So `ps2all_record` stores each geometry
+  normal as trunc(n * 127) / 128 (a world sector's is already a byte, / 128),
+  and `vu1_ps2all.hlsl` and `vu1_model.h` no longer normalize. Observed (the
+  instancer itself was not read).
+- **V-PS2ALL-COLOUR-TRUNC** The programs convert the vertex colour with FTOI0,
+  which truncates: truncating the shader's colour makes 93% of the kicked
+  colours exact instead of 35%; the rest are one step apart where float
+  rounding meets an integer. `vu1_ps2all.hlsl` and the model truncate.
+- **V-PS2ALL-LIGHT-SCALE** The programs light in object space: the light
+  directions come in through M^T / s^2 (VU1 quadwords 976 to 978, rows 1 / s
+  long) and are scaled back by s (quadword 979.w), so a scaled atomic is lit
+  as if it were not scaled. s is the length of the LTM's up row (a character
+  whose right row is 0.9499 long and up row 0.90218 shows 0.9022; a statue
+  scaled 0.692 shows 0.692). The shader's normal matrix is the LTM over s.
+  Found at the school entrance on 4/7 (presents 32,000 to 35,000, where the
+  dormitory has no scaled atomics): colour off by 4 or more in the sampled
+  check of presents 24,000 to 36,000 fell from 14,482 to 3,961 vertices, off
+  by 8 or more from 1,914 to 210. Observed (VU1 memory read by the reference
+  machine, `run --vu-dump-constants`).
+- What is left is matching noise: vertices of a small, distant character or of
+  the shadow camera's 128 x 128 raster (q = 1 for every vertex of a parallel
+  camera) lie within a pixel and the q tolerance of others, so some pairs are
+  the wrong vertices; their differences go both ways.
+- The check runs in samples: `--vu-check-from N` and `--vu-check-every N` compare
+  12 presents in every N and run the programs only around those windows
+  (sampling presents 24,000 to 36,000 every 500 takes 150 s instead of 40
+  minutes); `worst_presents` names where differences gather.
+- Result with both: colour exact for 6,162,845 of 6,490,692 matched vertices
+  (95%), off by 1 for 325,689, off by 2 or more for 7,546 (0.12%), against
+  2,047,249 / 4,303,053 / 140,000 before. Fog and q as before. The remaining
+  large differences (about 4,400 vertices by 16 or more) are vertices at the
+  same place and depth in two meshes (seams) and are still being looked at.
+  The bench's image fingerprints change with these rules (intended).
+
 
 ## Step 5: what the 2D scenes used (2026-12-07)
 
@@ -286,7 +392,16 @@ material's texture, with MODULATE.
   (`data/local/input/lobby_walk_in21.txt`, present 45,600) the right third of
   the view stays the clear colour: no mesh is submitted there, the renderer
   culls nothing, and the reference (15:22) shows a wall. The game may hide map
-  parts by zone: PENDING. `run --headless` reports the unbound
+  parts by zone: PENDING. Checked again on 2026-12-09 (after the frame-rate
+  fix and the recompiler audit), with the same script: at present 45,600 the
+  right side beyond the blue door, and at 43,500 the left side above the nurse's
+  office, show the clear colour over a low ledge, so the wall on the camera's
+  side ends at about waist height. In the real-hardware video at 15:34 (900 to
+  940 s sampled) the camera stays near the hallway's centre line and both side
+  walls are full height, with the camera never beside a wall. **Settled
+  2026-12-09 by the owner, who plays the game: the map's geometry cuts a wall
+  down when the camera is near it, so the clear colour beyond the ledge is what
+  the console shows. Not a defect.** `run --headless` reports the unbound
   builders (`packet_builders` with `accounted` false) as the queue of what to bind next.
 
 ## Step 5 fixes: two coordinate sets, fog and skinning (2026-12-07)

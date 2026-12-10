@@ -121,9 +121,9 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
     float3 c = v.col.rgb / 128.0;
     if (m_raster.w != 0.0)
     {
+        // Not renormalized (V-PS2ALL-NORMALS): the programs light with the instance data's quantized normal, blended by the
+        // skin's weights, as it is.
         float3 n = model_nrm.x * m_normal[0].xyz + model_nrm.y * m_normal[1].xyz + model_nrm.z * m_normal[2].xyz;
-        float len = length(n);
-        n = len > 0.0 ? n / len : n;
         c += m_ambient.rgb;
         [unroll] for (int i = 0; i < 4; ++i)
             if (float(i) < m_ambient.w)
@@ -140,7 +140,8 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
         o.mesh_uvz.xy = float2((1.0 - ne.x) * 0.5, (1.0 - ne.y) * 0.5);
         lit *= m_env[3].y;
     }
-    o.col = clamp(float4(lit, v.col.a * m_colour.a), 0.0, 255.0);
+    // The programs convert the colour with FTOI0, which truncates (the VU1 reference machine: 93% of vertices exact).
+    o.col = trunc(clamp(float4(lit, v.col.a * m_colour.a), 0.0, 255.0));
     o.flat_col = o.col;
     o.zflat = float3(m_depth.x, parallel ? -2.0 : -1.0, m_depth.y);
     return o;

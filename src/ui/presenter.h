@@ -45,6 +45,8 @@ public:
     }
     bool take_capture(std::vector<u8>& rgba, u32& width, u32& height);
     u64 frames_composed() const { return composed_.load(); }
+    // Compositions skipped because the display had not yet taken the previous frame.
+    u64 frames_skipped() const { return skipped_.load(); }
     double last_render_ms() const { return last_render_ms_.load(); }
     std::string error() const;
 
@@ -68,7 +70,7 @@ private:
     u32 game_w_ = 0, game_h_ = 0;
     bool have_game_ = false;
     std::atomic<bool> alive_{false}, dirty_{true}, capture_wanted_{false}, capture_ready_{false};
-    std::atomic<u64> composed_{0};
+    std::atomic<u64> composed_{0}, skipped_{0};
     std::atomic<double> last_render_ms_{0};
     std::vector<u8> capture_rgba_;
     u32 capture_w_ = 0, capture_h_ = 0;

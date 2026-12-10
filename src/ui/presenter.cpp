@@ -119,7 +119,7 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame) {
             void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(app_.window()),
                                                 SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
             std::string why;
-            if (!hwnd || !chain_.create(device_.Get(), hwnd, pw, ph, why)) {
+            if (!hwnd || !chain_.create(device_.Get(), hwnd, pw, ph, why, true)) {
                 error_ = why.empty() ? "the window has no handle" : why;
                 return;
             }
@@ -130,6 +130,15 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame) {
             }
         }
         vsync = app_.vsync();
+        // A display still showing the previous frame (one slower than the game's frames, or VSync with the overlay's
+        // redraws) never holds this thread: the frame is skipped, and the newest image is composed at the next list or
+        // idle tick once the display has taken the last one. Holding the thread here would back up the submit queue
+        // and slow the game itself (K-PACE).
+        if (!chain_.ready()) {
+            dirty_.store(true);
+            ++skipped_;
+            return;
+        }
 
         // The game's image: the present pass of the renderer into a 4:3 texture of its own.
         u32 gw = 0, gh = 0;
@@ -195,8 +204,8 @@ void Presenter::after_list(render::Renderer& renderer, const graphics::DrawList&
     }
     app_.captures().after_list(renderer, presented, render_ms);
     if (presented) {
+        dirty_.store(false); // set again when the composition is skipped
         compose(&renderer, true);
-        dirty_.store(false);
     }
 }
 

@@ -165,6 +165,59 @@ void App::process_jobs() {
                 new Ctx{this, job.slot, job.folder}, window_, filters, 1, suggested.c_str());
             continue;
         }
+        case CardJob::Kind::ImportImage: {
+            static const SDL_DialogFileFilter filters[] = {{"PS2 memory card images (.ps2)", "ps2;mc2;bin"},
+                                                           {"All files", "*"}};
+            SDL_ShowOpenFileDialog(
+                [](void* user, const char* const* list, int) {
+                    auto* self = static_cast<std::pair<App*, int>*>(user);
+                    if (list && list[0])
+                        self->first->post_job(
+                            {CardJob::Kind::ImportImageFile, self->second, {}, path_from_utf8(list[0])});
+                    delete self;
+                },
+                new std::pair<App*, int>(this, job.slot), window_, filters, 2, nullptr, false);
+            continue;
+        }
+        case CardJob::Kind::ExportImage: {
+            static const SDL_DialogFileFilter filters[] = {{"PS2 memory card images (.ps2)", "ps2"}};
+            const std::string suggested = std::format("slot{}.ps2", job.slot + 1);
+            SDL_ShowSaveFileDialog(
+                [](void* user, const char* const* list, int) {
+                    auto* self = static_cast<std::pair<App*, int>*>(user);
+                    if (list && list[0])
+                        self->first->post_job(
+                            {CardJob::Kind::ExportImageFile, self->second, {}, path_from_utf8(list[0])});
+                    delete self;
+                },
+                new std::pair<App*, int>(this, job.slot), window_, filters, 1, suggested.c_str());
+            continue;
+        }
+        case CardJob::Kind::ImportImageFile: {
+            std::vector<std::string> imported, skipped;
+            const bool ok = memcard::import_card_image(job.file, card, imported, skipped, error);
+            if (ok)
+                message = std::format("Imported {} save{} from {} into slot {}.", imported.size(),
+                                      imported.size() == 1 ? "" : "s", display(job.file), job.slot + 1);
+            else
+                message = "The import failed: " + error;
+            if (!skipped.empty()) {
+                message += " Left out:";
+                for (const std::string& s : skipped) message += " " + s + ";";
+                message.back() = '.';
+            }
+            if (!imported.empty()) live_pad_.cards_changed.fetch_or(1u << job.slot);
+            break;
+        }
+        case CardJob::Kind::ExportImageFile: {
+            fs::path file = job.file;
+            if (file.extension().empty()) file += ".ps2";
+            if (memcard::export_card_image(card, file, error))
+                message = std::format("Exported slot {} to {}.", job.slot + 1, display(file));
+            else
+                message = "The export failed: " + error;
+            break;
+        }
         case CardJob::Kind::ImportFile: {
             std::string folder;
             if (memcard::import_psu(job.file, card, true, folder, error))
@@ -508,7 +561,7 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
             .field("blanks_in_the_second_after_closing", resumed_vblanks)
             .field("paused_ms", static_cast<double>(pacer_.paused_ns()) / 1e6)
             .end_object();
-    j.field("frames_composed", presenter_.frames_composed()).field("render_ms_last", presenter_.last_render_ms());
+    j.field("frames_composed", presenter_.frames_composed()).field("frames_skipped", presenter_.frames_skipped()).field("render_ms_last", presenter_.last_render_ms());
     j.field("controller_reads", live_pad_.reads.load());
     j.field("audio_device", audio_.is_open() ? audio_.device_name() : std::string("none"));
     j.field("audio_frames_silent", audio_.frames_silent()).field("audio_frames_mixed", audio_.frames_pulled());

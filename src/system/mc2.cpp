@@ -125,6 +125,11 @@ void mc2_open_cards(Services& s) {
     m.folder[0] = s.options.card_directory / "slot1";
     m.folder[1] = s.options.card_directory / "slot2";
     fs::create_directories(m.folder[0]);
+    if (!s.options.card_seed.empty()) {
+        if (!fs::is_directory(s.options.card_seed)) fail("the card seed {} is not a folder", display(s.options.card_seed));
+        fs::copy(s.options.card_seed, m.folder[0], fs::copy_options::recursive, ec);
+        if (ec) fail("cannot copy the card seed {} into the scratch card: {}", display(s.options.card_seed), ec.message());
+    }
 }
 
 void mc2_close_cards(Services& s) {

@@ -135,6 +135,7 @@ Handle target_at(GraphicsState& g, u32 base, u32 blocks, u32 format, bool depth)
 // gave (0 when it did not), never read. When the address is the header of a microprogram upload of
 // knowledge/vu_code.tsv the draw path's program is recorded too (G-PROGRAM).
 void record_transfer(GraphicsState& g, u32 path, u32 address, u32 qwords, u32 sender) {
+    if (g.options.transfer_observer) g.options.transfer_observer(path, address, qwords, sender);
     // For the person who binds the sender: the first quadwords as raw hex (nothing interprets them; DESIGN.txt section
     // 4), with --stop-on-opaque, or for every transfer with P3FES_DUMP_OPAQUE set in the environment.
     if (g.options.stop_on_opaque || std::getenv("P3FES_DUMP_OPAQUE")) {
@@ -270,6 +271,7 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
     if (g.frames.size() < 5) g.frames.push_back(std::move(f));
     else g.frames.back() = std::move(f);
     g.current = FrameSummary{};
+    if (g.options.present_observer) g.options.present_observer(g.list);
     bool recycled = false;
     if (g.renderer) {
         perf::ZoneScope wait(perf::Zone::RenderWait); // blocks while the render thread has six lists queued
@@ -581,6 +583,8 @@ void install_graphics_hooks(Services& s) {
     s.graphics.options.frame_limit = s.options.frame_limit;
     s.graphics.options.trace_calls = s.options.trace_calls;
     s.graphics.options.stop_on_opaque = s.options.stop_on_opaque;
+    s.graphics.options.transfer_observer = s.options.transfer_observer;
+    s.graphics.options.present_observer = s.options.present_observer;
     s.graphics.screenshot_last = s.options.screenshot_last;
     s.graphics.screenshot_dir = s.options.screenshot_dir;
     if (s.options.render) {
