@@ -755,6 +755,7 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.controls.rumble = 0.5f;
         s.enhancements.original = false;
         s.enhancements.resolution_scale = 3;
+        s.enhancements.widescreen = true;
         s.controls.bindings.controls[static_cast<size_t>(input::Control::Cross)].key = input::sdl::kSpace;
         const std::string json = ui::settings_to_json(s);
         ui::Settings back;
@@ -787,6 +788,9 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
                 ui::effective_resolution_scale(s.enhancements) == 3 &&
                     ui::effective_resolution_scale({.original = true, .resolution_scale = 3}) == 1 &&
                     ui::effective_resolution_scale(ui::EnhancementSettings{}) == 1);
+        t.check("the Original switch turns widescreen off and keeps its value",
+                ui::effective_widescreen(s.enhancements) && !ui::effective_widescreen({.original = true, .widescreen = true}) &&
+                    !ui::effective_widescreen(ui::EnhancementSettings{}));
         t.check("the time zone is the host's unless the settings say so",
                 ui::time_zone_minutes(s.system) == -300 &&
                     ui::time_zone_minutes(ui::SystemSettings{}) == ui::host_time_zone_minutes());

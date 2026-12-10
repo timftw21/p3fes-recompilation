@@ -41,7 +41,9 @@ cbuffer Draw : register(b0)
     uint g_constant_depth, g_dimx_lo, g_dimx_hi, g_index_shift;
     uint g_max_level, g_mip_filter;
     float g_lod_bias, g_lod_scale;
-    uint g_scale, g_texscale, g_pad0, g_pad1; // the internal resolution scale (1: the reference) and the texture's
+    float g_sx, g_sy, g_ox; uint g_tsy;       // the GS's pixels to the target's (R-SCALE, R-WIDE), the texture's down
+    uint g_pw, g_ph, g_tnum, g_tden;          // the target as allocated; the texture's across (tnum / tden)
+    float g_edge_lo, g_edge_hi; uint g_edges, g_pad0; // R-WIDE: vertices on the display's edges go to the target's
 };
 
 Texture2D<uint> tex : register(t0);
@@ -74,8 +76,12 @@ PSIn VSMain(VSIn v)
     PSIn o;
     // The GS's sixteenths of a pixel, then the scale (R-SCALE: a GS pixel's sample point is the top left of its
     // scale x scale block) and D3D's half-pixel centre. At scale 1 this is the GS's own position.
-    float2 xy = floor(v.pos.xy * 16.0) / 16.0 * float(g_scale) + 0.5;
-    o.pos = float4(xy.x * 2.0 / float(g_targetw * g_scale) - 1.0, 1.0 - xy.y * 2.0 / float(g_targeth * g_scale), 0.5, 1.0);
+    float2 xy = floor(v.pos.xy * 16.0) / 16.0 * float2(g_sx, g_sy) + float2(g_ox, 0.0) + 0.5;
+    [branch] if (g_edges != 0u) {
+        if (v.pos.x <= g_edge_lo) xy.x = 0.5;
+        else if (v.pos.x >= g_edge_hi) xy.x = float(g_pw) + 0.5;
+    }
+    o.pos = float4(xy.x * 2.0 / float(g_pw) - 1.0, 1.0 - xy.y * 2.0 / float(g_ph), 0.5, 1.0);
     o.zqf = float4(v.pos.z, v.pos.w, v.fog, 0.0);
     o.st = v.st;
     o.col = v.col;
@@ -122,33 +128,41 @@ int address(int v, int size, uint mode, uint mn, uint mx)
     return int((uint(v) & mn) | mx);                    // REGION_REPEAT
 }
 
-// The same for a render target sampled as a texture at an internal resolution scale s > 1 (R-SCALE): v is a texel of
-// the scaled target, size and the region are the GS's. The mode applies to the GS's texel; REGION_REPEAT keeps the
-// position inside it.
-int address_scaled(int v, int size, uint mode, uint mn, uint mx, int s)
+// Integer division rounded down and up (b > 0).
+int floor_div(int a, int b) { return a >= 0 ? a / b : -((b - 1 - a) / b); }
+int ceil_div(int a, int b) { return -floor_div(-a, b); }
+
+// The same for a render target sampled as a texture through the enhancements' mapping (R-SCALE, R-WIDE): num / den of its
+// texels for each of the GS's, so that GS texel l is its texels ceil(l num / den) up to ceil((l + 1) num / den); v is one
+// of its texels, size and the region are the GS's. The mode applies to the GS's texel; REGION_REPEAT keeps the position
+// inside it.
+int address_scaled(int v, int size, uint mode, uint mn, uint mx, int num, int den)
 {
+    int n = ceil_div(size * num, den);
     if (mode == 0u) {
-        int n = size * s;
         v = v % n;
         if (v < 0) v += n;
         return v;
     }
-    if (mode == 1u) return clamp(v, 0, size * s - 1);
-    if (mode == 2u) return v < int(mn) * s ? int(mn) * s : min(v, int(mx) * s + s - 1);
-    int l = v >= 0 ? v / s : -((s - 1 - v) / s);
-    return int((uint(l) & mn) | mx) * s + (v - l * s);
+    if (mode == 1u) return clamp(v, 0, n - 1);
+    if (mode == 2u) {
+        int lo = ceil_div(int(mn) * num, den), hi = ceil_div((int(mx) + 1) * num, den) - 1;
+        return v < lo ? lo : min(v, hi);
+    }
+    int l = floor_div(v * den, num);
+    int t = int((uint(l) & mn) | mx);
+    return ceil_div(t * num, den) + (v - ceil_div(l * num, den));
 }
 
 // `scaled` is a compile-time constant: PSMain (1x) leaves every scaled path out, PSMainScaled (R-SCALE) has them.
 int4 fetch(int x, int y, uint level, bool scaled)
 {
-    [branch] if (!scaled || g_texscale == 1u) {
+    [branch] if (!scaled || (g_tnum == 1u && g_tden == 1u && g_tsy == 1u)) {
         x = address(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level);
         y = address(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level);
     } else {
-        int s = int(g_texscale);
-        x = address_scaled(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level, s);
-        y = address_scaled(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level, s);
+        x = address_scaled(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level, int(g_tnum), int(g_tden));
+        y = address_scaled(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level, int(g_tsy), 1);
     }
     uint raw = tex.Load(int3(x, y, level)).x;
     uint format = g_texfmt;
@@ -176,16 +190,22 @@ int4 sample_level(float2 st, uint level, bool scaled)
 {
     float2 coord = st * float2(max(1u, g_texw >> level), max(1u, g_texh >> level)) * 16.0;
     bool linear_filter = (g_flags & F_BILINEAR) != 0u;
-    // A scaled render target (R-SCALE) is sampled at its own resolution: the coordinate in sixteenths of its texels,
-    // with the filter's half-texel offset and the saturation still the GS's (a half GS texel is ts / 2 of its texels).
-    // At a scale that is not a power of two the interpolated coordinate of a texel edge (x / 3) can fall a rounding error
-    // short of it: a 128th of a texel is added, far below the filter's sixteenths.
-    int ts = scaled ? int(g_texscale) : 1;
-    float fts = float(ts);
-    float2 sc = scaled ? coord * fts + (ts > 1 ? 0.125 : 0.0) : coord;
-    int2 uv = int2(clamp(sc, -32767.0 * fts, 32767.0 * fts)) - (linear_filter ? 8 * ts : 0);
-    // The GS saturates each STQ coordinate before applying the filter offset.
-    uv = coord >= 32768.0 ? int2(32767, 32767) * ts : (coord <= -32768.0 ? int2(0, 0) : uv);
+    int2 uv;
+    if (!scaled) {
+        uv = int2(clamp(coord, -32767.0, 32767.0)) - (linear_filter ? 8 : 0);
+        // The GS saturates each STQ coordinate before applying the filter offset.
+        uv = coord >= 32768.0 ? int2(32767, 32767) : (coord <= -32768.0 ? int2(0, 0) : uv);
+    } else {
+        // A scaled render target (R-SCALE, R-WIDE) is sampled at its own resolution: the coordinate in sixteenths of its
+        // texels, with the filter's half-texel offset and the saturation still the GS's (a half GS texel is ts / 2 of its
+        // texels). Where a GS texel edge is not a whole number of its texels (x / 3) the interpolated coordinate can fall a
+        // rounding error short of it: a 128th of a texel is added, far below the filter's sixteenths.
+        float2 ts = float2(float(g_tnum) / float(g_tden), float(g_tsy));
+        float2 bias = float2(ts.x != 1.0 ? 0.125 : 0.0, ts.y != 1.0 ? 0.125 : 0.0);
+        float2 sc = clamp(coord * ts + bias, -32767.0 * ts, 32767.0 * ts) - (linear_filter ? 8.0 * ts : 0.0);
+        uv = int2(floor(sc));
+        uv = coord >= 32768.0 ? int2(floor(32767.0 * ts)) : (coord <= -32768.0 ? int2(0, 0) : uv);
+    }
     int2 i = uv >> 4;
     int4 colour = fetch(i.x, i.y, level, scaled);
     if (linear_filter) {
@@ -306,7 +326,7 @@ void pixel(PSIn i, bool scaled)
     // The dither matrix is the GS pixel's (R-SCALE). An entry of 0 adds nothing: a draw without dithering skips the lookup.
     int entry = 0;
     [branch] if ((g_dimx_lo | g_dimx_hi) != 0u) {
-        uint2 dp = scaled ? p / g_scale : p;
+        uint2 dp = scaled ? uint2(max(float2(p) - float2(g_ox, 0.0), 0.0) / float2(g_sx, g_sy)) : p;
         uint rows = (dp.y & 2u) != 0u ? g_dimx_hi : g_dimx_lo;
         entry = int((rows >> (16u * (dp.y & 1u) + 4u * (dp.x & 3u))) & 7u);
     }

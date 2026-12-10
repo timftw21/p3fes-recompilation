@@ -68,7 +68,7 @@ std::string settings_to_json(const Settings& s) {
     j.field("date_format", date_format_name(s.system.date_format)).field("clock_24h", s.system.clock_24h);
     j.end_object();
     j.key("enhancements").begin_object().field("original", s.enhancements.original);
-    j.field("resolution_scale", s.enhancements.resolution_scale).end_object();
+    j.field("resolution_scale", s.enhancements.resolution_scale).field("widescreen", s.enhancements.widescreen).end_object();
     j.key("audio").begin_object();
     j.field("volume", static_cast<double>(s.audio.volume)).field("device", s.audio.device);
     j.end_object();
@@ -119,6 +119,7 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
     if (const JsonValue* d = root.find("enhancements"); d && d->is_object()) {
         s.enhancements.original = d->bool_or("original", true);
         s.enhancements.resolution_scale = clamp_to(d->number_or("resolution_scale", 1), 1, 8);
+        s.enhancements.widescreen = d->bool_or("widescreen", false);
     }
     if (const JsonValue* d = root.find("audio"); d && d->is_object()) {
         s.audio.volume = clamp_to(d->number_or("volume", 0.8), 0.0f, 1.0f);

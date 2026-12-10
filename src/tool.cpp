@@ -105,6 +105,8 @@ commands:
              --no-render, --warp, --d3d-debug   skip the renderer, force WARP, enable the D3D11 debug layer
              --scale <n>                     draw at n times the native resolution (1 to 8; an enhancement, R-SCALE:
                                              screenshots and fingerprints are of the scaled image)
+             --widescreen                    16:9 (an enhancement, G-WIDE and R-WIDE): the display cameras widened,
+                                             2D kept in the 4:3 area, screenshots and fingerprints at 16:9
              --selftest fault|threads|services|graphics|render|audio|cards|input|play|all
                                              prove that a host fault in the guest window becomes a stop report, that
                                              the kernel's scheduler, context switch, interrupts and virtual clock
@@ -139,7 +141,7 @@ commands:
                                              limits the frame; --baseline compares two metric by metric (zones, top
                                              functions) and a changed fingerprint is a failed check (exit 1)
   bench      [--scenario <name>] [--quick] [--repeat <n>] [--warp] [--no-profile] [--baseline <bench.json>]
-             [--out <file>] [--profile-hz <n>] [--scale <n>]
+             [--out <file>] [--profile-hz <n>] [--scale <n>] [--widescreen]
                                              run the scenarios of knowledge/bench_scenarios.tsv headless, each run in a
                                              process of its own (virtual clock, no pacing, a real GPU unless --warp): per
                                              scenario the median, 99th percentile, mean and maximum of the wall, EE,

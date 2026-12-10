@@ -153,6 +153,16 @@ struct GraphicsState {
                          depth = 0; // the render targets of the camera's frame buffer and depth buffer rasters
         bool active = false;        // between CameraBeginUpdate and CameraEndUpdate
     } camera;
+    // Widescreen (an enhancement, knowledge/graphics_bindings.md G-WIDE): this frame's mode, taken from
+    // widescreen_requested() at each present so that a frame's cameras and its list agree, and the view windows of the
+    // display cameras it widened (the four words at camera +0x68: the game's and the ones written in their place).
+    bool widescreen = false;
+    struct WideCamera {
+        std::array<u32, 4> game{}, ours{};
+        bool applied = false;
+    };
+    std::unordered_map<u32, WideCamera> wide_cameras;
+    u64 wide_camera_syncs = 0, wide_camera_resyncs = 0;
     std::map<u32, u64> packet_opens_by_builder; // the functions that opened a packet in the driver's buffer, by count
     std::map<u64, u64> rw_unmapped_states; // (state << 32 | value) of the render states nothing maps, by count
     // Rasters set as the texture that RasterCreate never made: sets, the setter's caller and the header's first 10 words at the first set.
@@ -203,6 +213,11 @@ struct GraphicsState {
 
 // The state of the run in progress (Services::graphics).
 GraphicsState& graphics_state();
+
+// Widescreen (G-WIDE): asked for from any thread (the play window's settings, run --widescreen); the game takes it at its
+// next present.
+void request_widescreen(bool on);
+bool widescreen_requested();
 
 // What a stop for an unmodelled hardware register reports: HardwareReached naming it, from native code.
 [[noreturn]] void stop_hardware(u32 pc, u32 address, u32 size, bool store);

@@ -1626,6 +1626,131 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
     }
     g_renderer->set_scale(1);
 
+    // ---- widescreen (an enhancement, R-WIDE): targets 4 / 3 as wide again (anamorphic), 2D in a display buffer kept in the
+    // 4:3 area, untextured 2D on the display's edges taken to the picture's, a target's screen pass across all of it ----
+    {
+        // An 8 x 8 target is ceil(8 * 4 / 3) = 11 columns; its 4:3 area starts at column (11 - 8) / 2 = 1.
+        const auto wide_scene = [](bool present) {
+            Scene sc(8, 8);
+            sc.list.widescreen = true;
+            if (present) {
+                Command p;
+                p.op = Cmd::Present;
+                p.handle = 1, p.a = 1, p.b = 8, p.c = 8;
+                sc.list.add(p);
+            }
+            sc.fill(1, word(0, 0, 0, 0x80));
+            return sc;
+        };
+        const u32 white[4] = {word(200, 200, 200, 0x80), word(200, 200, 200, 0x80), word(200, 200, 200, 0x80),
+                              word(200, 200, 200, 0x80)};
+        const auto row = [](const std::vector<u32>& p, u32 y) {
+            std::string s;
+            for (u32 x = 0; x < 11; ++x) s += at(p, 11, x, y) == word(0, 0, 0, 0x80) ? '.' : at(p, 11, x, y) == word(200, 200, 200, 0x80) ? 'T' : 'U';
+            return s;
+        };
+        // Into a target nothing presented: anamorphic, the sprite across the whole width.
+        Scene a = wide_scene(false);
+        GsState st = a.base();
+        a.set(st);
+        a.sprite(0, 0, 8, 2, 10, 20, 30, 0x80);
+        std::vector<u32> fa, pa;
+        const bool aok = run_scene(a, fa) && g_renderer->widescreen() && g_renderer->read_target_scaled(1, 0, 0, 11, 8, pa);
+        expect(aok && row(pa, 0) == "UUUUUUUUUUU" && row(pa, 2) == "..........." && at(fa, 8, 7, 1) == word(10, 20, 30, 0x80),
+               "widescreen makes a target 4 / 3 as wide and draws across it", aok ? row(pa, 0) : std::string());
+        // Into a display buffer: full-width art (a textured sprite across the display) makes the run one composition in the
+        // middle of the 4:3 area, even the untextured element at its right edge, whose vertex on the display's edge still
+        // reaches the picture's; an untextured one across the display reaches both edges.
+        Scene b = wide_scene(true);
+        b.texture(1, 2, 2, psm::CT32, white, sizeof(white));
+        st = b.base();
+        st.textured = true, st.texture = 1, st.function = 1;
+        b.set(st);
+        b.sprite(0, 0, 8, 2, 0x80, 0x80, 0x80, 0x80);
+        st = b.base();
+        b.set(st);
+        b.sprite(4, 3, 8, 4, 10, 20, 30, 0x80);
+        b.sprite(0, 5, 8, 6, 10, 20, 30, 0x80);
+        std::vector<u32> fb, pb;
+        const bool bok = run_scene(b, fb) && g_renderer->read_target_scaled(1, 0, 0, 11, 8, pb);
+        expect(bok && row(pb, 0) == ".TTTTTTTT.." && row(pb, 3) == ".....UUUUUU" && row(pb, 5) == "UUUUUUUUUUU",
+               "widescreen keeps a composition over full-width art in the middle of the 4:3 area and takes untextured 2D on the edges to the picture's",
+               bok ? row(pb, 0) + " " + row(pb, 3) + " " + row(pb, 5) : std::string());
+        // A screen pass: a copy of the display buffer across the whole width reads and covers the whole picture.
+        Scene c = wide_scene(true);
+        st = c.base();
+        c.set(st);
+        c.sprite(0, 0, 8, 8, 10, 20, 30, 0x80); // every column, edges included
+        Command t3;
+        t3.op = Cmd::CreateTarget;
+        t3.handle = 3, t3.a = 8, t3.b = 8, t3.c = psm::CT32;
+        c.list.add(t3);
+        st.frame = 3, st.depth = 0, st.textured = true, st.texture = 1, st.texture_is_target = true, st.function = 1;
+        c.set(st);
+        c.sprite(0, 0, 8, 8, 0x80, 0x80, 0x80, 0x80);
+        st = c.base();
+        st.textured = true, st.texture = 3, st.texture_is_target = true, st.function = 1;
+        c.set(st);
+        c.sprite(0, 0, 8, 8, 0x80, 0x80, 0x80, 0x80); // back into the display buffer: the whole picture
+        std::vector<u32> fc, pc;
+        const bool cok = run_scene(c, fc) && g_renderer->read_target_scaled(1, 0, 0, 11, 8, pc);
+        expect(cok && row(pc, 4) == "UUUUUUUUUUU", "widescreen draws a full-width pass that reads a render target across the picture",
+               cok ? row(pc, 4) : std::string());
+        // The presentation is 16:9: 11 x 6 here (ceil(11 * 9 / 16)).
+        std::vector<u8> rgba;
+        u32 w = 0, h = 0;
+        const bool pok = g_renderer->capture_presented(rgba, w, h);
+        expect(pok && w == 11 && h == 6, "a widescreen picture is presented at 16:9", std::format("{} x {}", w, h));
+        // HUD elements on a 128 x 16 display (171 columns, 43 beyond the 4:3 area): one in the right third reaching the
+        // right edge goes flush with the picture's right edge, one at the left with its left edge, one between in the
+        // middle (each more than 16 pixels from the others); a small draw that reads the display buffer is a screen effect,
+        // anamorphic.
+        {
+            Scene e(128, 16);
+            e.list.widescreen = true;
+            Command p;
+            p.op = Cmd::Present;
+            p.handle = 1, p.a = 1, p.b = 128, p.c = 16;
+            e.list.add(p);
+            e.fill(1, word(0, 0, 0, 0x80));
+            e.texture(1, 2, 2, psm::CT32, white, sizeof(white));
+            GsState es = e.base();
+            es.textured = true, es.texture = 1, es.function = 1;
+            e.set(es);
+            e.sprite(104, 0, 128, 4, 0x80, 0x80, 0x80, 0x80); // right
+            e.sprite(0, 0, 20, 4, 0x80, 0x80, 0x80, 0x80);    // left
+            e.sprite(56, 0, 72, 4, 0x80, 0x80, 0x80, 0x80);   // middle
+            Command clear; // a clear (of nothing) ends an element, as the game's do between its HUD elements
+            clear.op = Cmd::Clear;
+            clear.handle = 1;
+            e.list.add(clear);
+            es = e.base();
+            es.textured = true, es.texture = 1, es.texture_is_target = true, es.function = 1;
+            e.set(es);
+            // Reads the display buffer itself (the lit left element's texels): a screen effect.
+            e.sprite(40, 8, 60, 12, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 10.0f / 128, 2.0f / 16);
+            std::vector<u32> fe, pe;
+            const bool eok = run_scene(e, fe) && g_renderer->read_target_scaled(1, 0, 0, 171, 16, pe);
+            const auto lit = [&](u32 x, u32 y) { return at(pe, 171, x, y) != word(0, 0, 0, 0x80); };
+            const bool right = lit(147, 1) && lit(170, 1) && !lit(146, 1);
+            const bool left = lit(0, 1) && lit(19, 1) && !lit(20, 1);
+            const bool middle = lit(77, 1) && lit(92, 1) && !lit(76, 1) && !lit(93, 1);
+            const bool effect = lit(54, 9) && lit(79, 9) && !lit(53, 9) && !lit(80, 9);
+            expect(eok && right && left && middle && effect,
+                   "widescreen anchors HUD elements to the picture's edges and keeps a screen effect anamorphic",
+                   std::format("right {} left {} middle {} effect {}", right, left, middle, effect));
+        }
+        // Back to 4:3: the next list without widescreen makes the targets the GS's size again, keeping what they hold.
+        Scene d(8, 8);
+        d.fill(1, word(1, 2, 3, 0x80));
+        std::vector<u32> fd, pd;
+        g_renderer->submit(std::move(d.list));
+        const bool dok = g_renderer->read_target(1, 0, 0, 8, 8, fd) && !g_renderer->widescreen() &&
+                         g_renderer->read_target_scaled(1, 0, 0, 8, 8, pd) && fd == pd &&
+                         fd == std::vector<u32>(64, word(1, 2, 3, 0x80));
+        expect(dok, "a list without widescreen goes back to 4:3");
+    }
+
     // ---- the threaded renderer gives the same pixels and the statistics count what was drawn ----
     {
         render::RendererOptions threaded_options;

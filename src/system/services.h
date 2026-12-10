@@ -48,6 +48,7 @@ struct ServiceOptions {
     bool render = false;
     bool render_warp = false, render_debug = false; // run --warp, run --d3d-debug
     u32 render_scale = 1; // the internal resolution scale (run --scale; play: the enhancement), 1 the reference
+    bool render_widescreen = false; // widescreen 16:9 (run --widescreen; play: the enhancement), off the reference
     fs::path screenshot_dir;                        // where run --screenshots writes PNGs of the display buffer
     std::vector<u64> screenshot_frames;              // the presents to write (run --screenshots 1,10,300)
     u64 screenshot_every = 0;                        // and every Nth present (run --screenshot-every N)

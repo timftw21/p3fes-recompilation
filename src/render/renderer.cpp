@@ -68,14 +68,20 @@ u64 hash_bytes(const void* data, size_t size, u64 seed = 0xCBF29CE484222325ull) 
 // The pixel format a depth buffer's ZBUF.PSM nibble names (0 Z32, 1 Z24, 2 Z16, 0xA Z16S), as a full PSM code.
 u32 depth_psm(u32 raw) { return raw < 0x30 ? 0x30 + raw : raw; }
 
-// A render target. Its sizes are the GS's; the texture holds s x s pixels for each (the internal resolution scale,
-// R-SCALE: 1 is the reference).
+// A render target. Its sizes are the GS's; the texture holds s pixels down for each (the internal resolution scale,
+// R-SCALE: 1 is the reference) and s across, or 4 s / 3 in widescreen (R-WIDE: the anamorphic 16:9 picture). GS column
+// x is the texture's columns px(x) up to px(x + 1): those whose sample point (X / (num / den)) is in it.
 struct Target {
     u32 want_w = 0, want_h = 0; // what the create command said (0: size by use)
     u32 w = 0, h = 0;           // the allocated size, in the GS's pixels
     u32 s = 1;                  // the scale the texture was made at
+    bool wide = false;          // ... and whether it is widescreen's
     u32 psm = 0;
-    u32 pw() const { return w * s; } // the texture's size
+    u32 num() const { return wide ? 4 * s : s; } // the texture's columns for each of the GS's: num / den
+    u32 den() const { return wide ? 3 : 1; }
+    u32 px(u32 x) const { return u32((u64(x) * num() + den() - 1) / den()); } // the first column of GS column x
+    u32 lx(u32 x) const { return u32(u64(x) * den() / num()); }               // the GS column a column belongs to
+    u32 pw() const { return px(w); } // the texture's size
     u32 ph() const { return h * s; }
     bool depth = false;
     ComPtr<ID3D11Texture2D> tex;
@@ -197,10 +203,21 @@ struct Renderer::Impl {
     // A texture whose content has changed this many times after reaching the GPU becomes a streaming one.
     static constexpr u32 kStreamAfterChanges = 3;
 
-    // The internal resolution scale (R-SCALE): every render target is made at it. A new scale asked for (set_scale) is
-    // taken at the start of the next list, which resamples the targets that exist.
+    // The internal resolution scale (R-SCALE) and widescreen (R-WIDE): every render target is made at them. A new scale
+    // asked for (set_scale) is taken at the start of the next list, and widescreen with the first list recorded in it
+    // (DrawList::widescreen); either resamples the targets that exist.
     u32 scale = 1;
+    bool wide = false;
     std::atomic<u32> requested_scale{1};
+    // Widescreen's 4:3 area (R-WIDE): the render targets a present showed, and the last display area's width.
+    std::set<Handle> displays;
+    u32 display_w = 640;
+    // Render targets holding a copy of the screen (a 2D draw into them read a display buffer or another copy): an element
+    // that reads one is a screen effect (R-WIDE).
+    std::set<Handle> screen_copies;
+    // Where widescreen puts an element of 2D drawn into a display buffer (R-WIDE): across the whole 16:9 picture (a screen
+    // effect), or in the 4:3 area flush with the picture's left edge, at the middle, or flush with its right edge.
+    enum Anchor : u8 { kNoAnchor = 0, kWide, kLeft, kMiddle, kRight };
     static constexpr u32 kMaxScale = 8;
     static constexpr u32 kMaxTextureSize = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION; // 16,384
 
@@ -612,16 +629,19 @@ struct Renderer::Impl {
     // Resources
     // ---------------------------------------------------------------------------------------------------------
 
-    // Makes the target's texture at least w x h of the GS's pixels, at the renderer's scale, keeping what it held.
+    // Makes the target's texture at least w x h of the GS's pixels, at the renderer's scale and widescreen, keeping what
+    // it held.
     bool allocate_target(Target& t, u32 w, u32 h) {
         if (w > 8192 || h > 8192) return false;
         w = std::max(w, 1u), h = std::max(h, 1u);
         if (t.tex && t.w >= w && t.h >= h) return true;
         w = std::max(w, t.w), h = std::max(h, t.h);
-        const u32 s = t.tex ? t.s : scale;
-        if (u64(w) * s > kMaxTextureSize || u64(h) * s > kMaxTextureSize) return false;
+        Target sized = t;
+        if (!t.tex) sized.s = scale, sized.wide = wide;
+        sized.w = w, sized.h = h;
+        if (sized.pw() > kMaxTextureSize || sized.ph() > kMaxTextureSize) return false;
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = w * s, td.Height = h * s;
+        td.Width = sized.pw(), td.Height = sized.ph();
         td.MipLevels = td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R32_UINT;
         td.SampleDesc.Count = 1;
@@ -641,7 +661,7 @@ struct Renderer::Impl {
             ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
         }
         t.tex = tex, t.srv = srv, t.uav = uav;
-        t.w = w, t.h = h, t.s = s;
+        t.w = w, t.h = h, t.s = sized.s, t.wide = sized.wide;
         ++cur.targets_made;
         return true;
     }
@@ -654,34 +674,38 @@ struct Renderer::Impl {
         return &t;
     }
 
-    // A new internal resolution scale (R-SCALE), at the start of a list: every target is made again at it and its pixels
-    // resampled from the old texture's nearest (from 1 to s each GS pixel is repeated; from s to 1 the top left pixel of
-    // each block is kept, which is the GS's own sample). The scale is lowered until every target fits D3D11's limit.
-    void apply_scale(u32 want) {
+    // A new internal resolution scale (R-SCALE) or widescreen (R-WIDE), at the start of a list: every target is made again
+    // at them and its pixels resampled from the old texture's nearest (from 1 to s each GS pixel is repeated; from s to 1
+    // the top left pixel of each block is kept, which is the GS's own sample). The scale is lowered until every target
+    // fits D3D11's limit.
+    void apply_scale(u32 want, bool want_wide) {
         want = std::clamp(want, 1u, kMaxScale);
-        if (want == scale) return; // every list: nothing to do unless the scale asked for changed
+        if (want == scale && want_wide == wide) return; // every list: nothing to do unless the mode asked for changed
         for (const auto& [handle, t] : targets)
-            if (t.tex) want = std::min(want, std::max(1u, kMaxTextureSize / std::max({t.w, t.h, 1u})));
-        if (want == scale) return;
-        scale = want;
+            if (t.tex) want = std::min(want, std::max(1u, kMaxTextureSize / (std::max({t.w, t.h, 1u}) * (want_wide ? 2u : 1u))));
+        if (want == scale && want_wide == wide) return;
+        scale = want, wide = want_wide;
         unbind_uavs();
         bound_frame = nullptr;
         scratch_tex.Reset(), scratch_srv.Reset();
         scratch_w = scratch_h = 0;
         for (auto& [handle, t] : targets) {
-            if (!t.tex || t.s == scale) continue;
+            if (!t.tex || (t.s == scale && t.wide == wide)) continue;
             std::vector<u32> old;
-            const u32 old_s = t.s, old_w = t.pw();
-            const bool have = read_physical(t, 0, 0, t.pw(), t.ph(), old);
+            const u32 old_w = t.pw(), old_h = t.ph();
+            const bool have = read_physical(t, 0, 0, old_w, old_h, old);
             Target fresh;
             fresh.want_w = t.want_w, fresh.want_h = t.want_h, fresh.psm = t.psm, fresh.depth = t.depth;
             if (!allocate_target(fresh, t.w, t.h)) throw std::runtime_error("a render target could not be made at the new scale");
             if (have) {
+                // A new pixel takes the old one that holds its sample point (X / (num / den) GS pixels across).
                 const u32 nw = fresh.pw(), nh = fresh.ph();
                 std::vector<u32> words(size_t(nw) * nh);
                 for (u32 y = 0; y < nh; ++y) {
-                    const u32* row = old.data() + size_t(y * old_s / scale) * old_w;
-                    for (u32 x = 0; x < nw; ++x) words[size_t(y) * nw + x] = row[x * old_s / scale];
+                    const u32* row = old.data() + std::min<size_t>(size_t(y) * t.s / fresh.s, old_h - 1) * old_w;
+                    for (u32 x = 0; x < nw; ++x)
+                        words[size_t(y) * nw + x] =
+                            row[std::min<u64>(u64(x) * fresh.den() * t.num() / (u64(fresh.num()) * t.den()), old_w - 1)];
                 }
                 ctx->UpdateSubresource(fresh.tex.Get(), 0, nullptr, words.data(), nw * 4, 0);
             }
@@ -911,22 +935,30 @@ struct Renderer::Impl {
             if (!t) throw std::runtime_error("target upload has no available destination");
             std::vector<u8> words(size_t(c.c) * c.d * 4, 0);
             convert_into(words, c.c, c.d, psm::CT32, 0, 0, c.c, c.d, c.reserved, src, size);
-            // A scaled target (R-SCALE) takes each GS pixel's word over its whole block.
-            const u32 s = t->s, pw = c.c * s, ph = c.d * s;
+            // A scaled target (R-SCALE, R-WIDE) takes each GS pixel's word over its whole block.
+            const u32 s = t->s, x0 = t->px(c.a), pw = t->px(c.a + c.c) - x0, ph = c.d * s;
+            const bool mapped = s > 1 || t->wide;
+            // The GS column of each of the rectangle's columns.
+            std::vector<u32> column;
+            if (mapped) {
+                column.resize(pw);
+                for (u32 x = 0; x < pw; ++x) column[x] = std::min(t->lx(x0 + x) - c.a, c.c - 1);
+            }
             std::vector<u8> scaled;
-            if (s > 1) {
+            if (mapped) {
                 scaled.resize(size_t(pw) * ph * 4);
                 for (u32 y = 0; y < ph; ++y)
                     for (u32 x = 0; x < pw; ++x)
-                        std::memcpy(scaled.data() + (size_t(y) * pw + x) * 4, words.data() + (size_t(y / s) * c.c + x / s) * 4, 4);
+                        std::memcpy(scaled.data() + (size_t(y) * pw + x) * 4, words.data() + (size_t(y / s) * c.c + column[x]) * 4, 4);
             }
-            std::vector<u8>& out = s > 1 ? scaled : words;
+            std::vector<u8>& out = mapped ? scaled : words;
             if (c.reserved == psm::CT24 || c.reserved == psm::Z24 || c.reserved == psm::T8H ||
                 c.reserved == psm::T4HL || c.reserved == psm::T4HH) {
                 std::vector<u32> old;
-                if (!read_physical(*t, c.a * s, c.b * s, pw, ph, old)) throw std::runtime_error("partial-word target upload failed");
+                if (!read_physical(*t, x0, c.b * s, pw, ph, old)) throw std::runtime_error("partial-word target upload failed");
                 for (size_t k = 0; k < old.size(); ++k) {
-                    const size_t i = (k / pw / s) * c.c + (k % pw) / s; // the GS pixel (and source texel) of the word
+                    // The GS pixel (and source texel) of the word.
+                    const size_t i = (k / pw / s) * c.c + (mapped ? column[k % pw] : k % pw);
                     u8* word = out.data() + k * 4;
                     u8& alpha = word[3];
                     if (c.reserved == psm::CT24 || c.reserved == psm::Z24) {
@@ -941,7 +973,7 @@ struct Renderer::Impl {
                     }
                 }
             }
-            const D3D11_BOX box{c.a * s, c.b * s, 0, (c.a + c.c) * s, (c.b + c.d) * s, 1};
+            const D3D11_BOX box{x0, c.b * s, 0, x0 + pw, (c.b + c.d) * s, 1};
             ctx->UpdateSubresource(t->tex.Get(), 0, &box, out.data(), pw * 4, 0);
         }
     }
@@ -968,10 +1000,10 @@ struct Renderer::Impl {
         push3(out, a, b, c);
     }
 
-    // `v` is `count` vertices of a primitive type; appends triangles (and line pairs at scale 1). Returns nothing: the
-    // caller measured `out.size()`. At an internal resolution scale above 1 a line is a quad one GS pixel wide across its
-    // minor axis (R-SCALE), so that it stays as thick as the GS draws it.
-    static void expand(std::vector<GpuVertex>& out, Prim prim, const Vertex* v, u32 count, const GsState& s, u32 scale = 1) {
+    // `v` is `count` vertices of a primitive type; appends triangles (and line pairs at the reference). Returns nothing:
+    // the caller measured `out.size()`. With `thick` (any scale above 1, or widescreen) a line is a quad one GS pixel wide
+    // across its minor axis (R-SCALE), so that it stays as thick as the GS draws it.
+    static void expand(std::vector<GpuVertex>& out, Prim prim, const Vertex* v, u32 count, const GsState& s, bool thick = false) {
         switch (prim) {
         case Prim::Triangle:
             for (u32 i = 0; i + 3 <= count; i += 3) emit_triangle(out, v[i], v[i + 1], v[i + 2], s.gouraud);
@@ -1008,7 +1040,7 @@ struct Renderer::Impl {
                 Vertex first = p;
                 if (!s.gouraud)
                     first.r = q.r, first.g = q.g, first.b = q.b, first.a = q.a;
-                if (scale > 1) {
+                if (thick) {
                     const bool x_major = std::fabs(q.x - first.x) >= std::fabs(q.y - first.y);
                     Vertex a2 = first, b2 = q;
                     (x_major ? a2.y : a2.x) += 1.0f;
@@ -1032,6 +1064,8 @@ struct Renderer::Impl {
     struct DrawRange {
         u32 first = 0, count = 0;
         bool lines = false;
+        bool flat2d = false; // a Draw: vertices in the GS's window pixels (R-WIDE may keep it in the 4:3 area)
+        u8 anchor = 0;       // R-WIDE: where a 2D draw into a display buffer goes (Anchor; 0 none: anamorphic)
         const graphics::MeshTransform* mesh = nullptr; // a DrawMesh: drawn through the VU1 equivalent vertex shader
         const graphics::FillBrush* fill = nullptr;
         const float* bones = nullptr;                  // a skinned DrawMesh: its bone matrices (12 floats a bone)
@@ -1080,7 +1114,7 @@ struct Renderer::Impl {
         ID3D11ShaderResourceView* tex_srv = dummy_srv.Get();
         ID3D11ShaderResourceView* pal_srv = dummy_srv.Get();
         u32 palette_format = 0;
-        u32 texture_scale = 1; // a render target read as a texture is sampled at its own scale
+        const Target* texture_target = nullptr; // a render target read as a texture is sampled at its own scale
         if (s.textured && s.texture) {
             if (s.texture_is_target) {
                 Target* tt = use_target(s.texture, 0, 0);
@@ -1095,7 +1129,7 @@ struct Renderer::Impl {
                     ti.index_shift = view == psm::T4HH ? 28u : 24u;
                     texture_info = &ti;
                     tex_srv = tt->srv.Get();
-                    texture_scale = tt->s;
+                    texture_target = tt;
                     if (tt == fbt || tt == zt) {
                         if (!copy_to_scratch(*tt)) return false;
                         tex_srv = scratch_srv.Get();
@@ -1122,11 +1156,25 @@ struct Renderer::Impl {
         DrawConstants k = make_constants(s, texture_info, palette_format, viewport.w, viewport.h, fbt ? fbt->psm : psm::CT32,
                                                zt ? zt->psm : psm::Z32, zt != nullptr);
         if (range.mesh && !s.gouraud) k.flags |= flag::FlatMesh;
-        const u32 sc = viewport.s; // every target is at the renderer's scale (apply_scale)
-        k.scale = sc;
-        k.texscale = texture_scale;
+        // The enhancements' mapping (R-SCALE, R-WIDE); every target is at the renderer's scale and widescreen (apply_scale).
+        // In widescreen a 2D element in a display buffer (anchor_elements) that is not a screen effect keeps the GS's
+        // proportions, s pixels across for each GS pixel, flush with the picture's left edge, in the middle or flush with
+        // its right edge; an untextured one also takes its vertices on the display's edges to the picture's.
+        const u32 sc = viewport.s;
+        const bool mapped = sc > 1 || viewport.wide;
+        const u8 anchor = viewport.wide && range.flat2d && fbt ? range.anchor : u8(kNoAnchor);
+        const bool in_43 = anchor == kLeft || anchor == kMiddle || anchor == kRight;
+        const bool edges = in_43 && (!s.textured || !s.texture);
+        const u32 spare = in_43 ? viewport.px(display_w) - display_w * sc : 0; // the picture's columns beyond the 4:3 area
+        const u32 area_x0 = anchor == kRight ? spare : anchor == kMiddle ? spare / 2 : 0;
+        k.sx = in_43 ? float(sc) : float(viewport.num()) / float(viewport.den());
+        k.sy = float(sc);
+        k.ox = float(area_x0);
+        if (edges) k.edges = 1, k.edge_lo = 0.0f, k.edge_hi = float(display_w);
+        k.pw = viewport.pw(), k.ph = viewport.ph();
+        if (texture_target) k.tnum = texture_target->num(), k.tden = texture_target->den(), k.tsy = texture_target->s;
         ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
-        if (ID3D11PixelShader* ps = sc > 1 ? ps_main_scaled.Get() : ps_main.Get(); ps != bound_ps) {
+        if (ID3D11PixelShader* ps = mapped ? ps_main_scaled.Get() : ps_main.Get(); ps != bound_ps) {
             ctx->PSSetShader(ps, nullptr, 0);
             bound_ps = ps;
         }
@@ -1148,8 +1196,12 @@ struct Renderer::Impl {
         const s32 x1 = s.scissor[1] < 0 ? s32(viewport.w) : s32(std::min(min_w, viewport.w));
         const s32 y1 = s.scissor[3] < 0 ? s32(viewport.h) : s32(std::min(min_h, viewport.h));
         if (x1 <= x0 || y1 <= y0) return true;
-        const s32 ss = s32(sc);
-        const D3D11_RECT rect{x0 * ss, y0 * ss, x1 * ss, y1 * ss};
+        const auto column = [&](s32 x) {
+            if (edges && x <= 0) return 0;
+            if (edges && x >= s32(display_w)) return s32(viewport.pw());
+            return in_43 ? x * s32(sc) + s32(area_x0) : s32(viewport.px(u32(x)));
+        };
+        const D3D11_RECT rect{column(x0), y0 * s32(sc), std::min(column(x1), s32(viewport.pw())), y1 * s32(sc)};
         ctx->RSSetScissorRects(1, &rect);
         // Stream 0: the list's own expanded vertices, or a cached mesh's buffer.
         if (ID3D11Buffer* vb = range.buffer ? range.buffer : vertex_buffer.Get(); vb != bound_vertex_buffer) {
@@ -1196,6 +1248,120 @@ struct Renderer::Impl {
     }
 
     Target* bound_frame = nullptr;
+
+    // Widescreen (R-WIDE): the elements of a list's 2D. The game draws its HUD, menus and text boxes as runs of 2D draws
+    // into a display buffer, each run ended by a clear, 3D, a present or a draw into another target. In a run, draws whose
+    // boxes touch (16 pixels apart at most), directly or through others, are one element: a text box's frame, its glyphs
+    // and its icons, though the game draws a frame's top and bottom edges before the sides that join them. A draw across
+    // the whole display width (a fade, a row of the game's tiled dims) is an element of its own. A run with full-width
+    // art in it (a textured draw across the display from the disc: the title screen's layers) is one composition, kept in
+    // the middle of the 4:3 area as a whole. An element that reads the screen (a display buffer, or a target holding a
+    // copy of it: the Dark Hour's shadows) is a screen effect, drawn across the whole picture. Any other is anchored: to the left edge when it lies in the display's left third and
+    // reaches within an eighth of the left edge, to the right edge likewise, else to the middle of the 4:3 area. Decided
+    // once per list, before drawing.
+    void anchor_elements(const DrawList& list) {
+        float W = float(display_w);
+        constexpr float kSlack = 16.0f;
+        constexpr size_t kLargestRun = 1024; // a longer run is one element (anchored to the middle)
+        std::set<Handle> shown = displays;
+        struct Member {
+            size_t command = 0;
+            float x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+            Handle frame = 0;
+            bool screen = false, layer = false, art = false;
+        };
+        std::vector<Member> run;
+        std::vector<size_t> parent;
+        const auto find = [&](size_t i) {
+            while (parent[i] != i) i = parent[i] = parent[parent[i]];
+            return i;
+        };
+        const auto close = [&] {
+            const size_t n = run.size();
+            if (!n) return;
+            parent.resize(n);
+            for (size_t i = 0; i < n; ++i) parent[i] = i;
+            const auto touching = [&](const Member& a, const Member& b) {
+                return a.frame == b.frame && !a.layer && !b.layer && a.x0 <= b.x1 + kSlack && a.x1 >= b.x0 - kSlack &&
+                       a.y0 <= b.y1 + kSlack && a.y1 >= b.y0 - kSlack;
+            };
+            if (n > kLargestRun) {
+                for (size_t i = 1; i < n; ++i) parent[i] = 0;
+            } else {
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t j = i + 1; j < n; ++j)
+                        if (touching(run[i], run[j])) parent[find(j)] = find(i);
+            }
+            // Each element's box and whether it reads the screen, then its anchor.
+            struct Box {
+                float x0 = std::numeric_limits<float>::max(), x1 = std::numeric_limits<float>::lowest();
+                bool screen = false, layer = false;
+            };
+            std::unordered_map<size_t, Box> boxes;
+            const bool composition = std::ranges::any_of(run, [](const Member& m) { return m.art; });
+            for (size_t i = 0; i < n; ++i) {
+                Box& b = boxes[find(i)];
+                b.x0 = std::min(b.x0, run[i].x0), b.x1 = std::max(b.x1, run[i].x1);
+                b.screen |= run[i].screen, b.layer |= run[i].layer || n > kLargestRun || composition;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const Box& b = boxes[find(i)];
+                const float cx = (b.x0 + b.x1) * 0.5f;
+                u8 anchor = kMiddle;
+                if (b.screen) anchor = kWide;
+                else if (!b.layer && cx <= W / 3 && b.x0 <= W / 8) anchor = kLeft;
+                else if (!b.layer && cx >= W * 2 / 3 && b.x1 >= W - W / 8) anchor = kRight;
+                ranges[run[i].command].anchor = anchor;
+            }
+            run.clear();
+        };
+        u32 state_index = ~0u;
+        for (size_t i = 0; i < list.commands.size(); ++i) {
+            const Command& c = list.commands[i];
+            if (c.op == Cmd::SetState) {
+                state_index = c.handle;
+                continue;
+            }
+            if (c.op == Cmd::Present) {
+                close();
+                shown.insert(c.handle);
+                if (c.b) W = float(c.b); // the display area's width, as the present below will take it
+                continue;
+            }
+            if (c.op == Cmd::CreateTarget || (c.op == Cmd::Destroy && static_cast<Kind>(c.prim) == Kind::Target)) {
+                close();
+                shown.erase(c.handle), screen_copies.erase(c.handle);
+                continue;
+            }
+            if (c.op != Cmd::Draw) {
+                if (c.op != Cmd::Upload && c.op != Cmd::Program && c.op != Cmd::Wait && c.op != Cmd::Readback &&
+                    c.op != Cmd::CreateTexture && c.op != Cmd::CreatePalette && c.op != Cmd::Destroy && c.op != Cmd::Opaque)
+                    close();
+                continue;
+            }
+            const DrawRange& r = ranges[i];
+            if (state_index >= list.states.size() || !r.count) continue;
+            const GsState& s = list.states[state_index];
+            const bool reads_screen = s.textured && s.texture && s.texture_is_target &&
+                                      (shown.contains(s.texture) || screen_copies.contains(s.texture));
+            if (!s.frame || !shown.contains(s.frame)) {
+                close();
+                if (s.frame && reads_screen) screen_copies.insert(s.frame);
+                continue;
+            }
+            Member m;
+            m.command = i, m.frame = s.frame, m.screen = reads_screen;
+            m.x0 = m.y0 = std::numeric_limits<float>::max(), m.x1 = m.y1 = std::numeric_limits<float>::lowest();
+            for (u32 k = r.first; k < r.first + r.count; ++k) {
+                const Vertex& v = expanded[k].v;
+                m.x0 = std::min(m.x0, v.x), m.x1 = std::max(m.x1, v.x), m.y0 = std::min(m.y0, v.y), m.y1 = std::max(m.y1, v.y);
+            }
+            m.layer = m.x0 <= 1.0f && m.x1 >= W - 1.0f;
+            m.art = m.layer && s.textured && s.texture && !s.texture_is_target;
+            run.push_back(m);
+        }
+        close();
+    }
 
     bool copy_to_scratch(Target& t) {
         if (!scratch_srv || scratch_w != t.pw() || scratch_h != t.ph()) {
@@ -1255,18 +1421,18 @@ struct Renderer::Impl {
         return true;
     }
 
-    // The words of a rectangle of the GS's pixels: at a scale above 1, the top left pixel of each block (its sample point
-    // is the GS pixel's, R-SCALE).
+    // The words of a rectangle of the GS's pixels: at a scale above 1 or in widescreen, the top left pixel of each block
+    // (its sample point is the GS pixel's, R-SCALE).
     bool read_words(Target& t, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
         if (!w || !h || x >= t.w || y >= t.h || w > t.w - x || h > t.h - y) return false;
-        if (t.s == 1) return read_physical(t, x, y, w, h, words);
+        if (t.s == 1 && !t.wide) return read_physical(t, x, y, w, h, words);
         std::vector<u32> block;
-        const u32 s = t.s;
-        if (!read_physical(t, x * s, y * s, (w - 1) * s + 1, (h - 1) * s + 1, block)) return false;
-        const size_t pitch = size_t(w - 1) * s + 1;
+        const u32 s = t.s, x0 = t.px(x);
+        const u32 pitch = t.px(x + w - 1) - x0 + 1;
+        if (!read_physical(t, x0, y * s, pitch, (h - 1) * s + 1, block)) return false;
         words.resize(size_t(w) * h);
         for (u32 r = 0; r < h; ++r)
-            for (u32 c = 0; c < w; ++c) words[size_t(r) * w + c] = block[size_t(r) * s * pitch + size_t(c) * s];
+            for (u32 c = 0; c < w; ++c) words[size_t(r) * w + c] = block[size_t(r) * s * pitch + (t.px(x + c) - x0)];
         return true;
     }
 
@@ -1279,7 +1445,7 @@ struct Renderer::Impl {
         struct PresentConstants {
             u32 source[4];
             float output[4];
-        } pc{{x * s, y * s, w * s, h * s}, {float(out_w), float(out_h), float(t.pw()), float(t.ph())}};
+        } pc{{t.px(x), y * s, t.px(x + w) - t.px(x), h * s}, {float(out_w), float(out_h), float(t.pw()), float(t.ph())}};
         ctx->UpdateSubresource(cb_present.Get(), 0, nullptr, &pc, 0, 0);
         ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr);
         ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
@@ -1336,14 +1502,21 @@ struct Renderer::Impl {
     }
 
     // The 4:3 size a display area is presented at: the width stays, the height is 3/4 of it. A scaled target's area is
-    // its width times the scale (R-SCALE).
+    // its width times the scale (R-SCALE); in widescreen it is 4 / 3 as wide again and shown at 16:9 (R-WIDE).
     static void presentation_size(u32 w, u32 h, u32& out_w, u32& out_h) {
         out_w = w;
         out_h = std::max<u32>((w * 3 + 2) / 4, 1);
         (void)h;
     }
     static void presentation_size(const Target& t, u32 w, u32 h, u32& out_w, u32& out_h) {
-        presentation_size(w * t.s, h * t.s, out_w, out_h);
+        if (!t.wide) return presentation_size(w * t.s, h * t.s, out_w, out_h);
+        out_w = t.px(w);
+        out_h = std::max<u32>((out_w * 9 + 8) / 16, 1);
+    }
+    // The size of the `_native.png` screenshot: the display area at 1x, no stretch (16:9's width in widescreen).
+    static void native_size(const Target& t, u32 w, u32 h, u32& out_w, u32& out_h) {
+        out_w = t.wide ? (w * 4 + 2) / 3 : w;
+        out_h = h;
     }
 
     // The fingerprint of a present: SHA-256 of the 4:3 image a screenshot would write.
@@ -1381,10 +1554,12 @@ struct Renderer::Impl {
         rec.ok = write_png(rec.path, ow, oh, rgba.data(), rec.error);
         // The native image too: the display area at 1x, no stretch (a scaled target's averaged down to it).
         std::vector<u8> native;
-        if (present_pass(it->second, p.x, p.y, p.w, p.h, p.w, p.h, native)) {
+        u32 nw, nh;
+        native_size(it->second, p.w, p.h, nw, nh);
+        if (present_pass(it->second, p.x, p.y, p.w, p.h, nw, nh, native)) {
             std::string why;
             if (!write_png(options.screenshot_dir / std::format("frame_{:06d}_native.png", frame),
-                           p.w, p.h, native.data(), why)) {
+                           nw, nh, native.data(), why)) {
                 rec.ok = false;
                 rec.error = why;
             }
@@ -1447,7 +1622,7 @@ struct Renderer::Impl {
         const auto cpu_started = std::chrono::steady_clock::now();
         cur = FrameStats{};
         cur.commands = list.commands.size();
-        apply_scale(requested_scale.load(std::memory_order_relaxed));
+        apply_scale(requested_scale.load(std::memory_order_relaxed), list.widescreen);
 
         // Pass 1: the expanded triangle list of every draw and clear, in command order. The meshes drawn by reference have
         // their own buffers and only a range here.
@@ -1466,11 +1641,13 @@ struct Renderer::Impl {
                 } else if (c.op == Cmd::Draw && state_index < list.states.size()) {
                     DrawRange r;
                     r.first = static_cast<u32>(expanded.size());
-                    r.lines = scale == 1 && (c.prim == u8(Prim::Line) || c.prim == u8(Prim::LineStrip));
+                    const bool thick = scale > 1 || wide;
+                    r.lines = !thick && (c.prim == u8(Prim::Line) || c.prim == u8(Prim::LineStrip));
+                    r.flat2d = true;
                     if (!c.count) continue;
                     if (size_t(c.a) + c.count > list.vertices.size()) throw std::runtime_error("invalid draw vertex range");
                     expand(expanded, static_cast<Prim>(c.prim), list.vertices.data() + c.a, c.count,
-                           list.states[state_index], scale);
+                           list.states[state_index], thick);
                     r.count = static_cast<u32>(expanded.size()) - r.first;
                     ranges[i] = r;
                 } else if ((c.op == Cmd::DrawMesh || c.op == Cmd::DrawFill) && state_index < list.states.size() && c.b < list.meshes.size()) {
@@ -1547,6 +1724,7 @@ struct Renderer::Impl {
             }
         }
         cur.vertices = expanded.size() + referenced_vertices;
+        if (wide) anchor_elements(list);
         if (!expanded.empty()) {
             if (!ensure_vertex_buffer(expanded.size())) throw std::runtime_error("vertex buffer allocation failed");
             upload_vertices(expanded.data(), expanded.size());
@@ -1570,6 +1748,7 @@ struct Renderer::Impl {
             switch (c.op) {
             case Cmd::CreateTarget: {
                 if (have_presented && presented.target == c.handle) have_presented = false;
+                displays.erase(c.handle);
                 Target t;
                 t.want_w = c.a, t.want_h = c.b;
                 t.depth = c.prim == 1;
@@ -1598,6 +1777,8 @@ struct Renderer::Impl {
                 case Kind::Target:
                     if (have_presented && presented.target == c.handle) have_presented = false;
                     targets.erase(c.handle);
+                    displays.erase(c.handle);
+                    screen_copies.erase(c.handle);
                     break;
                 case Kind::Texture: textures.erase(c.handle); break;
                 case Kind::Palette: palettes.erase(c.handle); break;
@@ -1658,6 +1839,7 @@ struct Renderer::Impl {
                 }
                 presented = p;
                 have_presented = p.valid;
+                if (p.valid) displays.insert(p.target), display_w = p.w;
                 cur.present = p.valid;
                 if (!hash_frames.empty() && hash_frames.contains(c.a)) {
                     unbind_uavs();
@@ -1810,6 +1992,11 @@ void Renderer::set_scale(u32 scale) { impl_->requested_scale.store(std::clamp(sc
 u32 Renderer::scale() const {
     std::lock_guard context_lock(impl_->context_mutex);
     return impl_->scale;
+}
+
+bool Renderer::widescreen() const {
+    std::lock_guard context_lock(impl_->context_mutex);
+    return impl_->wide;
 }
 
 bool Renderer::read_target_scaled(Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {

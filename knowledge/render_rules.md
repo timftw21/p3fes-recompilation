@@ -229,6 +229,50 @@ rest.
     with footage: no reference exists above 1x, so the scenarios of this enhancement are the same scenes as 1x read
     back block by block plus the eye.
 
+## Widescreen (an enhancement)
+
+- **R-WIDE** (2026-12-10; DESIGN.txt section 12, off by default and behind the Original switch). The game draws its
+  widened 3D (graphics_bindings.md G-WIDE) into the GS's 640 columns: the picture is anamorphic. Every render target
+  holds 4 s / 3 columns for each GS column (s the R-SCALE scale), so GS column x is columns ceil(4 s x / 3) up to
+  ceil(4 s (x + 1) / 3); the GS coordinates in the draw list, the scissor, uploads and readbacks are unchanged, and the
+  picture keeps the native density across. It is presented at 16:9 (640 x 448 at 1x: 854 x 480; `_native.png` 854 x
+  448). A list says whether it is widescreen (`DrawList::widescreen`), so the targets change mode with the frames
+  recorded in it and are resampled like a change of scale.
+  - 2D into a display buffer (a target a present showed) is placed by element (`anchor_elements`, once per list). The
+    game draws its HUD, menus and text boxes as runs of 2D draws, each run ended by a clear (one comes before each HUD
+    element in the dormitory, the school and Tartarus), 3D, a present or a draw into another target. In a run, draws
+    whose boxes touch (16 GS pixels apart at most), directly or through others, are one element: a text box's frame
+    pieces (the game draws its top and bottom edges before the sides that join them), its glyphs and icons. A draw across
+    the whole display width is an element of its own.
+    - An element that reads the screen (a display buffer, or a target a 2D draw copied one into) is a screen effect,
+      anamorphic across the whole picture: the screen's own passes, and the Dark Hour's moving shadows (pairs of a mask
+      and a pass over the frame buffer, scattered over the screen and past its sides).
+    - A run with full-width art in it (a textured draw across the display from the disc: the title's layers) is one
+      composition, kept in the middle of the 4:3 area as a whole (the title, the game select).
+    - Any other element keeps the GS's proportions at the native density and is anchored to the picture's left edge
+      when it lies in the display's left third (its middle) and reaches within an eighth of the left edge, to the
+      right edge likewise, else to the middle of the 4:3 area. So the date and moon phase panel and the party panel sit
+      at the right edge, the location label ("1F, Entrance", "1st Floor, Main Lobby") at the left edge, a dialogue box
+      in the middle, and a bust-up portrait that reaches the right edge at the right edge.
+    - An untextured element (fades, dimmed screens, boxes) also has its vertices on the display's edges (x <= 0,
+      x >= the display width) moved to the picture's: the dialogue screen dims with 8 x 7 untextured tiles of 80 x 64,
+      whose edge tiles reach the sides. Movies are pillarboxed over what the game drew behind them (the movie's own
+      letterbox colour). The scissor of a 2D draw moves with it.
+  - 3D (DrawMesh, Im3D, the Rt2d fills) and 2D into targets no present showed (render-to-texture) are anamorphic.
+  - Not checked: menus (the in-field menu, shops, the Velvet Room), battles (the navigator's Rt2d portrait follows the
+    widened camera), and 2D the game places by projecting 3D positions (markers over characters), which is anchored like
+    the HUD and so drifts toward the edge it is anchored to. An element whose pieces are drawn in two runs, or near
+    another element, can be placed apart from them: the rule has no knowledge of the game's own layout.
+  - Shaders: the 2D vertex shader takes sx (4 s / 3, or s in the 4:3 area), the area's offset and the edges; the mesh
+    shader the target's size; a target read as a texture has tnum / tden columns for each GS texel (PSMainScaled's
+    addressing in whole columns: CLAMP and REPEAT at ceil(size * 4 s / 3)). At 4:3 none of it runs.
+  - Cost: a third more pixels. Median GPU ms a present (`bench --quick`; 4:3 / 16:9 / 16:9 at 3x): title 0.77 / 0.92 /
+    4.87, station 1.26 / 1.46 / 2.97, movie 0.25 / 0.28 / 0.98, tartarus 1.58 / 2.06 / 4.61. Play at 3x and 16:9 keeps
+    59.94 vertical blanks a second with no hitch. 4:3 is unchanged: the same fingerprints and GPU time as before.
+  - Checks: `run --selftest render` (a target's width, a composition over full-width art, the edges, a full-width pass,
+    elements anchored left, middle and right, a screen effect, the 16:9 present, the way back to 4:3); `run --widescreen
+    --screenshots`.
+
 ## Remaining implementation work
 
 Fixed-function mapping, a hardware fallback on adapters without ROVs and the

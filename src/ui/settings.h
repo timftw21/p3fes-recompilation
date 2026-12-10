@@ -34,11 +34,14 @@ struct SystemSettings {
 struct EnhancementSettings {
     bool original = true;     // the one switch that turns every enhancement off
     int resolution_scale = 1; // the internal resolution scale, 1 to 8 (knowledge/render_rules.md R-SCALE); 1 is the reference
+    bool widescreen = false;  // 16:9 (render_rules.md R-WIDE, graphics_bindings.md G-WIDE); 4:3 is the reference
     bool operator==(const EnhancementSettings&) const = default;
 };
 
 // The internal resolution scale the renderer draws at: 1 while the Original switch is on.
 inline int effective_resolution_scale(const EnhancementSettings& e) { return e.original ? 1 : e.resolution_scale; }
+// Whether the game is drawn at 16:9: never while the Original switch is on.
+inline bool effective_widescreen(const EnhancementSettings& e) { return !e.original && e.widescreen; }
 
 struct AudioSettings {
     float volume = 0.8f;

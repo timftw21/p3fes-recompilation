@@ -230,6 +230,9 @@ public:
     u64 generation = ++generations;
     std::vector<u32> upload_ends; // one end offset per copied upload
     std::vector<u8> pool; // upload data, copied when the call was made (the guest may overwrite it afterwards)
+    // The frame was recorded in widescreen (an enhancement, render_rules.md R-WIDE): its display cameras were widened, so
+    // the renderer draws it anamorphic and presents it at 16:9. Set by the recorder when the list is handed over.
+    bool widescreen = false;
 
     // The state the next draw uses; appended as a SetState command only when it differs from the current one.
     // Returns true when a command was appended.

@@ -49,12 +49,19 @@ struct DrawConstants {
     u32 constant_depth = 0, dimx_lo = 0, dimx_hi = 0, index_shift = 0;
     u32 max_level = 0, mip_filter = 0;
     float lod_bias = 0, lod_scale = 1;
-    // The internal resolution scale (an enhancement; 1 is the reference): every render target holds scale x scale
-    // pixels for each of the GS's, and targetw and targeth stay the GS's sizes. texscale is the scale of the texture
-    // (a render target sampled as a texture has the targets' scale; a texture has 1).
-    u32 scale = 1, texscale = 1, pad0 = 0, pad1 = 0;
+    // The enhancements' mapping of the GS's pixels to the target's (render_rules.md R-SCALE and R-WIDE; at the reference
+    // sx = sy = 1, ox = 0 and pw x ph is targetw x targeth): a GS position x lands at x * sx + ox target pixels. targetw and
+    // targeth stay the GS's sizes; pw and ph are the target as allocated. A render target read as a texture has tnum / tden
+    // of its pixels across for each of the GS's texels and tsy down (a texture has 1 / 1 and 1).
+    float sx = 1, sy = 1, ox = 0;
+    u32 tsy = 1;
+    u32 pw = 1, ph = 1, tnum = 1, tden = 1;
+    // With `edges` (R-WIDE: an untextured 2D draw kept in the 4:3 area), a vertex at or left of edge_lo goes to the target's
+    // left edge and one at or right of edge_hi to its right edge.
+    float edge_lo = 0, edge_hi = 0;
+    u32 edges = 0, pad0 = 0;
 };
-static_assert(sizeof(DrawConstants) == 160);
+static_assert(sizeof(DrawConstants) == 192);
 
 // What the renderer knows about the texture and palette a draw samples.
 struct TextureInfo {

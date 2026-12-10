@@ -111,6 +111,7 @@
     X(rw_camera_begin_update) /* step 4: the device's camera functions, observed */                                   \
     X(rw_camera_end_update)                                                                                            \
     X(rw_camera_clear)                                                                                                 \
+    X(rw_camera_sync)         /* RenderWare's camera sync: widescreen widens the display cameras (G-WIDE) */         \
     X(rw_packet_open)         /* which functions open a packet in the driver's buffer: the packet builders */          \
     X(rw_queue_enqueue)       /* which functions close a packet into the driver's queue */                          \
     X(rw_raster_lock_palette) /* the raster palette functions, observed */                                          \

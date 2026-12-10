@@ -30,7 +30,9 @@ cbuffer Draw : register(b0)
     uint g_constant_depth, g_dimx_lo, g_dimx_hi, g_index_shift;
     uint g_max_level, g_mip_filter;
     float g_lod_bias, g_lod_scale;
-    uint g_scale, g_texscale, g_pad0, g_pad1; // the internal resolution scale (1: the reference) and the texture's
+    float g_sx, g_sy, g_ox; uint g_tsy;       // the GS's pixels to the target's (R-SCALE, R-WIDE), the texture's down
+    uint g_pw, g_ph, g_tnum, g_tden;          // the target as allocated; the texture's across (tnum / tden)
+    float g_edge_lo, g_edge_hi; uint g_edges, g_pad0; // R-WIDE: vertices on the display's edges go to the target's
 };
 
 cbuffer Mesh : register(b1)
@@ -100,11 +102,11 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
     // which is the window position of the formulas above. The depth makes z / w 0 at the near plane and 1 at the far one.
     bool parallel = m_raster.z == 2.0;
     float w = parallel ? 1.0 : p.z;
-    float sx = m_raster.x / float(g_targetw), sy = m_raster.y / float(g_targeth);
-    // The half-pixel term is a pixel of the target as allocated: of the GS's at scale 1, of the scaled target otherwise
-    // (R-SCALE: a GS pixel's sample point is the top left of its block).
-    float cx = 2.0 * sx * p.x - w + w / float(g_targetw * g_scale);
-    float cy = w - 2.0 * sy * p.y - w / float(g_targeth * g_scale);
+    // The raster over the target as allocated, through the enhancements' mapping (R-SCALE, R-WIDE: sx and sy are 1 and pw x
+    // ph the GS's target at the reference). The half-pixel term is a pixel of the target as allocated.
+    float sx = m_raster.x * g_sx / float(g_pw), sy = m_raster.y * g_sy / float(g_ph);
+    float cx = 2.0 * sx * p.x - w + w / float(g_pw);
+    float cy = w - 2.0 * sy * p.y - w / float(g_ph);
     float range = max(m_depth.w - m_depth.z, 1.0e-6);
     float cz = parallel ? (p.z - m_depth.z) / range : (p.z - m_depth.z) * m_depth.w / range;
     o.pos = float4(cx, cy, cz, w);

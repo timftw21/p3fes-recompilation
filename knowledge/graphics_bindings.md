@@ -413,6 +413,39 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   left corner, not the whole target (`GsState::target_texture_size`).
   Evidence: the field shadow's 128 x 128 raster. **observed**;
   `run --selftest render` checks the size.
+- **G-WIDE** (2026-12-10; an enhancement, DESIGN.txt section 12, off by
+  default) Widescreen widens the game's own cameras, so its projection and
+  its culling agree. `RwCameraSetViewWindow` is 0x004c9f90: it stores the
+  window at camera +0x68 and +0x6c, 1 / x and 1 / y at +0x70 and +0x74, then
+  calls RwFrameUpdateObjects (0x004cb270) on the camera's frame. Its callers
+  (0x00195980 from the raster's aspect, 0x0019c4b0 twice, the field of view
+  setter 0x001a4580: x = c * tan(fov / 2), y = tan(fov / 2), 0x001f2080, and
+  RenderWare's 0x004bec20 and 0x004c7b90) compute the window; none reads it
+  back first, except 0x004bec20, which copies a camera's into a new camera.
+  RenderWare's camera sync 0x004c9ad0 (installed by RwCameraCreate
+  0x004ca090 at 0x004ca0f8) makes a perspective camera's view matrix
+  (0x004c9270, from recipViewWindow +0x70 and viewOffset +0x78) and frustum
+  planes (0x004c8a60, from the window +0x68), then the frustum's bounding box
+  (0x004c7a50). `rw_camera_sync` observes it: for a display camera (frame
+  buffer raster of type 2, the double buffer's back buffer) with a
+  perspective projection, it first makes the window 4 / 3 as wide (x times
+  4 / 3, its reciprocal anew; y kept), keeping the game's four words to put
+  back when widescreen ends; a window the game rewrote since is taken as the
+  game's. The 3D the bridges record through the camera's view matrix, and
+  everything RenderWare culls against its frustum, are then 16:9 squeezed
+  into the GS's 640 columns: the renderer draws them anamorphic
+  (`render_rules.md` R-WIDE). Camera texture rasters (type 5: the field
+  shadow, reflections) and parallel cameras keep their windows. A mode change
+  is taken at the next present (`request_widescreen`, the frame's mode goes
+  with its list as `DrawList::widescreen`); `rw_camera_begin_update` syncs a
+  display camera again first when its window is not yet what the frame's
+  mode wants (`widescreen_camera_resyncs`; in the scenes checked the game syncs its camera every frame, so a switch in mid-run never needed it). A camera never widened is never
+  written: 4:3 runs only the game's code (the bench's fingerprints are
+  unchanged). `run --widescreen`; `P3FES_WIDESCREEN_AT=<present>[,...]` turns
+  it over at those presents. UNVERIFIED: culling the game does with
+  constants of its own (none seen yet: the scenes checked show no objects
+  missing at the sides); the Rt2d paths drawn through a widened camera (the
+  battle navigator's portrait, `vu1_programs.md`) move with it.
 
 ## 2D drawing (Im2D)
 

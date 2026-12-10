@@ -198,7 +198,8 @@ void Overlay::tab_display() {
     const int scale = effective_resolution_scale(app_.settings().enhancements);
     text(std::format("Internal resolution: {}x{}", scale,
                      scale == 1 ? " (native, the reference)" : " (an enhancement: see the Enhancements tab)"));
-    ImGui::TextDisabled("The game is shown at 4:3, pillarboxed.");
+    ImGui::TextDisabled(effective_widescreen(app_.settings().enhancements) ? "The game is shown at 16:9 (widescreen)."
+                                                                              : "The game is shown at 4:3, pillarboxed.");
     ImGui::Checkbox("VSync", &d.vsync);
     ImGui::TextDisabled("The game's own pace is 59.94 frames a second on any monitor; VSync only decides tearing.");
     u32 w = 0, h = 0;
@@ -259,6 +260,13 @@ void Overlay::tab_enhancements() {
             "as the disc has them, and the picture is averaged down to the window when it is larger. 3x suits a 1080p "
             "screen and 5x a 4K one; each step costs the graphics card the square of the scale. It takes effect at the "
             "next frame.");
+    ImGui::Separator();
+    ImGui::BeginDisabled(e.original);
+    ImGui::Checkbox("Widescreen (16:9)", &e.widescreen);
+    ImGui::EndDisabled();
+    wrapped("Widens the game's 3D cameras to 16:9, so more of each scene is drawn at the sides. HUD panels at the "
+            "corners move out to the screen's edges; text boxes, menus and full-screen pictures stay in the middle, "
+            "and movies keep their 4:3 shape with black bars. It takes effect at the next frame.");
     if (ImGui::Button("Restore enhancement defaults")) app_.restore_defaults(3);
 }
 

@@ -72,8 +72,9 @@ school lobby with no stop. In order of work:
    implementation work").
 9. **Done 2026-12-09, unverified: raw memory card images** (`.ps2`; `memory_cards.md` M-RAW-*): the format is recalled
    and no image made by PCSX2 or a console has been read yet.
-10. **Enhancements** (step 7). Done 2026-12-10: internal resolution, 1x to 8x (`render_rules.md` R-SCALE). Still
-    to come: higher frame rates (ask the owner first), widescreen; then the Proton decision.
+10. **Enhancements** (step 7). Done 2026-12-10: internal resolution, 1x to 8x (`render_rules.md` R-SCALE), and
+    widescreen 16:9 (`graphics_bindings.md` G-WIDE, `render_rules.md` R-WIDE; HUD elements anchored to the picture's edges by
+    element; open: menus and battles unchecked, ultrawide). Still to come: higher frame rates (ask the owner first); then the Proton decision.
 
 ## The disc and the executable
 
@@ -531,8 +532,9 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   reaches SDL's two motors (S-PAD-RUMBLE-LIVE, UNVERIFIED). Both devices are remappable with PlayStation labels or
   positions.
 - **Settings** (`ui/settings.*`, `data/user/settings.json`, `run --selftest play`): display (mode, monitor,
-  VSync, window size), system (time zone, date format, 12 or 24 hours), enhancements (the Original switch and the
-  internal resolution, R-SCALE, which the renderer takes at its next list), audio
+  VSync, window size), system (time zone, date format, 12 or 24 hours), enhancements (the Original switch, the
+  internal resolution, R-SCALE, which the renderer takes at its next list, and widescreen, G-WIDE, which the game takes
+  at its next present), audio
   (volume, device), controls (labels, rumble, dead zone, 24 bindings). A missing file is the defaults; values are
   clamped; unknown keys are ignored; saving writes a temporary file and renames it; a change is applied by the main loop
   and saved a second later.
@@ -696,7 +698,8 @@ GeForce RTX 5060 Ti, Windows 11, a release build.
   baseline's. Hashes belong to one GPU and driver. Intended changes so far: the stream fixes of 2026-12-09 (audio of
   `title`, `station`, `lobby`) and the VU1 check's rules (images; `vu1_programs.md`).
 - **bench** (`bench [--scenario <name>] [--quick] [--repeat <n>] [--warp] [--no-profile] [--baseline <file>] [--out
-  <file>] [--scale <n>]`; a scaled run refuses a baseline of another scale, and captures record `resolution_scale`) runs each scenario as child processes of `run --headless --perf-capture` (three timed, one profiled), so
+  <file>] [--scale <n>] [--widescreen]`; a run refuses a baseline of another scale or aspect, and captures record
+  `resolution_scale` and `widescreen`) runs each scenario as child processes of `run --headless --perf-capture` (three timed, one profiled), so
   each run starts from the same state. Reports: `data/local/reports/bench.json` (a copy in `data/local/bench/`) and
   `perf_bench_<scenario>_<n>.json`. The scenarios (`bench_scenarios.tsv`, local-only scripts), with draws a present
   and the host time to reach the window:

@@ -160,6 +160,8 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
         if (scale < 1 || scale > 8) fail("run --scale wants a whole number from 1 to 8, not '{}'", it->second);
         program.services.render_scale = static_cast<u32>(scale);
     }
+    // Widescreen 16:9 (an enhancement, knowledge/graphics_bindings.md G-WIDE and render_rules.md R-WIDE).
+    program.services.render_widescreen = options.contains("widescreen");
     program.services.stop_on_opaque = options.contains("stop-on-opaque");
     program.services.screenshot_dir = paths.local / "screenshots";
     if (const auto it = options.find("screenshots"); it != options.end()) {

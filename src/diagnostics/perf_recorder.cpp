@@ -183,6 +183,7 @@ void Recorder::collect(system::Services& s) {
         machine_.warp = r->device().warp;
         machine_.rov = r->device().rov;
         machine_.resolution_scale = r->scale();
+        machine_.widescreen = r->widescreen();
         memory_.vram_bytes = r->video_memory_in_use();
     }
     if (options_.fingerprint && s.audio) {

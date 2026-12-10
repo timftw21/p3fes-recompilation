@@ -15,6 +15,7 @@
 // knowledge/graphics_bindings.md gives each rule with its source and what is UNVERIFIED.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -199,6 +200,10 @@ void note_wait(GraphicsState& g, u32 what) {
 
 // ---- presents ----
 
+namespace {
+std::atomic<bool> g_widescreen_request{false}; // G-WIDE: what the player or the tool asked for
+} // namespace
+
 void read_driver_variables(GraphicsState& g) {
     g.driver_flags = rd32(kDriverFlags);
     g.driver_width = rd32(kDriverWidth);
@@ -272,6 +277,19 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
     else g.frames.back() = std::move(f);
     g.current = FrameSummary{};
     if (g.options.present_observer) g.options.present_observer(g.list);
+    // The frame's widescreen (G-WIDE) goes with its list; the next frame takes what is asked for now. A diagnostic:
+    // P3FES_WIDESCREEN_AT=<present>[,<present>...] turns the request over at those presents (a switch in mid-run).
+    if (static const char* flips = std::getenv("P3FES_WIDESCREEN_AT"); flips) {
+        for (const char* p = flips; *p;) {
+            char* end = nullptr;
+            const u64 at = std::strtoull(p, &end, 10);
+            if (end == p) break;
+            if (at == g.presents) request_widescreen(!widescreen_requested());
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
+    g.list.widescreen = g.widescreen;
+    g.widescreen = widescreen_requested();
     bool recycled = false;
     if (g.renderer) {
         perf::ZoneScope wait(perf::Zone::RenderWait); // blocks while the render thread has six lists queued
@@ -552,6 +570,9 @@ bool cop0_condition_idle(Context&, u32) {
 
 GraphicsState& graphics_state() { return services().graphics; }
 
+void request_widescreen(bool on) { g_widescreen_request.store(on, std::memory_order_relaxed); }
+bool widescreen_requested() { return g_widescreen_request.load(std::memory_order_relaxed); }
+
 void stop_hardware(u32 pc, u32 address, u32 size, bool store) { cpu::hardware_access(pc, address, size, store); }
 
 void GraphicsState::load_programs() {
@@ -587,6 +608,8 @@ void install_graphics_hooks(Services& s) {
     s.graphics.options.present_observer = s.options.present_observer;
     s.graphics.screenshot_last = s.options.screenshot_last;
     s.graphics.screenshot_dir = s.options.screenshot_dir;
+    request_widescreen(s.options.render_widescreen);
+    s.graphics.widescreen = s.options.render_widescreen;
     if (s.options.render) {
         render::RendererOptions ro;
         ro.force_warp = s.options.render_warp;
@@ -1531,16 +1554,90 @@ void bind_raster_texture(GraphicsState& g, const GraphicsState::RasterRecord& ra
     }
 }
 
+namespace {
+
+// G-WIDE: a camera that draws the picture the display shows (its frame buffer raster is of type 2, rwRASTERTYPECAMERA:
+// the driver draws it into the double buffer's back buffer) with a perspective projection (+0x14 is 1). Camera texture
+// rasters (type 5: the field shadow, reflections) and parallel cameras keep their windows.
+bool display_perspective_camera(u32 camera) {
+    const u32 raster = rd32(camera + 0x60);
+    return raster && (rd8(raster + 0x20) & 7) == 2 && rd32(camera + 0x14) == 1;
+}
+
+std::array<u32, 4> view_window_words(u32 camera) {
+    std::array<u32, 4> w{};
+    for (u32 k = 0; k < 4; ++k) w[k] = rd32(camera + 0x68 + 4 * k);
+    return w;
+}
+
+// Whether the camera's view window is what the frame's mode wants: widened (and not since rewritten by the game) when it
+// is a display camera in widescreen, else the game's own.
+bool camera_needs_sync(const GraphicsState& g, u32 camera) {
+    const bool want = g.widescreen && display_perspective_camera(camera);
+    const auto it = g.wide_cameras.find(camera);
+    const bool have = it != g.wide_cameras.end() && it->second.applied && view_window_words(camera) == it->second.ours;
+    return want != have;
+}
+
+// Makes the camera's view window (+0x68 x and y, +0x70 their reciprocals) what the frame's mode wants: a display camera's
+// window 4 / 3 as wide in widescreen, the game's own otherwise. The game's words are kept while the window is widened,
+// and put back as they were when widescreen ends; a window the game rewrote since is taken as the game's. A camera never
+// widened is never written, so 4:3 runs exactly the game's code. Returns whether the window is widened.
+bool widen_camera(GraphicsState& g, u32 camera) {
+    if (!camera) return false;
+    const bool want = g.widescreen && display_perspective_camera(camera);
+    auto it = g.wide_cameras.find(camera);
+    if (!want && it == g.wide_cameras.end()) return false;
+    const std::array<u32, 4> cur = view_window_words(camera);
+    GraphicsState::WideCamera& w = g.wide_cameras[camera];
+    const bool ours_now = w.applied && cur == w.ours;
+    const std::array<u32, 4> base = ours_now ? w.game : cur;
+    if (want) {
+        const float x = std::bit_cast<float>(base[0]) * (4.0f / 3.0f);
+        const std::array<u32, 4> wide{std::bit_cast<u32>(x), base[1], std::bit_cast<u32>(1.0f / x), base[3]};
+        for (u32 k = 0; k < 4; ++k) wr32(camera + 0x68 + 4 * k, wide[k]);
+        w.game = base, w.ours = wide, w.applied = true;
+        return true;
+    }
+    if (ours_now)
+        for (u32 k = 0; k < 4; ++k) wr32(camera + 0x68 + 4 * k, base[k]);
+    g.wide_cameras.erase(camera);
+    return false;
+}
+
+} // namespace
+
 // CameraBeginUpdate(0, camera, 0) (0x004d84c0, standard 1): the camera's frame buffer and depth buffer are the targets
-// the draws until CameraEndUpdate go to.
+// the draws until CameraEndUpdate go to. In widescreen (G-WIDE) a display camera whose view window is not yet widened
+// (the mode changed, and the game neither moved the camera nor set its window since) is synced again first, so that the
+// view matrix and the frustum this update uses are the mode's.
 void rw_camera_begin_update(Context& c) {
     GraphicsState& g = gfx();
     ++g.rw_camera_begins;
     const u32 camera = arg32(c, 1);
+    if (camera && camera_needs_sync(g, camera) && rd32(camera + 4)) {
+        // The camera sync (0x004c9ad0, observed: rw_camera_sync widens it first) from inside this observer: the registers
+        // the update was called with are put back, as an observer leaves them.
+        Context saved = c;
+        call_guest(c, 0x004C'9AD0, camera);
+        const s32 budget = c.budget;
+        c = saved;
+        c.budget = budget;
+        ++g.wide_camera_resyncs;
+    }
     g.camera.address = camera;
     g.camera.frame = raster_render_target(g, rd32(camera + 0x60), false);
     g.camera.depth = raster_render_target(g, rd32(camera + 0x64), true);
     g.camera.active = true;
+}
+
+// RenderWare's camera sync (0x004c9ad0, the object sync callback RwCameraCreate installs at 0x004ca0f8): a perspective
+// camera's view matrix (0x004c9270) and frustum planes (0x004c8a60) are made from its view window at +0x68 and its
+// reciprocal at +0x70. In widescreen (G-WIDE) the window of a display camera is widened first, so that the projection and
+// RenderWare's culling both see 16:9.
+void rw_camera_sync(Context& c) {
+    GraphicsState& g = gfx();
+    if (widen_camera(g, arg32(c, 0))) ++g.wide_camera_syncs;
 }
 
 // CameraEndUpdate(0, camera, 0) (0x004d8e80, standard 10).
@@ -1975,6 +2072,8 @@ void write_graphics_report(JsonWriter& out, const GraphicsState& g) {
     out.field("raster_creates", g.rw_creates).field("raster_destroys", g.rw_destroys).field("locks", g.rw_locks);
     out.field("unlocks", g.rw_unlocks).field("render_state_sets", g.rw_state_sets);
     out.field("camera_begin_updates", g.rw_camera_begins).field("camera_end_updates", g.rw_camera_ends);
+    out.field("widescreen", g.widescreen).field("widescreen_camera_syncs", g.wide_camera_syncs);
+    out.field("widescreen_camera_resyncs", g.wide_camera_resyncs);
     out.field("camera_clears", g.rw_camera_clears).field("im2d_draws", g.im2d_draws);
     out.field("game_image_uploads", g.game_image_uploads).field("resident_uploads", g.resident_uploads);
     out.field("reinterpreted_uploads", g.reinterpreted_uploads);

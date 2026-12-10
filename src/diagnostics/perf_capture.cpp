@@ -241,7 +241,7 @@ std::string capture_json(const CaptureData& d) {
     j.field("schema", "p3fes-perf").field("version", 1).field("source", d.source).field("name", d.name);
     j.key("machine").begin_object();
     j.field("adapter", d.machine.adapter).field("warp", d.machine.warp).field("rasterizer_ordered_views", d.machine.rov);
-    j.field("resolution_scale", d.machine.resolution_scale);
+    j.field("resolution_scale", d.machine.resolution_scale).field("widescreen", d.machine.widescreen);
     j.field("cpu", d.machine.cpu).field("logical_cores", d.machine.logical_cores);
     j.field("tsc_ghz", round4(d.machine.tsc_ghz));
     j.end_object();

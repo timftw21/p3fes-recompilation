@@ -89,6 +89,8 @@ public:
     // D3D11's 16,384-pixel limit).
     void set_scale(u32 scale);
     u32 scale() const;
+    // Whether the last list was drawn in widescreen (R-WIDE): each list says so itself (graphics::DrawList::widescreen).
+    bool widescreen() const;
 
     // Draws the list (and takes the screenshots it asks for). With a render thread this returns when the list is
     // queued.

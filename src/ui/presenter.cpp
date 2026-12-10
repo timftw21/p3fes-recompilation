@@ -76,13 +76,15 @@ bool Presenter::ensure_game_texture(u32 w, u32 h) {
     return true;
 }
 
-// The 4:3 image in the largest centred rectangle of the back buffer that holds it.
+// The game's image (4:3, or 16:9 in widescreen: its texture's shape) in the largest centred rectangle of the back buffer
+// that holds it.
 void Presenter::letterbox(u32 target_w, u32 target_h) {
     u32 vw = target_w, vh = target_h;
-    if (static_cast<u64>(target_w) * 3 > static_cast<u64>(target_h) * 4)
-        vw = target_h * 4 / 3;
+    const u64 iw = std::max<u32>(game_w_, 1), ih = std::max<u32>(game_h_, 1);
+    if (static_cast<u64>(target_w) * ih > static_cast<u64>(target_h) * iw)
+        vw = static_cast<u32>(target_h * iw / ih);
     else
-        vh = target_w * 3 / 4;
+        vh = static_cast<u32>(target_w * ih / iw);
     const D3D11_VIEWPORT vp{static_cast<float>((target_w - vw) / 2),
                             static_cast<float>((target_h - vh) / 2),
                             static_cast<float>(vw),
@@ -145,7 +147,7 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame) {
         u32 gw = 0, gh = 0;
         bool have_size = renderer && renderer->presented_size(gw, gh);
         if (have_size) {
-            const u32 fit_w = std::min(pw, static_cast<u32>(static_cast<u64>(ph) * 4 / 3));
+            const u32 fit_w = std::min(pw, static_cast<u32>(static_cast<u64>(ph) * gw / std::max<u32>(gh, 1)));
             if (fit_w >= 1 && gw > fit_w) gh = std::max<u32>(1, static_cast<u32>(static_cast<u64>(gh) * fit_w / gw)), gw = fit_w;
         }
         if (have_size && ensure_game_texture(gw, gh)) {

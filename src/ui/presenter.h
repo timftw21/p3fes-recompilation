@@ -1,6 +1,6 @@
 #pragma once
 // The window's side of the renderer (DESIGN.txt sections 4 and 10): the render thread's frame sink. Each present of
-// the game draws the display buffer at 4:3 into a texture of its own, then letterboxes it (pillarboxed in any window
+// the game draws the display buffer at 4:3 (16:9 in widescreen) into a texture of its own, then letterboxes it (in any window
 // size) into the swap chain's back buffer, draws the overlay and presents. While the game is paused (the overlay is
 // open) or has stopped, the same composition repeats from the last image. After the renderer has gone (the game
 // stopped and its services were torn down) the SDL thread composes from the presenter's own image.

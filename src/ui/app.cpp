@@ -15,6 +15,7 @@
 #include "recompiler/recompile.h"
 #include "render/renderer.h"
 #include "system/console_clock.h"
+#include "system/graphics.h"
 #include "system/program.h"
 #include "ui/installer.h"
 
@@ -272,6 +273,7 @@ void App::apply_display() {
         std::lock_guard lock(mutex_);
         d = settings_.display;
         render_scale_.store(static_cast<u32>(effective_resolution_scale(settings_.enhancements)));
+        system::request_widescreen(effective_widescreen(settings_.enhancements)); // the game takes it at its next present
     }
     vsync_.store(d.vsync);
     // Only a change of the window itself moves or resizes it (a volume slider must not re-centre the window).
@@ -494,6 +496,7 @@ void App::ee_main() {
         program.services.render = true;
         program.services.render_sink = &presenter_;
         program.services.render_scale = static_cast<u32>(effective_resolution_scale(settings.enhancements));
+        program.services.render_widescreen = effective_widescreen(settings.enhancements);
         program.services.live_pad = &live_pad_;
     program.services.live_audio = true;
         program.services.persistent_cards = true;
@@ -552,7 +555,7 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
         .field("exit_code", code)
         .field("requested_seconds", options_.smoke_seconds)
         .field("host_seconds", seconds);
-    j.field("resolution_scale", render_scale_.load());
+    j.field("resolution_scale", render_scale_.load()).field("widescreen", system::widescreen_requested());
     j.key("pacing").begin_object();
     j.field("vblanks", pacer_.vblanks()).field("vblanks_per_host_second", rate).field("target", 59.94);
     j.field("hitches", pacer_.hitches()).field("max_late_ms", pacer_.max_late_ms());
