@@ -3,15 +3,13 @@
 // host clock. The kernel calls vblank() on the EE thread each time the virtual clock reaches a VBLANK start (before
 // the interrupt is raised). When the host is ahead of that blank's time the EE thread sleeps until it; when it is
 // behind it runs on without sleeping, and when it is more than a whole blank behind a hitch is recorded and the
-// schedule restarts from now: the guest never sees a burst of blanks to catch up. Opening the overlay parks the EE
-// thread at the next blank, and the schedule restarts when it resumes, so the guest's clock does not see the
-// time that passed. Headless and benchmark runs have no pacer: their clock is exactly the virtual one.
+// schedule restarts from now: the guest never sees a burst of blanks to catch up. Nothing pauses it: the game runs
+// on while the settings overlay is open (K-PAUSE). Headless and benchmark runs have no pacer: their clock is exactly
+// the virtual one.
 //
-// Nothing here allocates, logs or takes a lock on the EE thread's normal path.
+// Nothing here allocates, logs or takes a lock on the EE thread.
 
 #include <atomic>
-#include <condition_variable>
-#include <mutex>
 
 #include "common/bytes.h"
 
@@ -37,7 +35,7 @@ public:
 };
 
 struct PacerSample {
-    float ee_ms = 0;   // host time the guest ran since the previous blank (the sleep and the pause excluded)
+    float ee_ms = 0;   // host time the guest ran since the previous blank (the sleep excluded)
     float late_ms = 0; // how far behind its time the blank was delivered (0: on time)
     bool hitch = false;
 };
@@ -48,10 +46,10 @@ public:
 
     void vblank(u64 field) override; // EE thread
 
-    // From any thread.
-    void set_paused(bool paused);
-    bool parked() const { return parked_.load(); } // the EE thread waits in a pause
-    void shutdown();                               // wake the EE thread for good: later blanks are not paced
+    // From any thread: later blanks are not paced (the end of the run).
+    void shutdown() { stop_.store(true); }
+    // Before a new run (a restart), while no EE thread runs: a new schedule, the counters from zero, pacing on again.
+    void reset();
 
     // Counters and the last blank's numbers, readable from any thread.
     u64 vblanks() const { return vblanks_.load(); }
@@ -63,7 +61,6 @@ public:
     };
     Span span() const;
     double max_late_ms() const { return max_late_ms_.load(); }
-    u64 paused_ns() const { return paused_ns_.load(); }
 
 private:
     u64 deadline_for(u64 field) const;
@@ -71,10 +68,8 @@ private:
     // The schedule: blank `anchor_field_` is due at `anchor_ns_`.
     u64 anchor_field_ = 0, anchor_ns_ = 0, resumed_ns_ = 0;
     bool started_ = false;
-    std::atomic<bool> pause_{false}, parked_{false}, stop_{false};
-    std::mutex mutex_;
-    std::condition_variable wake_;
-    std::atomic<u64> vblanks_{0}, hitches_{0}, paused_ns_{0};
+    std::atomic<bool> stop_{false};
+    std::atomic<u64> vblanks_{0}, hitches_{0};
     std::atomic<float> last_ee_ms_{0}, last_late_ms_{0};
     std::atomic<bool> last_hitch_{false};
     std::atomic<double> max_late_ms_{0};

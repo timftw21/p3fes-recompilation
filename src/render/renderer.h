@@ -33,6 +33,9 @@ public:
 
 struct RendererOptions {
     FrameSink* sink = nullptr;          // play: the window; null for headless runs
+    // Play, after a restart: the ID3D11Device of the run before, which the window kept (its swap chain and overlay are
+    // made on it). The renderer draws on it, from a cleared state, instead of making a device of its own.
+    void* device = nullptr;
     bool force_warp = false;            // use WARP even when there is a GPU
     bool debug_layer = false;           // the D3D11 debug layer (run --d3d-debug)
     bool threaded = true;               // a render thread; false: draw lists run on the caller's thread at submit

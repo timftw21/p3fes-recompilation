@@ -7,6 +7,7 @@
 #include "backends/imgui_impl_dx11.h"
 #include "backends/imgui_impl_sdl3.h"
 #include "imgui.h"
+#include "ui/app_icon.h"
 
 namespace p3fes::ui {
 
@@ -125,6 +126,7 @@ bool ImGuiHost::init(SDL_Window* window, ID3D11Device* device, ID3D11DeviceConte
         return false;
     }
     ready_ = true;
+    device_ = device;
     context_ = context;
     set_scale(SDL_GetWindowDisplayScale(window) * base_scale_);
     return true;
@@ -136,8 +138,33 @@ void ImGuiHost::set_scale(float scale) {
     ImGui::GetStyle().FontScaleMain = scale;
 }
 
+ID3D11ShaderResourceView* ImGuiHost::icon(u32 pixels) {
+    if (!ready_ || pixels == 0) return nullptr;
+    if (pixels != icon_pixels_) {
+        icon_pixels_ = pixels;
+        icon_.Reset();
+        const std::vector<u8> rgba = app_icon_rgba(pixels);
+        if (!rgba.empty()) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = td.Height = pixels;
+            td.MipLevels = td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_IMMUTABLE;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            const D3D11_SUBRESOURCE_DATA data{rgba.data(), pixels * 4, 0};
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+            if (SUCCEEDED(device_->CreateTexture2D(&td, &data, &texture)))
+                device_->CreateShaderResourceView(texture.Get(), nullptr, &icon_);
+        }
+    }
+    return icon_.Get();
+}
+
 void ImGuiHost::shutdown() {
     if (!ready_) return;
+    icon_.Reset();
+    icon_pixels_ = 0;
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();

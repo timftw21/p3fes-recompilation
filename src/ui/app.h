@@ -68,6 +68,7 @@ struct AppOptions {
     double smoke_captures_at = 1.0; // --smoke-captures-at <seconds>: when the smoke test takes them
     int smoke_overlay_tab = -1;  // --smoke-overlay <tab>: the smoke test opens the settings at that tab for its
                                  // screenshot
+    double smoke_restart_at = 0; // --smoke-restart <seconds>: the smoke test restarts the game then (0: never)
     fs::path user_directory;     // --user: data/user (settings, memory cards); default under the project folder
 };
 
@@ -112,6 +113,7 @@ public:
     // ---- requests from the overlay (any thread; the main loop carries them out) ----
     void post_job(CardJob job);
     void request_quit() { quit_.store(true); }
+    void request_restart() { restart_.store(true); }
     void request_refresh_lists() { refresh_lists_.store(true); }
     void restore_defaults(int section); // 0 all, 1 display, 2 system, 3 enhancements, 4 audio, 5 controls
     // Remapping: the next key (or gamepad button) pressed is bound to `control`.
@@ -137,12 +139,22 @@ private:
     void start_game();
     void ee_main();
     void stop_game();
+    void restart_game();
     int run_game_loop();
     int run_installer();
     void check_game_files();
     void save_settings_if_changed();
-    void write_smoke_report(int code, const std::string& screenshot, double rate, double seconds, bool overlay_parked,
-                            u64 resumed_vblanks);
+    // What the smoke test saw while the overlay was open (--smoke-overlay) and after a restart (--smoke-restart).
+    struct OverlayCheck {
+        double seconds = 0;
+        u64 vblanks = 0, presents = 0;
+    };
+    struct RestartCheck {
+        double at = -1;     // host seconds into the test (-1: no restart)
+        u64 presents = 0;   // the game's presents before it
+    };
+    void write_smoke_report(int code, const std::string& screenshot, double rate, double seconds,
+                            const OverlayCheck& overlay, const RestartCheck& restart);
 
     AppOptions options_;
     Paths paths_;
@@ -157,7 +169,7 @@ private:
     std::atomic<u32> pixel_w_{0}, pixel_h_{0};
     std::atomic<bool> vsync_{true};
     std::atomic<u32> render_scale_{1};
-    std::atomic<bool> quit_{false}, refresh_lists_{false};
+    std::atomic<bool> quit_{false}, refresh_lists_{false}, restart_{false};
     std::atomic<int> rebind_control_{-1};
     std::atomic<bool> rebind_keyboard_{true};
 
@@ -170,6 +182,7 @@ private:
     Presenter presenter_;
 
     std::thread ee_;
+    void* next_device_ = nullptr; // the window's device for the next run's renderer (a restart); set before ee_ starts
     std::atomic<bool> ee_running_{false}, ee_done_{false};
     StopInfo stop_;
     GameStatus status_;

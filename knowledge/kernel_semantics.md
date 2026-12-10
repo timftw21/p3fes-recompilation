@@ -197,10 +197,22 @@ Headless and benchmark runs have no pacer: everything above holds exactly. In pl
   nothing). RenderWare's own flip limiter (the byte at gp - 0x4390, read by 0x004d47f0) stays 0: only 0x004d6a50 writes
   it, with 0. Higher frame rates belong to the enhancement behind the Original switch (DESIGN.txt section 12).
   **observed**.
-- **K-PAUSE** Opening the overlay parks the EE thread inside the hook at the next blank; closing it restarts the
-  schedule from that blank, so the time that passed is not seen (the virtual clock did not advance, and the next blank
-  is due one period after the resume). Audio pauses at the same time. `FramePacer::shutdown()` releases a parked or
-  sleeping thread at the end of the run. Source: DESIGN.txt section 11; own implementation.
+- **K-PAUSE** Nothing pauses the game: it runs on while the settings overlay is open (the owner's choice, 2026-12-10;
+  until then the overlay parked the EE thread at the next blank and paused audio). The overlay has the keyboard and
+  gamepad, so port 1 reads a neutral frame and rumble stops until it closes; the blanks (59.94 a second), the pictures
+  and the sound go on. The presenter draws the overlay with the game's own presents and composes it by itself only when
+  the game has shown nothing for 100 ms (the boot, a load, a stop), so it never takes a refresh from the game's frames.
+  The overlay's memory card jobs hold the cards' lock (S-MC2-PERSISTENT). `FramePacer::shutdown()` stops the pacing at
+  the end of the run. Source: DESIGN.txt section 11; own implementation.
+- **K-RESTART** The overlay's Restart game (after a confirmation) stops the run as Quit does (a stop request, taken at
+  the next safe point; the services, the renderer, the mixer's source and the cards' files close), then boots a new run
+  in the same process from the executable's entry: a new arena, kernel and services, the pacer `reset()`, port 1 back
+  to digital, and the settings read again (K-CONFIG, the scale and widescreen). The new renderer draws on the window's
+  D3D11 device (`RendererOptions::device`, its immediate context cleared first), so the swap chain, the last picture and
+  the overlay stay; the window composes nothing between the old renderer's close and the new one's first tick
+  (`Presenter::lend_device`). `p3fes --smoke-test 22 --smoke-restart 10`: the second run held 59.94 blanks a second
+  with no hitch and composed 176 presents in its 12 seconds, where a fresh 12-second run composes 172, and showed the
+  same Atlus logo. Source: own implementation.
 - **K-CONFIG** The system configuration comes from the settings when the game starts: the time zone offset into
   `GetOsdConfigParam`'s word (K-OSD-LAYOUT), language English and screen 4:3 fixed, and the date and time notation into
   bits 12-15 of `Kernel::osd_config2`, whose upper bytes hold version 2 and the language (PS2SDK's `Config2Param`). The

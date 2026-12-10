@@ -734,8 +734,9 @@ In game, a settings overlay (F1 or a controller shortcut) provides:
   Persona 3 carry-over import;
 - game-file status.
 Support keyboard, mouse and controller navigation, persistent settings,
-restore-defaults and clear errors. Opening the overlay pauses the EE thread
-at the next vblank and pauses audio; the game cannot tell that time stopped.
+restore-defaults and clear errors. The game runs on while the overlay is
+open; its pad reads neutral until it closes, and its sound plays on. The
+overlay can restart the game (after a confirmation) and quit.
 Keep diagnostics in a separate advanced view. Two keys take debug captures
 for later analysis, in data/local/debug: F9 the next frame (graphics: every
 bound call and command, image and texel owner, following the pixel under the

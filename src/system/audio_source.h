@@ -5,7 +5,7 @@
 // connected, pull_audio() fills silence. Headless runs have no device, so nothing ever pulls.
 //
 // The pull function: `void (*)(void* user, float* interleaved, int frames)` fills `frames` stereo frames (2 * frames
-// floats, left first) with the mix at volume 1.0 (the device applies the player's volume and pauses with the overlay).
+// floats, left first) with the mix at volume 1.0 (the device applies the player's volume).
 // It runs on the audio thread: no allocation, no blocking, no logging.
 
 #include "common/bytes.h"

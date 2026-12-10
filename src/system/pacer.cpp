@@ -84,21 +84,8 @@ void FramePacer::vblank(u64 field) {
         anchor_ns_ = now;
         resumed_ns_ = now;
     }
-    // The time the guest ran since the last blank returned (the sleep and any pause are before resumed_ns_).
+    // The time the guest ran since the last blank returned (the sleep is before resumed_ns_).
     const float ee_ms = static_cast<float>(static_cast<double>(now - std::min(now, resumed_ns_)) / 1e6);
-
-    if (pause_.load(std::memory_order_acquire)) {
-        std::unique_lock lock(mutex_);
-        parked_.store(true);
-        const u64 began = clock_.now_ns();
-        wake_.wait(lock, [&] { return !pause_.load() || stop_.load(); });
-        parked_.store(false);
-        now = clock_.now_ns();
-        paused_ns_.fetch_add(now - began);
-        // The guest's clock did not run: this blank is due now and the schedule goes on from it.
-        anchor_field_ = field;
-        anchor_ns_ = now;
-    }
 
     const u64 due = deadline_for(field);
     if (now < due) {
@@ -129,20 +116,15 @@ void FramePacer::vblank(u64 field) {
     ++sample_sequence_;
 }
 
-void FramePacer::set_paused(bool paused) {
-    {
-        std::lock_guard lock(mutex_);
-        pause_.store(paused, std::memory_order_release);
-    }
-    wake_.notify_all();
-}
-
-void FramePacer::shutdown() {
-    {
-        std::lock_guard lock(mutex_);
-        stop_.store(true);
-    }
-    wake_.notify_all();
+void FramePacer::reset() {
+    ++sample_sequence_;
+    started_ = false;
+    anchor_field_ = anchor_ns_ = resumed_ns_ = 0;
+    vblanks_.store(0), hitches_.store(0);
+    last_ee_ms_.store(0), last_late_ms_.store(0), last_hitch_.store(false), max_late_ms_.store(0);
+    first_field_.store(0), last_field_.store(0), first_ns_.store(0), last_ns_.store(0);
+    stop_.store(false);
+    ++sample_sequence_;
 }
 
 PacerSample FramePacer::last() const {

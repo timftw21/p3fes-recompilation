@@ -263,4 +263,7 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
 - **S-MC2-PERSISTENT** In play (`ServiceOptions::persistent_cards`) both slots are formatted cards in
   `data/user/memcards/slot1` and `slot2`, kept between runs; the accounting is `memcard::free_clusters` (the rules of
   S-MC2-ACCOUNTING). When the overlay imports or deletes a save, the next command sees "media changed" once
-  (`memory_cards.md` M-CHANGED). Headless runs keep S-MC2-CARD exactly.
+  (`memory_cards.md` M-CHANGED). The game runs while the overlay is open (K-PAUSE), so a job and a command never touch
+  a card at once: the overlay's jobs and save list hold `LivePad::cards`, and a `sceMc2CheckAsync` poll that finds it
+  held answers "still running" and carries the command out at a later poll (the EE thread never waits for it).
+  Headless runs keep S-MC2-CARD exactly.

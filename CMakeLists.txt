@@ -316,6 +316,7 @@ if(WIN32)
     add_executable(p3fes
         src/play.cpp
         src/ui/app.cpp
+        src/ui/app_icon.cpp
         src/ui/audio_device.cpp
         src/ui/capture.cpp
         src/ui/imgui_host.cpp

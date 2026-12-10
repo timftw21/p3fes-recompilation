@@ -61,6 +61,7 @@ struct ServiceOptions {
 
     // ---- play (the p3fes executable; src/play.cpp). Headless runs leave all of this off. ----
     render::FrameSink* render_sink = nullptr; // the presenter: shows each presented frame in the window
+    void* render_device = nullptr;            // play, after a restart: the window's ID3D11Device (RendererOptions::device)
     LivePad* live_pad = nullptr;              // port 1 follows the keyboard and gamepad instead of the script
     bool live_audio = false;                  // the audio device pulls the mixer (system/audio_source.h)
     bool persistent_cards = false;            // card_directory holds slot1 and slot2 for good (data/user/memcards)

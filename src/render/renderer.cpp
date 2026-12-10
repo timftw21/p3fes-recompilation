@@ -285,7 +285,14 @@ struct Renderer::Impl {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL got{};
         ComPtr<IDXGIAdapter1> best;
-        if (!options.force_warp) {
+        if (options.device) {
+            // The device of the run before (a restart in play): its immediate context starts from the default state, as
+            // a new device's does.
+            dev = static_cast<ID3D11Device*>(options.device);
+            dev->GetImmediateContext(&ctx);
+            ctx->ClearState();
+            got = dev->GetFeatureLevel();
+        } else if (!options.force_warp) {
             ComPtr<IDXGIFactory1> factory;
             if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
                 SIZE_T best_memory = 0;
@@ -299,7 +306,7 @@ struct Renderer::Impl {
                 }
             }
         }
-        HRESULT hr = E_FAIL;
+        HRESULT hr = options.device ? S_OK : E_FAIL;
         if (best) {
             hr = D3D11CreateDevice(best.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels, 2, D3D11_SDK_VERSION,
                                    &dev, &got, &ctx);
@@ -310,7 +317,9 @@ struct Renderer::Impl {
             }
         }
         D3D11_FEATURE_DATA_D3D11_OPTIONS2 hw_options{};
-        if (FAILED(hr) || !dev ||
+        if (options.device) {
+            // Its adapter is read below; a device without ROVs was a WARP device already.
+        } else if (FAILED(hr) || !dev ||
             FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &hw_options, sizeof(hw_options))) ||
             !hw_options.ROVsSupported) {
             ctx.Reset();

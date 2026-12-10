@@ -522,8 +522,11 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   presentation pass into a 4:3 texture, a pillarbox pass into a DXGI flip-model swap chain (3 buffers, tearing when
   VSync is off), Dear ImGui, Present. After a stop the presenter keeps the last image, so the stop shows over it.
 - **Pacing** (K-PACE, K-PAUSE, K-FRAME-RATE): `p3fes --smoke-test 30` holds 59.94 blanks a host second with no hitch.
-  The overlay parks the EE thread at the next blank and pauses audio (`ee_thread_parked_while_open`; 60 blanks in the
-  second after closing it).
+  The game runs on under the overlay (2026-12-10): `--smoke-test 20 --smoke-overlay 3` holds 59.94 blanks a second with
+  the settings open (`blanks_per_host_second_while_open`) and composes the same presents (412 against 413) and sound as
+  a run without it; the overlay's own compositions (`frames_composed` minus `game_presents`) fall in the boot's first
+  three seconds and the loads, when the game shows nothing. Restart game boots a new run in the same process on the
+  window's device (K-RESTART; `--smoke-restart <seconds>`).
 - **VSync never holds the game** (2026-12-09): the presenter polls the swap chain's frame latency waitable object
   before each composition; a frame the display is not ready for is skipped (`frames_skipped` in the smoke report) and
   the newest image composed at the next list or idle tick. Before, a slower display would have held the render thread
@@ -562,6 +565,10 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   `selftest`, `extract`, `census` and `recompile --stage all` as child processes. Tested against a 6 MiB dummy file
   (`--copy-only` copied it; the checked run refused it with "not a usable PS2 disc image"); the wrong-region and
   wrong-game messages are not exercised (no such image is at hand).
+- **Overlay title bar** (2026-12-10): the settings window draws its own title over ImGui's empty one: the project icon,
+  "New Moon" in the headings' font and "Settings". The icon is the executable's own (`ui/app_icon.*` reads p3fes.rc's
+  RT_GROUP_ICON; the images are 32-bit BMPs), taken from the smallest image at least as large as 1.4 em, area-averaged
+  to that size in pixels and drawn texel for pixel (24 px, the ICO's own 24 px image, at 100 % scale).
 - **Captures** (`ui/capture.*`): F9 copies the next list (`draw_list.json`, `vertices.bin`, `frame.png`, written by a
   thread of its own); F10 writes a performance capture. Until a key is pressed they cost two relaxed atomic loads a
   frame.

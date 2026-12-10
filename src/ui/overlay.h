@@ -31,7 +31,7 @@ public:
     } // the next frame shows this tab (0 display ... 7 advanced)
     // A short message at the top of the window for a few seconds. Any thread.
     void toast(const std::string& text);
-    // Something is on screen that needs frames while the game itself draws none (it is paused or stopped).
+    // Something is on screen that needs frames of its own whenever the game shows none (the boot, a load, a stop).
     bool wants_frames() const;
 
     // Under App's lock. render() draws nothing (and starts nothing) while the overlay has nothing to show.
@@ -43,6 +43,7 @@ public:
 
 private:
     void draw_settings();
+    void title_bar(float height, const char* what);
     void draw_stop();
     void draw_toast();
     void draw_stats();

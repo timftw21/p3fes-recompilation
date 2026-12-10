@@ -343,6 +343,13 @@ void mc2_check_async(Context& c) {
     const u32 cmd_out = arg32(c, 0), result_out = arg32(c, 1);
     if (cmd_out) wr32(cmd_out, static_cast<u32>(cmd.code));
     if (s.kernel.display().fields <= cmd.issued_at_vblank) return set_result(c, 0);
+    // The overlay is importing, exporting or deleting a save while the game runs: the command finishes at a later poll,
+    // as on a slow card. The EE thread never waits for the lock.
+    std::unique_lock<std::mutex> card_lock;
+    if (s.pad.live) {
+        card_lock = std::unique_lock(s.pad.live->cards, std::try_to_lock);
+        if (!card_lock.owns_lock()) return set_result(c, 0);
+    }
     try {
         cmd.result = execute(s, cmd);
     } catch (const std::filesystem::filesystem_error&) {

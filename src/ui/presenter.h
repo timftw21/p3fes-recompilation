@@ -1,8 +1,9 @@
 #pragma once
 // The window's side of the renderer (DESIGN.txt sections 4 and 10): the render thread's frame sink. Each present of
 // the game draws the display buffer at 4:3 (16:9 in widescreen) into a texture of its own, then letterboxes it (in any window
-// size) into the swap chain's back buffer, draws the overlay and presents. While the game is paused (the overlay is
-// open) or has stopped, the same composition repeats from the last image. After the renderer has gone (the game
+// size) into the swap chain's back buffer, draws the overlay and presents. The overlay rides on those compositions and
+// adds none while the game presents (the game runs on under it: K-PAUSE); when the game has shown nothing for a while
+// (the boot, a load, a stop) the idle ticks compose it over the last image. After the renderer has gone (the game
 // stopped and its services were torn down) the SDL thread composes from the presenter's own image.
 // One lock (App::mutex) covers the swap chain, the overlay and the settings.
 
@@ -51,6 +52,12 @@ public:
     void request_redraw() { dirty_.store(true); }
     // Composes from the last image once the renderer is gone (a no-op while it lives). False when there is no device.
     bool compose_standalone();
+    // A restart: the device the next run's renderer is to draw on (RendererOptions::device; null before the first run),
+    // after the last renderer has closed. The SDL thread leaves the device's context to that renderer from here on, so
+    // nothing is composed until it draws.
+    void* lend_device();
+    // The run's EE thread has ended (joined), whether or not its renderer ever started: the SDL thread composes again.
+    void run_ended() { lent_.store(false); }
     bool renderer_alive() const { return alive_.load(); }
     bool has_device() const { return device_ != nullptr; }
     // The next composed frame's back buffer, as RGBA8 (the smoke test's screenshot). Set before the window shows the
@@ -62,6 +69,8 @@ public:
     }
     bool take_capture(std::vector<u8>& rgba, u32& width, u32& height);
     u64 frames_composed() const { return composed_.load(); }
+    // The game's presents composed so far (frames_composed also counts the overlay's own).
+    u64 game_presents() const { return game_presents_.load(); }
     // Compositions skipped because the display had not yet taken the previous frame.
     u64 frames_skipped() const { return skipped_.load(); }
     double last_render_ms() const { return last_render_ms_.load(); }
@@ -88,8 +97,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> game_srv_;
     u32 game_w_ = 0, game_h_ = 0;
     bool have_game_ = false;
-    std::atomic<bool> alive_{false}, dirty_{true}, capture_wanted_{false}, capture_ready_{false};
-    std::atomic<u64> composed_{0}, skipped_{0};
+    std::atomic<bool> alive_{false}, dirty_{true}, capture_wanted_{false}, capture_ready_{false}, lent_{false};
+    std::atomic<u64> composed_{0}, skipped_{0}, game_presents_{0};
+    double last_present_ms_ = 0; // render thread: when the game's last present was composed
     std::atomic<double> last_render_ms_{0};
     std::vector<u8> capture_rgba_;
     u32 capture_w_ = 0, capture_h_ = 0;

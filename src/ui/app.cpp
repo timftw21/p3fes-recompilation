@@ -111,8 +111,11 @@ void App::refresh_lists() {
     SDL_free(displays);
     devices = AudioOutput::devices();
     std::array<std::vector<memcard::SaveInfo>, memcard::kSlots> saves;
-    for (size_t slot = 0; slot < memcard::kSlots; ++slot)
-        saves[slot] = memcard::list_saves(memcards_directory() / std::format("slot{}", slot + 1));
+    {
+        std::lock_guard cards(live_pad_.cards); // not halfway through a save the game is writing
+        for (size_t slot = 0; slot < memcard::kSlots; ++slot)
+            saves[slot] = memcard::list_saves(memcards_directory() / std::format("slot{}", slot + 1));
+    }
     std::lock_guard lock(mutex_);
     monitors_ = std::move(monitors);
     audio_devices_ = std::move(devices);
@@ -134,6 +137,9 @@ void App::process_jobs() {
     for (const CardJob& job : jobs) {
         const fs::path card = memcards_directory() / std::format("slot{}", job.slot + 1);
         std::string error, message;
+        // The game runs on while the overlay is open: its card commands wait for this job, and it sees the changed card
+        // (cards_changed) as a card taken out and put back between two of them (S-MC2-PERSISTENT).
+        std::lock_guard cards(live_pad_.cards);
         switch (job.kind) {
         case CardJob::Kind::Import: {
             static const SDL_DialogFileFilter filters[] = {{"PS2 save files (.psu)", "psu"}, {"All files", "*"}};
@@ -324,12 +330,11 @@ void App::apply_audio() {
     audio_.set_volume(options_.mute ? 0.0f : a.volume);
     if (!audio_.is_open() || (audio_.device_name() != (a.device.empty() ? "system default" : a.device))) {
         std::string error;
-        const bool paused = overlay_.is_open();
         audio_ok_ = audio_.open(a.device, error);
         if (!audio_ok_)
             std::println(stderr, "audio: {} (the game runs without sound)", error);
         else
-            audio_.set_paused(paused);
+            audio_.set_paused(false); // a device opens paused; the game's sound goes on through the new one at once
     }
 }
 
@@ -341,9 +346,8 @@ void App::set_overlay_open(bool open) {
         input_.set_rumble({});
         refresh_lists_.store(true);
     }
-    // The EE thread parks at its next blank and the audio device stops; resuming reverses both.
-    if (ee_running_.load()) pacer_.set_paused(open);
-    audio_.set_paused(open);
+    // The game runs on underneath (K-PAUSE): its pad reads neutral while the overlay has the keyboard and gamepad
+    // (update_input), and its pictures and sound go on.
     presenter_.request_redraw();
 }
 
@@ -501,6 +505,7 @@ void App::ee_main() {
         program.services.knowledge = paths_.knowledge;
         program.services.render = true;
         program.services.render_sink = &presenter_;
+        program.services.render_device = next_device_;
         program.services.render_scale = static_cast<u32>(effective_resolution_scale(settings.enhancements));
         program.services.render_widescreen = effective_widescreen(settings.enhancements);
         program.services.live_pad = &live_pad_;
@@ -547,14 +552,35 @@ void App::ee_main() {
     ee_done_.store(true);
 }
 
+// Restart game (the overlay): the running game stops at its next safe point and its services close (the renderer, the
+// mixer's source, the cards' files), then a new run boots from the executable's entry as at launch, drawing on the
+// window's device. What the console reads at the start (its clock and date notation) comes from the settings again.
+void App::restart_game() {
+    set_overlay_open(false);
+    stop_game();
+    {
+        std::lock_guard lock(mutex_);
+        overlay_.set_stop_visible(false);
+        stop_ = StopInfo{};
+    }
+    ee_done_.store(false);
+    pacer_.reset();
+    live_pad_.store_frame({});
+    live_pad_.store_rumble({});
+    live_pad_.mode.store(0x41); // digital until the game selects analog again
+    input_.set_rumble({});
+    next_device_ = presenter_.lend_device();
+    start_game();
+}
+
 void App::start_game() {
     cpu::clear_stop_request();
     ee_running_.store(true);
     ee_ = std::thread([this] { ee_main(); });
 }
 
-void App::write_smoke_report(int code, const std::string& screenshot, double rate, double seconds, bool overlay_parked,
-                             u64 resumed_vblanks) {
+void App::write_smoke_report(int code, const std::string& screenshot, double rate, double seconds,
+                             const OverlayCheck& overlay, const RestartCheck& restart) {
     JsonWriter j;
     j.begin_object();
     j.field("ok", code == 0)
@@ -569,11 +595,20 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
     if (options_.smoke_overlay_tab >= 0)
         j.key("overlay")
             .begin_object()
-            .field("ee_thread_parked_while_open", overlay_parked)
-            .field("blanks_in_the_second_after_closing", resumed_vblanks)
-            .field("paused_ms", static_cast<double>(pacer_.paused_ns()) / 1e6)
+            .field("open_seconds", overlay.seconds)
+            .field("blanks_while_open", overlay.vblanks)
+            .field("blanks_per_host_second_while_open",
+                   overlay.seconds > 0 ? static_cast<double>(overlay.vblanks) / overlay.seconds : 0.0)
+            .field("game_presents_while_open", overlay.presents)
             .end_object();
-    j.field("frames_composed", presenter_.frames_composed()).field("frames_skipped", presenter_.frames_skipped()).field("render_ms_last", presenter_.last_render_ms());
+    if (restart.at >= 0)
+        j.key("restart")
+            .begin_object()
+            .field("at_seconds", restart.at)
+            .field("game_presents_after", presenter_.game_presents() - restart.presents)
+            .end_object();
+    j.field("game_presents", presenter_.game_presents()).field("frames_composed", presenter_.frames_composed());
+    j.field("frames_skipped", presenter_.frames_skipped()).field("render_ms_last", presenter_.last_render_ms());
     j.field("controller_reads", live_pad_.reads.load());
     j.field("audio_device", audio_.is_open() ? audio_.device_name() : std::string("none"));
     j.field("audio_frames_silent", audio_.frames_silent()).field("audio_frames_mixed", audio_.frames_pulled());
@@ -598,7 +633,6 @@ int App::run_game_loop() {
     refresh_lists();
     input_.init();
     apply_audio();
-    audio_.set_paused(false);
     apply_display();
     applied_generation_ = settings_generation_.load();
     start_game();
@@ -608,8 +642,10 @@ int App::run_game_loop() {
     bool quit = false, stop_shown = false, smoke_done = false;
     std::string screenshot;
     double rate = 0, smoke_seconds = 0;
-    bool overlay_parked = false, smoke_captured = false;
-    u64 resumed_vblanks = 0;
+    bool smoke_captured = false;
+    OverlayCheck overlay_check;
+    RestartCheck restart_check;
+    double overlay_opened_at = 0;
     while (!quit) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 4)) {
@@ -617,6 +653,13 @@ int App::run_game_loop() {
             while (SDL_PollEvent(&e)) handle_event(e, quit);
         }
         if (quit_.load()) quit = true;
+        if (options_.smoke_restart_at > 0 && restart_check.at < 0 && seconds_since(started) >= options_.smoke_restart_at)
+            request_restart(), restart_check.at = seconds_since(started);
+        if (restart_.exchange(false) && !quit) {
+            if (options_.smoke_restart_at > 0) restart_check.presents = presenter_.game_presents();
+            restart_game();
+            stop_shown = false;
+        }
         if (input_.overlay_shortcut()) set_overlay_open(!overlay_.is_open());
         update_input();
         process_jobs();
@@ -635,6 +678,7 @@ int App::run_game_loop() {
         if (ee_done_.load() && !stop_shown) {
             stop_shown = true;
             if (ee_.joinable()) ee_.join();
+            presenter_.run_ended();
             presenter_.request_redraw();
             if (stop_.user_quit) {
                 quit = true;
@@ -658,6 +702,9 @@ int App::run_game_loop() {
             seconds_since(started) < 1.5) {
             overlay_.select_tab(options_.smoke_overlay_tab);
             set_overlay_open(true);
+            overlay_opened_at = seconds_since(started);
+            overlay_check.vblanks = pacer_.vblanks();
+            overlay_check.presents = presenter_.game_presents();
         }
         if (options_.smoke_seconds > 0 && !smoke_done && seconds_since(started) >= options_.smoke_seconds) {
             smoke_done = true;
@@ -685,13 +732,13 @@ int App::run_game_loop() {
                 else
                     std::println(stderr, "the screenshot could not be written: {}", error);
             }
-            if (options_.smoke_overlay_tab >= 0) {
-                // The overlay paused the game: the EE thread is parked and no blank passed. Closing it resumes both.
-                overlay_parked = pacer_.parked();
-                const u64 before = pacer_.vblanks();
+            if (options_.smoke_overlay_tab >= 0 && overlay_.is_open()) {
+                // The game ran on under the overlay: its blanks at 59.94 a second and its pictures (after the boot's
+                // first seconds, which show nothing).
+                overlay_check.seconds = seconds_since(started) - overlay_opened_at;
+                overlay_check.vblanks = pacer_.vblanks() - overlay_check.vblanks;
+                overlay_check.presents = presenter_.game_presents() - overlay_check.presents;
                 set_overlay_open(false);
-                SDL_Delay(1000);
-                resumed_vblanks = pacer_.vblanks() - before;
             }
             quit = true;
         }
@@ -701,7 +748,7 @@ int App::run_game_loop() {
     const int code = stop_.stopped && !stop_.user_quit ? stop_.exit_code : 0;
     if (options_.smoke_seconds > 0) {
         // The game may have stopped on its own in the time (a named stop): that is the exit code.
-        write_smoke_report(code, screenshot, rate, smoke_seconds, overlay_parked, resumed_vblanks);
+        write_smoke_report(code, screenshot, rate, smoke_seconds, overlay_check, restart_check);
     }
     save_settings_if_changed();
     return code;

@@ -4,6 +4,7 @@
 // and render on whichever thread owns the immediate context.
 
 #include <d3d11.h>
+#include <wrl/client.h>
 
 #include "common/bytes.h"
 
@@ -27,10 +28,16 @@ public:
     void set_scale(float scale);
     // What set_scale is multiplied by for the font in use (more for ImGui's small default font).
     float base_scale() const { return base_scale_; }
+    // The project icon (ui/app_icon.h) as a texture of `pixels` x `pixels`, made again when the size changes (the
+    // display's scale did): drawn at that size it maps texel to pixel. Null when there is none.
+    ID3D11ShaderResourceView* icon(u32 pixels);
 
 private:
     bool ready_ = false;
+    ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> icon_;
+    u32 icon_pixels_ = 0;
     float scale_ = 0, base_scale_ = 1.35f;
 };
 

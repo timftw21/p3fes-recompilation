@@ -659,32 +659,20 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         FakeClock clock;
         system::FramePacer pacer(clock);
         pacer.vblank(1);
-        pacer.set_paused(true);
-        std::atomic<bool> returned{false};
-        std::thread ee([&] {
-            clock.now += 3'000'000;
-            pacer.vblank(2);
-            returned = true;
-        });
-        for (int i = 0; i < 1000 && !pacer.parked(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        const bool parked = pacer.parked() && !returned;
-        clock.now += 500'000'000; // half a second passes while the overlay is open
-        pacer.set_paused(false);
-        ee.join();
-        t.check("a pause parks the EE thread at the blank and the time spent paused is not seen by the guest",
-                parked && returned && pacer.paused_ns() >= 500'000'000 && pacer.hitches() == 0);
+        pacer.shutdown();
         const u64 at = clock.now.load();
+        pacer.vblank(2);
         pacer.vblank(3);
-        t.check("the schedule goes on from the resume (one period after the blank that waited)",
-                std::abs(static_cast<double>(clock.now.load() - at) / 1e6 - kPeriodMs) < 0.01);
-        pacer.set_paused(true);
-        std::thread stopper([&] {
-            for (int i = 0; i < 1000 && !pacer.parked(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            pacer.shutdown();
-        });
-        pacer.vblank(4);
-        stopper.join();
-        t.check("shutdown releases a parked EE thread", !pacer.parked());
+        t.check("after shutdown the blanks are not paced (the end of the run never waits)",
+                clock.now.load() == at && pacer.vblanks() == 1);
+        pacer.reset(); // a restart: the new run's blanks count from its own field 0
+        pacer.vblank(1);
+        const u64 first = clock.now.load();
+        clock.now += 2'000'000;
+        pacer.vblank(2);
+        t.check("reset paces again from a new schedule with the counters from zero (a restart)",
+                std::abs(static_cast<double>(clock.now.load() - first) / 1e6 - kPeriodMs) < 0.01 &&
+                    pacer.vblanks() == 2 && pacer.hitches() == 0 && pacer.span().first_field == 1);
     }
 
     // The audio pull interface.

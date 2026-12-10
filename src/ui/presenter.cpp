@@ -210,12 +210,15 @@ void Presenter::after_list(render::Renderer& renderer, const graphics::DrawList&
     {
         std::lock_guard lock(app_.ui_mutex());
         alive_.store(true);
+        lent_.store(false);
         if (!ensure_device(renderer)) return;
         if (presented) record_stats(renderer, render_ms);
     }
     app_.captures().after_list(renderer, presented, render_ms);
     if (presented) {
         dirty_.store(false); // set again when the composition is skipped
+        last_present_ms_ = now_ms();
+        game_presents_.fetch_add(1, std::memory_order_relaxed);
         compose(&renderer, true);
     }
 }
@@ -244,14 +247,19 @@ void Presenter::record_stats(render::Renderer& renderer, double render_ms) {
     if (now - s.video_memory_at_ms > 1000.0) s.video_memory = renderer.video_memory_in_use(), s.video_memory_at_ms = now;
 }
 
-// Between lists: the overlay and any redraw the window asked for.
+// Between lists: any redraw the window asked for, and the overlay while the game shows nothing. While the game presents
+// (29.97 a second) the overlay is drawn with its frames only: a composition of its own could take the display's next
+// refresh from the game's next frame, which would then wait for an idle tick.
 void Presenter::idle(render::Renderer& renderer) {
+    constexpr double kGameQuietMs = 100; // six blanks: a game slowed to one frame in three or four still carries it
     {
         std::lock_guard lock(app_.ui_mutex());
         alive_.store(true);
+        lent_.store(false);
         if (!ensure_device(renderer)) return;
     }
-    if (dirty_.exchange(false) || app_.overlay().wants_frames()) compose(&renderer, false);
+    const bool overlay = app_.overlay().wants_frames() && now_ms() - last_present_ms_ > kGameQuietMs;
+    if (dirty_.exchange(false) || overlay) compose(&renderer, false);
 }
 
 void Presenter::renderer_closed() {
@@ -260,9 +268,17 @@ void Presenter::renderer_closed() {
     dirty_.store(true);
 }
 
+void* Presenter::lend_device() {
+    std::lock_guard lock(app_.ui_mutex());
+    if (!device_) return nullptr;
+    lent_.store(true);
+    return device_.Get();
+}
+
 bool Presenter::compose_standalone() {
     if (alive_.load()) return true;
     if (!device_) return false;
+    if (lent_.load()) return true; // the next run's renderer has the context
     if (dirty_.exchange(false) || app_.overlay().wants_frames()) compose(nullptr, false);
     return true;
 }

@@ -17,6 +17,7 @@
 //   --smoke-captures         with --smoke-test of 8 seconds or more: take the F9 and F10 captures at second 1 (the game
 //                            has presented nothing before about second 6: --smoke-captures-at <seconds> takes them later,
 //                            and the test then needs that much plus 6)
+//   --smoke-restart <seconds> with --smoke-test: restart the game at that second, as the settings' Restart game does
 //   --mute                   the audio device runs at volume 0
 
 #include <cstdlib>
@@ -71,6 +72,8 @@ int main(int argc, char** argv) {
             options.smoke_captures = true;
         else if (arg == "--smoke-captures-at")
             options.smoke_captures_at = std::atof(value("--smoke-captures-at"));
+        else if (arg == "--smoke-restart")
+            options.smoke_restart_at = std::atof(value("--smoke-restart"));
         else if (arg == "--user")
             options.user_directory = utf8_path(value("--user"));
         else if (arg == "--mute")

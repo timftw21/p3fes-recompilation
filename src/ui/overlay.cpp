@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
+#include <cstdint>
 #include <format>
 
 #include <SDL3/SDL.h>
@@ -249,6 +251,36 @@ void Overlay::draw_stop() {
     ImGui::End();
 }
 
+// A window's title bar, drawn over ImGui's own (which has an empty title): the project icon, as a native window shows its
+// icon, the name in the headings' font and what the window is, muted. `height` is the bar's height.
+void Overlay::title_bar(float height, const char* what) {
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 pos = ImGui::GetWindowPos();
+    draw->PushClipRect(pos, ImVec2(pos.x + ImGui::GetWindowWidth(), pos.y + height), false);
+    float x = pos.x + ImGui::GetStyle().FramePadding.x;
+    // The icon's texture is made at the size it is drawn in pixels, so each texel is one pixel.
+    const float framebuffer = std::max(ImGui::GetIO().DisplayFramebufferScale.x, 1e-3f);
+    const u32 pixels = static_cast<u32>(std::lround(em() * 1.4f * framebuffer));
+    if (ID3D11ShaderResourceView* icon = host_.icon(pixels)) {
+        const float side = static_cast<float>(pixels) / framebuffer;
+        const ImVec2 at(std::floor(x), std::floor(pos.y + (height - side) * 0.5f));
+        draw->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(icon)), at, ImVec2(at.x + side, at.y + side));
+        x += side + em() * 0.45f;
+    }
+    const auto label = [&](ImFont* font, const char* text, ImU32 colour) {
+        if (font) ImGui::PushFont(font, 0.0f);
+        const ImVec2 size = ImGui::CalcTextSize(text);
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(x, std::floor(pos.y + (height - size.y) * 0.5f)),
+                      colour, text);
+        x += size.x;
+        if (font) ImGui::PopFont();
+    };
+    label(heading_font(), "New Moon", ImGui::GetColorU32(ImGuiCol_Text));
+    x += em() * 0.5f;
+    label(nullptr, what, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+    draw->PopClipRect();
+}
+
 void Overlay::draw_settings() {
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
@@ -257,7 +289,12 @@ void Overlay::draw_settings() {
         ImVec2(std::min(io.DisplaySize.x * 0.94f, 50.0f * em()), std::min(io.DisplaySize.y * 0.9f, 36.0f * em())));
     bool open = true;
     const Settings before = app_.settings();
-    ImGui::Begin("New Moon \xe2\x80\x94 Settings###settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    // The title bar is half an em taller than a frame each way, for the icon; its contents are drawn by title_bar().
+    const ImVec2 padding = ImGui::GetStyle().FramePadding;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padding.x, em() * 0.5f));
+    ImGui::Begin("###settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleVar();
+    title_bar(em() * 2.0f, "Settings");
     // The tabs' contents scroll in a region of their own above the footer, which stays at the bottom.
     const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2 + 1;
     if (ImGui::BeginTabBar("sections", ImGuiTabBarFlags_FittingPolicyScroll)) {
@@ -294,15 +331,26 @@ void Overlay::draw_settings() {
         if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("The game is paused while this is open.");
-    // Quit and Resume at the right.
+    // Restart, Quit and Resume at the right.
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float quit_w = ImGui::CalcTextSize("Quit the game").x + style.FramePadding.x * 2;
-    const float resume_w = ImGui::CalcTextSize("Resume (F1)").x + style.FramePadding.x * 2;
+    const auto button_width = [&](const char* label) { return ImGui::CalcTextSize(label).x + style.FramePadding.x * 2; };
+    const float buttons = button_width("Restart game") + button_width("Quit the game") + button_width("Resume (F1)") +
+                          style.ItemSpacing.x * 2;
     ImGui::SameLine();
-    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right_edge - quit_w - resume_w - style.ItemSpacing.x));
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right_edge - buttons));
+    if (ImGui::Button("Restart game")) ImGui::OpenPopup("Restart the game?");
+    if (ImGui::BeginPopupModal("Restart the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        text("The game starts again from the beginning. Progress since your last save is lost.");
+        ImGui::Dummy(ImVec2(0, em() * 0.3f));
+        if (primary_button("Restart")) {
+            app_.request_restart();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine();
     if (ImGui::Button("Quit the game")) app_.request_quit();
     ImGui::SameLine();
     if (primary_button("Resume (F1)")) open = false;
@@ -370,7 +418,8 @@ void Overlay::tab_system() {
     value_row("Language", "English");
     value_row("Screen", "4:3");
     note("The console answers these as its system configuration. They are read when the game starts, so a change takes "
-         "effect the next time you start it. The time on memory card entries uses this computer's clock.");
+         "effect when the game restarts (Restart game, below). The time on memory card entries uses this computer's "
+         "clock.");
     if (restore_button("Restore system defaults")) app_.restore_defaults(2);
 }
 
@@ -424,7 +473,7 @@ void Overlay::tab_audio() {
     if (combo("##device", index, names)) a.device = index == 0 ? std::string() : names[static_cast<size_t>(index)];
     value_row("Playing on", app_.audio().is_open() ? app_.audio().device_name()
                                                    : std::string("no device (the game runs without sound)"));
-    note("Audio pauses while this window is open.");
+    note("Changes are heard at once.");
     if (restore_button("Restore audio defaults")) app_.restore_defaults(4);
 }
 
@@ -614,7 +663,7 @@ void Overlay::tab_advanced() {
     if (ImGui::Button("Capture the next frame (F9)")) app_.captures().request_frame();
     ImGui::SameLine();
     if (ImGui::Button("Capture 5 seconds of performance (F10)")) app_.captures().request_performance();
-    muted("Captures go to data/local/debug. The game runs while one is taken, so close this window first.");
+    muted("Captures go to data/local/debug. They record the game's own frames, without this window, so it can stay open.");
 }
 
 } // namespace p3fes::ui
