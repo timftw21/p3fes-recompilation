@@ -195,11 +195,10 @@ void Overlay::tab_display() {
         d.monitor = std::clamp(d.monitor, 0, static_cast<int>(monitors.size()) - 1);
         combo("Monitor", d.monitor, monitors);
     }
-    ImGui::BeginDisabled();
-    int scale = 0;
-    combo("Resolution scale", scale, {"1x native (the reference)", "2x", "3x", "4x"});
-    ImGui::EndDisabled();
-    ImGui::TextDisabled("Only 1x is built. The game is drawn at its native resolution and shown at 4:3.");
+    const int scale = effective_resolution_scale(app_.settings().enhancements);
+    text(std::format("Internal resolution: {}x{}", scale,
+                     scale == 1 ? " (native, the reference)" : " (an enhancement: see the Enhancements tab)"));
+    ImGui::TextDisabled("The game is shown at 4:3, pillarboxed.");
     ImGui::Checkbox("VSync", &d.vsync);
     ImGui::TextDisabled("The game's own pace is 59.94 frames a second on any monitor; VSync only decides tearing.");
     u32 w = 0, h = 0;
@@ -244,8 +243,22 @@ void Overlay::tab_system() {
 void Overlay::tab_enhancements() {
     EnhancementSettings& e = app_.settings().enhancements;
     ImGui::Checkbox("Original (every enhancement off)", &e.original);
-    wrapped("There are no enhancements yet. Higher frame rates and widescreen are planned; each will be off by default "
-            "and behind this one switch, and the accuracy checks always run with them off.");
+    wrapped("Each enhancement is off by default and behind this one switch, which keeps their settings for when it is "
+            "turned off again. The accuracy checks always run with them off.");
+    ImGui::Separator();
+    ImGui::BeginDisabled(e.original);
+    // The sizes shown are for the game's 640 x 448 display buffer (R-PRESENT).
+    std::vector<std::string> scales;
+    for (int s = 1; s <= 8; ++s)
+        scales.push_back(s == 1 ? std::string("1x native, 640 x 448 (the reference)")
+                                : std::format("{}x, {} x {}", s, 640 * s, 448 * s));
+    int index = std::clamp(e.resolution_scale, 1, 8) - 1;
+    if (combo("Internal resolution", index, scales)) e.resolution_scale = index + 1;
+    ImGui::EndDisabled();
+    wrapped("Draws the game's 2D and 3D at a multiple of its native resolution: sharper edges and geometry. Textures stay "
+            "as the disc has them, and the picture is averaged down to the window when it is larger. 3x suits a 1080p "
+            "screen and 5x a 4K one; each step costs the graphics card the square of the scale. It takes effect at the "
+            "next frame.");
     if (ImGui::Button("Restore enhancement defaults")) app_.restore_defaults(3);
 }
 

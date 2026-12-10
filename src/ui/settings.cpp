@@ -60,14 +60,15 @@ std::string settings_to_json(const Settings& s) {
     j.field("version", kSettingsVersion);
     j.key("display").begin_object();
     j.field("mode", window_mode_name(s.display.mode)).field("monitor", s.display.monitor);
-    j.field("scale", s.display.scale).field("vsync", s.display.vsync);
+    j.field("vsync", s.display.vsync);
     j.field("window_width", s.display.window_width).field("window_height", s.display.window_height);
     j.end_object();
     j.key("system").begin_object();
     j.field("time_zone_from_host", s.system.time_zone_from_host).field("time_zone_minutes", s.system.time_zone_minutes);
     j.field("date_format", date_format_name(s.system.date_format)).field("clock_24h", s.system.clock_24h);
     j.end_object();
-    j.key("enhancements").begin_object().field("original", s.enhancements.original).end_object();
+    j.key("enhancements").begin_object().field("original", s.enhancements.original);
+    j.field("resolution_scale", s.enhancements.resolution_scale).end_object();
     j.key("audio").begin_object();
     j.field("volume", static_cast<double>(s.audio.volume)).field("device", s.audio.device);
     j.end_object();
@@ -102,7 +103,6 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
                          : mode == "fullscreen" ? WindowMode::Fullscreen
                                                 : WindowMode::Windowed;
         s.display.monitor = clamp_to(d->number_or("monitor", 0), 0, 15);
-        s.display.scale = clamp_to(d->number_or("scale", 1), 1, 8);
         s.display.vsync = d->bool_or("vsync", true);
         s.display.window_width = clamp_to(d->number_or("window_width", 1280), 320, 16384);
         s.display.window_height = clamp_to(d->number_or("window_height", 960), 240, 16384);
@@ -116,8 +116,10 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
                                             : DateFormat::YearMonthDay;
         s.system.clock_24h = d->bool_or("clock_24h", true);
     }
-    if (const JsonValue* d = root.find("enhancements"); d && d->is_object())
+    if (const JsonValue* d = root.find("enhancements"); d && d->is_object()) {
         s.enhancements.original = d->bool_or("original", true);
+        s.enhancements.resolution_scale = clamp_to(d->number_or("resolution_scale", 1), 1, 8);
+    }
     if (const JsonValue* d = root.find("audio"); d && d->is_object()) {
         s.audio.volume = clamp_to(d->number_or("volume", 0.8), 0.0f, 1.0f);
         s.audio.device = d->string_or("device");

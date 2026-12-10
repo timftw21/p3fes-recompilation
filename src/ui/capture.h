@@ -54,6 +54,7 @@ private:
     static constexpr size_t kMaxSamples = 4096;
     std::vector<perf::Sample> samples_;
     std::string adapter_; // the adapter the renderer chose, for the capture's machine record
+    std::atomic<u32> scale_{1}; // the internal resolution scale the last list was drawn at
     std::atomic<size_t> sample_count_{0};
     std::atomic<u64> perf_end_ns_{0};
     double perf_seconds_ = 5.0;

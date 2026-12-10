@@ -29,6 +29,7 @@
 #include "render/gs.h"
 
 #include "gs_ps_main.h"
+#include "gs_ps_main_scaled.h"
 #include "gs_ps_present.h"
 #include "gs_vs_full.h"
 #include "gs_vs_main.h"
@@ -67,10 +68,15 @@ u64 hash_bytes(const void* data, size_t size, u64 seed = 0xCBF29CE484222325ull) 
 // The pixel format a depth buffer's ZBUF.PSM nibble names (0 Z32, 1 Z24, 2 Z16, 0xA Z16S), as a full PSM code.
 u32 depth_psm(u32 raw) { return raw < 0x30 ? 0x30 + raw : raw; }
 
+// A render target. Its sizes are the GS's; the texture holds s x s pixels for each (the internal resolution scale,
+// R-SCALE: 1 is the reference).
 struct Target {
     u32 want_w = 0, want_h = 0; // what the create command said (0: size by use)
-    u32 w = 0, h = 0;           // the allocated size
+    u32 w = 0, h = 0;           // the allocated size, in the GS's pixels
+    u32 s = 1;                  // the scale the texture was made at
     u32 psm = 0;
+    u32 pw() const { return w * s; } // the texture's size
+    u32 ph() const { return h * s; }
     bool depth = false;
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11ShaderResourceView> srv;
@@ -151,7 +157,8 @@ struct Renderer::Impl {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh, vs_mesh_skin, vs_fill;
-    ComPtr<ID3D11PixelShader> ps_main, ps_present;
+    ComPtr<ID3D11PixelShader> ps_main, ps_main_scaled, ps_present; // ps_main_scaled: above 1x (R-SCALE)
+    ID3D11PixelShader* bound_ps = nullptr;
     ComPtr<ID3D11InputLayout> layout, layout_skin; // the second adds the bones of a skinned DrawMesh (stream 1)
     ComPtr<ID3D11Buffer> cb_draw, cb_present, cb_mesh, cb_fill, vertex_buffer;
     size_t vertex_capacity = 0;
@@ -189,6 +196,13 @@ struct Renderer::Impl {
     static constexpr u64 kCacheLimit = 512ull << 20;
     // A texture whose content has changed this many times after reaching the GPU becomes a streaming one.
     static constexpr u32 kStreamAfterChanges = 3;
+
+    // The internal resolution scale (R-SCALE): every render target is made at it. A new scale asked for (set_scale) is
+    // taken at the start of the next list, which resamples the targets that exist.
+    u32 scale = 1;
+    std::atomic<u32> requested_scale{1};
+    static constexpr u32 kMaxScale = 8;
+    static constexpr u32 kMaxTextureSize = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION; // 16,384
 
     // The scratch copy of a target sampled as a texture while it is also the frame being drawn.
     ComPtr<ID3D11Texture2D> scratch_tex;
@@ -344,6 +358,9 @@ struct Renderer::Impl {
             return false;
         if (!check(dev->CreatePixelShader(g_ps_main, sizeof(g_ps_main), nullptr, &ps_main), "CreatePixelShader(main)"))
             return false;
+        if (!check(dev->CreatePixelShader(g_ps_main_scaled, sizeof(g_ps_main_scaled), nullptr, &ps_main_scaled),
+                   "CreatePixelShader(main scaled)"))
+            return false;
         if (!check(dev->CreatePixelShader(g_ps_present, sizeof(g_ps_present), nullptr, &ps_present),
                    "CreatePixelShader(present)"))
             return false;
@@ -449,7 +466,10 @@ struct Renderer::Impl {
         ID3D11Buffer* vb = vertex_buffer.Get();
         ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
         ctx->Draw(3, 0);
+        ctx->PSSetShader(ps_main_scaled.Get(), nullptr, 0);
+        ctx->Draw(3, 0);
         unbind_uavs();
+        bind_common();
         ctx->Flush();
     }
 
@@ -577,6 +597,7 @@ struct Renderer::Impl {
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(vs_main.Get(), nullptr, 0);
         ctx->PSSetShader(ps_main.Get(), nullptr, 0);
+        bound_ps = ps_main.Get();
         ID3D11Buffer* cb = cb_draw.Get();
         ctx->VSSetConstantBuffers(0, 1, &cb);
         ctx->PSSetConstantBuffers(0, 1, &cb);
@@ -591,13 +612,16 @@ struct Renderer::Impl {
     // Resources
     // ---------------------------------------------------------------------------------------------------------
 
+    // Makes the target's texture at least w x h of the GS's pixels, at the renderer's scale, keeping what it held.
     bool allocate_target(Target& t, u32 w, u32 h) {
         if (w > 8192 || h > 8192) return false;
         w = std::max(w, 1u), h = std::max(h, 1u);
         if (t.tex && t.w >= w && t.h >= h) return true;
         w = std::max(w, t.w), h = std::max(h, t.h);
+        const u32 s = t.tex ? t.s : scale;
+        if (u64(w) * s > kMaxTextureSize || u64(h) * s > kMaxTextureSize) return false;
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = w, td.Height = h;
+        td.Width = w * s, td.Height = h * s;
         td.MipLevels = td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R32_UINT;
         td.SampleDesc.Count = 1;
@@ -613,11 +637,11 @@ struct Renderer::Impl {
         const UINT zero[4] = {};
         ctx->ClearUnorderedAccessViewUint(uav.Get(), zero);
         if (t.tex) {
-            const D3D11_BOX box{0, 0, 0, t.w, t.h, 1};
+            const D3D11_BOX box{0, 0, 0, t.pw(), t.ph(), 1};
             ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
         }
         t.tex = tex, t.srv = srv, t.uav = uav;
-        t.w = w, t.h = h;
+        t.w = w, t.h = h, t.s = s;
         ++cur.targets_made;
         return true;
     }
@@ -628,6 +652,41 @@ struct Renderer::Impl {
         Target& t = it->second;
         if (!allocate_target(t, std::max(t.want_w, min_w), std::max(t.want_h, min_h))) return nullptr;
         return &t;
+    }
+
+    // A new internal resolution scale (R-SCALE), at the start of a list: every target is made again at it and its pixels
+    // resampled from the old texture's nearest (from 1 to s each GS pixel is repeated; from s to 1 the top left pixel of
+    // each block is kept, which is the GS's own sample). The scale is lowered until every target fits D3D11's limit.
+    void apply_scale(u32 want) {
+        want = std::clamp(want, 1u, kMaxScale);
+        if (want == scale) return; // every list: nothing to do unless the scale asked for changed
+        for (const auto& [handle, t] : targets)
+            if (t.tex) want = std::min(want, std::max(1u, kMaxTextureSize / std::max({t.w, t.h, 1u})));
+        if (want == scale) return;
+        scale = want;
+        unbind_uavs();
+        bound_frame = nullptr;
+        scratch_tex.Reset(), scratch_srv.Reset();
+        scratch_w = scratch_h = 0;
+        for (auto& [handle, t] : targets) {
+            if (!t.tex || t.s == scale) continue;
+            std::vector<u32> old;
+            const u32 old_s = t.s, old_w = t.pw();
+            const bool have = read_physical(t, 0, 0, t.pw(), t.ph(), old);
+            Target fresh;
+            fresh.want_w = t.want_w, fresh.want_h = t.want_h, fresh.psm = t.psm, fresh.depth = t.depth;
+            if (!allocate_target(fresh, t.w, t.h)) throw std::runtime_error("a render target could not be made at the new scale");
+            if (have) {
+                const u32 nw = fresh.pw(), nh = fresh.ph();
+                std::vector<u32> words(size_t(nw) * nh);
+                for (u32 y = 0; y < nh; ++y) {
+                    const u32* row = old.data() + size_t(y * old_s / scale) * old_w;
+                    for (u32 x = 0; x < nw; ++x) words[size_t(y) * nw + x] = row[x * old_s / scale];
+                }
+                ctx->UpdateSubresource(fresh.tex.Get(), 0, nullptr, words.data(), nw * 4, 0);
+            }
+            t = std::move(fresh);
+        }
     }
 
     void evict_cache() {
@@ -852,16 +911,28 @@ struct Renderer::Impl {
             if (!t) throw std::runtime_error("target upload has no available destination");
             std::vector<u8> words(size_t(c.c) * c.d * 4, 0);
             convert_into(words, c.c, c.d, psm::CT32, 0, 0, c.c, c.d, c.reserved, src, size);
+            // A scaled target (R-SCALE) takes each GS pixel's word over its whole block.
+            const u32 s = t->s, pw = c.c * s, ph = c.d * s;
+            std::vector<u8> scaled;
+            if (s > 1) {
+                scaled.resize(size_t(pw) * ph * 4);
+                for (u32 y = 0; y < ph; ++y)
+                    for (u32 x = 0; x < pw; ++x)
+                        std::memcpy(scaled.data() + (size_t(y) * pw + x) * 4, words.data() + (size_t(y / s) * c.c + x / s) * 4, 4);
+            }
+            std::vector<u8>& out = s > 1 ? scaled : words;
             if (c.reserved == psm::CT24 || c.reserved == psm::Z24 || c.reserved == psm::T8H ||
                 c.reserved == psm::T4HL || c.reserved == psm::T4HH) {
                 std::vector<u32> old;
-                if (!read_words(*t, c.a, c.b, c.c, c.d, old)) throw std::runtime_error("partial-word target upload failed");
-                for (size_t i = 0; i < old.size(); ++i) {
-                    u8& alpha = words[i * 4 + 3];
+                if (!read_physical(*t, c.a * s, c.b * s, pw, ph, old)) throw std::runtime_error("partial-word target upload failed");
+                for (size_t k = 0; k < old.size(); ++k) {
+                    const size_t i = (k / pw / s) * c.c + (k % pw) / s; // the GS pixel (and source texel) of the word
+                    u8* word = out.data() + k * 4;
+                    u8& alpha = word[3];
                     if (c.reserved == psm::CT24 || c.reserved == psm::Z24) {
-                        alpha = u8(old[i] >> 24);
+                        alpha = u8(old[k] >> 24);
                     } else {
-                        std::memcpy(words.data() + i * 4, &old[i], 4);
+                        std::memcpy(word, &old[k], 4);
                         if (c.reserved == psm::T8H) alpha = i < size ? src[i] : 0;
                         else {
                             const u8 n = i / 2 < size ? u8(src[i / 2] >> (4 * (i & 1))) & 15 : 0;
@@ -870,8 +941,8 @@ struct Renderer::Impl {
                     }
                 }
             }
-            const D3D11_BOX box{c.a, c.b, 0, c.a + c.c, c.b + c.d, 1};
-            ctx->UpdateSubresource(t->tex.Get(), 0, &box, words.data(), c.c * 4, 0);
+            const D3D11_BOX box{c.a * s, c.b * s, 0, (c.a + c.c) * s, (c.b + c.d) * s, 1};
+            ctx->UpdateSubresource(t->tex.Get(), 0, &box, out.data(), pw * 4, 0);
         }
     }
 
@@ -897,9 +968,10 @@ struct Renderer::Impl {
         push3(out, a, b, c);
     }
 
-    // `v` is `count` vertices of a primitive type; appends triangles. Returns nothing: the caller measured
-    // `out.size()`.
-    static void expand(std::vector<GpuVertex>& out, Prim prim, const Vertex* v, u32 count, const GsState& s) {
+    // `v` is `count` vertices of a primitive type; appends triangles (and line pairs at scale 1). Returns nothing: the
+    // caller measured `out.size()`. At an internal resolution scale above 1 a line is a quad one GS pixel wide across its
+    // minor axis (R-SCALE), so that it stays as thick as the GS draws it.
+    static void expand(std::vector<GpuVertex>& out, Prim prim, const Vertex* v, u32 count, const GsState& s, u32 scale = 1) {
         switch (prim) {
         case Prim::Triangle:
             for (u32 i = 0; i + 3 <= count; i += 3) emit_triangle(out, v[i], v[i + 1], v[i + 2], s.gouraud);
@@ -936,6 +1008,14 @@ struct Renderer::Impl {
                 Vertex first = p;
                 if (!s.gouraud)
                     first.r = q.r, first.g = q.g, first.b = q.b, first.a = q.a;
+                if (scale > 1) {
+                    const bool x_major = std::fabs(q.x - first.x) >= std::fabs(q.y - first.y);
+                    Vertex a2 = first, b2 = q;
+                    (x_major ? a2.y : a2.x) += 1.0f;
+                    (x_major ? b2.y : b2.x) += 1.0f;
+                    emit_quad(out, first, q, a2, b2);
+                    continue;
+                }
                 const float flat_z = first.z == q.z ? 1.0f : 0.0f;
                 out.push_back({first, flat_z});
                 out.push_back({q, flat_z});
@@ -1000,6 +1080,7 @@ struct Renderer::Impl {
         ID3D11ShaderResourceView* tex_srv = dummy_srv.Get();
         ID3D11ShaderResourceView* pal_srv = dummy_srv.Get();
         u32 palette_format = 0;
+        u32 texture_scale = 1; // a render target read as a texture is sampled at its own scale
         if (s.textured && s.texture) {
             if (s.texture_is_target) {
                 Target* tt = use_target(s.texture, 0, 0);
@@ -1014,6 +1095,7 @@ struct Renderer::Impl {
                     ti.index_shift = view == psm::T4HH ? 28u : 24u;
                     texture_info = &ti;
                     tex_srv = tt->srv.Get();
+                    texture_scale = tt->s;
                     if (tt == fbt || tt == zt) {
                         if (!copy_to_scratch(*tt)) return false;
                         tex_srv = scratch_srv.Get();
@@ -1040,7 +1122,14 @@ struct Renderer::Impl {
         DrawConstants k = make_constants(s, texture_info, palette_format, viewport.w, viewport.h, fbt ? fbt->psm : psm::CT32,
                                                zt ? zt->psm : psm::Z32, zt != nullptr);
         if (range.mesh && !s.gouraud) k.flags |= flag::FlatMesh;
+        const u32 sc = viewport.s; // every target is at the renderer's scale (apply_scale)
+        k.scale = sc;
+        k.texscale = texture_scale;
         ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
+        if (ID3D11PixelShader* ps = sc > 1 ? ps_main_scaled.Get() : ps_main.Get(); ps != bound_ps) {
+            ctx->PSSetShader(ps, nullptr, 0);
+            bound_ps = ps;
+        }
         ++cur.state_changes;
 
         ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
@@ -1052,14 +1141,15 @@ struct Renderer::Impl {
         if (bound_frame != fbt) ++cur.target_switches;
         bound_frame = fbt;
 
-        const D3D11_VIEWPORT vp{0, 0, float(viewport.w), float(viewport.h), 0, 1};
+        const D3D11_VIEWPORT vp{0, 0, float(viewport.pw()), float(viewport.ph()), 0, 1};
         ctx->RSSetViewports(1, &vp);
         const s32 x0 = std::clamp(s.scissor[0], 0, s32(viewport.w));
         const s32 y0 = std::clamp(s.scissor[2], 0, s32(viewport.h));
         const s32 x1 = s.scissor[1] < 0 ? s32(viewport.w) : s32(std::min(min_w, viewport.w));
         const s32 y1 = s.scissor[3] < 0 ? s32(viewport.h) : s32(std::min(min_h, viewport.h));
         if (x1 <= x0 || y1 <= y0) return true;
-        const D3D11_RECT rect{x0, y0, x1, y1};
+        const s32 ss = s32(sc);
+        const D3D11_RECT rect{x0 * ss, y0 * ss, x1 * ss, y1 * ss};
         ctx->RSSetScissorRects(1, &rect);
         // Stream 0: the list's own expanded vertices, or a cached mesh's buffer.
         if (ID3D11Buffer* vb = range.buffer ? range.buffer : vertex_buffer.Get(); vb != bound_vertex_buffer) {
@@ -1108,8 +1198,8 @@ struct Renderer::Impl {
     Target* bound_frame = nullptr;
 
     bool copy_to_scratch(Target& t) {
-        if (!scratch_srv || scratch_w != t.w || scratch_h != t.h) {
-            scratch_w = t.w, scratch_h = t.h;
+        if (!scratch_srv || scratch_w != t.pw() || scratch_h != t.ph()) {
+            scratch_w = t.pw(), scratch_h = t.ph();
             D3D11_TEXTURE2D_DESC td{};
             td.Width = scratch_w, td.Height = scratch_h;
             td.MipLevels = td.ArraySize = 1;
@@ -1122,7 +1212,7 @@ struct Renderer::Impl {
                 FAILED(dev->CreateShaderResourceView(scratch_tex.Get(), nullptr, &scratch_srv)))
                 return false;
         }
-        const D3D11_BOX box{0, 0, 0, t.w, t.h, 1};
+        const D3D11_BOX box{0, 0, 0, t.pw(), t.ph(), 1};
         ctx->CopySubresourceRegion(scratch_tex.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
         return true;
     }
@@ -1150,8 +1240,9 @@ struct Renderer::Impl {
         return SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &staging));
     }
 
-    bool read_words(Target& t, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
-        if (!w || !h || x >= t.w || y >= t.h || w > t.w - x || h > t.h - y) return false;
+    // The words of a rectangle of the target's texture (in its own pixels: scale x scale for each of the GS's).
+    bool read_physical(Target& t, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
+        if (!w || !h || x >= t.pw() || y >= t.ph() || w > t.pw() - x || h > t.ph() - y) return false;
         if (!ensure_staging(w, h, DXGI_FORMAT_R32_UINT)) return false;
         words.resize(size_t(w) * h);
         const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
@@ -1164,15 +1255,31 @@ struct Renderer::Impl {
         return true;
     }
 
-    // Draws the display area (x, y, w, h) of a target, stretched to out_w x out_h, into a render target view (the
-    // presentation pass). Render thread only.
+    // The words of a rectangle of the GS's pixels: at a scale above 1, the top left pixel of each block (its sample point
+    // is the GS pixel's, R-SCALE).
+    bool read_words(Target& t, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
+        if (!w || !h || x >= t.w || y >= t.h || w > t.w - x || h > t.h - y) return false;
+        if (t.s == 1) return read_physical(t, x, y, w, h, words);
+        std::vector<u32> block;
+        const u32 s = t.s;
+        if (!read_physical(t, x * s, y * s, (w - 1) * s + 1, (h - 1) * s + 1, block)) return false;
+        const size_t pitch = size_t(w - 1) * s + 1;
+        words.resize(size_t(w) * h);
+        for (u32 r = 0; r < h; ++r)
+            for (u32 c = 0; c < w; ++c) words[size_t(r) * w + c] = block[size_t(r) * s * pitch + size_t(c) * s];
+        return true;
+    }
+
+    // Draws the display area (x, y, w, h, in the GS's pixels) of a target, stretched to out_w x out_h, into a render
+    // target view (the presentation pass). A scaled target's area is the scaled pixels. Render thread only.
     bool draw_present(Target& t, u32 x, u32 y, u32 w, u32 h, ID3D11RenderTargetView* rtv, u32 out_w, u32 out_h) {
         if (!rtv) return false;
         bind_common();
+        const u32 s = t.s;
         struct PresentConstants {
             u32 source[4];
             float output[4];
-        } pc{{x, y, w, h}, {float(out_w), float(out_h), float(t.w), float(t.h)}};
+        } pc{{x * s, y * s, w * s, h * s}, {float(out_w), float(out_h), float(t.pw()), float(t.ph())}};
         ctx->UpdateSubresource(cb_present.Get(), 0, nullptr, &pc, 0, 0);
         ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr);
         ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
@@ -1228,11 +1335,15 @@ struct Renderer::Impl {
         return true;
     }
 
-    // The 4:3 size a display area is presented at: the width stays, the height is 3/4 of it.
+    // The 4:3 size a display area is presented at: the width stays, the height is 3/4 of it. A scaled target's area is
+    // its width times the scale (R-SCALE).
     static void presentation_size(u32 w, u32 h, u32& out_w, u32& out_h) {
         out_w = w;
         out_h = std::max<u32>((w * 3 + 2) / 4, 1);
         (void)h;
+    }
+    static void presentation_size(const Target& t, u32 w, u32 h, u32& out_w, u32& out_h) {
+        presentation_size(w * t.s, h * t.s, out_w, out_h);
     }
 
     // The fingerprint of a present: SHA-256 of the 4:3 image a screenshot would write.
@@ -1241,7 +1352,7 @@ struct Renderer::Impl {
         std::string text = "unavailable";
         if (it != targets.end() && it->second.tex) {
             u32 ow, oh;
-            presentation_size(p.w, p.h, ow, oh);
+            presentation_size(it->second, p.w, p.h, ow, oh);
             std::vector<u8> rgba;
             if (present_pass(it->second, p.x, p.y, p.w, p.h, ow, oh, rgba)) text = hex(Sha256::of(rgba));
         }
@@ -1258,7 +1369,7 @@ struct Renderer::Impl {
             return;
         }
         u32 ow, oh;
-        presentation_size(p.w, p.h, ow, oh);
+        presentation_size(it->second, p.w, p.h, ow, oh);
         std::vector<u8> rgba;
         if (!present_pass(it->second, p.x, p.y, p.w, p.h, ow, oh, rgba)) {
             rec.error = "the presentation pass failed";
@@ -1268,7 +1379,7 @@ struct Renderer::Impl {
         rec.path = options.screenshot_dir / std::format("frame_{:06d}.png", frame);
         rec.width = ow, rec.height = oh;
         rec.ok = write_png(rec.path, ow, oh, rgba.data(), rec.error);
-        // The native image too: the display area at 1x, no stretch.
+        // The native image too: the display area at 1x, no stretch (a scaled target's averaged down to it).
         std::vector<u8> native;
         if (present_pass(it->second, p.x, p.y, p.w, p.h, p.w, p.h, native)) {
             std::string why;
@@ -1336,6 +1447,7 @@ struct Renderer::Impl {
         const auto cpu_started = std::chrono::steady_clock::now();
         cur = FrameStats{};
         cur.commands = list.commands.size();
+        apply_scale(requested_scale.load(std::memory_order_relaxed));
 
         // Pass 1: the expanded triangle list of every draw and clear, in command order. The meshes drawn by reference have
         // their own buffers and only a range here.
@@ -1354,11 +1466,11 @@ struct Renderer::Impl {
                 } else if (c.op == Cmd::Draw && state_index < list.states.size()) {
                     DrawRange r;
                     r.first = static_cast<u32>(expanded.size());
-                    r.lines = c.prim == u8(Prim::Line) || c.prim == u8(Prim::LineStrip);
+                    r.lines = scale == 1 && (c.prim == u8(Prim::Line) || c.prim == u8(Prim::LineStrip));
                     if (!c.count) continue;
                     if (size_t(c.a) + c.count > list.vertices.size()) throw std::runtime_error("invalid draw vertex range");
                     expand(expanded, static_cast<Prim>(c.prim), list.vertices.data() + c.a, c.count,
-                           list.states[state_index]);
+                           list.states[state_index], scale);
                     r.count = static_cast<u32>(expanded.size()) - r.first;
                     ranges[i] = r;
                 } else if ((c.op == Cmd::DrawMesh || c.op == Cmd::DrawFill) && state_index < list.states.size() && c.b < list.meshes.size()) {
@@ -1565,7 +1677,7 @@ struct Renderer::Impl {
                     if (c.a == at && it != targets.end() && it->second.tex) {
                         unbind_uavs();
                         std::vector<u32> words;
-                        if (read_words(it->second, 0, 0, it->second.w, it->second.h, words)) {
+                        if (read_physical(it->second, 0, 0, it->second.pw(), it->second.ph(), words)) {
                             std::vector<u8> colour(words.size() * 4), alpha(words.size() * 4);
                             for (size_t k = 0; k < words.size(); ++k) {
                                 for (u32 b = 0; b < 3; ++b) colour[4 * k + b] = static_cast<u8>(words[k] >> (8 * b));
@@ -1575,8 +1687,8 @@ struct Renderer::Impl {
                             }
                             std::string error;
                             const auto name = std::format("target_{}_{:06d}", it->first, c.a);
-                            write_png(options.screenshot_dir / (name + "_rgb.png"), it->second.w, it->second.h, colour.data(), error);
-                            write_png(options.screenshot_dir / (name + "_alpha.png"), it->second.w, it->second.h, alpha.data(), error);
+                            write_png(options.screenshot_dir / (name + "_rgb.png"), it->second.pw(), it->second.ph(), colour.data(), error);
+                            write_png(options.screenshot_dir / (name + "_alpha.png"), it->second.pw(), it->second.ph(), alpha.data(), error);
                         }
                     }
                 }
@@ -1682,6 +1794,7 @@ Renderer::~Renderer() = default;
 std::unique_ptr<Renderer> Renderer::create(const RendererOptions& options, std::string& error) {
     std::unique_ptr<Renderer> r(new Renderer());
     r->impl_->options = options;
+    r->impl_->requested_scale.store(std::clamp(options.scale, 1u, Impl::kMaxScale));
     for (const u64 f : options.screenshot_frames) r->impl_->shot_frames.insert(f);
     for (const u64 f : options.hash_frames) r->impl_->hash_frames.insert(f);
     if (!r->impl_->init(error)) return nullptr;
@@ -1691,6 +1804,22 @@ std::unique_ptr<Renderer> Renderer::create(const RendererOptions& options, std::
 }
 
 const DeviceInfo& Renderer::device() const { return impl_->info; }
+
+void Renderer::set_scale(u32 scale) { impl_->requested_scale.store(std::clamp(scale, 1u, Impl::kMaxScale)); }
+
+u32 Renderer::scale() const {
+    std::lock_guard context_lock(impl_->context_mutex);
+    return impl_->scale;
+}
+
+bool Renderer::read_target_scaled(Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
+    wait_idle();
+    Impl& m = *impl_;
+    std::lock_guard context_lock(m.context_mutex);
+    const auto it = m.targets.find(target);
+    if (it == m.targets.end() || !it->second.tex) return false;
+    return m.read_physical(it->second, x, y, w, h, words);
+}
 
 void Renderer::submit(graphics::DrawList&& list) {
     Impl& m = *impl_;
@@ -1756,7 +1885,7 @@ bool Renderer::screenshot_last(const fs::path& path, std::string& error) {
         return false;
     }
     u32 ow, oh;
-    Impl::presentation_size(m.presented.w, m.presented.h, ow, oh);
+    Impl::presentation_size(it->second, m.presented.w, m.presented.h, ow, oh);
     std::vector<u8> rgba;
     if (!m.present_pass(it->second, m.presented.x, m.presented.y, m.presented.w, m.presented.h, ow, oh, rgba)) {
         error = "the presentation pass failed";
@@ -1778,7 +1907,9 @@ void* Renderer::d3d_context() const { return impl_->ctx.Get(); }
 bool Renderer::presented_size(u32& width, u32& height) const {
     const Impl& m = *impl_;
     if (!m.have_presented || m.presented.w == 0) return false;
-    Impl::presentation_size(m.presented.w, m.presented.h, width, height);
+    const auto it = m.targets.find(m.presented.target);
+    if (it == m.targets.end()) return false;
+    Impl::presentation_size(it->second, m.presented.w, m.presented.h, width, height);
     return true;
 }
 
@@ -1800,7 +1931,7 @@ bool Renderer::capture_presented(std::vector<u8>& rgba, u32& width, u32& height)
     if (!m.have_presented) return false;
     const auto it = m.targets.find(m.presented.target);
     if (it == m.targets.end() || !it->second.tex) return false;
-    Impl::presentation_size(m.presented.w, m.presented.h, width, height);
+    Impl::presentation_size(it->second, m.presented.w, m.presented.h, width, height);
     return m.present_pass(it->second, m.presented.x, m.presented.y, m.presented.w, m.presented.h, width, height, rgba);
 }
 

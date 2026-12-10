@@ -40,6 +40,9 @@ struct RendererOptions {
     std::vector<u64> screenshot_frames; // the presents to write a PNG of
     u64 screenshot_every = 0;           // and every Nth present, 0: none
     std::vector<u64> hash_frames;       // the presents whose displayed image is hashed (the benchmark's fingerprint)
+    // The internal resolution scale (an enhancement, knowledge/render_rules.md R-SCALE): every render target holds
+    // scale x scale pixels for each of the GS's. 1 is the reference; at most 8.
+    u32 scale = 1;
 };
 
 struct DeviceInfo {
@@ -81,6 +84,12 @@ public:
 
     const DeviceInfo& device() const;
 
+    // The internal resolution scale (R-SCALE), 1 to 8: taken at the start of the next list, which resamples the render
+    // targets that exist. Any thread. scale() is the one the last list was drawn at (lowered when a target would pass
+    // D3D11's 16,384-pixel limit).
+    void set_scale(u32 scale);
+    u32 scale() const;
+
     // Draws the list (and takes the screenshots it asks for). With a render thread this returns when the list is
     // queued.
     void submit(graphics::DrawList&& list);
@@ -93,19 +102,23 @@ public:
 
     // The words of a rectangle of a render target as the GS keeps them (R in the low byte, A in the high byte for a
     // frame buffer; the Z the GS keeps for a depth buffer). Waits for the drawing first. False for an unknown handle.
+    // At a scale above 1 each word is the top left pixel of the GS pixel's block (its sample point is the GS's).
     bool read_target(graphics::Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words);
+    // The same rectangle in the target's own pixels (scale x scale for each of the GS's).
+    bool read_target_scaled(graphics::Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words);
     // The display buffer as an RGBA8 image of out_w x out_h (the presentation pass: bilinear stretch of the display
-    // area (x, y, w, h) of the target). Waits for the drawing first.
+    // area (x, y, w, h, in the GS's pixels) of the target; averaged when it is larger). Waits for the drawing first.
     bool present_image(graphics::Handle target, u32 x, u32 y, u32 w, u32 h, u32 out_w, u32 out_h,
                        std::vector<u8>& rgba);
-    // Writes the last presented display buffer to a PNG (4:3 at the buffer's width). Waits for the drawing first.
+    // Writes the last presented display buffer to a PNG (4:3 at the buffer's width times the scale). Waits for the drawing
+    // first.
     bool screenshot_last(const fs::path& path, std::string& error);
     bool has_presented() const;
 
     // ---- for a FrameSink, on the render thread only ----
     void* d3d_device() const;  // ID3D11Device*
     void* d3d_context() const; // ID3D11DeviceContext*, the immediate context
-    // The 4:3 size the presented display area is shown at (its width, three quarters of that high).
+    // The 4:3 size the presented display area is shown at (its width times the scale, three quarters of that high).
     bool presented_size(u32& width, u32& height) const;
     // Draws the last presented display area, stretched to width x height, into an ID3D11RenderTargetView (the
     // presentation pass). False when nothing was presented.

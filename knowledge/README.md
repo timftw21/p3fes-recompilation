@@ -43,7 +43,7 @@ recalled, own choice, owner-approved or UNVERIFIED).
 ## Remaining work (audited 2026-12-09)
 
 Steps 1 to 5 of DESIGN.txt's implementation order are done; step 6 (both campaigns in scenarios, visual parity,
-performance, PGO) is under way and step 7 (enhancements) has not started. Checked against the build of 7b96056: the
+performance, PGO) is under way and step 7 (enhancements) has begun with the internal resolution. Checked against the build of 7b96056: the
 release build is current, `selftest` and `boot --plan` pass, and The Journey's script runs 37,000 presents to the
 school lobby with no stop. In order of work:
 
@@ -72,7 +72,8 @@ school lobby with no stop. In order of work:
    implementation work").
 9. **Done 2026-12-09, unverified: raw memory card images** (`.ps2`; `memory_cards.md` M-RAW-*): the format is recalled
    and no image made by PCSX2 or a console has been read yet.
-10. **Enhancements** (step 7: higher frame rates, widescreen), then the Proton decision.
+10. **Enhancements** (step 7). Done 2026-12-10: internal resolution, 1x to 8x (`render_rules.md` R-SCALE). Still
+    to come: higher frame rates (ask the owner first), widescreen; then the Proton decision.
 
 ## The disc and the executable
 
@@ -529,8 +530,9 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   onto a DualShock 2's square one because the game runs only at a stick length of 125 of 128 (S-PAD-STICK). Rumble
   reaches SDL's two motors (S-PAD-RUMBLE-LIVE, UNVERIFIED). Both devices are remappable with PlayStation labels or
   positions.
-- **Settings** (`ui/settings.*`, `data/user/settings.json`, `run --selftest play`): display (mode, monitor, scale,
-  VSync, window size), system (time zone, date format, 12 or 24 hours), enhancements (the Original switch), audio
+- **Settings** (`ui/settings.*`, `data/user/settings.json`, `run --selftest play`): display (mode, monitor,
+  VSync, window size), system (time zone, date format, 12 or 24 hours), enhancements (the Original switch and the
+  internal resolution, R-SCALE, which the renderer takes at its next list), audio
   (volume, device), controls (labels, rumble, dead zone, 24 bindings). A missing file is the defaults; values are
   clamped; unknown keys are ignored; saving writes a temporary file and renames it; a change is applied by the main loop
   and saved a second later.
@@ -694,7 +696,7 @@ GeForce RTX 5060 Ti, Windows 11, a release build.
   baseline's. Hashes belong to one GPU and driver. Intended changes so far: the stream fixes of 2026-12-09 (audio of
   `title`, `station`, `lobby`) and the VU1 check's rules (images; `vu1_programs.md`).
 - **bench** (`bench [--scenario <name>] [--quick] [--repeat <n>] [--warp] [--no-profile] [--baseline <file>] [--out
-  <file>]`) runs each scenario as child processes of `run --headless --perf-capture` (three timed, one profiled), so
+  <file>] [--scale <n>]`; a scaled run refuses a baseline of another scale, and captures record `resolution_scale`) runs each scenario as child processes of `run --headless --perf-capture` (three timed, one profiled), so
   each run starts from the same state. Reports: `data/local/reports/bench.json` (a copy in `data/local/bench/`) and
   `perf_bench_<scenario>_<n>.json`. The scenarios (`bench_scenarios.tsv`, local-only scripts), with draws a present
   and the host time to reach the window:

@@ -150,6 +150,16 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     program.services.render = !options.contains("no-render");
     program.services.render_warp = options.contains("warp");
     program.services.render_debug = options.contains("d3d-debug");
+    // The internal resolution scale (an enhancement, knowledge/render_rules.md R-SCALE): 1 is the reference.
+    if (const auto it = options.find("scale"); it != options.end()) {
+        int scale = 0;
+        try {
+            scale = std::stoi(it->second);
+        } catch (const std::exception&) {
+        }
+        if (scale < 1 || scale > 8) fail("run --scale wants a whole number from 1 to 8, not '{}'", it->second);
+        program.services.render_scale = static_cast<u32>(scale);
+    }
     program.services.stop_on_opaque = options.contains("stop-on-opaque");
     program.services.screenshot_dir = paths.local / "screenshots";
     if (const auto it = options.find("screenshots"); it != options.end()) {

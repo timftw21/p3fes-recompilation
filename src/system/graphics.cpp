@@ -591,6 +591,7 @@ void install_graphics_hooks(Services& s) {
         render::RendererOptions ro;
         ro.force_warp = s.options.render_warp;
         ro.debug_layer = s.options.render_debug;
+        ro.scale = s.options.render_scale;
         ro.sink = s.options.render_sink;
         ro.screenshot_dir = s.options.screenshot_dir;
         ro.screenshot_frames = s.options.screenshot_frames;

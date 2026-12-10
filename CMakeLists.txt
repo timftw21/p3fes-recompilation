@@ -191,6 +191,7 @@ if(WIN32)
     endfunction()
     p3fes_add_shader(gs_vs_main g_vs_main vs_5_0 VSMain)
     p3fes_add_shader(gs_ps_main g_ps_main ps_5_0 PSMain)
+    p3fes_add_shader(gs_ps_main_scaled g_ps_main_scaled ps_5_0 PSMainScaled) # the internal resolution scale (R-SCALE)
     p3fes_add_shader(gs_vs_full g_vs_full vs_5_0 VSFull)
     p3fes_add_shader(gs_ps_present g_ps_present ps_5_0 PSPresent)
     # Step 5 (RenderWare 3D): the VU1 equivalents (vertex shaders that feed gs.hlsl's pixel shader).

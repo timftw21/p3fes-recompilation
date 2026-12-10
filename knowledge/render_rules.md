@@ -194,6 +194,41 @@ rest.
 - A high-byte or high-nibble target view uses the draw's palette. A frame buffer used as the palette
   itself is pending.
 
+## Internal resolution (an enhancement)
+
+- **R-SCALE** (2026-12-10; DESIGN.txt section 12, off by default and behind the Original switch). Every render
+  target is an `R32_UINT` texture of s x s pixels for each of the GS's (s from 1 to 8; 1 is the reference and draws
+  exactly as before: the bench's fingerprints are unchanged). The draw list, the GS state, target sizes, scissor,
+  uploads and readbacks stay in the GS's pixels; only the texture and the rasterization are scaled.
+  - Sample points: the GS samples pixel (x, y) at the integer point (R-COVERAGE); scaled pixel (X, Y) samples (X / s,
+    Y / s), so the top left pixel of each block is the GS's own sample. Both vertex shaders multiply the window position
+    by s (the 2D one after its sixteenth-pixel snap, which stays the GS's) before D3D's half-pixel offset. An edge on a
+    whole pixel (all 2D the game draws) covers whole blocks; the scissor is the GS's times s.
+  - A render target read as a texture is sampled at its own resolution: nearest takes the scaled texel under
+    u x s, bilinear subtracts half a GS texel (s / 2 scaled texels), not half a scaled one. Then a 1:1 copy with the
+    GS's half-texel offset stays exact and a chain of screen passes does not drift by (s - 1) / 2 pixels a pass.
+    Address modes act on the GS's texel (REGION_REPEAT keeps the position inside it). A 128th of a texel is added
+    above 1x because x / 3 interpolates a rounding error short of a texel edge. Textures from the disc are unchanged.
+  - An upload into a target covers each block with the word; a partial-word upload (PSMCT24, PSMT8H, PSMT4HL/HH)
+    merges into every scaled pixel, keeping its own colour or alpha. The dither matrix is the GS pixel's. A point is
+    one GS pixel (a block). A line is a quad one GS pixel thick across its minor axis (D3D's line would be one scaled
+    pixel); its last pixel follows the quad's edge rule (UNVERIFIED against the GS's line end rule, which 1x keeps).
+  - Presentation: 4:3 at the display width times s. Where the output is smaller (a window smaller than
+    the image, `_native.png`) the present pass averages up to 4 x 4 bilinear taps a pixel. Screenshots and fingerprints are
+    of the scaled image, so `bench --scale` compares only with a baseline at the same scale.
+  - A change of scale is taken at the start of the next list: every target is made again and resampled from the
+    nearest old pixel (s to 1 keeps each block's top left, the GS's sample). The scale is lowered so that no target
+    passes D3D11's 16,384 pixels. `read_target` returns the top left pixel of each block; `read_target_scaled` all.
+  - The scaled paths are a pixel shader of their own (`PSMainScaled`, bound only above 1x), so 1x runs the same
+    shader as before: with them in `PSMain` the 1x GPU time rose 8 to 19% (an integer divide a pixel and the
+    flattened address code). Median GPU ms a present on the reference machine (`bench --quick`, 1x / 3x / 4x): title
+    0.77 / 4.59 / 7.76 (full-screen 2D layers), station 1.26 / 2.42 / 3.38, movie 0.25 / 0.77 / 1.26, tartarus
+    1.58 / 3.81 / 5.54; play at 3x keeps 59.94 vertical blanks a second with no hitch (`p3fes --smoke-test`).
+  - Checks: `run --selftest render` at 2, 3 and 4 (coverage and scissor, uploads, nearest and bilinear copies of a
+    target, lines, a mesh whose blocks read back as its 1x pixels, a change of scale, the present pass). Not compared
+    with footage: no reference exists above 1x, so the scenarios of this enhancement are the same scenes as 1x read
+    back block by block plus the eye.
+
 ## Remaining implementation work
 
 Fixed-function mapping, a hardware fallback on adapters without ROVs and the

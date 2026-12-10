@@ -140,9 +140,15 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame) {
             return;
         }
 
-        // The game's image: the present pass of the renderer into a 4:3 texture of its own.
+        // The game's image: the present pass of the renderer into a 4:3 texture of its own, at the image's size, or at
+        // the window's when a scaled image is larger (the present pass then averages it down: R-SCALE).
         u32 gw = 0, gh = 0;
-        if (renderer && renderer->presented_size(gw, gh) && ensure_game_texture(gw, gh)) {
+        bool have_size = renderer && renderer->presented_size(gw, gh);
+        if (have_size) {
+            const u32 fit_w = std::min(pw, static_cast<u32>(static_cast<u64>(ph) * 4 / 3));
+            if (fit_w >= 1 && gw > fit_w) gh = std::max<u32>(1, static_cast<u32>(static_cast<u64>(gh) * fit_w / gw)), gw = fit_w;
+        }
+        if (have_size && ensure_game_texture(gw, gh)) {
             if (renderer->draw_presented(game_rtv_.Get(), gw, gh)) have_game_ = true;
         }
         ID3D11RenderTargetView* rtv = chain_.rtv();
@@ -189,8 +195,9 @@ bool Presenter::take_capture(std::vector<u8>& rgba, u32& width, u32& height) {
     return true;
 }
 
-void Presenter::before_list(render::Renderer&, const graphics::DrawList& list) {
+void Presenter::before_list(render::Renderer& renderer, const graphics::DrawList& list) {
     list_start_ms_ = now_ms();
+    renderer.set_scale(app_.render_scale()); // taken by this list when the player changed it
     app_.captures().before_list(list);
 }
 

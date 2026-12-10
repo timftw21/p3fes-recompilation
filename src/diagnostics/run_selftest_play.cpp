@@ -753,6 +753,8 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.audio.device = "Speakers (Test)";
         s.controls.playstation_labels = false;
         s.controls.rumble = 0.5f;
+        s.enhancements.original = false;
+        s.enhancements.resolution_scale = 3;
         s.controls.bindings.controls[static_cast<size_t>(input::Control::Cross)].key = input::sdl::kSpace;
         const std::string json = ui::settings_to_json(s);
         ui::Settings back;
@@ -762,9 +764,10 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         ui::Settings clamped;
         t.check("a value out of range is clamped and unknown keys are ignored",
                 ui::settings_from_json(
-                    R"({"version":99,"mystery":1,"audio":{"volume":7},"display":{"monitor":-3,"scale":100}})", clamped,
-                    error) &&
-                    clamped.audio.volume == 1.0f && clamped.display.monitor == 0 && clamped.display.scale == 8,
+                    R"({"version":99,"mystery":1,"audio":{"volume":7},"display":{"monitor":-3},"enhancements":{"resolution_scale":100}})",
+                    clamped, error) &&
+                    clamped.audio.volume == 1.0f && clamped.display.monitor == 0 &&
+                    clamped.enhancements.resolution_scale == 8,
                 error);
         ui::Settings bad;
         t.check("text that is not JSON is an error and leaves the defaults",
@@ -780,6 +783,10 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
                     !fs::exists(file.string() + ".tmp"),
                 error);
         fs::remove_all(file.parent_path(), ec);
+        t.check("the Original switch turns the resolution scale off and keeps its value",
+                ui::effective_resolution_scale(s.enhancements) == 3 &&
+                    ui::effective_resolution_scale({.original = true, .resolution_scale = 3}) == 1 &&
+                    ui::effective_resolution_scale(ui::EnhancementSettings{}) == 1);
         t.check("the time zone is the host's unless the settings say so",
                 ui::time_zone_minutes(s.system) == -300 &&
                     ui::time_zone_minutes(ui::SystemSettings{}) == ui::host_time_zone_minutes());

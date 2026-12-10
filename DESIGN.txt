@@ -723,8 +723,8 @@ and recompile steps as child processes, shows verification and progress, and
 explains every failure in plain words (wrong region, wrong game, a bad dump).
 
 In game, a settings overlay (F1 or a controller shortcut) provides:
-- display: window, borderless or fullscreen, monitor, resolution scale (1x is
-  the reference), VSync;
+- display: window, borderless or fullscreen, monitor, VSync (the resolution
+  scale, 1x the reference, is an enhancement: section 12);
 - system configuration: time zone and date format;
 - enhancements (section 12), with one Original switch that turns them all off;
 - audio volume and output device;
@@ -760,6 +760,13 @@ verified addresses in knowledge/. Game code is never patched at runtime.
   the 4:3 area or to the screen edge. Movies and full-screen 2D art stay
   4:3; fill or pillarbox regions the game never draws. Verify camera
   coverage, culling, clipping and HUD placement separately from 4:3 parity.
+- Internal resolution: render targets at an integer multiple (1x to 8x) of
+  the GS's resolution, so 2D edges and 3D geometry are drawn sharper while
+  the draw list, textures and the game's own coordinates stay the GS's.
+  Each GS pixel's sample stays where the GS takes it; a render target read
+  as a texture is sampled at its own resolution with the GS's half-texel
+  rules, so screen passes neither blur nor drift. A smaller window shows the
+  image averaged down. knowledge/render_rules.md (R-SCALE) has the rules.
 - Further enhancements join this section under the same rules.
 
 Implementation order

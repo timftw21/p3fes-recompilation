@@ -41,6 +41,7 @@ cbuffer Draw : register(b0)
     uint g_constant_depth, g_dimx_lo, g_dimx_hi, g_index_shift;
     uint g_max_level, g_mip_filter;
     float g_lod_bias, g_lod_scale;
+    uint g_scale, g_texscale, g_pad0, g_pad1; // the internal resolution scale (1: the reference) and the texture's
 };
 
 Texture2D<uint> tex : register(t0);
@@ -71,8 +72,10 @@ struct PSIn
 PSIn VSMain(VSIn v)
 {
     PSIn o;
-    float2 xy = floor(v.pos.xy * 16.0) / 16.0 + 0.5;
-    o.pos = float4(xy.x * 2.0 / g_targetw - 1.0, 1.0 - xy.y * 2.0 / g_targeth, 0.5, 1.0);
+    // The GS's sixteenths of a pixel, then the scale (R-SCALE: a GS pixel's sample point is the top left of its
+    // scale x scale block) and D3D's half-pixel centre. At scale 1 this is the GS's own position.
+    float2 xy = floor(v.pos.xy * 16.0) / 16.0 * float(g_scale) + 0.5;
+    o.pos = float4(xy.x * 2.0 / float(g_targetw * g_scale) - 1.0, 1.0 - xy.y * 2.0 / float(g_targeth * g_scale), 0.5, 1.0);
     o.zqf = float4(v.pos.z, v.pos.w, v.fog, 0.0);
     o.st = v.st;
     o.col = v.col;
@@ -119,10 +122,34 @@ int address(int v, int size, uint mode, uint mn, uint mx)
     return int((uint(v) & mn) | mx);                    // REGION_REPEAT
 }
 
-int4 fetch(int x, int y, uint level)
+// The same for a render target sampled as a texture at an internal resolution scale s > 1 (R-SCALE): v is a texel of
+// the scaled target, size and the region are the GS's. The mode applies to the GS's texel; REGION_REPEAT keeps the
+// position inside it.
+int address_scaled(int v, int size, uint mode, uint mn, uint mx, int s)
 {
-    x = address(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level);
-    y = address(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level);
+    if (mode == 0u) {
+        int n = size * s;
+        v = v % n;
+        if (v < 0) v += n;
+        return v;
+    }
+    if (mode == 1u) return clamp(v, 0, size * s - 1);
+    if (mode == 2u) return v < int(mn) * s ? int(mn) * s : min(v, int(mx) * s + s - 1);
+    int l = v >= 0 ? v / s : -((s - 1 - v) / s);
+    return int((uint(l) & mn) | mx) * s + (v - l * s);
+}
+
+// `scaled` is a compile-time constant: PSMain (1x) leaves every scaled path out, PSMainScaled (R-SCALE) has them.
+int4 fetch(int x, int y, uint level, bool scaled)
+{
+    [branch] if (!scaled || g_texscale == 1u) {
+        x = address(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level);
+        y = address(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level);
+    } else {
+        int s = int(g_texscale);
+        x = address_scaled(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level, s);
+        y = address_scaled(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level, s);
+    }
     uint raw = tex.Load(int3(x, y, level)).x;
     uint format = g_texfmt;
     if ((g_flags & F_PACKED16) != 0u) {
@@ -145,25 +172,32 @@ int4 fetch(int x, int y, uint level)
     return c;
 }
 
-int4 sample_level(float2 st, uint level)
+int4 sample_level(float2 st, uint level, bool scaled)
 {
     float2 coord = st * float2(max(1u, g_texw >> level), max(1u, g_texh >> level)) * 16.0;
     bool linear_filter = (g_flags & F_BILINEAR) != 0u;
-    int2 uv = int2(clamp(coord, -32767.0, 32767.0)) - (linear_filter ? 8 : 0);
+    // A scaled render target (R-SCALE) is sampled at its own resolution: the coordinate in sixteenths of its texels,
+    // with the filter's half-texel offset and the saturation still the GS's (a half GS texel is ts / 2 of its texels).
+    // At a scale that is not a power of two the interpolated coordinate of a texel edge (x / 3) can fall a rounding error
+    // short of it: a 128th of a texel is added, far below the filter's sixteenths.
+    int ts = scaled ? int(g_texscale) : 1;
+    float fts = float(ts);
+    float2 sc = scaled ? coord * fts + (ts > 1 ? 0.125 : 0.0) : coord;
+    int2 uv = int2(clamp(sc, -32767.0 * fts, 32767.0 * fts)) - (linear_filter ? 8 * ts : 0);
     // The GS saturates each STQ coordinate before applying the filter offset.
-    uv = coord >= 32768.0 ? int2(32767, 32767) : (coord <= -32768.0 ? int2(0, 0) : uv);
+    uv = coord >= 32768.0 ? int2(32767, 32767) * ts : (coord <= -32768.0 ? int2(0, 0) : uv);
     int2 i = uv >> 4;
-    int4 colour = fetch(i.x, i.y, level);
+    int4 colour = fetch(i.x, i.y, level, scaled);
     if (linear_filter) {
         int2 f = uv & 15;
-        int4 top = (colour * (16 - f.x) + fetch(i.x + 1, i.y, level) * f.x) >> 4;
-        int4 bottom = (fetch(i.x, i.y + 1, level) * (16 - f.x) + fetch(i.x + 1, i.y + 1, level) * f.x) >> 4;
+        int4 top = (colour * (16 - f.x) + fetch(i.x + 1, i.y, level, scaled) * f.x) >> 4;
+        int4 bottom = (fetch(i.x, i.y + 1, level, scaled) * (16 - f.x) + fetch(i.x + 1, i.y + 1, level, scaled) * f.x) >> 4;
         colour = (top * (16 - f.y) + bottom * f.y) >> 4;
     }
     return colour;
 }
 
-int4 sample_texture(float2 st, float q)
+int4 sample_texture(float2 st, float q, bool scaled)
 {
     uint level = 0;
     int fraction = 0;
@@ -172,8 +206,8 @@ int4 sample_texture(float2 st, float q)
         level = uint(g_mip_filter == 1 ? lod + 0.5 : lod);
         if (g_mip_filter == 2) fraction = int(frac(lod) * 16.0);
     }
-    int4 colour = sample_level(st, level);
-    if (fraction != 0) colour = (colour * (16 - fraction) + sample_level(st, level + 1) * fraction) >> 4;
+    int4 colour = sample_level(st, level, scaled);
+    if (fraction != 0) colour = (colour * (16 - fraction) + sample_level(st, level + 1, scaled) * fraction) >> 4;
     return colour;
 }
 
@@ -182,7 +216,7 @@ int3 limit3(int3 v)
     return ((g_flags & F_CLAMP) != 0u) ? clamp(v, 0, 255) : (v & 255);
 }
 
-void PSMain(PSIn i)
+void pixel(PSIn i, bool scaled)
 {
     uint2 p = uint2(i.pos.xy);
     float4 shade = ((g_flags & F_FLAT_MESH) != 0u) ? i.flat_col : i.col;
@@ -195,7 +229,7 @@ void PSMain(PSIn i)
         float2 st = (q != 0.0) ? i.st / q : float2(0.0, 0.0);
         bool mesh = i.zflat.y < 0.0;
         float texture_q = i.zflat.y == -1.0 ? rcp(i.mesh_uvz.z) : q;
-        int4 ct = sample_texture(mesh ? i.mesh_uvz.xy : st, texture_q);
+        int4 ct = sample_texture(mesh ? i.mesh_uvz.xy : st, texture_q, scaled);
         bool tcc = (g_flags & F_TCC) != 0u;
         if (g_tfx == 0u) {         // MODULATE
             c.xyz = min((ct.xyz * cf.xyz) >> 7, 255);
@@ -269,8 +303,13 @@ void PSMain(PSIn i)
         int cc = (sc == 0u) ? c.w : ((sc == 1u) ? d.w : int(g_fix));
         c.xyz = (((a - b) * cc) >> 7) + dd;
     }
-    uint rows = (p.y & 2u) != 0u ? g_dimx_hi : g_dimx_lo;
-    int entry = int((rows >> (16u * (p.y & 1u) + 4u * (p.x & 3u))) & 7u);
+    // The dither matrix is the GS pixel's (R-SCALE). An entry of 0 adds nothing: a draw without dithering skips the lookup.
+    int entry = 0;
+    [branch] if ((g_dimx_lo | g_dimx_hi) != 0u) {
+        uint2 dp = scaled ? p / g_scale : p;
+        uint rows = (dp.y & 2u) != 0u ? g_dimx_hi : g_dimx_lo;
+        entry = int((rows >> (16u * (dp.y & 1u) + 4u * (dp.x & 3u))) & 7u);
+    }
     c.xyz = limit3(c.xyz + ((entry ^ 4) - 4));
 
     if ((g_flags & F_FBA) != 0u) c.w |= 128;
@@ -287,6 +326,10 @@ void PSMain(PSIn i)
         zb[p] = (z & zmask) | (g_zbits == 24u ? old_z & ~zmask : 0u);
     }
 }
+
+// The pixel shader at 1x, and the permutation the renderer binds above 1x (R-SCALE).
+void PSMain(PSIn i) { pixel(i, false); }
+void PSMainScaled(PSIn i) { pixel(i, true); }
 
 // ---- the presentation pass: a display buffer to an RGBA8 image, stretched to the output size ----
 
@@ -311,14 +354,29 @@ void VSFull(uint id : SV_VertexID, out float4 pos : SV_Position)
     pos.y = -pos.y;
 }
 
-float4 PSPresent(float4 pos : SV_Position) : SV_Target0
+float4 PresentBilinear(float2 sp)
 {
-    float2 scale = float2(float(p_source.z), float(p_source.w)) / p_output.xy;
-    float2 sp = pos.xy * scale - 0.5 + float2(float(p_source.x), float(p_source.y));
     float2 fl = floor(sp);
     float2 w = sp - fl;
     int2 i = int2(fl);
-    float4 c = lerp(lerp(PresentFetch(i.x, i.y), PresentFetch(i.x + 1, i.y), w.x),
-                    lerp(PresentFetch(i.x, i.y + 1), PresentFetch(i.x + 1, i.y + 1), w.x), w.y);
-    return float4(c.rgb, 1.0);
+    return lerp(lerp(PresentFetch(i.x, i.y), PresentFetch(i.x + 1, i.y), w.x),
+                lerp(PresentFetch(i.x, i.y + 1), PresentFetch(i.x + 1, i.y + 1), w.x), w.y);
+}
+
+float4 PSPresent(float4 pos : SV_Position) : SV_Target0
+{
+    float2 scale = float2(float(p_source.z), float(p_source.w)) / p_output.xy;
+    float2 origin = float2(float(p_source.x), float(p_source.y));
+    if (scale.x <= 1.0 && scale.y <= 1.0) {
+        float4 c = PresentBilinear(pos.xy * scale - 0.5 + origin);
+        return float4(c.rgb, 1.0);
+    }
+    // A display area larger than the output (a scaled render target shown in a smaller window, R-SCALE): the mean of a
+    // grid of bilinear taps over the output pixel's footprint, up to 4 x 4.
+    int2 n = int2(min(ceil(scale - 0.001), 4.0));
+    float4 sum = 0.0;
+    for (int y = 0; y < n.y; ++y)
+        for (int x = 0; x < n.x; ++x)
+            sum += PresentBilinear((floor(pos.xy) + (float2(x, y) + 0.5) / float2(n)) * scale - 0.5 + origin);
+    return float4(sum.rgb / float(n.x * n.y), 1.0);
 }

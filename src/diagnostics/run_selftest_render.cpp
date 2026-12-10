@@ -1444,6 +1444,188 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
                    std::format("{} of {} agree; (13,5) {} (5,6) {}", agree, total, hex8(at(f, 16, 13, 5)), hex8(at(f, 16, 5, 6))));
         }
     }
+    // ---- the internal resolution scale (an enhancement, R-SCALE): every target holds s x s pixels for each of the GS's;
+    // the top left one of each block is the GS's own sample ----
+    for (const u32 sv : {2u, 3u, 4u}) {
+        const std::string at_s = std::format(" (scale {})", sv);
+        const u32 n = 8 * sv;
+        // A flat sprite and a scissored one: exact blocks.
+        const auto coverage_scene = [&] {
+            Scene sc(8, 8);
+            GsState st = sc.base();
+            sc.fill(1, word(0, 0, 0, 0x80));
+            sc.set(st);
+            sc.sprite(1, 1, 3, 4, 10, 20, 30, 0x80);
+            st.scissor[0] = 5, st.scissor[1] = 6, st.scissor[2] = 0, st.scissor[3] = 7;
+            sc.set(st);
+            sc.sprite(0, 6, 8, 8, 40, 50, 60, 0x80); // only x 5 and 6 of rows 6 and 7
+            return sc;
+        };
+        Scene native = coverage_scene();
+        std::vector<u32> f1;
+        g_renderer->set_scale(1);
+        run_scene(native, f1);
+        g_renderer->set_scale(sv);
+        Scene scaled = coverage_scene();
+        std::vector<u32> fs_logical, fs_physical;
+        const bool ok = run_scene(scaled, fs_logical) && g_renderer->read_target_scaled(1, 0, 0, n, n, fs_physical);
+        bool blocks = ok && fs_physical.size() == size_t(n) * n;
+        for (u32 y = 0; blocks && y < n; ++y)
+            for (u32 x = 0; x < n; ++x) blocks &= at(fs_physical, n, x, y) == at(f1, 8, x / sv, y / sv);
+        expect(ok && g_renderer->scale() == sv && fs_logical == f1 && blocks,
+               "a scaled sprite and scissor cover whole blocks of the GS's pixels and read back as at 1x" + at_s);
+        // Upload into a scaled target: each word over its block; a partial-word (T8H) upload keeps each pixel's colour.
+        {
+            Scene su(8, 8);
+            GsState st = su.base();
+            su.fill(1, word(1, 2, 3, 0x80));
+            su.set(st);
+            su.sprite(0, 0, 1.5f, 8, 9, 9, 9, 0x80); // x < 1.5: the left part of column 1's block only
+            const u8 alpha[2] = {0x11, 0x22};
+            su.upload(Kind::Target, 1, 0, 0, 2, 1, psm::T8H, alpha, sizeof(alpha));
+            std::vector<u32> f, p;
+            const bool uok = run_scene(su, f) && g_renderer->read_target_scaled(1, 0, 0, n, n, p);
+            const u32 mid = (3 * sv + 1) / 2; // the first of column 1's pixels at or right of x = 1.5
+            expect(uok && at(f, 8, 0, 0) == word(9, 9, 9, 0x11) && at(f, 8, 1, 0) == word(9, 9, 9, 0x22) &&
+                       at(p, n, sv * 2 - 1, sv - 1) == word(1, 2, 3, 0x22) && at(p, n, mid, 0) == word(1, 2, 3, 0x22) &&
+                       at(p, n, mid - 1, 0) == word(9, 9, 9, 0x22) && at(p, n, 0, sv) == word(9, 9, 9, 0x80),
+                   "an upload into a scaled target fills each block, and a T8H upload keeps every pixel's colour" + at_s,
+                   uok ? std::format("{} {} {} {}", hex8(at(f, 8, 1, 0)), hex8(at(p, n, sv * 2 - 1, sv - 1)),
+                                     hex8(at(p, n, mid, 0)), hex8(at(p, n, mid - 1, 0)))
+                       : std::string());
+        }
+        // A scaled render target sampled as a texture: a 1:1 copy is exact at the scaled resolution, nearest (u at the
+        // pixel) and bilinear (u half a GS texel in, the GS's own half-texel offset).
+        for (const bool bilinear : {false, true}) {
+            Scene sc(8, 8);
+            GsState st = sc.base();
+            sc.fill(1, word(0, 0, 0, 0x80));
+            sc.set(st);
+            sc.sprite(0, 0, 8, 8, 0, 0, 0, 0x80);
+            // Sub-block detail: a sprite ending at x = 2.5 and a triangle edge.
+            sc.sprite(1, 1, 2.5f, 7, 200, 10, 10, 0x80);
+            Vertex tri[3];
+            tri[0].x = 4, tri[0].y = 1, tri[1].x = 7.5f, tri[1].y = 1, tri[2].x = 4, tri[2].y = 6.25f;
+            for (Vertex& q : tri) q.r = 10, q.g = 220, q.b = 30, q.a = 0x80;
+            sc.list.draw(Prim::Triangle, tri, 3);
+            Command c;
+            c.op = Cmd::CreateTarget;
+            c.handle = 3, c.a = 8, c.b = 8, c.c = psm::CT32;
+            sc.list.add(c);
+            st.frame = 3, st.depth = 0, st.textured = true, st.texture = 1, st.texture_is_target = true, st.function = 1;
+            st.bilinear = bilinear;
+            sc.set(st);
+            const float o = bilinear ? 0.5f / 8 : 0.0f;
+            sc.sprite(0, 0, 8, 8, 0x80, 0x80, 0x80, 0x80, 0, o, o, 1 + o, 1 + o);
+            std::vector<u32> f, a, b;
+            const bool cok = run_scene(sc, f) && g_renderer->read_target_scaled(1, 0, 0, n, n, a) &&
+                             g_renderer->read_target_scaled(3, 0, 0, n, n, b);
+            size_t differ = 0;
+            for (size_t i = 0; cok && i < a.size(); ++i) differ += a[i] != b[i];
+            expect(cok && differ == 0 && a != std::vector<u32>(a.size(), a[0]),
+                   std::format("a 1:1 {} copy of a scaled target is exact at the scaled resolution{}",
+                               bilinear ? "bilinear" : "nearest", at_s),
+                   std::format("{} of {} pixels differ", differ, a.size()));
+        }
+        // A line is one GS pixel thick across its minor axis.
+        {
+            Scene sl(8, 8);
+            GsState st = sl.base();
+            sl.fill(1, word(0, 0, 0, 0x80));
+            sl.set(st);
+            Vertex line[2];
+            line[0].x = 1, line[0].y = 2, line[1].x = 6, line[1].y = 2;
+            for (Vertex& q : line) q.r = 77, q.g = 77, q.b = 77, q.a = 0x80;
+            sl.list.draw(Prim::Line, line, 2);
+            std::vector<u32> f, p;
+            const bool lok = run_scene(sl, f) && g_renderer->read_target_scaled(1, 0, 0, n, n, p);
+            u32 lit = 0;
+            for (u32 v : p) lit += v != word(0, 0, 0, 0x80);
+            expect(lok && at(f, 8, 1, 2) == word(77, 77, 77, 0x80) && at(f, 8, 5, 2) == word(77, 77, 77, 0x80) &&
+                       at(f, 8, 3, 3) == word(0, 0, 0, 0x80) && at(p, n, sv * 3, sv * 3 - 1) == word(77, 77, 77, 0x80) &&
+                       lit == 5 * sv * sv,
+                   "a line drawn at a scale is a GS pixel thick and as long as at 1x" + at_s, std::format("{} pixels lit", lit));
+        }
+        // A mesh: the top left pixel of each block is where the GS samples, so the picture read back is the 1x one.
+        {
+            const auto mesh_scene = [] {
+                Scene sc(16, 16);
+                GsState st = sc.base();
+                st.depth_mask = false;
+                sc.set(st);
+                graphics::MeshTransform t;
+                t.raster_w = 16, t.raster_h = 16;
+                t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
+                t.model_view[0] = 0.5f, t.model_view[8] = 0.5f, t.model_view[5] = 0.5f, t.model_view[9] = 0.5f;
+                Vertex v[3];
+                v[0].x = -5, v[0].y = -5, v[0].z = 10;
+                v[1].x = 5, v[1].y = -5, v[1].z = 10;
+                v[2].x = 0, v[2].y = 5, v[2].z = 10;
+                for (Vertex& q : v) q.r = q.g = q.b = q.a = 128;
+                sc.list.draw_mesh(v, 3, t);
+                return sc;
+            };
+            g_renderer->set_scale(1);
+            Scene m1 = mesh_scene();
+            std::vector<u32> f1m, d1m;
+            run_scene(m1, f1m, &d1m);
+            g_renderer->set_scale(sv);
+            Scene ms = mesh_scene();
+            std::vector<u32> fsm, dsm;
+            const bool mok = run_scene(ms, fsm, &dsm);
+            expect(mok && fsm == f1m && dsm == d1m && std::ranges::count(f1m, 0u) < 256,
+                   "a scaled mesh's top left pixel of each block is its 1x pixel (coverage, colour and depth)" + at_s);
+        }
+        // Changing the scale resamples the targets that exist: 1 to s repeats each pixel, s to 1 keeps the top left.
+        {
+            g_renderer->set_scale(1);
+            Scene sr(8, 8);
+            GsState st = sr.base();
+            sr.fill(1, word(0, 0, 0, 0x80));
+            sr.set(st);
+            sr.sprite(2, 3, 5, 6, 90, 80, 70, 0x80);
+            std::vector<u32> before, after, back, p;
+            run_scene(sr, before);
+            g_renderer->set_scale(sv);
+            g_renderer->submit(DrawList{}); // the scale is taken at the start of a list
+            const bool rok = g_renderer->read_target(1, 0, 0, 8, 8, after) && g_renderer->read_target_scaled(1, 0, 0, n, n, p);
+            g_renderer->set_scale(1);
+            g_renderer->submit(DrawList{});
+            g_renderer->read_target(1, 0, 0, 8, 8, back);
+            expect(rok && after == before && back == before && at(p, n, sv * 5 - 1, sv * 6 - 1) == word(90, 80, 70, 0x80) &&
+                       at(p, n, sv * 5, sv * 3) == word(0, 0, 0, 0x80),
+                   "a change of scale keeps what the targets hold" + at_s);
+        }
+        // The presentation pass of a scaled target: the 4:3 size is the scaled width; at 1x size the blocks average.
+        {
+            g_renderer->set_scale(sv);
+            Scene sp(8, 8);
+            GsState st = sp.base();
+            sp.fill(1, word(0, 0, 0, 0x80));
+            sp.set(st);
+            sp.sprite(0, 0, 4, 8, 255, 128, 64, 0x80);
+            sp.sprite(4, 0, 4.5f, 8, 200, 200, 200, 0x80); // half of column 4's block
+            std::vector<u32> f;
+            run_scene(sp, f);
+            std::vector<u8> full, native;
+            const bool pok = g_renderer->present_image(1, 0, 0, 8, 8, n, n, full) &&
+                             g_renderer->present_image(1, 0, 0, 8, 8, 8, 8, native);
+            const auto px = [](const std::vector<u8>& img, u32 w, u32 x, u32 y) {
+                const size_t i = (size_t(y) * w + x) * 4;
+                return std::array<int, 3>{img[i], img[i + 1], img[i + 2]};
+            };
+            const auto c4 = px(native, 8, 4, 3);
+            // Column 4 of the 1x image is the mean of its block: the part right of x = 4.5 is black.
+            const double share = double((sv + 1) / 2) / sv; // the pixels of the block left of x = 4.5
+            const bool mean_ok = std::abs(c4[0] - 200.0 * share) <= 2.0 && std::abs(c4[1] - 200.0 * share) <= 2.0;
+            expect(pok && px(full, n, 0, 0) == std::array<int, 3>{255, 128, 64} &&
+                       px(native, 8, 1, 1) == std::array<int, 3>{255, 128, 64} && mean_ok,
+                   "the presentation pass shows a scaled target at its size and averages it down to a smaller one" + at_s,
+                   std::format("column 4 at 1x: {} {} {}", c4[0], c4[1], c4[2]));
+        }
+    }
+    g_renderer->set_scale(1);
+
     // ---- the threaded renderer gives the same pixels and the statistics count what was drawn ----
     {
         render::RendererOptions threaded_options;

@@ -49,8 +49,12 @@ struct DrawConstants {
     u32 constant_depth = 0, dimx_lo = 0, dimx_hi = 0, index_shift = 0;
     u32 max_level = 0, mip_filter = 0;
     float lod_bias = 0, lod_scale = 1;
+    // The internal resolution scale (an enhancement; 1 is the reference): every render target holds scale x scale
+    // pixels for each of the GS's, and targetw and targeth stay the GS's sizes. texscale is the scale of the texture
+    // (a render target sampled as a texture has the targets' scale; a texture has 1).
+    u32 scale = 1, texscale = 1, pad0 = 0, pad1 = 0;
 };
-static_assert(sizeof(DrawConstants) == 144);
+static_assert(sizeof(DrawConstants) == 160);
 
 // What the renderer knows about the texture and palette a draw samples.
 struct TextureInfo {

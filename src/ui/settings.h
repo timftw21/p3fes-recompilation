@@ -16,7 +16,6 @@ enum class DateFormat : u8 { YearMonthDay, MonthDayYear, DayMonthYear };
 struct DisplaySettings {
     WindowMode mode = WindowMode::Windowed;
     int monitor = 0; // the index SDL lists the displays in
-    int scale = 1;   // internal resolution scale: 1 is the reference (the others are not built yet)
     bool vsync = true;
     int window_width = 1280, window_height = 960; // the windowed size
     bool operator==(const DisplaySettings&) const = default;
@@ -30,10 +29,16 @@ struct SystemSettings {
     bool operator==(const SystemSettings&) const = default;
 };
 
+// DESIGN.txt section 12: each enhancement is off by default and the Original switch turns all of them off at once
+// (their own values are kept for when it is turned off again).
 struct EnhancementSettings {
-    bool original = true; // the one switch that turns every enhancement off (there are none yet)
+    bool original = true;     // the one switch that turns every enhancement off
+    int resolution_scale = 1; // the internal resolution scale, 1 to 8 (knowledge/render_rules.md R-SCALE); 1 is the reference
     bool operator==(const EnhancementSettings&) const = default;
 };
+
+// The internal resolution scale the renderer draws at: 1 while the Original switch is on.
+inline int effective_resolution_scale(const EnhancementSettings& e) { return e.original ? 1 : e.resolution_scale; }
 
 struct AudioSettings {
     float volume = 0.8f;

@@ -92,6 +92,8 @@ public:
     Presenter& presenter() { return presenter_; }
     SDL_Window* window() const { return window_; }
     bool vsync() const { return vsync_.load(); }
+    // The internal resolution scale the renderer is to draw at (the enhancement; 1 while Original is on). Any thread.
+    u32 render_scale() const { return render_scale_.load(); }
     void window_pixel_size(u32& w, u32& h) const {
         w = pixel_w_.load();
         h = pixel_h_.load();
@@ -154,6 +156,7 @@ private:
     SDL_Window* window_ = nullptr;
     std::atomic<u32> pixel_w_{0}, pixel_h_{0};
     std::atomic<bool> vsync_{true};
+    std::atomic<u32> render_scale_{1};
     std::atomic<bool> quit_{false}, refresh_lists_{false};
     std::atomic<int> rebind_control_{-1};
     std::atomic<bool> rebind_keyboard_{true};

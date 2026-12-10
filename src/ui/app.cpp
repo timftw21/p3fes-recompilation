@@ -271,6 +271,7 @@ void App::apply_display() {
     {
         std::lock_guard lock(mutex_);
         d = settings_.display;
+        render_scale_.store(static_cast<u32>(effective_resolution_scale(settings_.enhancements)));
     }
     vsync_.store(d.vsync);
     // Only a change of the window itself moves or resizes it (a volume slider must not re-centre the window).
@@ -492,6 +493,7 @@ void App::ee_main() {
         program.services.knowledge = paths_.knowledge;
         program.services.render = true;
         program.services.render_sink = &presenter_;
+        program.services.render_scale = static_cast<u32>(effective_resolution_scale(settings.enhancements));
         program.services.live_pad = &live_pad_;
     program.services.live_audio = true;
         program.services.persistent_cards = true;
@@ -550,6 +552,7 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
         .field("exit_code", code)
         .field("requested_seconds", options_.smoke_seconds)
         .field("host_seconds", seconds);
+    j.field("resolution_scale", render_scale_.load());
     j.key("pacing").begin_object();
     j.field("vblanks", pacer_.vblanks()).field("vblanks_per_host_second", rate).field("target", 59.94);
     j.field("hitches", pacer_.hitches()).field("max_late_ms", pacer_.max_late_ms());

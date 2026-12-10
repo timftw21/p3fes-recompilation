@@ -101,6 +101,7 @@ struct Memory {
 struct Machine {
     std::string adapter, cpu;
     bool warp = false, rov = false;
+    u32 resolution_scale = 1; // the renderer's internal resolution scale (R-SCALE)
     u32 logical_cores = 0;
     double tsc_ghz = 0;
 };
