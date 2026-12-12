@@ -380,7 +380,8 @@ Condition branch_condition(const Insn& in, u32 pc, Spell& s) {
     return c;
 }
 
-std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc, const ConstantRef* mem_ref) {
+std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc, const ConstantRef* mem_ref,
+                                  bool map_pixel) {
     InsnText result;
     Spell s(ctx);
     const std::string P = pc_text(pc);
@@ -396,7 +397,88 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         return result;
     };
     const auto fpr = [&](unsigned r) { return s.scalar(kResFpr + r); };
-    const auto put_fpr = [&](unsigned r, const std::string& value) { return s.put_scalar(kResFpr + r, value); };
+    const auto put_fpr = [&](unsigned r, const std::string& value) {
+        if (map_pixel)
+            return s.put_scalar(kResFpr + r, std::format("g_frame_fraction ? {} : ({})", fpr(fs), value));
+        const auto slide = [&](unsigned reg, int delay, int duration, int distance, bool negate = false) {
+            return s.put_scalar(kResFpr + r, std::format(
+                "g_frame_fraction ? p3fes::system::motion::panel_slide({}, {}, {}, {}){} : ({})",
+                s.gpr(reg), delay, duration, distance, negate ? " ^ 0x80000000u" : "", value));
+        };
+        // The movement and animation time steps (knowledge/frame_rate.md). Apply elapsed time to the
+        // increment before the game integrates it, including on a register-promoted translation.
+        switch (pc) {
+        case 0x001d5ec4: // camera yaw applied by RwFrameRotate
+        case 0x001e0c0c: { // the same input in camera-relative steering
+            const char* action = pc == 0x001d5ec4 ? "camera_turn" : "steering_reference";
+            return s.put_scalar(kResFpr + r, std::format("g_frame_fraction ? p3fes::system::motion::{}({}) : ({})",
+                                                        action, value, value));
+        }
+        case 0x001ad494: case 0x001ad4a0: case 0x001ad4ac: // collision movement, XYZ per solver iteration
+        case 0x001119bc: case 0x001119d0: // RenderWare Maestro animation step
+        case 0x001e144c: // character's angular step
+        case 0x003134f4: // clip time
+        case 0x0031362c: case 0x003136b0: // transition clock
+        case 0x00314d74: case 0x00314d98: case 0x00314e44: // secondary animation
+            return s.put_scalar(kResFpr + r, std::format("frame_step({})", value));
+        case 0x0011fc08: case 0x00120dd0: // Maestro cross-fades
+        case 0x00126028: // status icons
+        case 0x0013ae7c: case 0x0013aeb8: case 0x0013aef4: case 0x0013af40: // Social Link layers
+        case 0x003df568: case 0x003df654: case 0x003df740: case 0x003df8c0: // window opening and closing
+        case 0x0041ecf8: case 0x0041efdc: case 0x0041f0ac: case 0x0041f1a4: case 0x0041f274: // save selector
+        case 0x0011d20c: case 0x0011d8e8: case 0x0011de50: case 0x0011e1e4: // scrolling menu strip
+            return s.put_scalar(kResFpr + r, std::format("frame_phase({})", value));
+        case 0x0011fa54: // Maestro countdown
+            return s.put_scalar(kResFpr + r, std::format(
+                "g_frame_fraction ? as<u32>(as<float>({0}) + (1.f - g_frame_fraction)) : ({0})", value));
+        case 0x0041eda0: case 0x0041ee20:
+        case 0x0012318c: case 0x001231c8: case 0x00123300: case 0x0012333c:
+        case 0x00123468: case 0x001234a4: // repeating status background
+        case 0x00126cac: case 0x00126dec: case 0x00126f04: case 0x0012704c:
+        case 0x001270f8: case 0x0012718c: case 0x001272b0: // scrolling vertical strip
+        case 0x00136924: case 0x00136988: // Social Links
+        case 0x0013bd14: case 0x0013bd78: case 0x0015d940: case 0x0015d9b4: // Item and Skill strips
+        case 0x0011d16c: case 0x0011d848: // remaining distance on menu entry and exit
+            return s.put_scalar(kResFpr + r, std::format("frame_phase({}, 0xbf800000u)", value));
+        // Staggered slides of the character and Persona cards. A negative distance
+        // measures pixels remaining. Use the original tick register before truncation.
+        case 0x00122224: return slide(4, 0, 8, 500);
+        case 0x00122300: return slide(4, 0, 8, -500);
+        case 0x001225bc: case 0x00122d08: return slide(4, 0, 5, 400);
+        case 0x00122de4: return slide(5, 0, 10, -400);
+        case 0x00122e90: return slide(4, 0, 10, 800);
+        case 0x001243ec: return slide(19, 0, 3, -20);
+        case 0x001244c8: return slide(19, 1, 3, -40);
+        case 0x001246e4: return slide(19, 4, 5, -50);
+        case 0x00124780: return slide(19, 6, 5, -50);
+        case 0x00124a54: return slide(19, 15, 4, -40);
+        case 0x001257d8: return slide(18, 0, 3, -20);
+        case 0x001258c0: return slide(18, 1, 4, -60);
+        case 0x00125f20: return slide(16, 0, 15, 800, true);
+        case 0x00125f2c: return slide(16, 0, 15, 800);
+        // The strips scroll after their entry animation. The panel clock above
+        // already handles the slide itself. Keep both copies of the strip in sync.
+        case 0x0012de10: case 0x0012de84: // Equip
+        case 0x00133e90: case 0x00133f04: // Persona
+        case 0x001549f4: case 0x00154a1c: // System
+            return s.put_scalar(kResFpr + r, std::format(
+                "g_frame_fraction && peek<u32>(ea({0}, 24)) >= peek<u32>(ea({0}, 32)) ? frame_phase({1}, 0xbf800000u) : ({1})",
+                RS(), value));
+        case 0x00183398: // day and date panel, including its last step but not a resting panel
+            return s.put_scalar(kResFpr + r, std::format(
+                "g_frame_fraction && peek<u32>(ea({0}, 8)) != peek<u32>(ea({0}, 16)) ? frame_phase({1}) : ({1})",
+                s.gpr(16), value));
+        case 0x001d60dc: // camera return, before the sine curve
+        case 0x00271280: case 0x00271298: case 0x002714a4: // title background behind save selection
+        case 0x00268b94: // opening particles
+        case 0x0026a6ec: case 0x0026a740: case 0x0026a7bc: case 0x0026a8cc:
+        case 0x0026aae4: case 0x0026ae18: case 0x0026ae90: case 0x0026c1bc: // title layer clocks
+            return s.put_scalar(kResFpr + r, std::format("frame_phase({})", value));
+        case 0x003494f8: case 0x00349524: // EPL sine and cosine, phase step at +8(s3)
+            return s.put_scalar(kResFpr + r, std::format("frame_phase({}, g_frame_fraction ? peek<u32>(ea({}, 8)) : 0)", value, s.gpr(19)));
+        default: return s.put_scalar(kResFpr + r, value);
+        }
+    };
     const auto load = [&](const char* helper, bool needs_pc) {
         const bool word = in.op == Op::LW || in.op == Op::LWU;
         const auto word_result = [&](std::string value) {
@@ -532,12 +614,36 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case Op::ADD: return done(s.put_gpr(rd, std::format("add({}, {}, {})", RS(), RT(), P), true));
         case Op::ADDU: return done(s.put_gpr(rd, std::format("addu({}, {})", RS(), RT())));
         case Op::SUB: return done(s.put_gpr(rd, std::format("sub({}, {}, {})", RS(), RT(), P), true));
-        case Op::SUBU: return done(s.put_gpr(rd, std::format("subu({}, {})", RS(), RT())));
+        case Op::SUBU: {
+            auto result = std::format("subu({}, {})", RS(), RT());
+            switch (pc) {
+            case 0x00107794: // full-screen fade
+            case 0x0041ea14: case 0x0041ea84: // save window
+            case 0x00122250: case 0x0012232c: case 0x001223b0: case 0x001224a8: case 0x001225d0:
+            case 0x00122af4: case 0x00122bf0: case 0x00122d1c: case 0x00122da0: case 0x00122ebc: case 0x00122f28:
+            case 0x001243b4: case 0x0012448c: case 0x00124514: case 0x00124730:
+            case 0x001247cc: case 0x001248e8: case 0x00124a04:
+            case 0x001257a0: case 0x0012586c: case 0x0012596c: case 0x00125ad4:
+            case 0x00125fd0: case 0x001262e4: case 0x001264e0:
+                result = std::format("g_frame_fraction ? p3fes::system::motion::fade_product({0}, {1}) : {0}",
+                                     result, pc == 0x00107794);
+                break;
+            }
+            if (pc == 0x0018b7d8 || pc == 0x0018b7e0 || pc == 0x0018ba68 || pc == 0x0018ba70)
+                result = std::format("g_frame_fraction ? p3fes::system::motion::panel_units({0}, {1}) : {0}",
+                                     result, pc == 0x0018b7d8 || pc == 0x0018ba68);
+            return done(s.put_gpr(rd, result));
+        }
         case Op::AND: return done(s.put_gpr(rd, std::format("{} & {}", RS(), RT())));
         case Op::OR: return done(s.put_gpr(rd, std::format("{} | {}", RS(), RT())));
         case Op::XOR: return done(s.put_gpr(rd, std::format("{} ^ {}", RS(), RT())));
         case Op::NOR: return done(s.put_gpr(rd, std::format("~({} | {})", RS(), RT())));
         case Op::SLT:
+            // A turn reaches its final heading at the end of the last tick. The fractional
+            // rotation already ran, so keep the turn active until the complete step.
+            if (pc == 0x001e1460)
+                return done(s.put_gpr(rd, std::format(
+                    "static_cast<u64>((g_frame_fraction > 0 && g_frame_fraction < 1) || static_cast<s64>({}) < static_cast<s64>({}))", RS(), RT())));
             if (rs == rt && ctx.promoted) return done(s.put_gpr(rd, "0ull"));  // nothing is below itself
             return done(s.put_gpr(
                 rd, std::format("static_cast<u64>(static_cast<s64>({}) < static_cast<s64>({}))", RS(), RT())));
@@ -569,9 +675,35 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case Op::DADDI: return done(s.put_gpr(rt, std::format("dadd({}, {}, {})", RS(), imm64, P), true));
         case Op::DADDIU: return done(s.put_gpr(rt, std::format("{} + {}", RS(), imm64)));
         case Op::SLTI:
+            // Stay in each slide's draw path through the last partial step.
+            if (pc == 0x001243a4 || pc == 0x00124478 || pc == 0x001247b8 ||
+                pc == 0x001248d4 || pc == 0x001249f0 || pc == 0x00125790 ||
+                pc == 0x00125850 || pc == 0x00125958 || pc == 0x00125ac0 ||
+                pc == 0x00126008 || pc == 0x0041ea34 || pc == 0x0041ea9c)
+                return done(s.put_gpr(rt, std::format(
+                    "static_cast<u64>(static_cast<s64>({}) < {} + (g_frame_fraction > 0 && g_frame_fraction < 1))",
+                    RS(), in.imm)));
             return done(s.put_gpr(rt, std::format("static_cast<u64>(static_cast<s64>({}) < {})", RS(), in.imm)));
         case Op::SLTIU: return done(s.put_gpr(rt, std::format("static_cast<u64>({} < {})", RS(), imm64)));
-        case Op::ANDI: return done(s.put_gpr(rt, std::format("{} & {}", RS(), hex64(in.uimm))));
+        case Op::ANDI: {
+            auto result = std::format("{} & {}", RS(), hex64(in.uimm));
+            // The shadow camera hides all five child slots. Its pose still has to update
+            // their bone transforms. The separate draw test at 0x00318094 stays untouched.
+            if (pc == 0x003178d0)
+                result = std::format("g_frame_fraction && p3fes::system::motion::shadow_pose(static_cast<u32>({})) "
+                                     "? 1ull : ({})", s.gpr(18), result);
+            // Model draw normally skips animation for the shadow camera. On display steps
+            // evaluate the pose at its first use, and reuse it when drawing the character.
+            if (pc == 0x00317a50)
+                result = std::format("g_frame_fraction ? p3fes::system::motion::reuse_pose(static_cast<u32>({}), "
+                                     "static_cast<u32>({}), ({}) != 0) : ({})", s.gpr(4), s.gpr(31), result, result);
+            // The calendar's highlight folds its 0..40 counter into a 0..20..0 triangle before
+            // quantizing to 8-bit alpha. Evaluate the triangle at the partial time, then quantize.
+            if (pc == 0x00183a94)
+                result = std::format("g_frame_fraction ? pulse_alpha(peek<u32>(ea({}, -0x4cfc)), 20) : ({})",
+                                     s.gpr(28), result);
+            return done(s.put_gpr(rt, result));
+        }
         case Op::ORI: return done(s.put_gpr(rt, std::format("{} | {}", RS(), hex64(in.uimm))));
         case Op::XORI: return done(s.put_gpr(rt, std::format("{} ^ {}", RS(), hex64(in.uimm))));
         case Op::LUI:
@@ -593,7 +725,7 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
                 return rt ? s.put_whole(rt, std::format("lq({})", a)) : std::format("(void)lq({});", a);
             }));
-        case Op::SB: return done(store("sb", false));
+        case Op::SB: return done(store("sb", true));
         case Op::SH: return done(store("sh", true));
         case Op::SW: return done(store("sw", true));
         case Op::SD: return done(store("sd", true));

@@ -69,9 +69,34 @@ P3FES_INLINE T peek(u32 a) {
     return *reinterpret_cast<const volatile Alias*>(host(a));
 }
 template <class T>
-P3FES_INLINE void poke(u32 a, T v) {
+P3FES_INLINE void poke(u32 a, T v, u32 pc = 0) {
     using Alias [[gnu::may_alias, gnu::aligned(1)]] = T;
+    if (__builtin_expect(g_store_hook != nullptr, 0)) {
+        if constexpr (sizeof(T) <= 4) g_store_hook(a, sizeof(T), pc, static_cast<u32>(v));
+        else g_store_hook(a, sizeof(T), pc, 0);
+    }
     *reinterpret_cast<volatile Alias*>(host(a)) = v;
+}
+
+P3FES_INLINE u32 frame_step(u32 increment) {
+    if (g_frame_fraction == 0) return increment;
+    u8 flags = 0;
+    return fastf::mul(increment, as<u32>(g_frame_fraction), flags);
+}
+
+// These visual clocks have already advanced by one increment before the game evaluates their curve.
+P3FES_INLINE u32 frame_phase(u32 phase, u32 increment = 0x3f800000u) {
+    if (g_frame_fraction == 0 || !phase) return phase;
+    u8 flags = 0;
+    const u32 remaining = fastf::mul(increment, as<u32>(1.0f - g_frame_fraction), flags);
+    return fastf::sub(phase, remaining, flags);
+}
+
+P3FES_INLINE u32 pulse_alpha(u32 tick, u32 peak) {
+    if (tick == 0 || tick > 2 * peak) return 0;
+    const float t = static_cast<float>(tick - 1) + g_frame_fraction;
+    const float height = tick <= peak ? t : static_cast<float>(2 * peak) - t;
+    return static_cast<u32>(height * 255.0f / static_cast<float>(peak));
 }
 
 P3FES_INLINE u64 sx32(u32 v) { return static_cast<u64>(static_cast<s64>(static_cast<s32>(v))); }
@@ -115,14 +140,14 @@ P3FES_INLINE u32 lwc1(u32 a, u32 pc) {
     return peek<u32>(a);
 }
 
-P3FES_INLINE void sb(u32 a, u64 v) { poke<u8>(a, static_cast<u8>(v)); }
+P3FES_INLINE void sb(u32 a, u64 v, u32 pc = 0) { poke<u8>(a, static_cast<u8>(v), pc); }
 P3FES_INLINE void sh(u32 a, u64 v, u32 pc) {
     require_aligned(a, 2, pc, true);
-    poke<u16>(a, static_cast<u16>(v));
+    poke<u16>(a, static_cast<u16>(v), pc);
 }
 P3FES_INLINE void sw(u32 a, u64 v, u32 pc) {
     require_aligned(a, 4, pc, true);
-    poke<u32>(a, static_cast<u32>(v));
+    poke<u32>(a, static_cast<u32>(v), pc);
 }
 P3FES_INLINE void sd(u32 a, u64 v, u32 pc) {
     require_aligned(a, 8, pc, true);
@@ -135,7 +160,7 @@ P3FES_INLINE void sqc2(u32 a, V128 v, u32 pc) {
 }
 P3FES_INLINE void swc1(u32 a, u32 v, u32 pc) {
     require_aligned(a, 4, pc, true);
-    poke<u32>(a, v);
+    poke<u32>(a, v, pc);
 }
 
 // The unaligned pairs, little-endian (MIPS III architecture manual, LWL, LWR, LDL, LDR, SWL, SWR, SDL, SDR).

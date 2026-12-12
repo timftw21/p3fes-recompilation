@@ -95,6 +95,7 @@ public:
     bool vsync() const { return vsync_.load(); }
     // The internal resolution scale the renderer is to draw at (the enhancement; 1 while Original is on). Any thread.
     u32 render_scale() const { return render_scale_.load(); }
+    u32 monitor_millihz() const { return monitor_millihz_.load(); }
     void window_pixel_size(u32& w, u32& h) const {
         w = pixel_w_.load();
         h = pixel_h_.load();
@@ -131,6 +132,7 @@ private:
     friend class Installer;
     bool create_window();
     void apply_display();
+    void update_frame_rate();
     void apply_audio();
     void refresh_lists();
     void process_jobs();
@@ -169,6 +171,7 @@ private:
     std::atomic<u32> pixel_w_{0}, pixel_h_{0};
     std::atomic<bool> vsync_{true};
     std::atomic<u32> render_scale_{1};
+    std::atomic<u32> monitor_millihz_{0}, fps_millihz_{0};
     std::atomic<bool> quit_{false}, refresh_lists_{false}, restart_{false};
     std::atomic<int> rebind_control_{-1};
     std::atomic<bool> rebind_keyboard_{true};

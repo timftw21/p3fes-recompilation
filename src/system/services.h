@@ -24,6 +24,7 @@
 #include "install/iso9660.h"
 #include "media/movie.h"
 #include "system/graphics.h"
+#include "system/frame_rate.h"
 #include "system/input_script.h"
 #include "system/kernel.h"
 #include "system/live_pad.h"
@@ -41,7 +42,14 @@ struct ServiceOptions {
     u64 disc_latency_cycles = kEeHz / 1000;
     fs::path knowledge;      // where knowledge/vu_code.tsv is (the microprogram uploads the graphics bindings recognise)
     u64 frame_limit = 0;     // end the run after this many presents (run --frames), 0: none
+    u64 tick_limit = 0;      // original game ticks, independent of output rate
     bool trace_calls = false; // count the targets of indirect calls (run --trace-calls)
+    cpu::CallTraceHandler call_observer = nullptr;
+    cpu::StoreHook store_observer = nullptr;
+    u64 audit_from = 0;
+    u32 fps_millihz = 0;
+    u64 fps_from = 1;
+    const std::atomic<u32>* live_fps = nullptr;
     fs::path audio_capture; // write what the mixer produced to this WAV file at the end of the run
                             // (run --audio-capture)
     // The renderer (src/render/): run --headless draws the frames offscreen; the selftests of the services do not.
@@ -393,6 +401,7 @@ public:
     CriState cri;
     MovieState movie;
     GraphicsState graphics;
+    FrameRate frame_rate;
     std::unique_ptr<audio::AudioSystem> audio; // the mixer and the sound kit's sequencer (audio/audio_system.h)
 
     // Which IOP modules are accepted: a module only loads when every service of it the game uses is bound.

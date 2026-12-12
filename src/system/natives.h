@@ -162,6 +162,21 @@ struct NativeEntry {
 std::span<const NativeEntry> native_table();
 const NativeEntry* find_native(std::string_view name);
 
+// Additional display steps only (system/frame_rate.cpp). The translated code calls these
+// to evaluate continuous motion without advancing gameplay or input.
+namespace motion {
+u32 camera_turn(u32 degrees);
+u32 steering_reference(u32 yaw);
+void steer(u32 pad);
+u32 transition_phase(u32 phase, u32 clip);
+bool shadow_pose(u32 model);
+bool reuse_pose(u32 model, u32 caller, bool skip_update);
+void panel_clock(u32 panel);
+u64 panel_units(u64 ticks, bool duration);
+u32 panel_slide(u64 tick, int delay, int duration, int distance);
+u64 fade_product(u64 product, bool screen);
+} // namespace motion
+
 namespace natives {
 #define P3FES_DECLARE_NATIVE(name) void name(cpu::Context& c);
 P3FES_NATIVES(P3FES_DECLARE_NATIVE)

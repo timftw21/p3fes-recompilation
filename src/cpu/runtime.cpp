@@ -24,6 +24,9 @@ Cop0ConditionHandler g_cop0_condition = nullptr;
 
 std::atomic<bool> g_stop_requested{false};
 CallTraceHandler g_call_trace = nullptr;
+GuestFn g_frame_hook = nullptr;
+StoreHook g_store_hook = nullptr;
+float g_frame_fraction = 0;
 void set_call_trace(CallTraceHandler handler) { g_call_trace = handler; }
 
 void set_function_table(const FunctionEntry* entries, size_t count) {
@@ -59,6 +62,7 @@ void stop_return_mismatch(u32 pc, u32 expected, u32 actual) {
 void set_safe_point_handler(SafePointHandler handler) { g_safe_point_handler = handler; }
 
 void safe_point(Context& c, u32 pc) {
+    require_full_tick(pc);
     if (g_safe_point_handler) {
         g_safe_point_handler(c, pc);
         return;
@@ -103,6 +107,7 @@ u32 timer_load(Context& c, u32 pc, u32 address) {
 }
 
 void timer_store(Context& c, u32 pc, u32 address, u32 value) {
+    require_full_tick(pc);
     if (g_timer_store) return g_timer_store(c, pc, address, value);
     hardware_access(pc, address, 4, true);
 }
@@ -128,6 +133,7 @@ void hw_store32(Context& c, u32 pc, u32 address, u32 value) {
 }
 
 void hw_store64(Context& c, u32 pc, u32 address, u64 value) {
+    require_full_tick(pc);
     if (g_hardware_store) return g_hardware_store(c, pc, address, 8, value);
     hardware_access(pc, address, 8, true);
 }

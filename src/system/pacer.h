@@ -32,6 +32,7 @@ class VblankHook {
 public:
     virtual ~VblankHook() = default;
     virtual void vblank(u64 field) = 0;
+    virtual bool frame_late(u64 field, u32 step, u32 steps) const = 0;
 };
 
 struct PacerSample {
@@ -45,6 +46,7 @@ public:
     explicit FramePacer(PacerClock& clock = host_pacer_clock());
 
     void vblank(u64 field) override; // EE thread
+    bool frame_late(u64 field, u32 step, u32 steps) const override;
 
     // From any thread: later blanks are not paced (the end of the run).
     void shutdown() { stop_.store(true); }

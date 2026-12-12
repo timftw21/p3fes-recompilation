@@ -73,7 +73,8 @@ struct InsnText {
 };
 
 // Translates an instruction that is not a branch or a jump. nullopt: there is no translation.
-std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc, const ConstantRef* mem_ref);
+std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc, const ConstantRef* mem_ref,
+                                  bool map_pixel = false);
 
 // True for instructions whose translation always stops the run or calls a hook that does.
 bool stop_by_design(Op op);

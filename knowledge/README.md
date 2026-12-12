@@ -74,7 +74,8 @@ school lobby with no stop. In order of work:
    and no image made by PCSX2 or a console has been read yet.
 10. **Enhancements** (step 7). Done 2026-12-10: internal resolution, 1x to 8x (`render_rules.md` R-SCALE), and
     widescreen 16:9 (`graphics_bindings.md` G-WIDE, `render_rules.md` R-WIDE; HUD elements anchored to the picture's edges by
-    element; open: menus and battles unchecked, ultrawide). Still to come: higher frame rates (ask the owner first); then the Proton decision.
+    element; open: menus and battles unchecked, ultrawide). Higher frame rates and timing audits are described in
+    [frame_rate.md](frame_rate.md). The Proton decision remains open.
 
 ## The disc and the executable
 

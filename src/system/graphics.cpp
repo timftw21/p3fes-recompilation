@@ -213,16 +213,21 @@ void read_driver_variables(GraphicsState& g) {
 }
 
 [[noreturn]] void frame_limit_reached(const GraphicsState& g) {
-    cpu::GuestStop s(cpu::StopReason::Frames, 0, g.presents, g.options.frame_limit, "run --frames");
-    throw s;
+    const auto& s = services();
+    const bool ticks = s.options.tick_limit && g.presents >= s.options.tick_limit;
+    throw cpu::GuestStop(cpu::StopReason::Frames, 0, ticks ? g.presents : s.frame_rate.outputs,
+                         ticks ? s.options.tick_limit : g.options.frame_limit, ticks ? "run --ticks" : "run --frames");
 }
 
-void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
+void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer, bool partial = false) {
     Kernel& k = krn();
+    FrameRate& rate = services().frame_rate;
+    const bool visible = partial || rate.show_tick;
+    if (!partial) ++g.presents;
     FrameSummary f = g.current;
-    f.frame = ++g.presents;
+    f.frame = visible ? ++rate.outputs : 0;
     // A diagnostic: P3FES_HEAP_TRACE=<n> prints the game's allocation counter (gp - 0x4e44) every n presents.
-    if (static const char* heap_trace = std::getenv("P3FES_HEAP_TRACE"); heap_trace && f.frame % static_cast<u64>(std::max(1, std::atoi(heap_trace))) == 0)
+    if (static const char* heap_trace = std::getenv("P3FES_HEAP_TRACE"); visible && heap_trace && f.frame % static_cast<u64>(std::max(1, std::atoi(heap_trace))) == 0)
         std::fprintf(stderr, "HEAP frame=%llu live=%u allocations=%u brk=%08x\n", static_cast<unsigned long long>(f.frame), rd32(kGp - 0x4E44), rd32(kGp - 0x4E38), rd32(0x0077F494));
     f.cycles = k.now();
     f.vblank = k.display().fields;
@@ -231,8 +236,17 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
     f.state_changes = g.list.state_changes;
     f.buffer = buffer;
     f.circuit = circuit;
-    for (const TargetRecord& t : g.targets)
-        if (!t.depth && t.base == buffer.fbp) f.target = t.handle;
+    // RenderWare flips the previous picture while drawing the next. Once a partial step has
+    // shown the current draw page, showing the older flip on a fallback would go back nearly
+    // one whole tick. Keep the guest flip intact and finish on the same draw page.
+    if (partial) rate.sample_page = buffer.fbp;
+    if (rate.sample_page != UINT32_MAX) f.buffer.fbp = rate.sample_page;
+    for (const TargetRecord& t : g.targets) {
+        if (t.depth) continue;
+        if (!partial && t.base == buffer.fbp) g.shown_target = t.handle;
+        if (t.base == f.buffer.fbp) f.target = t.handle;
+    }
+    if (!partial) rate.sample_page = UINT32_MAX;
     Command cmd;
     cmd.op = Cmd::Present;
     cmd.handle = f.target;
@@ -244,7 +258,7 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
         cmd.c = static_cast<u32>((((d >> 44) & 0x7FF) + 1) / (((d >> 27) & 3) + 1));
         cmd.d = buffer.dbx | buffer.dby << 16;
     }
-    add_command(g, cmd);
+    if (visible) add_command(g, cmd);
     f.commands = g.list.commands.size();
     // A diagnostic: P3FES_DUMP_DRAWS_AT=<present> prints that frame's clears, meshes (vertex count, texture, depth state) and
     // draws (texture handle, palette, blend, bounding box, the first vertex's texture coordinates and colour, the target).
@@ -272,15 +286,16 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
         }
     }
 
-    g.shown_target = f.target;
     read_driver_variables(g);
-    if (g.frames.size() < 5) g.frames.push_back(std::move(f));
-    else g.frames.back() = std::move(f);
+    if (visible) {
+        if (g.frames.size() < 5) g.frames.push_back(std::move(f));
+        else g.frames.back() = std::move(f);
+    }
     g.current = FrameSummary{};
     if (g.options.present_observer) g.options.present_observer(g.list);
     // The frame's widescreen (G-WIDE) goes with its list; the next frame takes what is asked for now. A diagnostic:
     // P3FES_WIDESCREEN_AT=<present>[,<present>...] turns the request over at those presents (a switch in mid-run).
-    if (static const char* flips = std::getenv("P3FES_WIDESCREEN_AT"); flips) {
+    if (static const char* flips = std::getenv("P3FES_WIDESCREEN_AT"); flips && !partial) {
         for (const char* p = flips; *p;) {
             char* end = nullptr;
             const u64 at = std::strtoull(p, &end, 10);
@@ -290,7 +305,12 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
         }
     }
     g.list.widescreen = g.widescreen;
-    g.widescreen = widescreen_requested();
+    g.list.fps_millihz = rate.millihz;
+    g.list.offscreen_tick = !visible;
+    if (!partial) g.widescreen = widescreen_requested();
+    // The next tick's effects can sample this buffer. Complete it even between display
+    // deadlines, without a Present command or a frame in the performance capture.
+    rate.show_tick = true;
     bool recycled = false;
     if (g.renderer) {
         perf::ZoneScope wait(perf::Zone::RenderWait); // blocks while the render thread has six lists queued
@@ -298,8 +318,10 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer) {
         recycled = g.renderer->recycle(g.list); // a list the renderer drew, empty with its vectors' capacity
     }
     if (!recycled) g.list.clear();
-    if (perf::Recorder* recorder = perf::recorder()) recorder->on_present(g.presents, k.now());
-    if (g.options.frame_limit && g.presents >= g.options.frame_limit) frame_limit_reached(g);
+    const u64 output = rate.outputs;
+    if (perf::Recorder* recorder = perf::recorder(); visible && recorder) recorder->on_present(output, k.now());
+    if (g.options.frame_limit && output >= g.options.frame_limit) frame_limit_reached(g);
+    if (!partial && services().options.tick_limit && g.presents >= services().options.tick_limit) frame_limit_reached(g);
 }
 
 // DISPFBn was written: the display buffer the game shows (G-PRESENT). The first selection of a circuit is the display
@@ -432,6 +454,8 @@ void spr_start(u32 index, DmacChannel& ch, u32 pc, u32 chcr_address) {
     for (u32 done = 0; done < bytes;) {
         const u32 offset = (sadr + done) % kSprSize;
         const u32 chunk = std::min(bytes - done, kSprSize - offset);
+        if (cpu::g_frame_fraction)
+            cpu::g_store_hook(index == 0 ? address + done : kSprBase + offset, chunk, pc, 0);
         if (index == 0) std::memcpy(memory + done, spr + offset, chunk);
         else std::memcpy(spr + offset, memory + done, chunk);
         done += chunk;
@@ -545,6 +569,9 @@ u64 hardware_load(Context&, u32 pc, u32 address, u32 size) {
 void hardware_store(Context&, u32 pc, u32 address, u32 size, u64 value) {
     perf::ZoneScope zone(perf::Zone::Graphics);
     const u32 a = address & 0x1FFF'FFFFu;
+    // RenderWare uses scratchpad copies while building a draw. The partial step saves both
+    // endpoints and the channel state. All other device side effects belong to the full tick.
+    if (a != 0x1000e010 && a - 0x1000d000 >= 0x500) cpu::require_full_tick(pc);
     if (a >= kGsBase && a < kGsBase + 0x2000) {
         const u32 reg = gs_offset(a, pc, size, true);
         if (size == 4) {
@@ -570,6 +597,14 @@ bool cop0_condition_idle(Context&, u32) {
 // ---------------------------------------------------------------------------------------------------------
 
 GraphicsState& graphics_state() { return services().graphics; }
+
+void present_step(GraphicsState& g) {
+    // The display raster is the back buffer selected by the driver (raster_render_target).
+    const u32 circuit = (g.gs.pmode & 1) ? 0 : 1;
+    DisplayBuffer buffer = g.shown[circuit];
+    buffer.fbp = rd32((rd32(kGp - 0x4278) & 1) ? 0x009649f0 : 0x00964b60) & 0x1ff;
+    present(g, circuit, buffer, true);
+}
 
 void request_widescreen(bool on) { g_widescreen_request.store(on, std::memory_order_relaxed); }
 bool widescreen_requested() { return g_widescreen_request.load(std::memory_order_relaxed); }
@@ -597,7 +632,11 @@ void GraphicsState::load_programs() {
 }
 
 namespace {
-void trace_call(u32 target, u32) { ++graphics_state().indirect_calls[target]; }
+void trace_call(u32 target, u32 pc) {
+    auto& s = services();
+    if (s.options.trace_calls) ++s.graphics.indirect_calls[target];
+    if (s.options.call_observer) s.options.call_observer(target, pc);
+}
 } // namespace
 
 void install_graphics_hooks(Services& s) {
@@ -627,12 +666,14 @@ void install_graphics_hooks(Services& s) {
         if (!s.graphics.renderer) fail("the renderer could not start: {}", why);
     }
     s.graphics.load_programs();
-    if (s.options.trace_calls) cpu::set_call_trace(&trace_call);
+    s.frame_rate.install(s);
+    if (s.options.trace_calls || s.options.call_observer) cpu::set_call_trace(&trace_call);
     cpu::set_hardware_handlers(&hardware_load, &hardware_store);
     cpu::set_cop0_condition_handler(&cop0_condition_idle);
 }
 
 void remove_graphics_hooks() {
+    if (Services* s = running_services()) s->frame_rate.remove();
     cpu::set_call_trace(nullptr);
     cpu::set_hardware_handlers(nullptr, nullptr);
     cpu::set_cop0_condition_handler(nullptr);
@@ -890,6 +931,7 @@ GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster) {
 // RasterCreate(unused, raster, flags) (0x004db350, standard 4): the core has filled the raster's width, height, depth and
 // type before the call. A camera or depth raster is a render target, a texture a texture (camera textures are both).
 void rw_raster_create(Context& c) {
+    cpu::require_full_tick(0x004db350);
     GraphicsState& g = gfx();
     const u32 flags = arg32(c, 2);
     const u32 raster = arg32(c, 1); // 0x004db370 copies a1 into s4
@@ -933,6 +975,7 @@ void rw_raster_create(Context& c) {
 
 // RasterDestroy(unused, raster) (0x004dd2e0, standard 5).
 void rw_raster_destroy(Context& c) {
+    cpu::require_full_tick(0x004dd2e0);
     GraphicsState& g = gfx();
     ++g.rw_destroys;
     const auto it = g.rasters.find(arg32(c, 1)); // 0x004dd2f4 copies a1 into s1
@@ -961,8 +1004,13 @@ void rw_raster_destroy(Context& c) {
 // from the GS (sceGsExecStoreImage), a write lock hands out its memory; the data goes back at the unlock.
 void rw_raster_lock(Context& c) {
     GraphicsState& g = gfx();
-    ++g.rw_locks;
     GraphicsState::RasterRecord* r = device_raster(g, c);
+    if (cpu::g_frame_fraction) {
+        if (!r || r->is_target || r->lock_mode) cpu::require_full_tick(0x004de0a0);
+        FrameRate::write_lock(r->address, arg32(c, 2));
+        return;
+    }
+    ++g.rw_locks;
     if (!r) return;
     r->lock_mode = arg32(c, 2);
     if (r->lock_mode & 2) { // rwRASTERLOCKREAD
@@ -1073,25 +1121,26 @@ void upload_raster_level(GraphicsState& g, GraphicsState::RasterRecord& r, u32 l
 // data is the RwRaster's pixels pointer at +4: width x height texels of the raster's depth, rows packed (G-RW-LOCK).
 void rw_raster_unlock(Context& c) {
     GraphicsState& g = gfx();
-    ++g.rw_unlocks;
+    if (!cpu::g_frame_fraction) ++g.rw_unlocks;
     GraphicsState::RasterRecord* r = device_raster(g, c);
     if (!r) return;
-    if (r->lock_mode & 1) { // rwRASTERLOCKWRITE
+    const u32 mode = cpu::g_frame_fraction ? FrameRate::write_unlock(r->address) : r->lock_mode;
+    if (mode & 1) { // rwRASTERLOCKWRITE
         const u32 pixels = rd32(r->address + kRasterPixels);
-        const u32 level = (r->lock_mode >> 8) & 255;
+        const u32 level = (mode >> 8) & 255;
         if (level < r->pixel_hash.size() && r->width && r->height) {
             const bool ordered = gs_ordered(*r);
             const u32 ext = r->address + rd32(kRasterExtOffset);
             const auto layout = raster_level(*r, level, !r->is_target && (rd8(ext + 0x36) & 1), ordered);
             if (pixels && guest_ram_range(pixels, layout.bytes)) {
-                upload_raster_level(g, *r, level, layout, pixels, (r->lock_mode & 8) && ordered);
+                upload_raster_level(g, *r, level, layout, pixels, (mode & 8) && ordered);
                 r->written_levels |= static_cast<u8>(1u << level);
                 dump_upload(std::format("unlock_d{}_f{:x}", r->depth, r->format).c_str(), r->handle,
                             layout.width, layout.height, r->psm, guest_ptr(pixels), layout.bytes);
             }
         }
     }
-    r->lock_mode = 0;
+    if (!cpu::g_frame_fraction) r->lock_mode = 0;
 }
 
 // RasterLockPalette(&palette, raster, mode) (0x004def10, standard 23) and RasterUnlockPalette(0, raster, 0)
@@ -1798,6 +1847,13 @@ void gs_sync_path(Context& c) {
 // two transfers start the hardware in the original; here each is recorded and completes after kTransferCycles with its
 // channel's interrupt, which is what lowers the queue's busy count again.
 void sky_queue_run(Context& c) {
+    // The extra frame's draw calls have already been recorded natively. Retire its driver
+    // bookkeeping locally, without posting a second set of interrupts to the game's timeline.
+    if (cpu::g_frame_fraction) {
+        wr32(kReadPtr, rd32(kWritePtr));
+        wr8(kBusy, 0);
+        return set_result(c, -1);
+    }
     GraphicsState& g = gfx();
     ++g.queue_runs;
     const s32 which = static_cast<s32>(arg32(c, 0));
@@ -2008,7 +2064,9 @@ void write_renderer_report(JsonWriter& out, const GraphicsState& g) {
 void write_graphics_report(JsonWriter& out, const GraphicsState& g) {
     if (g.renderer) g.renderer->wait_idle();
     out.begin_object();
-    out.field("presents", g.presents).field("display_buffer_selections", g.display_sets);
+    const FrameRate& rate = services().frame_rate;
+    out.field("presents", rate.outputs).field("display_buffer_selections", g.display_sets);
+    rate.report(out);
     out.key("frames").begin_array();
     for (size_t i = 0; i < g.frames.size() && i < 4; ++i) write_summary(out, g.frames[i]);
     out.end_array();

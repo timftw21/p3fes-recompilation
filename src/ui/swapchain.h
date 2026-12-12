@@ -23,10 +23,9 @@ public:
     bool create(ID3D11Device* device, void* hwnd, u32 width, u32 height, std::string& error, bool non_blocking = false);
     // Resizes the buffers (the render target view is made again). False on failure.
     bool resize(u32 width, u32 height);
-    // A non-blocking chain: true when the display has taken the previous frame, so one may be presented now without
-    // waiting (the frame latency waitable object, polled). Every true must be followed by present(). A blocking chain:
-    // always true.
-    bool ready();
+    // Wait at most timeout_ms for a free presentation slot. Every true must be followed by present().
+    // The installer uses a blocking chain and is always ready.
+    bool ready(u32 timeout_ms = 0);
     // Presents the back buffer: with `vsync` after the next refresh, else at once (tearing where the system allows).
     // Returns the HRESULT. P3FES_SYNC_INTERVAL=2..4 presents after that many refreshes instead, which stands in for a
     // display slower than the game (a test of the pacing only).

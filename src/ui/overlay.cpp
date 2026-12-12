@@ -177,7 +177,7 @@ void Overlay::draw_stats() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
-    // The frame rate over the last second of presents (the game shows a new frame every second blank: 29.97).
+    // Measured from frames handed to the presenter, including the higher-rate game frames.
     double sum = 0, worst = 0;
     size_t n = 0;
     for (size_t i = s.count; i > 0 && sum < 1000.0; --i, ++n) {
@@ -373,7 +373,8 @@ void Overlay::tab_display() {
     }
     row("VSync");
     ImGui::Checkbox("##vsync", &d.vsync);
-    note("The game's own pace is 59.94 frames a second on any monitor; VSync only decides tearing.");
+    note("VSync reduces tearing and limits the frame rate to the display's refresh rate. "
+         "Change the target under Enhancements.");
     u32 w = 0, h = 0;
     app_.window_pixel_size(w, h);
     value_row("Size", std::format("{} x {} pixels", w, h));
@@ -429,6 +430,25 @@ void Overlay::tab_enhancements() {
     ImGui::Checkbox("Every enhancement off##original", &e.original);
     note("Each enhancement is off by default and behind this one switch, which keeps their settings for when it is "
          "turned off again. The accuracy checks always run with them off.");
+
+    section("Frame rate");
+    ImGui::BeginDisabled(e.original);
+    const u32 monitor = app_.monitor_millihz();
+    std::vector<std::string> rates;
+    int selected = 0;
+    for (int hz : kFrameRates) {
+        if (hz == e.frame_rate) selected = static_cast<int>(rates.size());
+        if (hz == 0) rates.emplace_back("Original (29.97 fps)");
+        else if (hz == kMonitorRate)
+            rates.push_back(monitor ? std::format("Match monitor ({:.2f} Hz)", monitor / 1000.0)
+                                    : std::string("Match monitor (unknown, using original)"));
+        else rates.push_back(std::format("{} fps", hz));
+    }
+    row("Target");
+    if (combo("##frame_rate", selected, rates)) e.frame_rate = kFrameRates[selected];
+    ImGui::EndDisabled();
+    note("Runs motion and drawing more often. Game timers and movies keep their original speed. "
+         "VSync limits the target to your display's refresh rate. Press F3 to see the measured rate.");
 
     section("Internal resolution");
     ImGui::BeginDisabled(e.original);

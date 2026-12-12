@@ -1710,7 +1710,7 @@ struct Renderer::Impl {
         bound_frame = nullptr;
 
         // Pass 2: the commands.
-        start_timing(timing);
+        if (!list.offscreen_tick) start_timing(timing);
         u32 state_index = ~0u;
         for (size_t i = 0; i < list.commands.size(); ++i) {
             const Command& c = list.commands[i];
@@ -1859,6 +1859,7 @@ struct Renderer::Impl {
         }
         unbind_uavs();
         finish_timing(timing);
+        if (list.offscreen_tick) return; // no displayed frame to associate with these draws
         if (!cur.frame) cur.frame = frame_counter;
         timing.stats_index = stats.size();
         stats.push_back(cur);

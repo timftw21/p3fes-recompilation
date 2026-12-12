@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <print>
 #include <utility>
@@ -273,6 +274,24 @@ void App::restore_defaults(int section) {
     settings_changed();
 }
 
+void App::update_frame_rate() {
+    // Query the window's actual display on the SDL thread. A window can be dragged off the monitor
+    // selected in Settings, and a desktop mode change can alter its rate without resizing it.
+    double hz = 0;
+    if (const auto* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_))) {
+        hz = mode->refresh_rate;
+        if (mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0)
+            hz = static_cast<double>(mode->refresh_rate_numerator) / mode->refresh_rate_denominator;
+    }
+    const u32 monitor = hz >= 30 && hz <= 1000 ? static_cast<u32>(std::round(hz * 1000)) : 0;
+    monitor_millihz_.store(monitor);
+    std::lock_guard lock(mutex_);
+    const auto& e = settings_.enhancements;
+    u32 target = e.frame_rate == kMonitorRate ? monitor : static_cast<u32>(e.frame_rate) * 1000;
+    if (settings_.display.vsync && monitor) target = std::min(target, monitor);
+    fps_millihz_.store(e.original ? 0 : target);
+}
+
 void App::apply_display() {
     DisplaySettings d;
     {
@@ -282,6 +301,7 @@ void App::apply_display() {
         system::request_widescreen(effective_widescreen(settings_.enhancements)); // the game takes it at its next present
     }
     vsync_.store(d.vsync);
+    update_frame_rate();
     // Only a change of the window itself moves or resizes it (a volume slider must not re-centre the window).
     if (display_applied_ && applied_display_.mode == d.mode && applied_display_.monitor == d.monitor &&
         applied_display_.window_width == d.window_width && applied_display_.window_height == d.window_height)
@@ -315,6 +335,7 @@ void App::apply_display() {
     }
     }
     SDL_SyncWindow(window_);
+    update_frame_rate();
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     pixel_w_.store(static_cast<u32>(w)), pixel_h_.store(static_cast<u32>(h));
@@ -375,6 +396,10 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
     switch (e.type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit = true; break;
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+        update_frame_rate();
+        break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_RESTORED:
@@ -508,6 +533,7 @@ void App::ee_main() {
         program.services.render_device = next_device_;
         program.services.render_scale = static_cast<u32>(effective_resolution_scale(settings.enhancements));
         program.services.render_widescreen = effective_widescreen(settings.enhancements);
+        program.services.live_fps = &fps_millihz_;
         program.services.live_pad = &live_pad_;
     program.services.live_audio = true;
         program.services.persistent_cards = true;
@@ -588,6 +614,7 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
         .field("requested_seconds", options_.smoke_seconds)
         .field("host_seconds", seconds);
     j.field("resolution_scale", render_scale_.load()).field("widescreen", system::widescreen_requested());
+    j.field("monitor_hz", monitor_millihz_.load() / 1000.0).field("frame_rate_hz", fps_millihz_.load() / 1000.0);
     j.key("pacing").begin_object();
     j.field("vblanks", pacer_.vblanks()).field("vblanks_per_host_second", rate).field("target", 59.94);
     j.field("hitches", pacer_.hitches()).field("max_late_ms", pacer_.max_late_ms());

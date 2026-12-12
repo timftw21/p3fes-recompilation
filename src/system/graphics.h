@@ -213,6 +213,7 @@ struct GraphicsState {
 
 // The state of the run in progress (Services::graphics).
 GraphicsState& graphics_state();
+void present_step(GraphicsState& g);
 
 // Widescreen (G-WIDE): asked for from any thread (the play window's settings, run --widescreen); the game takes it at its
 // next present.

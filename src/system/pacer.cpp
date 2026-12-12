@@ -62,7 +62,7 @@ private:
 } // namespace
 
 PacerClock& host_pacer_clock() {
-    static HostClock clock; // used by the EE thread only
+    thread_local HostClock clock; // the EE and display threads have independent waitable timers
     return clock;
 }
 
@@ -73,6 +73,12 @@ u64 FramePacer::deadline_for(u64 field) const {
     // n * 1001/60000 s in nanoseconds, without overflow for any run that fits in 63 bits
     const unsigned __int128 ns = static_cast<unsigned __int128>(n) * 1001u * 1'000'000'000u / 60'000u;
     return anchor_ns_ + static_cast<u64>(ns);
+}
+
+bool FramePacer::frame_late(u64 field, u32 step, u32 steps) const {
+    if (!started_ || field < anchor_field_) return false;
+    const u64 start = deadline_for(field);
+    return clock_.now_ns() > start + (deadline_for(field + 2) - start) * step / steps;
 }
 
 void FramePacer::vblank(u64 field) {

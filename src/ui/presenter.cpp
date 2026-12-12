@@ -7,6 +7,8 @@
 
 #include <SDL3/SDL.h>
 
+#include "system/draw_list.h"
+#include "system/pacer.h"
 #include "ui/app.h"
 #include "ui/capture.h"
 #include "ui/overlay.h"
@@ -109,11 +111,10 @@ void Presenter::letterbox(u32 target_w, u32 target_h) {
 }
 
 void Presenter::compose(render::Renderer* renderer, bool new_frame) {
-    (void)new_frame;
     bool vsync = true;
     HRESULT hr = S_OK;
     {
-        std::lock_guard lock(app_.ui_mutex());
+        std::unique_lock lock(app_.ui_mutex());
         if (!device_) return;
         u32 pw = 0, ph = 0;
         app_.window_pixel_size(pw, ph);
@@ -133,11 +134,15 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame) {
             }
         }
         vsync = app_.vsync();
-        // A display still showing the previous frame (one slower than the game's frames, or VSync with the overlay's
-        // redraws) never holds this thread: the frame is skipped, and the newest image is composed at the next list or
-        // idle tick once the display has taken the last one. Holding the thread here would back up the submit queue
-        // and slow the game itself (K-PACE).
-        if (!chain_.ready()) {
+        // A zero-time poll just before refresh would drop this whole frame. In enhanced VSync play
+        // let DXGI signal the slot, bounded to one refresh in case the display stalls. This thread
+        // owns the swap chain. Keep the window responsive during the wait.
+        const u32 monitor = app_.monitor_millihz();
+        const u32 wait_ms = new_frame && paced_millihz_ && vsync && monitor ? (999'999 + monitor) / monitor : 0;
+        if (wait_ms) lock.unlock();
+        const bool ready = chain_.ready(wait_ms);
+        if (wait_ms) lock.lock();
+        if (!ready) {
             dirty_.store(true);
             ++skipped_;
             return;
@@ -186,6 +191,11 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame) {
         }
     }
     hr = chain_.present(vsync);
+    if (hr == S_OK && new_frame) {
+        game_presents_.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard lock(app_.ui_mutex());
+        record_stats(*renderer, last_render_ms_.load(std::memory_order_relaxed));
+    }
     composed_.fetch_add(1);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) error_ = "the graphics device was lost";
 }
@@ -201,24 +211,37 @@ bool Presenter::take_capture(std::vector<u8>& rgba, u32& width, u32& height) {
 void Presenter::before_list(render::Renderer& renderer, const graphics::DrawList& list) {
     list_start_ms_ = now_ms();
     renderer.set_scale(app_.render_scale()); // taken by this list when the player changed it
-    app_.captures().before_list(list);
+    if (!list.offscreen_tick) app_.captures().before_list(list);
 }
 
-void Presenter::after_list(render::Renderer& renderer, const graphics::DrawList&, bool presented) {
+void Presenter::after_list(render::Renderer& renderer, const graphics::DrawList& list, bool presented) {
+    if (list.offscreen_tick) return;
     const double render_ms = now_ms() - list_start_ms_;
+    // The EE clock keeps pacing NTSC blanks. Space the extra frames on the display thread,
+    // outside the UI lock, so drawing several in a tick does not present them in a burst.
+    const bool sync_to_display = app_.vsync() && list.fps_millihz == app_.monitor_millihz();
+    if (presented && list.fps_millihz && !sync_to_display) {
+        auto& clock = system::host_pacer_clock();
+        const u64 now = clock.now_ns();
+        const u64 period = 1'000'000'000'000ull / list.fps_millihz;
+        // The first sample is one period into the tick. Allow that lead time so the next batch
+        // from the simulation is ready before its first frame is due.
+        if (paced_millihz_ != list.fps_millihz || now > next_frame_ns_ + period) next_frame_ns_ = now + period;
+        if (now < next_frame_ns_) clock.sleep_until_ns(next_frame_ns_);
+        next_frame_ns_ += period;
+    } else if (presented) next_frame_ns_ = 0;
+    paced_millihz_ = list.fps_millihz;
     last_render_ms_.store(render_ms, std::memory_order_relaxed);
     {
         std::lock_guard lock(app_.ui_mutex());
         alive_.store(true);
         lent_.store(false);
         if (!ensure_device(renderer)) return;
-        if (presented) record_stats(renderer, render_ms);
     }
     app_.captures().after_list(renderer, presented, render_ms);
     if (presented) {
         dirty_.store(false); // set again when the composition is skipped
         last_present_ms_ = now_ms();
-        game_presents_.fetch_add(1, std::memory_order_relaxed);
         compose(&renderer, true);
     }
 }

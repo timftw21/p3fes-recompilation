@@ -3,6 +3,7 @@
 // file gives the defaults; a value out of range is clamped; unknown keys are ignored so that an older build reads a
 // newer file.
 
+#include <array>
 #include <string>
 
 #include "common/file.h"
@@ -30,12 +31,17 @@ struct SystemSettings {
     bool operator==(const SystemSettings&) const = default;
 };
 
+// Zero keeps the disc cadence. Save the monitor choice itself, so moving the window follows the new display.
+inline constexpr int kMonitorRate = -1;
+inline constexpr std::array kFrameRates{0, kMonitorRate, 40, 50, 60, 72, 75, 90, 100, 120, 144, 165, 180, 200, 240, 360};
+
 // DESIGN.txt section 12: each enhancement is off by default and the Original switch turns all of them off at once
 // (their own values are kept for when it is turned off again).
 struct EnhancementSettings {
     bool original = true;     // the one switch that turns every enhancement off
     int resolution_scale = 1; // the internal resolution scale, 1 to 8 (knowledge/render_rules.md R-SCALE); 1 is the reference
     bool widescreen = false;  // 16:9 (render_rules.md R-WIDE, graphics_bindings.md G-WIDE); 4:3 is the reference
+    int frame_rate = 0;
     bool operator==(const EnhancementSettings&) const = default;
 };
 

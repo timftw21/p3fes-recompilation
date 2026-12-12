@@ -128,6 +128,7 @@ add_library(p3fes_core STATIC
     src/media/movie.cpp
     src/render/renderer.cpp
     src/system/fiber.cpp
+    src/system/frame_rate.cpp
     src/system/graphics.cpp
     src/system/rw_pipelines.cpp
     src/system/cdvd.cpp

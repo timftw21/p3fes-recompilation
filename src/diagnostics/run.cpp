@@ -1,10 +1,13 @@
 #include "diagnostics/run.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <print>
 #include <sstream>
 
 #include "cpu/arena.h"
+#include "common/fast_hash.h"
 #include "cpu/fault.h"
 #include "cpu/guest.h"
 #include "diagnostics/perf_capture.h"
@@ -17,6 +20,7 @@
 #include "recompiler/vu.h"
 #include "install/disc.h"
 #include "system/program.h"
+#include "system/guest_memory.h"
 
 #if P3FES_HAVE_GUEST
 #include "functions.h"
@@ -113,6 +117,362 @@ int fault_selftest(JsonWriter& out) {
 
 std::string hex32(u32 v) { return std::format("0x{:08x}", v); }
 
+struct FrameAudit {
+    struct Counter {
+        u64 tick = 0, hits = 0;
+        u32 last = 0;
+        double step = 0;
+        bool floating = false;
+    };
+    struct Task {
+        struct Motion {
+            u64 tick;
+            float phase, x, y, z, right, forward;
+            std::optional<double> yaw;
+            u64 pose = 0, attachments = 0;
+        };
+        std::vector<Motion> motion;
+        struct Sample {
+            u64 calls = 0, draws = 0, hash = 0;
+            std::optional<Motion> point;
+        } sample, pending;
+        std::string name;
+        u32 priority = 0, target = 0;
+        u64 calls = 0, frames = 0, last = 0, draws = 0;
+        u64 extra_calls = 0, extra_draws = 0, state_hash = 0, draw_hash = 0;
+        u64 displayed = 0, changed = 0, last_display = 0;
+        u64 previous = 0, first_extra = 0, missing = 0, stalled = 0, moving = 0;
+        bool changed_between = false;
+        std::unordered_map<u64, Counter> counters;
+        std::map<std::pair<u32, u32>, u64> callbacks;
+    };
+    std::map<std::pair<std::string, u32>, Task> tasks;
+    u64 first = 1, draw_start = 0;
+    size_t bone_start = 0, mesh_start = 0, command_start = 0;
+    bool in_extra = false, sampled = false;
+    bool trace_motion = false;
+    u32 player = 0;
+    u32 between = 0;
+    u64 tick = 0, full = 0, displayed = 0, changed = 0, changed_extra = 0;
+    u64 bone_changes = 0, mesh_changes = 0, sprite_changes = 0;
+    double last_sample = 0, min_step_ms = 0, max_step_ms = 0;
+    u64 bones = 0, meshes = 0, sprites = 0, full_hash = 0;
+    std::string audio_hash;
+    bool hashing_audio = false;
+    Task* current = nullptr;
+    Task* pending_task = nullptr;
+    u32 pending_player = 0;
+    // A first sighting copies a mesh into the vertex pool. Subsequent draws refer to its cache
+    // entry, which an extra frame may already have populated. Hash the actual vertices in draw
+    // order so cache residency can neither create false differences nor hide moving geometry.
+    static u64 vertices(const graphics::DrawList& list, size_t start, bool sprites_only, u64 hash = 0) {
+        using namespace graphics;
+        for (size_t i = start; i < list.commands.size(); ++i) {
+            const auto& cmd = list.commands[i];
+            if (cmd.op == Cmd::Draw) {
+                hash = hash_wide(list.vertices.data() + cmd.a, sizeof(Vertex) * cmd.count, hash);
+            } else if (!sprites_only && (cmd.op == Cmd::DrawMesh || cmd.op == Cmd::DrawFill)) {
+                hash = hash_wide(list.vertices.data() + cmd.a, sizeof(Vertex) * cmd.d, hash);
+            } else if (!sprites_only && cmd.op == Cmd::DrawCached) {
+                const auto& mesh = *list.cached[cmd.a];
+                if (!(cmd.c & 1)) {
+                    hash = hash_wide(mesh.vertices.data(), sizeof(Vertex) * mesh.vertices.size(), hash);
+                } else {
+                    auto dual = mesh.vertices;
+                    for (size_t j = 0; j < dual.size(); ++j) dual[j].u = mesh.uv2[2*j], dual[j].v = mesh.uv2[2*j+1];
+                    hash = hash_wide(dual.data(), sizeof(Vertex) * dual.size(), hash);
+                }
+            }
+        }
+        return hash;
+    }
+    void finish_task(const graphics::DrawList& list) {
+        if (current && player && current->target == 0x001e13f0) {
+            // Unlike a mesh in camera space the player's root isolates steering from the
+            // camera follow, animation and visibility changes.
+            const auto read = [&](u32 offset) { return system::guest_read<float>(player + offset); };
+            current->sample.point = Task::Motion{tick, in_extra ? cpu::g_frame_fraction : 1.f,
+                                          read(0x30), read(0x34), read(0x38), read(0), read(8), {}};
+        }
+        if (current && list.draws > draw_start) {
+            auto& sample = current->sample;
+            if (trace_motion && !sample.point && mesh_start < list.meshes.size()) {
+                const auto& m = list.meshes[mesh_start].model_view;
+                sample.point = Task::Motion{tick, in_extra ? cpu::g_frame_fraction : 1.f,
+                                              m[12], m[13], m[14], m[0], m[2], {}};
+                // Monitor child transforms separately. A moving body or camera can mask a
+                // held attachment in the hash of the character pass as a whole.
+                if (current->target == 0x0019e330 && player && system::guest_ram_range(player, 0x3f0)) {
+                    for (u32 slot = player + 0x3b4; slot < player + 0x3f0; slot += 12) {
+                        const u32 model = system::rd32(slot + 4);
+                        if (!(system::guest_read<u8>(slot) & 1) || !model || !system::guest_ram_range(model, 0x40)) continue;
+                        auto& hash = sample.point->attachments;
+                        hash = hash_wide(system::guest_ptr(model), 0x40, hash);
+                    }
+                }
+                for (size_t i = command_start; i < list.commands.size(); ++i) {
+                    const auto& cmd = list.commands[i];
+                    if ((cmd.op == graphics::Cmd::DrawMesh || cmd.op == graphics::Cmd::DrawCached) && cmd.handle) {
+                        sample.point->pose = hash_wide(list.bones.data() + 12 * cmd.reserved,
+                                                         sizeof(float) * 12 * cmd.handle);
+                        break;
+                    }
+                }
+                // The first mesh can change as objects enter the view. Track the actual view
+                // direction too, from the same RenderWare matrix that camera_transform reads.
+                const u32 camera = system::graphics_state().camera.address;
+                if (camera && system::guest_ram_range(camera, 0x60)) {
+                    const float x = system::guest_read<float>(camera + 0x20);
+                    const float z = system::guest_read<float>(camera + 0x40);
+                    if (std::isfinite(x) && std::isfinite(z) && (x || z))
+                        sample.point->yaw = std::atan2(static_cast<double>(z), x);
+                }
+            }
+            auto append = [&](const auto& v, size_t start) {
+                if (start < v.size())
+                    sample.hash = hash_wide(v.data() + start, (v.size() - start) * sizeof(v.front()), sample.hash);
+            };
+            append(list.bones, bone_start);
+            append(list.meshes, mesh_start);
+            sample.hash = vertices(list, command_start, false, sample.hash);
+            sample.draws += list.draws - draw_start;
+        }
+        current = nullptr;
+        draw_start = list.draws;
+        bone_start = list.bones.size();
+        mesh_start = list.meshes.size();
+        command_start = list.commands.size();
+    }
+    void reset_sample() {
+        for (auto& [id, t] : tasks) t.sample = pending_task ? t.pending : Task::Sample{};
+        current = pending_task;
+        player = pending_player;
+        pending_task = nullptr;
+        pending_player = 0;
+        in_extra = false;
+    }
+    void finish_sample(bool visible) {
+        // Track layers present on consecutive ticks. A static HUD needs no rate adjustment.
+        for (auto& [id, t] : tasks) {
+            if (visible && t.sample.point) t.motion.push_back(*t.sample.point);
+            const u64 h = t.sample.draws ? t.sample.hash : 0;
+            if (visible) {
+                if (h) ++t.displayed;
+                if (h && t.last_display && h != t.last_display) ++t.changed;
+                t.last_display = h;
+            }
+            if (in_extra) {
+                t.extra_calls += t.sample.calls;
+                t.extra_draws += t.sample.draws;
+                if (!between) t.first_extra = h;
+                else if (h != t.first_extra) t.changed_between = true;
+            } else {
+                t.draws += t.sample.draws;
+                if (h) t.draw_hash = hash_wide(&h, sizeof(h), t.draw_hash);
+                if (t.previous && h) {
+                    if (h != t.previous) ++t.moving;
+                    if (between && !t.changed_between) {
+                        if (!t.first_extra) ++t.missing;
+                        else if (h != t.previous && (t.first_extra == h || t.first_extra == t.previous)) ++t.stalled;
+                    }
+                }
+                t.previous = h;
+                t.changed_between = false;
+            }
+        }
+        between = in_extra ? between + 1 : 0;
+        reset_sample();
+    }
+    void call(u32 target, u32 pc) {
+        using namespace system;
+        auto& g = graphics_state();
+        if (g.presents + 1 < first) return;
+        // An external action can cancel a partial pass before it reaches present.
+        if (in_extra && !cpu::g_frame_fraction) reset_sample();
+        if (pc == 0x0019405c) {
+            if (!hashing_audio && !perf::recorder()) {
+                auto& s = services();
+                s.audio->mixer.set_hash_window(audio::Mixer::samples_at(s.kernel.now()), UINT64_MAX);
+                hashing_audio = true;
+            }
+            // A second scheduler pass can start before a flip. Those sprites belong
+            // to the committed list as well as every additional sample of that list.
+            const bool suspend = !in_extra && cpu::g_frame_fraction && current;
+            if (suspend) {
+                pending_task = current;
+                pending_player = player;
+            }
+            finish_task(g.list);
+            if (suspend)
+                for (auto& [id, t] : tasks) t.pending = t.sample;
+            in_extra = cpu::g_frame_fraction != 0;
+            const u32 task = rd32(0x007d2cf0 - 0x4c68);
+            if (!guest_ram_range(task, 0x68)) return;
+            std::string name = guest_string(task, 24);
+            for (auto& c : name) if (c < 32 || c > 126) c = '?';
+            auto& t = tasks[{name, target}];
+            current = &t;
+            t.name = name;
+            t.priority = rd32(task + 0x20);
+            t.target = target;
+            tick = g.presents + 1;
+            if (trace_motion && target == 0x001e13f0) {
+                // rotate pc -> rotation data -> collision task -> controller -> model
+                u32 address = task;
+                for (u32 offset : {0x3cu, 0x44u, 0x3cu, 0x10u}) {
+                    if (!address || !guest_ram_range(address, offset + 4)) { address = 0; break; }
+                    address = rd32(address + offset);
+                }
+                if (address && guest_ram_range(address, 0x40)) player = address;
+            }
+            if (in_extra) ++t.sample.calls;
+            else {
+                ++t.calls;
+                if (t.last != tick) ++t.frames;
+                t.last = tick;
+            }
+        } else if (current && !cpu::g_frame_fraction && target < 0x00490000) {
+            ++current->callbacks[{pc, target}];
+        }
+    }
+    // A recurring update must read back the preceding tick's value at the same destination.
+    // Ignore scratch, the guest stack and library internals. Never walk a guest memory range.
+    void store(u32 address, u32 bytes, u32 pc, u32 value) {
+        if (!current || in_extra || !pc || pc >= 0x00460000 || bytes > 4 || address < 0x00600000 || address >= 0x01ff0000 ||
+            pc == 0x001940e0 || pc == 0x001940e4) return;
+        current->state_hash = ((current->state_hash ^ (u64{pc} << 32 | value)) * 1099511628211ull) ^ address;
+        u32 old = 0;
+        std::memcpy(&old, system::guest_ptr(address), bytes);
+        if (value == old) return;
+        const u32 mask = UINT32_MAX >> ((4 - bytes) * 8);
+        const u32 delta = (value - old) & mask;
+        const bool integer = delta == 1 || delta == mask;
+        double step = delta == 1 ? 1.0 : -1.0;
+        if (!integer) {
+            if (bytes != 4) return;
+            const float a = std::bit_cast<float>(old), b = std::bit_cast<float>(value);
+            step = static_cast<double>(b) - a;
+            if (!(std::abs(step) >= 1e-7 && std::abs(step) <= 10000 && std::abs(a) < 1e6)) return;
+        }
+        auto& counter = current->counters[u64{pc} << 32 | address];
+        if (counter.tick + 1 == tick && counter.last == old && counter.floating == !integer) ++counter.hits;
+        counter.last = value;
+        counter.tick = tick;
+        counter.step = step;
+        counter.floating = !integer;
+    }
+    void present(const graphics::DrawList& list) {
+        finish_task(list);
+        const bool measuring = tick && tick >= first;
+        if (!measuring && (cpu::g_frame_fraction || system::graphics_state().presents + 1 != first)) return;
+        const bool visible = cpu::g_frame_fraction || system::services().frame_rate.show_tick;
+        const bool additional = between != 0;
+        if (measuring) finish_sample(visible);
+        auto digest = [](const auto& v) { return hash_wide(v.data(), v.size() * sizeof(v.front())); };
+        const u64 b = digest(list.bones), m = digest(list.meshes), s = vertices(list, 0, true);
+        if (measuring && visible) {
+            // A high frame count alone cannot distinguish smooth motion from repeated short
+            // steps and periodic jumps. Measure the game time represented by consecutive images.
+            const double time = static_cast<double>(tick - 1) + (cpu::g_frame_fraction ? cpu::g_frame_fraction : 1.f);
+            if (displayed) {
+                const double step_ms = (time - last_sample) * 1001.0 / 30;
+                if (displayed == 1 || step_ms < min_step_ms) min_step_ms = step_ms;
+                if (step_ms > max_step_ms) max_step_ms = step_ms;
+            }
+            last_sample = time;
+            ++displayed;
+            if (sampled && (b != bones || m != meshes || s != sprites)) {
+                ++changed;
+                if (additional) ++changed_extra;
+            }
+            if (sampled && b != bones) ++bone_changes;
+            if (sampled && m != meshes) ++mesh_changes;
+            if (sampled && s != sprites) ++sprite_changes;
+        }
+        if (!cpu::g_frame_fraction && measuring) {
+            ++full;
+            const u64 values[] = {b, m, s};
+            full_hash = hash_wide(values, sizeof(values), full_hash);
+        }
+        if (visible) {
+            bones = b, meshes = m, sprites = s;
+            sampled = true;
+        }
+    }
+    std::vector<std::string> differences(const FrameAudit& original) const {
+        std::vector<std::string> issues;
+        if (!full || full != original.full) issues.emplace_back("tick count");
+        if (full_hash != original.full_hash) issues.emplace_back("draws at original ticks");
+        if (audio_hash.empty() || audio_hash != original.audio_hash) issues.emplace_back("mixed audio");
+        for (const auto& [id, t] : original.tasks) {
+            const auto it = tasks.find(id);
+            if (it == tasks.end() || t.calls != it->second.calls || t.state_hash != it->second.state_hash ||
+                t.draws != it->second.draws || t.callbacks != it->second.callbacks || t.draw_hash != it->second.draw_hash)
+                issues.push_back(t.name + " " + hex32(t.target));
+        }
+        for (const auto& [id, t] : tasks)
+            if (t.calls && !original.tasks.contains(id)) issues.push_back(t.name + " " + hex32(t.target));
+        return issues;
+    }
+    void report(JsonWriter& out) {
+        out.key("timing").begin_object().field("ticks", full).field("output_frames", displayed)
+           .field("changed_frames", changed).field("extra_frames", displayed - std::min(full, displayed));
+        out.field("min_game_step_ms", min_step_ms).field("max_game_step_ms", max_step_ms);
+        out.field("changed_extra_frames", changed_extra).field("bone_changes", bone_changes).field("mesh_changes", mesh_changes)
+           .field("sprite_changes", sprite_changes).field("tick_draw_hash", std::format("{:016x}", full_hash))
+           .field("audio_sha256", audio_hash).end_object();
+        std::vector<const Task*> gaps;
+        for (const auto& [id, t] : tasks) if (t.missing || t.stalled) gaps.push_back(&t);
+        std::ranges::stable_sort(gaps, [](auto a, auto b) {
+            return std::tie(a->missing, a->stalled) > std::tie(b->missing, b->stalled);
+        });
+        out.key("motion_gaps").begin_array();
+        for (const auto* t : gaps)
+            out.begin_object().field("name", t->name).field("function", hex32(t->target))
+               .field("missing_ticks", t->missing).field("held_ticks", t->stalled).end_object();
+        out.end_array();
+        out.key("frame_audit").begin_array();
+        for (const auto& [key, t] : tasks) {
+            out.begin_object().field("name", t.name).field("priority", t.priority).field("function", hex32(t.target));
+            out.field("frames", t.frames).field("calls", t.calls).field("draws", t.draws);
+            out.field("extra_calls", t.extra_calls).field("extra_draws", t.extra_draws);
+            out.field("moving_ticks", t.moving);
+            if (t.displayed) out.field("displayed_frames", t.displayed).field("changed_frames", t.changed);
+            if (!t.motion.empty()) {
+                out.key("motion").begin_array();
+                for (const auto& p : t.motion) {
+                    out.begin_object().field("tick", p.tick).field("phase", p.phase)
+                        .field("x", p.x).field("y", p.y).field("z", p.z)
+                        .field("right_x", p.right).field("right_z", p.forward);
+                    if (p.yaw) out.field("camera_yaw_rad", *p.yaw);
+                    if (p.pose) out.field("bone_hash", std::format("{:016x}", p.pose));
+                    if (p.attachments) out.field("attachment_hash", std::format("{:016x}", p.attachments));
+                    out.end_object();
+                }
+                out.end_array();
+            }
+            out.field("tick_write_hash", std::format("{:016x}", t.state_hash));
+            std::map<u32, Counter> by_site;
+            for (const auto& [id, counter] : t.counters) {
+                if (counter.hits < 2) continue;
+                auto& best = by_site[static_cast<u32>(id >> 32)];
+                if (best.hits < counter.hits) best = counter;
+            }
+            out.key("recurring_updates").begin_array();
+            for (const auto& [pc, counter] : by_site)
+                out.begin_object().field("site", hex32(pc)).field("repeats", counter.hits)
+                   .field("type", counter.floating ? "float" : "integer").field("last_step", counter.step).end_object();
+            out.end_array();
+            out.key("callbacks").begin_array();
+            for (const auto& [pair, count] : t.callbacks)
+                out.begin_object().field("site", hex32(pair.first)).field("target", hex32(pair.second)).field("calls", count).end_object();
+            out.end_array().end_object();
+        }
+        out.end_array();
+    }
+};
+thread_local FrameAudit* audit = nullptr;
+
 // What the census knows about the guest function that holds `pc`.
 void describe_function(JsonWriter& out, std::string_view key, const ee::Analysis& analysis,
                        const std::map<u32, NamedFunction>& named, u32 pc) {
@@ -139,8 +499,21 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     program.services.iso = paths.iso.empty() ? find_iso(paths.root) : paths.iso;
     program.services.knowledge = paths.knowledge;
     program.services.trace_calls = options.contains("trace-calls");
+    if (const auto it = options.find("fps"); it != options.end()) {
+        const std::string& value = it->second;
+        double hz = 0;
+        const auto end = value.data() + value.size();
+        auto result = std::from_chars(value.data(), end, hz);
+        if (result.ec != std::errc{} || result.ptr != end || !(hz >= 30 && hz <= 1000))
+            fail("run --fps wants a rate from 30 to 1000 Hz");
+        program.services.fps_millihz = static_cast<u32>(std::round(hz * 1000));
+    }
+    if (const auto it = options.find("fps-from"); it != options.end())
+        program.services.fps_from = std::max<u64>(1, std::stoull(it->second));
     if (const auto it = options.find("frames"); it != options.end())
         program.services.frame_limit = std::stoull(it->second);
+    if (const auto it = options.find("ticks"); it != options.end())
+        program.services.tick_limit = std::stoull(it->second);
     program.services.card_directory = system::scratch_card_directory(paths.local);
     // The scratch card starts with a copy of these saves (a folder holding save folders, such as a copy of
     // data/user/memcards/slot1): scripted runs can load a save instead of playing up to it.
@@ -263,8 +636,38 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
                 vu1->set_running(vu1_compare->machine_needed_after(vu1_compare->presents_seen()));
             };
     }
+    FrameAudit timing, reference;
+    const bool compare = options.contains("check-timing");
+    if (compare && (!options.contains("frame-audit") || !program.services.tick_limit || !program.services.fps_millihz ||
+                    program.services.frame_limit || vu1))
+        fail("run --check-timing needs --frame-audit, --ticks and --fps without --frames, --perf-capture or --vu-check");
+    if (const auto it = options.find("frame-audit"); it != options.end()) {
+        audit = &timing;
+        timing.trace_motion = options.contains("motion-trace");
+        if (!it->second.empty()) timing.first = std::stoull(it->second);
+        program.services.audit_from = timing.first;
+        program.services.store_observer = [](u32 a, u32 bytes, u32 pc, u32 value) { audit->store(a, bytes, pc, value); };
+        program.services.call_observer = [](u32 target, u32 pc) { audit->call(target, pc); };
+        program.services.present_observer = [previous = program.services.present_observer](const graphics::DrawList& list) {
+            audit->present(list);
+            if (previous && !cpu::g_frame_fraction) previous(list);
+        };
+        if (!recorder) program.on_finish = [](system::Services& s) { audit->audio_hash = s.audio->mixer.hash_hex(); };
+    }
+    std::optional<system::ProgramOutcome> original;
+    if (compare) {
+        reference.first = timing.first;
+        audit = &reference;
+        auto base = program;
+        base.services.render = false;
+        base.services.fps_millihz = 0;
+        base.services.audio_capture.clear();
+        original = system::run_program(image, guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008, base);
+        audit = &timing;
+    }
     system::ProgramOutcome outcome =
         system::run_program(image, guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008, program);
+    audit = nullptr;
     perf::g_recorder.store(nullptr);
     const system::RunResult& r = outcome.result;
     std::optional<perf::CaptureData> capture;
@@ -274,13 +677,25 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
         write_text(paths.local / "reports" / std::format("perf_{}.json", recorder->options().name), perf::capture_json(*capture));
     }
 
-    const bool clean = r.stop && ((r.stop->reason == StopReason::Exit && r.stop->arg0 == 0) ||
-                                  (r.stop->reason == StopReason::Frames && program.services.frame_limit != 0));
+    std::vector<std::string> differences;
+    if (original) {
+        differences = timing.differences(reference);
+        if (!original->result.stop || original->result.stop->reason != StopReason::Frames ||
+            original->result.cycles != r.cycles) differences.emplace_back("original run or clock");
+    }
+    const bool clean = differences.empty() && r.stop && ((r.stop->reason == StopReason::Exit && r.stop->arg0 == 0) ||
+                                  (r.stop->reason == StopReason::Frames && (program.services.frame_limit || program.services.tick_limit)));
     out.begin_object();
     out.field("ok", clean);
     out.field("ended", r.stop ? stop_reason_name(r.stop->reason) : "no_stop");
     out.field("entry", "0x00100008").field("host_seconds", outcome.seconds);
     out.field("watchdog_fired", outcome.watchdog_fired);
+    if (original) {
+        out.key("timing_differences").begin_array();
+        for (const auto& d : differences) out.value(d);
+        out.end_array();
+    }
+    if (options.contains("frame-audit")) timing.report(out);
     if (capture) {
         // The report carries the summary; the file perf_<name>.json has the per-present rows and the profile.
         perf::CaptureData brief = *capture;

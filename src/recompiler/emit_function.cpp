@@ -198,7 +198,16 @@ void FunctionEmitter::tally(const Insn& in, u32 pc, bool supported) {
 
 std::string FunctionEmitter::insn_statement(u32 pc, const Insn& in, bool count, bool top_level) {
     if (in.word == 0) return {};
-    const auto result = emit_insn(ctx_, in, pc, mem_ref(pc));
+    // The small map projects the floor and each icon separately. Keep the same precision
+    // for both. Only remove round trips to whole pixels, never conversions used as indices.
+    bool map_pixel = false;
+    if (pc >= 0x00429ef0 && pc < 0x0042fc00 && (in.op == Op::CVT_W_S || in.op == Op::CVT_S_W)) {
+        const u32 cast = in.op == Op::CVT_W_S ? pc : pc - 4;
+        const auto project = insn_at(cast - 4), truncate = insn_at(cast), expand = insn_at(cast + 4);
+        map_pixel = project.op == Op::MSUB_S && truncate.op == Op::CVT_W_S && expand.op == Op::CVT_S_W &&
+                    project.sa == truncate.rd && truncate.sa == expand.rd;
+    }
+    const auto result = emit_insn(ctx_, in, pc, mem_ref(pc), map_pixel);
     if (count && (primary_ || (!result && info_.bound.contains(f_.start)))) {
         tally(in, pc, result.has_value());
         if (result && result->hardware) ++state_.report.hardware_sites;
@@ -275,10 +284,21 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
         case Op::JAL: {
             const u32 target = jump_target(in, pc);
             falls = true;
-            const std::string call =
+            std::string call =
                 reach(target, pc) == Reach::Unknown
                     ? std::format("stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(pc), hex32(target))
                     : std::format("{}{}(c);{}", kWriteBack, function_name(target), kReload);
+            // Small steering changes go directly to the matrix setter instead of the turn task.
+            if (pc == 0x001e0e30 && target == 0x001ad9e0)
+                call = std::format("{}if (g_frame_fraction > 0 && g_frame_fraction < 1) "
+                                   "p3fes::system::motion::steer(static_cast<u32>({})); else {}(c);{}",
+                                   kWriteBack, spell_.gpr(17), function_name(target), kReload);
+            // Only the pose evaluation consumes a fractional phase. The preceding comparison
+            // selects the active animation using the original clock.
+            if (pc == 0x003135dc && target == 0x004b7510)
+                call = std::format("{}if (g_frame_fraction) c.fpr[12] = p3fes::system::motion::transition_phase("
+                                   "c.fpr[12], static_cast<u32>({})); {}(c);{}",
+                                   kWriteBack, spell_.gpr(18), function_name(target), kReload);
             node_.clears = true;
             node_.call_targets.push_back(target);
             callees_.insert(target);
@@ -328,8 +348,15 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
     }
 
     // Conditional branches, with and without a link and in their likely forms.
-    const Condition cond = branch_condition(in, pc, spell_);
+    Condition cond = branch_condition(in, pc, spell_);
     const u32 target = branch_target(in, pc);
+    // mcProc ends in a shared fade/window update. Its state machine above that
+    // point owns the memory card and input. Run only the visual tail on display steps.
+    if (pc == 0x0041e850 && target == 0x0041e9ec)
+        cond.expr = "g_frame_fraction || (" + cond.expr + ")";
+    // Keep the outgoing layer alive through the last fraction of a menu cross-fade.
+    if (pc == 0x0011f9b4 || pc == 0x0011fb90 || pc == 0x00120d44)
+        cond.expr = "(g_frame_fraction > 0 && g_frame_fraction < 1) || (" + cond.expr + ")";
     const bool likely = is_likely(in.op);
     if (is_link(in.op)) {
         falls = true;
@@ -431,6 +458,14 @@ GeneratedFunction FunctionEmitter::run() {
     // The safe point comes before the registers are loaded: nothing is written back yet.
     text += ctx_.block_safe_points ? std::format("safe_point(c, {});\n", hex32(entry_))
                                    : std::format("poll(c, {});\n", hex32(entry_));
+    // The start of the active task list, before its first update (knowledge/frame_rate.md).
+    if (entry_ == 0x00194100) text += "if (g_frame_hook) g_frame_hook(c);\n";
+    if (entry_ == 0x0018b700)
+        text += "if (g_frame_fraction) p3fes::system::motion::panel_clock(static_cast<u32>(c.gpr[4].lo));\n";
+    // Footsteps, menu sound cues and the sprite file queue run once per committed tick.
+    // 2D Draw Begin pumps the queue at 0x00198abc before the separate sprite draw.
+    if (entry_ == 0x001da020 || entry_ == 0x0010a4e0 || entry_ == 0x001120c0)
+        text += "if (g_frame_fraction) return;\n";
     // An observed function calls its native first, with the registers it was called with (they are in the context).
     if (primary_ && entry_ == f_.start)
         if (const auto observed = info_.observed.find(f_.start); observed != info_.observed.end())
@@ -590,11 +625,14 @@ GeneratedFunction emit_thunk(const BindingRow& row, const Function& f, ProgramSt
     ++state.report.bound_functions;
     state.report.bound_instructions += f.instructions;
     std::string body;
-    if (row.kind == "native" || row.kind == "iop")
+    if (row.kind == "native" || row.kind == "iop") {
         body = std::format("    p3fes::perf::ZoneScope zone_(p3fes::perf::Zone::{});\n    p3fes::system::natives::{}(c);\n",
                            p3fes::perf::kZoneEnumerators[static_cast<size_t>(p3fes::perf::zone_for_native(row.native))],
                            row.native);
-    else if (row.kind == "unbound")
+        // A partial step can issue draws, but an external effect must wait for the complete tick.
+        if (!row.native.starts_with("rw_") && !row.native.starts_with("game_") && row.native != "sky_queue_run")
+            body = std::format("    require_full_tick({});\n", hex32(f.start)) + body;
+    } else if (row.kind == "unbound")
         body = std::format("    unbound_function(c, {}, {:?});\n", hex32(f.start), row.name);
     else
         body = "    // intentionally empty (knowledge/platform-bindings.tsv)\n    (void)c;\n";

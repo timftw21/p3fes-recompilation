@@ -233,6 +233,8 @@ public:
     // The frame was recorded in widescreen (an enhancement, render_rules.md R-WIDE): its display cameras were widened, so
     // the renderer draws it anamorphic and presents it at 16:9. Set by the recorder when the list is handed over.
     bool widescreen = false;
+    u32 fps_millihz = 0;
+    bool offscreen_tick = false; // finish the game's render targets between two display samples
 
     // The state the next draw uses; appended as a SetState command only when it differs from the current one.
     // Returns true when a command was appended.
@@ -370,8 +372,7 @@ public:
         return first;
     }
 
-    void clear() {
-        commands.clear();
+    void clear_draws() {
         meshes.clear();
         fills.clear();
         normals.clear();
@@ -382,9 +383,20 @@ public:
         generation = ++generations;
         states.clear();
         vertices.clear();
+        draws = state_changes = 0;
+    }
+    // Preserve resource registrations and uploads for the next submitted list. Their handles
+    // remain resident even if a simulation tick has no presentation of its own.
+    void discard_draws() {
+        std::erase_if(commands, [](const Command& c) { return c.op > Cmd::Upload; });
+        clear_draws();
+    }
+    void clear() {
+        offscreen_tick = false;
+        clear_draws();
+        commands.clear();
         pool.clear();
         upload_ends.clear();
-        draws = state_changes = 0;
     }
 
     u32 draws = 0, state_changes = 0;

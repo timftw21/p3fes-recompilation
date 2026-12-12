@@ -107,6 +107,14 @@ commands:
                                              screenshots and fingerprints are of the scaled image)
              --widescreen                    16:9 (an enhancement, G-WIDE and R-WIDE): the display cameras widened,
                                              2D kept in the 4:3 area, screenshots and fingerprints at 16:9
+             --fps <hz> [--fps-from <tick>]  run higher-rate movement and drawing after this original game tick
+             --ticks <n>                     end after n original ticks at any rate (input scripts also count ticks)
+             --frame-audit <first tick>      list active tasks and recurring time steps, measure additional motion
+                                             and fingerprint the original updates. Use --no-render for a fast pass.
+             --motion-trace                  include the first mesh's position and orientation per task and frame
+                                             in --frame-audit for inspecting motion over a short interval
+             --check-timing                  compare --frame-audit with a second run at the original rate for the
+                                             same --ticks and inputs. Report changed tasks, draws, clock and audio.
              --selftest fault|threads|services|graphics|render|audio|cards|input|play|all
                                              prove that a host fault in the guest window becomes a stop report, that
                                              the kernel's scheduler, context switch, interrupts and virtual clock

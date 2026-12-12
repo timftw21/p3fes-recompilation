@@ -7,6 +7,7 @@
 #include "common/bytes.h"
 #include "cpu/context.h"
 #include "cpu/layout.h"
+#include "cpu/runtime.h"
 
 namespace p3fes::system {
 
@@ -22,7 +23,10 @@ template <class T> inline T guest_read(u32 address) {
     std::memcpy(&value, guest_ptr(address), sizeof(T));
     return value;
 }
-template <class T> inline void guest_write(u32 address, T value) { std::memcpy(guest_ptr(address), &value, sizeof(T)); }
+template <class T> inline void guest_write(u32 address, T value) {
+    if (__builtin_expect(cpu::g_frame_fraction != 0, 0)) cpu::g_store_hook(address, sizeof(T), 0, 0);
+    std::memcpy(guest_ptr(address), &value, sizeof(T));
+}
 
 inline u32 rd32(u32 address) { return guest_read<u32>(address); }
 inline u64 rd64(u32 address) { return guest_read<u64>(address); }

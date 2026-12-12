@@ -750,12 +750,6 @@ with every enhancement off, and each enhancement gets scenarios of its own.
 Each one is a native source change, compiled ahead of time and tied to
 verified addresses in knowledge/. Game code is never patched at runtime.
 
-- Higher frame rates: game logic keeps its original update rate unless
-  executable evidence shows its timing scales, so battle, Shuffle Time and
-  event timing stay exact. The extra frames interpolate camera, RenderWare
-  frame, sprite, UI and effect transforms between game updates, up to any
-  frame cap or unlimited. Establish the game's timing model first: fixed
-  step or delta time, and where its timers live.
 - Widescreen and ultrawide: widen RenderWare's camera view window and the
   game's own culling. Keep each HUD and menu element anchored as designed, to
   the 4:3 area or to the screen edge. Movies and full-screen 2D art stay

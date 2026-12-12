@@ -34,6 +34,17 @@ using CallTraceHandler = void (*)(u32 target, u32 pc);
 extern CallTraceHandler g_call_trace;
 void set_call_trace(CallTraceHandler handler);
 
+// Optional EE-thread hooks for the task scheduler and writes made during a partial time step or a timing audit.
+// A partial step can change guest memory temporarily, but cannot issue a kernel call or an external request.
+extern GuestFn g_frame_hook;
+using StoreHook = void (*)(u32 address, u32 bytes, u32 pc, u32 value);
+extern StoreHook g_store_hook;
+extern float g_frame_fraction; // zero outside a partial step
+struct FullTickRequired { u32 pc; };
+inline void require_full_tick(u32 pc) {
+    if (__builtin_expect(g_frame_fraction != 0, 0)) throw FullTickRequired{pc};
+}
+
 // The function an indirect call or jump goes to; stops with UnknownIndirectTarget at `pc` for an address that
 // is not a verified target.
 inline GuestFn resolve_function(u32 target, u32 pc) {

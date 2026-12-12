@@ -105,6 +105,8 @@ private:
     u32 capture_w_ = 0, capture_h_ = 0;
     mutable std::string error_;
     double list_start_ms_ = 0;
+    u64 next_frame_ns_ = 0;
+    u32 paced_millihz_ = 0;
     LiveStats stats_;
     void record_stats(render::Renderer& renderer, double render_ms);
 };

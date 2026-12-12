@@ -12,7 +12,7 @@
   <em>From the creator of the <a href="https://github.com/timftw21/switchTTYD-recompilation">Paper Mario: The Thousand-Year Door</a>, <a href="https://github.com/timftw21/burnout2-recompilation">Burnout 2</a>, <a href="https://github.com/timftw21/scoobymm-recompilation">Scooby-Doo! Mystery Mayhem</a> and <a href="https://github.com/timftw21/smbd-recompilation">Super Monkey Ball Deluxe</a> recompilations.</em>
 </p>
 
-New Moon is an unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements planned. The game's code is translated to C++ ahead of time, and everything it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively where the game calls it. Nothing emulates PlayStation 2 hardware. This fan project is independent of Atlus, SEGA and Sony.
+New Moon is an unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. The game's code is translated to C++ ahead of time, and everything it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively where the game calls it. Nothing emulates PlayStation 2 hardware. This fan project is independent of Atlus, SEGA and Sony.
 
 **There are no downloads.** You build the game yourself from your own copy of the disc. Game files and compiled game code are not distributed here. See [Legal](#legal).
 
@@ -47,7 +47,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - The Journey from its opening through the first days in April: the dialogue with the speakers' portraits, the dormitory, the walk to school, the school, the Dark Hour and the first battle tutorial in Tartarus.
 - The Answer starts and plays its opening scenes.
 - 3D with lighting, fog, skinned characters, RenderWare's material effects (light maps, environment maps and UV transforms) and the protagonist's shadow, checked against footage from real hardware.
-- The game's own pace: 30 frames a second on a virtual 59.94 Hz NTSC display, shown at 4:3 in any window size.
+- The original 29.97 fps at 4:3 by default, with optional higher frame rates, widescreen and internal resolution scaling. Extra frames run the game's movement, animation and drawing code without interpolation. The same setting covers held items, menu transitions and the field HUD.
 - Sound: one native 48 kHz mixer with a synthesizer for the game's sound kit, ADX music and voices, and the game's Sofdec movies.
 - Keyboard and controller input with rebinding and rumble. A controller's round stick gate is mapped onto the DualShock 2's square one, so diagonals run as they do on the console.
 - Memory cards as folders, with `.psu` saves and whole 8 MB `.ps2` card images (the PCSX2 format) imported and exported. Card images have not yet been checked against ones made by PCSX2 or a console.
@@ -59,7 +59,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - The rest of the renderer: point and spot lights, the game's own VU1 programs and native geometry.
 - Visual and audio comparisons against real-hardware footage across the game.
 - Performance across the game, toward the 360 fps benchmark target (2.778 ms a frame). The two benchmarked 3D scenes, the dormitory at night and the school lobby, take 1.5 and 2.7 ms on the reference machine.
-- Enhancements, such as higher frame rates and widescreen.
+- Checking higher frame rates and widescreen in more scenes, including battles. See [frame timing and coverage](knowledge/frame_rate.md).
 - Linux through Proton, later. Windows comes first.
 
 ## Building the game (Windows x64)
@@ -103,9 +103,9 @@ To update, close the game, pull the new source and run `.\Install.cmd` again. Yo
 
 Press **F1** to open settings, or on a controller the **Guide** button or **Back + Start + L1 + R1** together. The game and its sound keep running while settings are open; the game gets the controls back when they close. **Restart game** in the settings starts the game again from the beginning. Preferences save automatically to `data\user\settings.json`.
 
-- **Display:** windowed, borderless or fullscreen, the monitor, the window size and vertical sync. The game is shown at 4:3 and pillarboxed in any window size. It keeps its own pace on any monitor; vertical sync only decides whether frames tear.
+- **Display** lets you choose the window mode, monitor, window size and vertical sync. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
 - **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.
-- **Enhancements:** the **Original** switch. There are no enhancements yet. Each will be off by default, and all of them will stay off while Original is on.
+- Under **Enhancements**, turn off **Original** to change internal resolution, widescreen or the frame rate. Pick a fixed rate or **Match monitor** to follow the display the window is on. F3 shows the measured rate. Movies keep their recorded speed.
 - **Audio:** volume and the output device.
 - **Controls:** rebind keys and controller buttons, show PlayStation labels or positions, rumble strength and the stick dead zone.
 - **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves, or delete them.
@@ -173,6 +173,7 @@ See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/README.md) and [THI
 | `selftest`, `verify`, `extract`, `census`, `inspect` | Check the tools, verify the disc, unpack and index it, and inspect the executable |
 | `recompile --stage all` | Translate the game's code into `data\local\generated\`. `Build.cmd` then compiles it into the tools and the game |
 | `run --headless` | Run the translated game offscreen and report how it ended. `--frames N`, `--screenshots 1,100,last`, `--input <script>` and `--audio-capture <file.wav>` stop, picture, drive and record it |
+| `run --headless --fps 120 --ticks 1200 --frame-audit 1100 --check-timing` | Compare [task timing and motion](knowledge/frame_rate.md) against an original-rate run. Use `--no-render` for quick checks. Input scripts count original ticks at every rate. |
 | `run --selftest <name>` | Check the scheduler (`threads`), the native services (`services`), the graphics bindings (`graphics`), the renderer (`render`), the audio (`audio`) and the play parts (`cards`, `input`, `play`) |
 | `boot --plan` | List the kernel calls, IOP calls and hardware accesses ahead of the boot path, with their binding status |
 | `cpu --model`, `cpu --mmi`, `cpu --unicorn`, `cpu --unicorn-functions` | Check the translated CPU code against exact models and against Unicorn |

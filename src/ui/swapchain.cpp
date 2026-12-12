@@ -94,9 +94,9 @@ bool SwapChain::resize(u32 width, u32 height) {
     return make_view();
 }
 
-bool SwapChain::ready() {
+bool SwapChain::ready(u32 timeout_ms) {
     if (!chain_ || !latency_) return chain_ != nullptr;
-    return WaitForSingleObjectEx(latency_, 0, FALSE) == WAIT_OBJECT_0;
+    return WaitForSingleObjectEx(latency_, timeout_ms, FALSE) == WAIT_OBJECT_0;
 }
 
 HRESULT SwapChain::present(bool vsync) {
