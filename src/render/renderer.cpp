@@ -14,6 +14,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <condition_variable>
@@ -230,6 +232,7 @@ struct Renderer::Impl {
 
     // The render thread.
     std::thread thread;
+    inline static thread_local Impl* render_thread = nullptr;
     std::mutex mutex;
     std::recursive_mutex context_mutex; // immediate context and results, including calls made by the frame sink
     std::condition_variable wake, idle;
@@ -459,46 +462,62 @@ struct Renderer::Impl {
                        "CreateShaderResourceView(dummy)"))
                 return false;
         }
-        warm();
+        if (!warm()) {
+            why = "could not prepare the renderer's startup draws";
+            return false;
+        }
         return true;
     }
 
-    // Every shader and state is used once before the first frame (DESIGN.txt section 4: warmed at start-up).
-    void warm() {
+    // Exercise each embedded shader before the first frame, using the same bindings as a real draw.
+    bool warm() {
+        if (!ensure_vertex_buffer(3)) return false;
+        const GpuVertex v[3] = {{{0, 0, 1}, 1}, {{8, 0, 1}, 1}, {{0, 8, 1}, 1}};
+        upload_vertices(v, 3);
+        expanded_skin.resize(3);
+        if (!upload_skin()) return false;
+
         D3D11_TEXTURE2D_DESC td{};
         td.Width = td.Height = 8;
         td.MipLevels = td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_R32_UINT;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-        ComPtr<ID3D11Texture2D> t;
-        ComPtr<ID3D11UnorderedAccessView> uav;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &t)) ||
-            FAILED(dev->CreateUnorderedAccessView(t.Get(), nullptr, &uav)))
-            return;
-        DrawConstants k;
-        k.targetw = k.targeth = 8;
-        ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
-        bind_common();
-        ID3D11UnorderedAccessView* uavs[2] = {uav.Get(), null_z_uav.Get()};
-        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 2, uavs, nullptr);
-        D3D11_VIEWPORT vp{0, 0, 8, 8, 0, 1};
-        ctx->RSSetViewports(1, &vp);
-        const D3D11_RECT r{0, 0, 8, 8};
-        ctx->RSSetScissorRects(1, &r);
-        if (!ensure_vertex_buffer(3)) { unbind_uavs(); return; }
-        const GpuVertex v[3] = {{{0, 0}, 1}, {{8, 0}, 1}, {{0, 8}, 1}};
-        upload_vertices(v, 3);
-        const UINT stride = sizeof(GpuVertex), offset = 0;
-        ID3D11Buffer* vb = vertex_buffer.Get();
-        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
-        ctx->Draw(3, 0);
-        ctx->PSSetShader(ps_main_scaled.Get(), nullptr, 0);
-        ctx->Draw(3, 0);
-        unbind_uavs();
-        bind_common();
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> out;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &out)) ||
+            FAILED(dev->CreateRenderTargetView(out.Get(), nullptr, &rtv)))
+            return false;
+
+        graphics::MeshTransform mesh;
+        mesh.raster_w = mesh.raster_h = 1;
+        mesh.far_plane = 2;
+        const graphics::FillBrush brush{};
+        const float bone[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        GsState state;
+        state.frame = 1;
+        for (u32 s : {1u, 2u}) {
+            Target& t = targets[state.frame];
+            t.s = s;
+            if (!allocate_target(t, 8, 8)) return false;
+            bind_common();
+            DrawRange range;
+            range.count = 3;
+            if (!draw(state, range)) return false;
+            range.mesh = &mesh;
+            if (!draw(state, range)) return false;
+            range.fill = &brush;
+            if (!draw(state, range)) return false;
+            range.fill = nullptr;
+            range.bones = bone, range.bone_count = 1;
+            if (!draw(state, range)) return false;
+            if (!draw_present(t, 0, 0, 8, 8, rtv.Get(), 8, 8)) return false;
+            targets.erase(state.frame);
+            bound_frame = nullptr;
+        }
+        bones_bound = nullptr;
         ctx->Flush();
+        return true;
     }
 
     bool ensure_vertex_buffer(size_t count) {
@@ -567,7 +586,6 @@ struct Renderer::Impl {
         if (fresh) b.owner = mesh, b.count = static_cast<u32>(count);
         b.last_used = list_number;
         if (!b.vertices[variant]) {
-            if (variant == 1 && m.uv2.size() != m.vertices.size() * 2) return nullptr;
             const bool has_normals = m.normals.size() == m.vertices.size() * 3;
             mesh_scratch.clear();
             for (size_t k = 0; k + 3 <= count; k += 3) {
@@ -648,7 +666,6 @@ struct Renderer::Impl {
         if (t.tex && t.w >= w && t.h >= h) return true;
         w = std::max(w, t.w), h = std::max(h, t.h);
         Target sized = t;
-        if (!t.tex) sized.s = scale, sized.wide = wide;
         sized.w = w, sized.h = h;
         if (sized.pw() > kMaxTextureSize || sized.ph() > kMaxTextureSize) return false;
         D3D11_TEXTURE2D_DESC td{};
@@ -681,6 +698,7 @@ struct Renderer::Impl {
         const auto it = targets.find(h);
         if (it == targets.end()) return nullptr;
         Target& t = it->second;
+        if (!t.tex) t.s = scale, t.wide = wide;
         if (!allocate_target(t, std::max(t.want_w, min_w), std::max(t.want_h, min_h))) return nullptr;
         return &t;
     }
@@ -689,39 +707,71 @@ struct Renderer::Impl {
     // at them and its pixels resampled from the old texture's nearest (from 1 to s each GS pixel is repeated; from s to 1
     // the top left pixel of each block is kept, which is the GS's own sample). The scale is lowered until every target
     // fits D3D11's limit.
-    void apply_scale(u32 want, bool want_wide) {
-        want = std::clamp(want, 1u, kMaxScale);
-        if (want == scale && want_wide == wide) return; // every list: nothing to do unless the mode asked for changed
-        for (const auto& [handle, t] : targets)
-            if (t.tex) want = std::min(want, std::max(1u, kMaxTextureSize / (std::max({t.w, t.h, 1u}) * (want_wide ? 2u : 1u))));
+    void apply_scale(const DrawList& list) {
+        const bool want_wide = list.widescreen;
+        u32 want = requested_scale.load(std::memory_order_relaxed);
+        // A target can first appear or grow on any list. At 1x (also 2x in 4:3) even 8192 x 8192 fits.
+        if (want > (want_wide ? 1u : 2u)) {
+            u32 w = 1, h = 1;
+            const auto include = [&](u64 x, u64 y) {
+                if (x <= 8192 && y <= 8192) w = std::max(w, u32(x)), h = std::max(h, u32(y));
+            };
+            for (const auto& [handle, t] : targets) include(std::max(t.w, t.want_w), std::max(t.h, t.want_h));
+            for (const Command& c : list.commands) {
+                switch (c.op) {
+                case Cmd::CreateTarget: include(c.a, c.b); break;
+                case Cmd::SetState:
+                    if (c.handle < list.states.size()) {
+                        const auto& sc = list.states[c.handle].scissor;
+                        include(std::clamp(sc[1], -1, 8191) + 1, std::clamp(sc[3], -1, 8191) + 1);
+                    }
+                    break;
+                case Cmd::Clear:
+                    if (c.reserved) include((c.address & 0xffff) + (c.reserved & 0xffff), (c.address >> 16) + (c.reserved >> 16));
+                    break;
+                case Cmd::Upload:
+                    if (Kind(c.prim) == Kind::Target) include(u64(c.a) + c.c, u64(c.b) + c.d);
+                    break;
+                case Cmd::Present: include((c.d & 0xffff) + u64(c.b), (c.d >> 16) + u64(c.c)); break;
+                default: break;
+                }
+            }
+            want = std::min({want, kMaxTextureSize / h, want_wide ? kMaxTextureSize * 3 / (4 * w) : kMaxTextureSize / w});
+        }
         if (want == scale && want_wide == wide) return;
-        scale = want, wide = want_wide;
         unbind_uavs();
         bound_frame = nullptr;
         scratch_tex.Reset(), scratch_srv.Reset();
         scratch_w = scratch_h = 0;
+        // Keep the previous mode usable if any allocation or readback fails.
+        std::vector<std::pair<Target*, Target>> replacements;
         for (auto& [handle, t] : targets) {
-            if (!t.tex || (t.s == scale && t.wide == wide)) continue;
+            if (!t.tex) continue;
             std::vector<u32> old;
             const u32 old_w = t.pw(), old_h = t.ph();
-            const bool have = read_physical(t, 0, 0, old_w, old_h, old);
+            if (!read_physical(t, 0, 0, old_w, old_h, old)) throw std::runtime_error("render target resampling readback failed");
             Target fresh;
+            fresh.s = want, fresh.wide = want_wide;
             fresh.want_w = t.want_w, fresh.want_h = t.want_h, fresh.psm = t.psm, fresh.depth = t.depth;
             if (!allocate_target(fresh, t.w, t.h)) throw std::runtime_error("a render target could not be made at the new scale");
-            if (have) {
-                // A new pixel takes the old one that holds its sample point (X / (num / den) GS pixels across).
-                const u32 nw = fresh.pw(), nh = fresh.ph();
-                std::vector<u32> words(size_t(nw) * nh);
-                for (u32 y = 0; y < nh; ++y) {
-                    const u32* row = old.data() + std::min<size_t>(size_t(y) * t.s / fresh.s, old_h - 1) * old_w;
-                    for (u32 x = 0; x < nw; ++x)
-                        words[size_t(y) * nw + x] =
-                            row[std::min<u64>(u64(x) * fresh.den() * t.num() / (u64(fresh.num()) * t.den()), old_w - 1)];
-                }
-                ctx->UpdateSubresource(fresh.tex.Get(), 0, nullptr, words.data(), nw * 4, 0);
+            // Fractional widescreen blocks can differ by a column. Resample inside each GS pixel so its
+            // first column always comes from that same pixel, including when returning to 4:3.
+            const u32 nw = fresh.pw(), nh = fresh.ph();
+            std::vector<u32> columns(nw), words(size_t(nw) * nh);
+            for (u32 i = 0; i < t.w; ++i) {
+                const u32 src = t.px(i), dst = fresh.px(i);
+                const u32 from = t.px(i + 1) - src, to = fresh.px(i + 1) - dst;
+                for (u32 x = 0; x < to; ++x) columns[dst + x] = src + x * from / to;
             }
-            t = std::move(fresh);
+            for (u32 y = 0; y < nh; ++y) {
+                const u32* row = old.data() + size_t(y) * t.s / fresh.s * old_w;
+                for (u32 x = 0; x < nw; ++x) words[size_t(y) * nw + x] = row[columns[x]];
+            }
+            ctx->UpdateSubresource(fresh.tex.Get(), 0, nullptr, words.data(), nw * 4, 0);
+            replacements.emplace_back(&t, std::move(fresh));
         }
+        for (auto& [target, fresh] : replacements) *target = std::move(fresh);
+        scale = want, wide = want_wide;
     }
 
     void evict_cache() {
@@ -840,12 +890,25 @@ struct Renderer::Impl {
         return true;
     }
 
+    // Bits of a 32-bit destination word replaced by a transfer.
+    static u32 upload_mask(u32 format) {
+        switch (format) {
+        case psm::CT24:
+        case psm::Z24: return 0x00ffffff;
+        case psm::T8H: return 0xff000000;
+        case psm::T4HL: return 0x0f000000;
+        case psm::T4HH: return 0xf0000000;
+        default: return ~0u;
+        }
+    }
+
     // Converts `src` (w x h of pixel format `format`, rows packed) into `dst` words or indexes for a texture or target
     // and writes it at (x, y). The destination format selects byte or word storage.
     static void convert_into(std::span<u8> dst, u32 dst_w, u32 dst_h, u32 dst_format, u32 x, u32 y, u32 w, u32 h,
                              u32 format, const u8* src, size_t src_size) {
         if (x >= dst_w || y >= dst_h) return;
         const bool indexed_dst = psm::indexed(dst_format);
+        const u32 mask = upload_mask(format);
         const size_t texel = indexed_dst ? 1 : 4;
         for (u32 r = 0; r < std::min(h, dst_h - y); ++r) {
             u8* row = dst.data() + (size_t(y + r) * dst_w + x) * texel;
@@ -884,6 +947,18 @@ struct Renderer::Impl {
                         u16 s = 0;
                         if (pixel * 2 + 2 <= src_size) std::memcpy(&s, src + pixel * 2, 2);
                         v = format == psm::Z16 || format == psm::Z16S ? s : expand16(s);
+                    } else if (format == psm::T8H) {
+                        if (pixel < src_size) v = u32(src[pixel]) << 24;
+                    } else if (format == psm::T4HL || format == psm::T4HH) {
+                        if (pixel / 2 < src_size) {
+                            const u32 nibble = (src[pixel / 2] >> (4 * (pixel & 1))) & 15;
+                            v = nibble << (format == psm::T4HL ? 24 : 28);
+                        }
+                    }
+                    if (mask != ~0u) {
+                        u32 old;
+                        std::memcpy(&old, row + c * 4, 4);
+                        v |= old & ~mask;
                     }
                     std::memcpy(row + c * 4, &v, 4);
                 }
@@ -897,7 +972,7 @@ struct Renderer::Impl {
         if (c.address >= list.pool.size()) throw std::runtime_error("texture upload starts outside the draw list");
         const u8* src = list.pool.data() + c.address;
         const auto end = std::upper_bound(list.upload_ends.begin(), list.upload_ends.end(), c.address);
-        const size_t size = (end == list.upload_ends.end() ? list.pool.size() : *end) - c.address;
+        const size_t size = (end == list.upload_ends.end() ? list.pool.size() : std::min<size_t>(*end, list.pool.size())) - c.address;
         const Kind kind = static_cast<Kind>(c.prim);
         if (kind == Kind::Texture) {
             const auto it = textures.find(c.handle);
@@ -905,7 +980,8 @@ struct Renderer::Impl {
             TextureRes& t = it->second;
             const u32 level = c.count;
             if (level > 6 || !(std::max(t.w, t.h) >> level)) throw std::runtime_error("invalid texture mip level");
-            const bool replace_all = t.levels == 1 && level == 0 && !c.a && !c.b && c.c >= t.w && c.d >= t.h;
+            const bool replace_all = t.levels == 1 && level == 0 && !c.a && !c.b && c.c >= t.w && c.d >= t.h &&
+                                     (t.indexed || upload_mask(c.reserved) == ~0u);
             if (t.shadow.empty() && t.gpu && !replace_all) t.shadow = t.gpu->pixels;
             t.levels = std::max(t.levels, level + 1);
             t.shadow.resize(t.level_offset(t.levels));
@@ -939,7 +1015,7 @@ struct Renderer::Impl {
                 if (c.a < 256 && i < 256 - c.a) p.words[c.a + i] = in[from];
             }
             p.dirty = true;
-        } else {
+        } else if (kind == Kind::Target) {
             if (u64(c.a) + c.c > 8192 || u64(c.b) + c.d > 8192)
                 throw std::runtime_error("target upload exceeds the supported extent");
             Target* t = use_target(c.handle, c.a + c.c, c.b + c.d);
@@ -963,29 +1039,21 @@ struct Renderer::Impl {
                         std::memcpy(scaled.data() + (size_t(y) * pw + x) * 4, words.data() + (size_t(y / s) * c.c + column[x]) * 4, 4);
             }
             std::vector<u8>& out = mapped ? scaled : words;
-            if (c.reserved == psm::CT24 || c.reserved == psm::Z24 || c.reserved == psm::T8H ||
-                c.reserved == psm::T4HL || c.reserved == psm::T4HH) {
+            if (const u32 mask = upload_mask(c.reserved); mask != ~0u) {
                 std::vector<u32> old;
                 if (!read_physical(*t, x0, c.b * s, pw, ph, old)) throw std::runtime_error("partial-word target upload failed");
+                // Each scaled pixel can have a different colour or alpha to preserve.
                 for (size_t k = 0; k < old.size(); ++k) {
-                    // The GS pixel (and source texel) of the word.
-                    const size_t i = (k / pw / s) * c.c + (mapped ? column[k % pw] : k % pw);
-                    u8* word = out.data() + k * 4;
-                    u8& alpha = word[3];
-                    if (c.reserved == psm::CT24 || c.reserved == psm::Z24) {
-                        alpha = u8(old[k] >> 24);
-                    } else {
-                        std::memcpy(word, &old[k], 4);
-                        if (c.reserved == psm::T8H) alpha = i < size ? src[i] : 0;
-                        else {
-                            const u8 n = i / 2 < size ? u8(src[i / 2] >> (4 * (i & 1))) & 15 : 0;
-                            alpha = c.reserved == psm::T4HL ? u8((alpha & 0xf0) | n) : u8((alpha & 15) | (n << 4));
-                        }
-                    }
+                    u32 word;
+                    std::memcpy(&word, out.data() + k * 4, 4);
+                    word |= old[k] & ~mask;
+                    std::memcpy(out.data() + k * 4, &word, 4);
                 }
             }
             const D3D11_BOX box{x0, c.b * s, 0, x0 + pw, (c.b + c.d) * s, 1};
             ctx->UpdateSubresource(t->tex.Get(), 0, &box, out.data(), pw * 4, 0);
+        } else {
+            throw std::runtime_error("unknown upload destination kind");
         }
     }
 
@@ -1076,6 +1144,7 @@ struct Renderer::Impl {
         u32 first = 0, count = 0;
         bool lines = false;
         bool flat2d = false; // a Draw: vertices in the GS's window pixels (R-WIDE may keep it in the 4:3 area)
+        const Vertex* quad = nullptr; // four corners of a nearest-filtered 2D strip
         u8 anchor = 0;       // R-WIDE: where a 2D draw into a display buffer goes (Anchor; 0 none: anamorphic)
         const graphics::MeshTransform* mesh = nullptr; // a DrawMesh: drawn through the VU1 equivalent vertex shader
         const graphics::FillBrush* fill = nullptr;
@@ -1105,6 +1174,41 @@ struct Renderer::Impl {
         }
         ID3D11Buffer* cb = cb_bones.Get();
         ctx->VSSetConstantBuffers(2, 1, &cb);
+    }
+
+    // An axis-aligned, one-texel-per-pixel strip can be translated between game ticks. Keep the texture
+    // grid attached to its corners, including when the artwork is flipped or turned a quarter turn.
+    static void set_pixel_grid(DrawConstants& k, const Vertex* v) {
+        const float x = std::min(v[0].x, v[3].x), y = std::min(v[0].y, v[3].y);
+        const float w = std::round(std::abs(v[3].x - v[0].x)), h = std::round(std::abs(v[3].y - v[0].y));
+        const float q = v[0].w;
+        if (w < 1 || h < 1 || !q) return;
+        const Vertex* corner[4] = {};
+        for (unsigned i = 0; i < 4; ++i) {
+            const float dx = v[i].x - x, dy = v[i].y - y;
+            // Compare at GS subpixel precision. Subtracting two translated positions can lose a low bit.
+            const unsigned index = (dx > w / 2 ? 1 : 0) | (dy > h / 2 ? 2 : 0);
+            if (corner[index] || v[i].w != q || std::round(dx * 16) != (index & 1 ? w * 16 : 0) ||
+                std::round(dy * 16) != (index & 2 ? h * 16 : 0)) return;
+            corner[index] = &v[i];
+        }
+        const auto& a = *corner[0];
+        const auto& b = *corner[1];
+        const auto& c = *corner[2];
+        const auto& d = *corner[3];
+        const bool straight = a.u == c.u && b.u == d.u && a.v == b.v && c.v == d.v;
+        const bool turned = a.u == b.u && c.u == d.u && a.v == c.v && b.v == d.v;
+        if (!straight && !turned) return;
+        if (std::round(std::abs((d.u - a.u) / q) * k.texw * 16) != (turned ? h : w) * 16 ||
+            std::round(std::abs((d.v - a.v) / q) * k.texh * 16) != (turned ? w : h) * 16) return;
+
+        // Same ST precision as VSMain, before interpolation.
+        const auto st = [](float f) { return std::bit_cast<float>(std::bit_cast<u32>(f) & 0xffffff00u); };
+        k.grid_xy[0] = x, k.grid_xy[1] = y;
+        k.grid_st[0] = st(a.u), k.grid_st[1] = st(a.v);
+        k.grid_dx[0] = (st(b.u) - st(a.u)) / w, k.grid_dx[1] = (st(b.v) - st(a.v)) / w;
+        k.grid_dy[0] = (st(c.u) - st(a.u)) / h, k.grid_dy[1] = (st(c.v) - st(a.v)) / h;
+        k.flags |= flag::PixelGrid;
     }
 
     // Binds what a draw with `s` needs and draws `range` of the expanded vertex buffer. False when it cannot draw.
@@ -1151,6 +1255,7 @@ struct Renderer::Impl {
                 if (!sync_texture(t)) return false;
                 ti.width = t.w, ti.height = t.h, ti.format = psm::class_of(t.psm), ti.indexed = t.indexed,
                 ti.palette4 = t.palette4;
+                ti.packed16 = t.psm == psm::Z16 || t.psm == psm::Z16S;
                 ti.levels = t.levels;
                 texture_info = &ti;
                 tex_srv = t.gpu->srv.Get();
@@ -1181,6 +1286,7 @@ struct Renderer::Impl {
         k.sx = in_43 ? float(sc) : float(viewport.num()) / float(viewport.den());
         k.sy = float(sc);
         k.ox = float(area_x0);
+        if (range.quad && k.sx == k.sy) set_pixel_grid(k, range.quad);
         if (edges) k.edges = 1, k.edge_lo = 0.0f, k.edge_hi = float(display_w);
         k.pw = viewport.pw(), k.ph = viewport.ph();
         if (texture_target) k.tnum = texture_target->num(), k.tden = texture_target->den(), k.tsy = texture_target->s;
@@ -1238,7 +1344,7 @@ struct Renderer::Impl {
                 shader = vs_fill.Get();
             }
             ctx->VSSetShader(shader, nullptr, 0);
-            ctx->RSSetState(mesh_rasterizers[static_cast<size_t>(s.mesh_cull)].Get());
+            ctx->RSSetState(mesh_rasterizers.at(static_cast<size_t>(s.mesh_cull)).Get());
             ID3D11Buffer* mesh_cb = cb_mesh.Get();
             ctx->VSSetConstantBuffers(1, 1, &mesh_cb);
             ctx->Draw(range.count, range.first);
@@ -1260,59 +1366,59 @@ struct Renderer::Impl {
 
     Target* bound_frame = nullptr;
 
-    // Widescreen (R-WIDE): where each 2D draw into a display buffer goes. The draws are cut into runs (a clear, 3D, a
-    // present, a draw into another target or another display buffer ends one) and each run is placed by
-    // render/wide_layout.h. Decided once per list, before drawing; a target a 2D draw copies the screen into is a copy of
-    // the screen from then on (screen_copies).
-    void anchor_elements(const DrawList& list) {
-        float W = float(display_w);
-        std::set<Handle> shown = displays;
-        std::vector<wide::Draw> run;
-        std::vector<size_t> commands;
-        std::vector<u8> anchors;
-        Handle run_frame = 0;
-        const auto close = [&] {
-            if (run.empty()) return;
-            anchors.assign(run.size(), kMiddle);
-            wide::place_run(run, W, anchors);
-            for (size_t k = 0; k < run.size(); ++k) ranges[commands[k]].anchor = anchors[k];
-            run.clear(), commands.clear();
-        };
-        u32 state_index = ~0u;
-        for (size_t i = 0; i < list.commands.size(); ++i) {
+    // Screen effects can span lists and a change of aspect ratio. Track copies in command order, including
+    // when the current picture is 4:3, and forget them when a different image takes over the handle.
+    static bool reads_screen(const GsState& s, const std::set<Handle>& shown, const std::set<Handle>& copies) {
+        return s.texture_is_target && s.textured && s.texture && (shown.contains(s.texture) || copies.contains(s.texture));
+    }
+
+    bool replaces_image(const Command& c) const {
+        if (c.op == Cmd::Clear) {
+            if (!(c.b & 1)) return false;
+            if (!c.reserved) return true;
+            if (c.address) return false;
+        } else if (c.op != Cmd::Upload || Kind(c.prim) != Kind::Target || c.a || c.b || upload_mask(c.reserved) != ~0u) {
+            return false;
+        }
+        const auto it = targets.find(c.handle);
+        if (it == targets.end()) return false;
+        const auto& t = it->second;
+        const u32 w = c.op == Cmd::Clear ? c.reserved & 0xffff : c.c;
+        const u32 h = c.op == Cmd::Clear ? c.reserved >> 16 : c.d;
+        return w && h && w >= std::max(t.w, t.want_w) && h >= std::max(t.h, t.want_h);
+    }
+
+    // Place one run when its first draw reaches the display. Earlier commands have now resolved the actual
+    // display width and the images each handle refers to, including targets made or reused within this list.
+    std::vector<wide::Draw> element_run;
+    std::vector<size_t> element_commands;
+    std::vector<u8> element_anchors;
+
+    void anchor_elements(const DrawList& list, size_t first, u32 state_index) {
+        const Handle frame = list.states[state_index].frame;
+        element_run.clear();
+        element_commands.clear();
+        for (size_t i = first; i < list.commands.size(); ++i) {
             const Command& c = list.commands[i];
             if (c.op == Cmd::SetState) {
                 state_index = c.handle;
                 continue;
             }
-            if (c.op == Cmd::Present) {
-                close();
-                shown.insert(c.handle);
-                if (c.b) W = float(c.b); // the display area's width, as the present below will take it
-                continue;
-            }
-            if (c.op == Cmd::CreateTarget || (c.op == Cmd::Destroy && static_cast<Kind>(c.prim) == Kind::Target)) {
-                close();
-                shown.erase(c.handle), screen_copies.erase(c.handle);
-                continue;
-            }
             if (c.op != Cmd::Draw) {
-                if (c.op != Cmd::Upload && c.op != Cmd::Program && c.op != Cmd::Wait && c.op != Cmd::Readback &&
-                    c.op != Cmd::CreateTexture && c.op != Cmd::CreatePalette && c.op != Cmd::Destroy && c.op != Cmd::Opaque)
-                    close();
-                continue;
+                if (c.op == Cmd::Upload) {
+                    if (screen_copies.contains(c.handle) && replaces_image(c)) break;
+                    continue;
+                }
+                if (c.op == Cmd::Program || c.op == Cmd::Wait || c.op == Cmd::Readback || c.op == Cmd::CreateTexture ||
+                    c.op == Cmd::CreatePalette || c.op == Cmd::Opaque ||
+                    (c.op == Cmd::Destroy && Kind(c.prim) != Kind::Target))
+                    continue;
+                break;
             }
             const DrawRange& r = ranges[i];
             if (state_index >= list.states.size() || !r.count) continue;
             const GsState& s = list.states[state_index];
-            const bool reads_screen = s.textured && s.texture && s.texture_is_target &&
-                                      (shown.contains(s.texture) || screen_copies.contains(s.texture));
-            if (!s.frame || !shown.contains(s.frame)) {
-                close();
-                if (s.frame && reads_screen) screen_copies.insert(s.frame);
-                continue;
-            }
-            if (s.frame != run_frame) close(), run_frame = s.frame;
+            if (s.frame != frame) break;
             wide::Draw d;
             d.textured = s.textured && s.texture;
             d.depth_only = !d.textured && s.depth && s.depth_test && !s.depth_mask && s.blend && !s.alpha_blend_per_pixel &&
@@ -1323,13 +1429,15 @@ struct Renderer::Impl {
                 d.depth_only &= v.a == 0.0f;
                 d.x0 = std::min(d.x0, v.x), d.x1 = std::max(d.x1, v.x), d.y0 = std::min(d.y0, v.y), d.y1 = std::max(d.y1, v.y);
             }
-            d.reads_screen = reads_screen;
-            // A depth mask clips subsequent artwork. Earlier draws that overlap it can belong to a screen effect.
-            if (d.depth_only && !run.empty() && !run.back().depth_only) close();
-            run.push_back(d);
-            commands.push_back(i);
+            d.reads_screen = reads_screen(s, displays, screen_copies);
+            // A depth mask starts the next element with the artwork it clips.
+            if (d.depth_only && !element_run.empty() && !element_run.back().depth_only) break;
+            element_run.push_back(d);
+            element_commands.push_back(i);
         }
-        close();
+        element_anchors.resize(element_run.size());
+        wide::place_run(element_run, float(display_w), element_anchors);
+        for (size_t i = 0; i < element_run.size(); ++i) ranges[element_commands[i]].anchor = element_anchors[i];
     }
 
     bool copy_to_scratch(Target& t) {
@@ -1362,7 +1470,7 @@ struct Renderer::Impl {
 
     bool ensure_staging(u32 w, u32 h, DXGI_FORMAT format) {
         if (staging && staging_w >= w && staging_h >= h && staging_format == format) return true;
-        staging_w = std::max(staging_w, w), staging_h = std::max(staging_h, h);
+        staging_w = w, staging_h = h;
         D3D11_TEXTURE2D_DESC td{};
         td.Width = staging_w, td.Height = staging_h;
         td.MipLevels = td.ArraySize = 1;
@@ -1492,7 +1600,7 @@ struct Renderer::Impl {
     void hash_presented(u64 frame, const Presented& p) {
         const auto it = targets.find(p.target);
         std::string text = "unavailable";
-        if (it != targets.end() && it->second.tex) {
+        if (p.valid && it != targets.end() && it->second.tex) {
             u32 ow, oh;
             presentation_size(it->second, p.w, p.h, ow, oh);
             std::vector<u8> rgba;
@@ -1505,8 +1613,8 @@ struct Renderer::Impl {
         ScreenshotRecord rec;
         rec.frame = frame;
         const auto it = targets.find(p.target);
-        if (it == targets.end() || !it->second.tex) {
-            rec.error = "the presented render target does not exist";
+        if (!p.valid || it == targets.end() || !it->second.tex) {
+            rec.error = "invalid presentation target or display area";
             shots.push_back(rec);
             return;
         }
@@ -1567,21 +1675,27 @@ struct Renderer::Impl {
 
     // Resolves the timings that are ready (all of them when `block`).
     void resolve_timings(bool block) {
+        const auto read = [&](ID3D11Query* query, auto& value) {
+            HRESULT hr;
+            while ((hr = ctx->GetData(query, &value, sizeof(value), block ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
+                if (!block) break;
+                std::this_thread::yield();
+            }
+            return hr;
+        };
         while (!timings.empty()) {
             Timing& t = timings.front();
             D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
             UINT64 b = 0, e = 0;
             if (t.disjoint && t.begin && t.end) {
-                HRESULT hr = ctx->GetData(t.disjoint.Get(), &dj, sizeof(dj), 0);
-                if (hr != S_OK) {
-                    if (!block && hr == S_FALSE) return;
-                    ctx->Flush();
-                    while ((hr = ctx->GetData(t.disjoint.Get(), &dj, sizeof(dj), 0)) == S_FALSE)
-                        std::this_thread::yield();
+                HRESULT hr = read(t.disjoint.Get(), dj);
+                if (hr == S_OK && !dj.Disjoint && dj.Frequency) {
+                    hr = read(t.begin.Get(), b);
+                    if (hr == S_OK) hr = read(t.end.Get(), e);
+                    if (hr == S_OK && e >= b)
+                        stats[t.stats_index].gpu_ms = 1000.0 * double(e - b) / double(dj.Frequency);
                 }
-                if (hr == S_OK && !dj.Disjoint && ctx->GetData(t.begin.Get(), &b, 8, 0) == S_OK &&
-                    ctx->GetData(t.end.Get(), &e, 8, 0) == S_OK && dj.Frequency)
-                    stats[t.stats_index].gpu_ms = 1000.0 * double(e - b) / double(dj.Frequency);
+                if (hr == S_FALSE) return; // Keep the whole set until both timestamps are available.
             }
             timings.pop_front();
         }
@@ -1591,7 +1705,7 @@ struct Renderer::Impl {
         const auto cpu_started = std::chrono::steady_clock::now();
         cur = FrameStats{};
         cur.commands = list.commands.size();
-        apply_scale(requested_scale.load(std::memory_order_relaxed), list.widescreen);
+        apply_scale(list);
 
         // Pass 1: the expanded triangle list of every draw and clear, in command order. The meshes drawn by reference have
         // their own buffers and only a range here.
@@ -1615,8 +1729,14 @@ struct Renderer::Impl {
                     r.flat2d = true;
                     if (!c.count) continue;
                     if (size_t(c.a) + c.count > list.vertices.size()) throw std::runtime_error("invalid draw vertex range");
-                    expand(expanded, static_cast<Prim>(c.prim), list.vertices.data() + c.a, c.count,
-                           list.states[state_index], thick);
+                    const auto& state = list.states[state_index];
+                    const Vertex* v = list.vertices.data() + c.a;
+                    const bool extra = list.fps_millihz && !list.offscreen_tick;
+                    const bool whole = v->x == std::floor(v->x) && v->y == std::floor(v->y);
+                    if ((extra || (scale > 1 && whole)) && state.textured && !state.texture_is_target &&
+                        !state.bilinear && c.prim == u8(Prim::TriangleStrip) && c.count == 4)
+                        r.quad = v;
+                    expand(expanded, static_cast<Prim>(c.prim), v, c.count, state, thick);
                     r.count = static_cast<u32>(expanded.size()) - r.first;
                     ranges[i] = r;
                 } else if ((c.op == Cmd::DrawMesh || c.op == Cmd::DrawFill) && state_index < list.states.size() && c.b < list.meshes.size()) {
@@ -1656,10 +1776,12 @@ struct Renderer::Impl {
                 } else if (c.op == Cmd::DrawCached && state_index < list.states.size() && c.b < list.meshes.size() &&
                            c.a < list.cached.size()) {
                     const std::shared_ptr<const graphics::CachedMesh>& mesh = list.cached[c.a];
+                    if (!mesh) throw std::runtime_error("missing cached mesh");
                     const bool skinned = c.handle != 0 && mesh->skin.size() == mesh->vertices.size() &&
                                          (size_t{c.reserved} + c.handle) * 12 <= list.bones.size();
                     if (mesh->vertices.size() < 3) continue;
-                    const u32 variant = c.c & 1u;
+                    // Same fallback as DrawList::resolve_cached when the mesh only has one UV set.
+                    const u32 variant = mesh->uv2.size() == mesh->vertices.size() * 2 ? c.c & 1u : 0u;
                     MeshBuffers* gpu = mesh_buffers_for(mesh, variant, skinned);
                     if (!gpu) throw std::runtime_error("mesh vertex buffer allocation failed");
                     DrawRange r;
@@ -1677,8 +1799,9 @@ struct Renderer::Impl {
                     DrawRange r;
                     r.first = static_cast<u32>(expanded.size());
                     float w = float(c.reserved & 0xFFFF), h = float(c.reserved >> 16);
-                    const float x = float(c.address & 0xFFFF), y = float(c.address >> 16);
-                    if (w == 0 || h == 0) w = h = 8192; // the whole target: the scissor clips it
+                    float x = float(c.address & 0xFFFF), y = float(c.address >> 16);
+                    if (!c.reserved) x = y = 0, w = h = 8192; // the whole target: the scissor clips it
+                    if (!w || !h) continue;
                     Vertex v[2];
                     v[0].x = x, v[0].y = y;
                     v[1].x = x + w, v[1].y = y + h;
@@ -1693,7 +1816,6 @@ struct Renderer::Impl {
             }
         }
         cur.vertices = expanded.size() + referenced_vertices;
-        if (wide) anchor_elements(list);
         if (!expanded.empty()) {
             if (!ensure_vertex_buffer(expanded.size())) throw std::runtime_error("vertex buffer allocation failed");
             upload_vertices(expanded.data(), expanded.size());
@@ -1718,6 +1840,7 @@ struct Renderer::Impl {
             case Cmd::CreateTarget: {
                 if (have_presented && presented.target == c.handle) have_presented = false;
                 displays.erase(c.handle);
+                screen_copies.erase(c.handle);
                 Target t;
                 t.want_w = c.a, t.want_h = c.b;
                 t.depth = c.prim == 1;
@@ -1753,22 +1876,26 @@ struct Renderer::Impl {
                 case Kind::Palette: palettes.erase(c.handle); break;
                 }
                 break;
-            case Cmd::Upload: do_upload(list, c); break;
+            case Cmd::Upload:
+                do_upload(list, c);
+                if (replaces_image(c)) screen_copies.erase(c.handle);
+                break;
             case Cmd::Readback: ++cur.readbacks; break;
             case Cmd::SetState: state_index = c.handle; break;
             case Cmd::Clear:
                 if (ranges[i].count) {
                     GsState s;
-                    s.frame = c.handle, s.depth = c.d;
+                    s.frame = (c.b & 1) ? c.handle : 0;
+                    s.depth = (c.b & 2) ? c.d : 0;
                     s.exact_depth = c.c;
                     s.depth_test = false;
                     s.blend = false;
                     s.colour_clamp = true;
                     s.frame_mask = (c.b & 1) ? 0 : 0xFFFFFFFFu;
                     s.depth_mask = !(c.b & 2);
-                    if (!(c.b & 1) && !(c.b & 2)) break;
-                    const Handle extent = c.handle ? c.handle : c.d;
-                    if (!extent || !targets.contains(extent)) {
+                    const Handle extent = s.frame ? s.frame : s.depth;
+                    if (!extent) break;
+                    if (!targets.contains(extent)) {
                         ++cur.skipped_draws;
                         break;
                     }
@@ -1784,12 +1911,18 @@ struct Renderer::Impl {
                     s.scissor[0] = s.scissor[2] = 0;
                     s.scissor[1] = s32(tw) - 1, s.scissor[3] = s32(th) - 1;
                     if (!draw(s, ranges[i])) ++cur.skipped_draws;
+                    else if (replaces_image(c)) screen_copies.erase(c.handle);
                     ++cur.clears;
                 }
                 break;
             case Cmd::Draw:
                 if (state_index < list.states.size() && ranges[i].count) {
-                    if (!draw(list.states[state_index], ranges[i])) ++cur.skipped_draws;
+                    const GsState& s = list.states[state_index];
+                    if (wide && ranges[i].anchor == kNoAnchor && s.frame && displays.contains(s.frame))
+                        anchor_elements(list, i, state_index);
+                    if (!draw(s, ranges[i])) ++cur.skipped_draws;
+                    else if (reads_screen(s, displays, screen_copies) && s.frame && !displays.contains(s.frame))
+                        screen_copies.insert(s.frame);
                 }
                 break;
             case Cmd::Present: {
@@ -1894,6 +2027,7 @@ struct Renderer::Impl {
     }
 
     void thread_main() {
+        render_thread = this;
         for (;;) {
             DrawList list;
             {
@@ -2002,6 +2136,8 @@ bool Renderer::recycle(graphics::DrawList& list) {
 
 void Renderer::wait_idle() {
     Impl& m = *impl_;
+    // A frame sink already owns the immediate context. Waiting for the current list here would wait on itself.
+    if (Impl::render_thread == &m) return;
     if (m.options.threaded) {
         std::unique_lock lock(m.mutex);
         m.idle.wait(lock, [&] { return m.queue.empty() && !m.busy; });
@@ -2142,6 +2278,7 @@ FrameStats Renderer::totals() const {
             t.skipped_draws += f.skipped_draws;
         t.mesh_draws += f.mesh_draws, t.skinned_draws += f.skinned_draws, t.bone_uploads += f.bone_uploads;
         if (f.gpu_ms >= 0) t.gpu_ms = std::max(t.gpu_ms, 0.0) + f.gpu_ms;
+        if (f.cpu_ms >= 0) t.cpu_ms = std::max(t.cpu_ms, 0.0) + f.cpu_ms;
     }
     return t;
 }

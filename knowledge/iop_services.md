@@ -63,6 +63,8 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
   and hard-disk devices).
 - **S-FIO-DESCRIPTORS** Descriptors are the table slot, 0 to 31, lowest free first; a closed or invalid one answers -9,
   no free slot -19, a missing file -2. Source: observed (the fileio client's table at 0x00969a00).
+  A [signed 32-bit seek](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/fileio.h)
+  outside 0 through INT32_MAX returns -22 and leaves the position unchanged. The error value is unverified.
 - **S-FIO-ROMVER** `rom0:ROMVER` reads `0200AC20050620`, a newline and a NUL (16 bytes); at the end of the file
   `sceRead` returns 0 and writes nothing. The display set-up (0x004f90b8) reads it a byte at a time up to a zero byte and
   tests `atoi(tail) > 20010608`. Source: observed. UNVERIFIED: the real file's bytes (the date is chosen to pass the
@@ -82,8 +84,11 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
   observed (every `sceSifCallRpc` site in the range).
 - **S-CDVD-STATE** `sceCdInit` returns 1 (mode 5 shuts down) and forgets a read in flight; `sceCdMmode` records the
   media (the game passes 2, DVD) and returns 1; `sceCdDiskReady` returns 2 (SCECdComplete) at once; `sceCdGetDiskType`
-  returns 0x14 (PS2 DVD); `sceCdGetError` returns the last read's error, 0 unless a read failed (0x30). The game treats
-  0, -1 and 0x20 as fine. Source: observed; ps2sdk (the constants).
+  returns 0x14 (PS2 DVD). `sceCdGetError` reports 0 for success, 1 for an aborted read, 0x20 for an invalid
+  starting sector, 0x32 on reaching the end of the disc and 0x30 on host read failure. The game accepts 0, -1
+  and 0x20. [PS2SDK error codes](https://github.com/ps2dev/ps2sdk/blob/master/common/include/libcdvd-common.h).
+  On a read crossing the end, only complete sectors on the disc are copied and counted. Partial transfer
+  behaviour is unverified on hardware.
 - **S-CDVD-READ** `sceCdRead(lsn, sectors, buffer, mode)` is asynchronous: it returns 1 when accepted, 0 while another
   read is in flight (the library never queues a second) or for a null buffer. The mode must be the 2,048-byte pattern
   (the game's is {0, 0, 0}); another pattern stops. The sectors are the image's bytes at `lsn * 2048` (absolute LSN,
@@ -121,6 +126,7 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
   and the sticks {right X, right Y, left X, left Y} (length 8). Buttons are active low (none pressed is 0xff, 0xff) and
   centred sticks are 0x80, so an idle analog pad reads {0, 0x73, 0xff, 0xff, 0x80, 0x80, 0x80, 0x80}. Headless, port 1
   slot 0 is idle unless `run --input` scripts its buttons and sticks, keyed to presents (`src/system/input_script.h`).
+  Releases cancel both held and timed presses. Commands on the same frame run in file order.
   Returns the length, 0 when the pad is not stable. Source: ps2sdk (the frame layout); the lengths are UNVERIFIED.
 - **S-PAD-RUMBLE** `scePadSetActDirect` is accepted when STABLE with nothing pending; of the six bytes (the game's
   stack) only those the alignment maps (`{0, 1, ff, ff, ff, ff}`: bytes 0 and 1) are kept. Headless runs record the
@@ -144,12 +150,15 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
   {2, 0, 0} and 0x8101002f. Any other command before a `GetInfo` has revalidated answers 0x81010013. Source: observed
   (0x00515d80).
 - **S-MC2-ACCOUNTING** Free space is counted in 1,024-byte clusters: every directory (the root included) uses
-  ceil(entries / 2), counting `.` and `..`; every file ceil(size / 1024). `CreateFile` needs one free cluster, `MakeDir`
-  two, `Write` the clusters it adds; files never shrink; directories nest one level below the root. An empty formatted
-  card has 8,135 allocatable clusters, of which the root uses one (8,134 free). The game needs 78. Source: observed for
-  the rules; the 8,135 is PS2SDK's mcman geometry (41 reserved clusters), **UNVERIFIED** for libmc2.
+  ceil(entries / 2), counting `.` and `..`, and every file ceil(size / 1024). A new entry costs one cluster
+  when the parent must grow. A new folder also needs its own cluster. The game needs 78 free clusters.
+  The disc's libmc2 computes `floor(clusters_per_card / 1000) * 1000 + 1` for a good card at
+  0x00515f44–0x00515f88 and 0x00516608–0x00516668. The free-space walk reads that limit at +0x170
+  (0x00515a98, 0x00515ad0). For 8,192 physical clusters that gives 8,001 usable, including the root.
+  A freshly formatted card reports 8,000 free. See also the [PS2SDK formatter](https://github.com/ps2dev/ps2sdk/blob/master/iop/memorycard/mcman/src/ps2mc_fio.c#L161-L195).
 - **S-MC2-CARD** Headless, slot 1 is an empty formatted card (or a copy of `run --card-seed`'s saves) in a fresh
   folder under `data/local/scratch_card/` (one per process), removed at the end of the run; slot 2 holds no card.
+  The run creates this folder exclusively and refuses a destination inside the seed.
   `/DIR/FILE` maps to `<folder>/DIR/FILE`; `Write` stages a temporary file and renames it, so a write is atomic. Entries
   carry the fixed time 2007-01-01 00:00:00 (the game never reads it) so that runs are identical. Play's cards are
   S-MC2-PERSISTENT. Source: DESIGN.txt section 3; own choice.
@@ -193,8 +202,9 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
   0x00558dd0, 0x0054c100, 0x0054c370). UNVERIFIED: the IOP's start latency and the pan law.
 - **S-RNA-MIX** (step 5; replaces S-RNA-MUTE) The samples a channel transfers are pushed to the mixer as they reach the
   IOP ring, and the mixer plays them from the play switch on (`audio_rules.md` A-RNA-PCM); the rings and the
-  consumption counter are as above. A stream that underruns is silent and the shortfall is counted; the EE's counters
-  are not corrected, as on the IOP.
+  consumption counter are as above. The elapsed interval uses the previous channel count and queued samples.
+  Stereo advances in pairs. An underrun produces silence and a shortfall count. The next transfer stays queued
+  for future playback. A completed transfer frees its source even if the channel has since been disabled.
 
 ## Determinism
 

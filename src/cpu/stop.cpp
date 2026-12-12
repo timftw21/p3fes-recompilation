@@ -132,7 +132,10 @@ std::string stop_report_json(const GuestStop& s, const Context* context) {
             if (s.arg0) j.field("word", hex32(s.arg0));
             if (s.arg1) j.field("detail", s.arg1);
             break;
-        case StopReason::UnknownIndirectTarget: j.field("target", hex32(s.arg0)); break;
+        case StopReason::UnknownIndirectTarget:
+            j.field("target", hex32(s.arg0));
+            if (s.target_bytes) j.field("target_bytes", hex(*s.target_bytes));
+            break;
         case StopReason::HardwareReached: access_fields(j, s); break;
         case StopReason::IopReached:
             j.field("server_id", hex32(s.arg0));

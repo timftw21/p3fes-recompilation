@@ -28,6 +28,7 @@
 #define F_EXACT_Z  (1u << 16)
 #define F_FLAT_MESH (1u << 17)
 #define F_PACKED16  (1u << 18)
+#define F_PIXEL_GRID (1u << 19)
 
 cbuffer Draw : register(b0)
 {
@@ -44,6 +45,7 @@ cbuffer Draw : register(b0)
     float g_sx, g_sy, g_ox; uint g_tsy;       // the GS's pixels to the target's (R-SCALE, R-WIDE), the texture's down
     uint g_pw, g_ph, g_tnum, g_tden;          // the target as allocated; the texture's across (tnum / tden)
     float g_edge_lo, g_edge_hi; uint g_edges, g_pad0; // R-WIDE: vertices on the display's edges go to the target's
+    float2 g_grid_xy, g_grid_st, g_grid_dx, g_grid_dy;
 };
 
 Texture2D<uint> tex : register(t0);
@@ -71,12 +73,21 @@ struct PSIn
     nointerpolation float3 zflat : TEXCOORD2; // the first vertex's depth, and whether it holds for the triangle
 };
 
+float2 grid_origin()
+{
+    return floor(g_grid_xy * g_sy + 0.5) + float2(g_ox, 0.0);
+}
+
 PSIn VSMain(VSIn v)
 {
     PSIn o;
     // The GS's sixteenths of a pixel, then the scale (R-SCALE: a GS pixel's sample point is the top left of its
     // scale x scale block) and D3D's half-pixel centre. At scale 1 this is the GS's own position.
     float2 xy = floor(v.pos.xy * 16.0) / 16.0 * float2(g_sx, g_sy) + float2(g_ox, 0.0) + 0.5;
+    if ((g_flags & F_PIXEL_GRID) != 0u) {
+        // Move the whole quad in output pixels, keeping each texel block intact.
+        xy = grid_origin() + round(v.pos.xy - g_grid_xy) * g_sy + 0.5;
+    }
     [branch] if (g_edges != 0u) {
         if (v.pos.x <= g_edge_lo) xy.x = 0.5;
         else if (v.pos.x >= g_edge_hi) xy.x = float(g_pw) + 0.5;
@@ -152,7 +163,9 @@ int address_scaled(int v, int size, uint mode, uint mn, uint mx, int num, int de
     }
     int l = floor_div(v * den, num);
     int t = int((uint(l) & mn) | mx);
-    return ceil_div(t * num, den) + (v - ceil_div(l * num, den));
+    // A widescreen column can have one more sample than the column it wraps to.
+    int offset = v - ceil_div(l * num, den);
+    return min(ceil_div(t * num, den) + offset, ceil_div((t + 1) * num, den) - 1);
 }
 
 // `scaled` is a compile-time constant: PSMain (1x) leaves every scaled path out, PSMainScaled (R-SCALE) has them.
@@ -191,12 +204,10 @@ int4 sample_level(float2 st, uint level, bool scaled)
 {
     float2 coord = st * float2(max(1u, g_texw >> level), max(1u, g_texh >> level)) * 16.0;
     bool linear_filter = (g_flags & F_BILINEAR) != 0u;
-    int2 uv;
-    if (!scaled) {
-        uv = int2(clamp(coord, -32767.0, 32767.0)) - (linear_filter ? 8 : 0);
-        // The GS saturates each STQ coordinate before applying the filter offset.
-        uv = coord >= 32768.0 ? int2(32767, 32767) : (coord <= -32768.0 ? int2(0, 0) : uv);
-    } else {
+    // Unscaled axes use the GS's signed truncation, even when drawing to a larger destination.
+    int2 uv = int2(clamp(coord, -32767.0, 32767.0)) - (linear_filter ? 8 : 0);
+    uv = coord >= 32768.0 ? int2(32767, 32767) : (coord <= -32768.0 ? int2(0, 0) : uv);
+    if (scaled && (g_tnum != g_tden || g_tsy != 1u)) {
         // A scaled render target (R-SCALE, R-WIDE) is sampled at its own resolution: the coordinate in sixteenths of its
         // texels, with the filter's half-texel offset and the saturation still the GS's (a half GS texel is ts / 2 of its
         // texels). Where a GS texel edge is not a whole number of its texels (x / 3) the interpolated coordinate can fall a
@@ -204,8 +215,8 @@ int4 sample_level(float2 st, uint level, bool scaled)
         float2 ts = float2(float(g_tnum) / float(g_tden), float(g_tsy));
         float2 bias = float2(ts.x != 1.0 ? 0.125 : 0.0, ts.y != 1.0 ? 0.125 : 0.0);
         float2 sc = clamp(coord * ts + bias, -32767.0 * ts, 32767.0 * ts) - (linear_filter ? 8.0 * ts : 0.0);
-        uv = int2(floor(sc));
-        uv = coord >= 32768.0 ? int2(floor(32767.0 * ts)) : (coord <= -32768.0 ? int2(0, 0) : uv);
+        int2 mapped = coord >= 32768.0 ? int2(floor(32767.0 * ts)) : (coord <= -32768.0 ? int2(0, 0) : int2(floor(sc)));
+        uv = ts == 1.0 ? uv : mapped;
     }
     int2 i = uv >> 4;
     int4 colour = fetch(i.x, i.y, level, scaled);
@@ -250,7 +261,12 @@ void pixel(PSIn i, bool scaled)
         float3 stq = float3(i.st, i.zqf.y);
         // Nearest-filtered 2D art uses the native pixel's texel throughout its enlarged block.
         // Sampling between native pixels can expose a tile's transparent border when it is flipped.
-        if (scaled && !mesh && g_sy > 1.0 && g_tsy == 1u && (g_flags & F_BILINEAR) == 0u) {
+        if ((g_flags & F_PIXEL_GRID) != 0u) {
+            // Reconstruct from the same corner on both triangles. A derivative of an interpolated ST
+            // can round across a texel boundary when a tile moves by one output pixel.
+            int2 cell = (int2(p) - int2(grid_origin())) / int(g_sy);
+            stq.xy = g_grid_st + cell.x * g_grid_dx + cell.y * g_grid_dy;
+        } else if (scaled && !mesh && g_sy > 1.0 && g_tsy == 1u && (g_flags & F_BILINEAR) == 0u) {
             float2 scale = float2(g_sx, g_sy);
             float2 xy = float2(p) - float2(g_ox, 0.0);
             float2 offset = xy - floor(xy / scale) * scale;
@@ -405,7 +421,7 @@ float4 PSPresent(float4 pos : SV_Position) : SV_Target0
     }
     // A display area larger than the output (a scaled render target shown in a smaller window, R-SCALE): the mean of a
     // grid of bilinear taps over the output pixel's footprint, up to 4 x 4.
-    int2 n = int2(min(ceil(scale - 0.001), 4.0));
+    int2 n = int2(clamp(ceil(scale - 0.001), 1.0, 4.0));
     float4 sum = 0.0;
     for (int y = 0; y < n.y; ++y)
         for (int x = 0; x < n.x; ++x)

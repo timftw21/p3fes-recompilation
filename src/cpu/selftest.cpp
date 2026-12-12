@@ -164,7 +164,7 @@ void test_arena(Cases& t, const fs::path& executable) {
             const EeImage image(read_file(executable));
             arena.value().load_image(image);
             // Compare through kseg1, a different mirror than the one the image was written through.
-            const bool same_bytes =
+            const bool same_bytes = image.base() == 0x0010'0000 &&
                 std::memcmp(host(0xA000'0000 + image.base()), image.image().data(), image.image().size()) == 0;
             t("arena: the executable's image loads at 0x00100000 and shows through the mirrors", same_bytes);
         } catch (const Failure& e) {

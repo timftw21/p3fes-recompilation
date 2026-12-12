@@ -39,7 +39,11 @@ u64 vblanks() { return services().kernel.display().fields; }
 void settle(PadSlot& s) {
     if (s.request_pending && vblanks() >= s.request_done_at) {
         s.request_pending = false;
-        if (s.request_is_mode) s.id = s.request_mode;
+        if (s.request_is_mode) {
+            s.id = s.request_mode;
+            if (LivePad* live = services().pad.live; live && s.connected)
+                live->mode.store(s.id, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -74,7 +78,10 @@ void pad_init(Context& c) {
     Services& s = services();
     // The common initialization at 0x005112d0 clears both port tables even on a repeated call.
     s.pad.slots = {};
-    if (s.pad.live) s.pad.live->store_rumble({});
+    if (s.pad.live) {
+        s.pad.live->store_rumble({});
+        s.pad.live->mode.store(s.pad.slots[0][0].id, std::memory_order_relaxed);
+    }
     s.pad.initialised = true;
     wr32(kPadStateInitFlag, 1);
     wr32(kPadCallbackSlot, 0);
@@ -125,7 +132,6 @@ void pad_read(Context& c) {
         const input::PadFrame f = input::unpack_frame(pad.live->frame.load(std::memory_order_relaxed));
         down = f.buttons;
         axes = f.axes;
-        pad.live->mode.store(s->id, std::memory_order_relaxed);
         pad.live->reads.fetch_add(1, std::memory_order_relaxed);
     } else if (arg32(c, 0) == 0 && arg32(c, 1) == 0 && !pad.script.empty()) {
         const u64 at = services().graphics.presents + 1;

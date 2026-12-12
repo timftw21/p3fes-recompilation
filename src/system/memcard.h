@@ -14,9 +14,10 @@
 namespace p3fes::memcard {
 
 inline constexpr size_t kSlots = 2;
-// An empty formatted 8 MB card has this many allocatable 1,024-byte clusters (UNVERIFIED, knowledge/iop_services.md
-// S-MC2-GEOMETRY).
-inline constexpr u64 kAllocatableClusters = 8135;
+// libmc2 reserves the end of the physical allocation area for replacement blocks.
+// Its limit includes the root directory (knowledge/iop_services.md S-MC2-ACCOUNTING).
+inline constexpr u64 kAllocatableClusters = 8001;
+inline constexpr size_t kMaxDirectoryEntries = 4096; // includes "." and ".."
 
 u64 clusters_for(u64 bytes);
 // The clusters a card folder uses: each directory (the root included) ceil(entries / 2) with "." and ".." counted,

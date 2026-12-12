@@ -151,12 +151,12 @@ P3FES_INLINE void sw(u32 a, u64 v, u32 pc) {
 }
 P3FES_INLINE void sd(u32 a, u64 v, u32 pc) {
     require_aligned(a, 8, pc, true);
-    poke<u64>(a, v);
+    poke<u64>(a, v, pc);
 }
-P3FES_INLINE void sq(u32 a, V128 v) { poke<V128>(a & ~15u, v); }
+P3FES_INLINE void sq(u32 a, V128 v, u32 pc = 0) { poke<V128>(a & ~15u, v, pc); }
 P3FES_INLINE void sqc2(u32 a, V128 v, u32 pc) {
     require_aligned(a, 16, pc, true);
-    poke<V128>(a, v);
+    poke<V128>(a, v, pc);
 }
 P3FES_INLINE void swc1(u32 a, u32 v, u32 pc) {
     require_aligned(a, 4, pc, true);
@@ -190,22 +190,31 @@ P3FES_INLINE u64 ldr(u64 rt, u32 a) {
 }
 // The store pairs write only their selected bytes. In particular an inaccessible destination must
 // fault on a write, and a write must never replace neighbouring bytes with a stale read.
+// Report the whole selected range once, before the first byte changes.
+P3FES_INLINE void store_partial(u32 a, u64 value, unsigned count, u32 pc) {
+    if (__builtin_expect(g_store_hook != nullptr, 0)) {
+        const u32 data = count <= 4 ? static_cast<u32>(value) & (UINT32_MAX >> (8 * (4 - count))) : 0;
+        g_store_hook(a, count, pc, data);
+    }
+    volatile u8* bytes = host(a);
+    for (unsigned i = 0; i < count; ++i) bytes[i] = static_cast<u8>(value >> (8 * i));
+}
 template <class Word>
-P3FES_INLINE void store_left(u32 a, Word value) {
+P3FES_INLINE void store_left(u32 a, Word value, u32 pc) {
     const u32 start = a & ~static_cast<u32>(sizeof(Word) - 1);
     const unsigned count = a - start + 1;
     value >>= 8 * (sizeof(Word) - count);
-    for (unsigned i = 0; i < count; ++i) poke<u8>(start + i, static_cast<u8>(value >> (8 * i)));
+    store_partial(start, value, count, pc);
 }
 template <class Word>
-P3FES_INLINE void store_right(u32 a, Word value) {
+P3FES_INLINE void store_right(u32 a, Word value, u32 pc) {
     const unsigned count = sizeof(Word) - (a & (sizeof(Word) - 1));
-    for (unsigned i = 0; i < count; ++i) poke<u8>(a + i, static_cast<u8>(value >> (8 * i)));
+    store_partial(a, value, count, pc);
 }
-P3FES_INLINE void swl(u32 a, u64 rt) { store_left(a, static_cast<u32>(rt)); }
-P3FES_INLINE void swr(u32 a, u64 rt) { store_right(a, static_cast<u32>(rt)); }
-P3FES_INLINE void sdl(u32 a, u64 rt) { store_left(a, rt); }
-P3FES_INLINE void sdr(u32 a, u64 rt) { store_right(a, rt); }
+P3FES_INLINE void swl(u32 a, u64 rt, u32 pc = 0) { store_left(a, static_cast<u32>(rt), pc); }
+P3FES_INLINE void swr(u32 a, u64 rt, u32 pc = 0) { store_right(a, static_cast<u32>(rt), pc); }
+P3FES_INLINE void sdl(u32 a, u64 rt, u32 pc = 0) { store_left(a, rt, pc); }
+P3FES_INLINE void sdr(u32 a, u64 rt, u32 pc = 0) { store_right(a, rt, pc); }
 
 // SYNC, SYNC.P and the CACHE instructions: the native bindings read guest memory coherently, so only the
 // compiler needs to keep its order. Loop back-edges carry this too, so polling loops keep their loads.
@@ -700,9 +709,14 @@ P3FES_INLINE void copy_vector(u32* P3FES_NOESCAPE dst, const u32* src) { __built
 P3FES_INLINE void poll(Context& c, u32 pc) {
     if (__builtin_expect(stop_requested(), 0)) safe_point(c, pc);
 }
-P3FES_INLINE void poll_loop(Context& c, u32 pc) {
+// The last budgeted edge reaches the deadline. Promoted code must write back its locals
+// between this check and safe_point, so both forms use the same predicate.
+P3FES_INLINE bool poll_loop_due(Context& c) {
     barrier();
-    if (__builtin_expect(--c.budget < 0 || stop_requested(), 0)) safe_point(c, pc);
+    return __builtin_expect(--c.budget <= 0 || stop_requested(), 0);
+}
+P3FES_INLINE void poll_loop(Context& c, u32 pc) {
+    if (poll_loop_due(c)) safe_point(c, pc);
 }
 
 }  // namespace p3fes::cpu

@@ -656,8 +656,7 @@ void ps2all_record(Context& c) {
             s2.blend = true;
             s2.blend_a = alpha & 3, s2.blend_b = (alpha >> 2) & 3, s2.blend_c = (alpha >> 4) & 3, s2.blend_d = (alpha >> 6) & 3;
             s2.blend_fix = static_cast<u8>(alpha >> 32);
-            s2.alpha_test = (test & 1) != 0;
-            s2.alpha_method = (test >> 1) & 7, s2.alpha_ref = static_cast<u8>(test >> 4), s2.alpha_fail = (test >> 12) & 3;
+            s2.set_tests(test);
             if (fogcol != 0x0100'0000ull)
                 s2.fog_colour[0] = static_cast<u8>(fogcol), s2.fog_colour[1] = static_cast<u8>(fogcol >> 8),
                 s2.fog_colour[2] = static_cast<u8>(fogcol >> 16);
@@ -702,8 +701,7 @@ void ps2all_record(Context& c) {
             s2.blend = true;
             s2.blend_a = alpha & 3, s2.blend_b = (alpha >> 2) & 3, s2.blend_c = (alpha >> 4) & 3, s2.blend_d = (alpha >> 6) & 3;
             s2.blend_fix = static_cast<u8>(alpha >> 32);
-            s2.alpha_test = (test & 1) != 0;
-            s2.alpha_method = (test >> 1) & 7, s2.alpha_ref = static_cast<u8>(test >> 4), s2.alpha_fail = (test >> 12) & 3;
+            s2.set_tests(test);
             if (fogcol != 0x0100'0000ull)
                 s2.fog_colour[0] = static_cast<u8>(fogcol), s2.fog_colour[1] = static_cast<u8>(fogcol >> 8),
                 s2.fog_colour[2] = static_cast<u8>(fogcol >> 16);
@@ -795,10 +793,8 @@ void natives::rw_bridge_ptank(Context& c) {
     state.blend = rd32(data + 0x64) == 1;
     state.blend_a = alpha & 3, state.blend_b = (alpha >> 2) & 3, state.blend_c = (alpha >> 4) & 3;
     state.blend_d = (alpha >> 6) & 3, state.blend_fix = static_cast<u8>(alpha >> 32);
+    state.set_tests(test);
     state.alpha_test = texture && (guest_read<u8>(rd32(texture) + 0x23) & 15) != 6;
-    state.alpha_method = (test >> 1) & 7, state.alpha_ref = static_cast<u8>(test >> 4), state.alpha_fail = (test >> 12) & 3;
-    state.dest_alpha_test = (test >> 14) & 1, state.dest_alpha_method = (test >> 15) & 1;
-    state.depth_test = (test >> 16) & 1, state.depth_method = (test >> 17) & 3;
     state.depth_mask = (rd64(0x007D'2CF0 - 0x42c0) >> 32) & 1;
     state.fog = (guest_read<u8>(pd + 0x28) & 1) != 0;
     auto transform = camera_transform(camera, 0);

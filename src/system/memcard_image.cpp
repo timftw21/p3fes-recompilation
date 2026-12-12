@@ -7,6 +7,8 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <set>
+#include <utility>
 
 #include "system/memcard.h"
 
@@ -17,16 +19,16 @@ namespace {
 constexpr u32 kPages = 16384, kPageData = 512, kSpare = 16, kPagesPerCluster = 2, kPagesPerBlock = 16;
 constexpr u32 kCluster = kPageData * kPagesPerCluster, kClusters = kPages / kPagesPerCluster;
 constexpr u32 kEntry = 512, kEntriesPerCluster = kCluster / kEntry, kFatPerCluster = kCluster / 4;
-// The layout a formatted 8 MB card has: the indirect FAT cluster 8, the FAT in clusters 9 to 40, the allocatable
-// clusters from 41 (8,135 of them), the two backup erase blocks at the end.
+// A formatted 8 MB card has indirect FAT cluster 8, FAT clusters 9 to 40, the physical allocation
+// area from 41 (8,135 clusters including replacements) and two backup erase blocks at the end.
 constexpr u32 kIndirectCluster = 8, kFatFirstCluster = 9, kFatClusters = 32, kAllocOffset = 41;
-constexpr u32 kAllocEnd = static_cast<u32>(kAllocatableClusters);
+constexpr u32 kAllocEnd = kClusters - kAllocOffset - 2 * kPagesPerBlock / kPagesPerCluster;
 constexpr u32 kChainEnd = 0xFFFF'FFFF, kFree = 0x7FFF'FFFF, kInUse = 0x8000'0000;
 constexpr u16 kModeDirectory = 0x8427, kModeDotDot = 0xA426, kModeFile = 0x8497;
 constexpr u16 kExists = 0x8000, kIsFile = 0x0010, kIsDirectory = 0x0020;
 constexpr char kMagic[] = "Sony PS2 Memory Card Format ";
 constexpr char kVersion[] = "1.2.0.0";
-static_assert(kAllocOffset + kAllocEnd + 2 * kPagesPerBlock / kPagesPerCluster == kClusters);
+static_assert(kAllocatableClusters <= kAllocEnd);
 
 struct Tables {
     std::array<u8, 256> parity{}, column{};
@@ -97,17 +99,19 @@ public:
     std::vector<u32> fat;
 
     // The chain from `first` (relative to the allocatable area), each cluster once, ending at the end marker.
-    bool chain(u32 first, std::vector<u32>& out, std::string& error) const {
+    bool chain(u32 first, std::vector<u32>& out, std::string& error) {
         out.clear();
         for (u32 c = first;;) {
-            if (c >= end_ || out.size() >= end_) {
+            if (c >= end_) {
                 error = "the card image has a broken cluster chain";
                 return false;
             }
             out.push_back(c);
-            const u32 next = fat[c];
+            // Consume the link in our private FAT. A second visit, even from another
+            // file or directory, would give the same cluster two owners.
+            const u32 next = std::exchange(fat[c], 0u);
             if (!(next & kInUse)) {
-                error = "the card image has a chain through a free cluster";
+                error = "the card image has a chain through a free or already used cluster";
                 return false;
             }
             if (next == kChainEnd) return true;
@@ -122,9 +126,9 @@ private:
 };
 
 // The entries of a directory whose first cluster is `first` and which holds `count` entries.
-bool read_directory(const Card& card, u32 first, u32 count, std::vector<Entry>& out, std::string& error) {
+bool read_directory(Card& card, u32 first, u32 count, std::vector<Entry>& out, std::string& error) {
     out.clear();
-    if (count < 2 || count > 4096) {
+    if (count < 2 || count > kMaxDirectoryEntries) {
         error = "the card image has a directory with an impossible number of entries";
         return false;
     }
@@ -139,7 +143,21 @@ bool read_directory(const Card& card, u32 first, u32 count, std::vector<Entry>& 
         if (i % kEntriesPerCluster == 0) card.read(clusters[i / kEntriesPerCluster], buffer.data());
         out.push_back(decode_entry(buffer.data() + (i % kEntriesPerCluster) * kEntry));
     }
+    for (size_t i = 0; i < 2; ++i) {
+        if (out[i].name != (i ? ".." : ".") ||
+            (out[i].mode & (kExists | kIsFile | kIsDirectory)) != (kExists | kIsDirectory)) {
+            error = "the card image has invalid self or parent directory entries";
+            return false;
+        }
+    }
     return true;
+}
+
+// Names in an image must stay distinct when materialised on a Windows card.
+bool unique_name(std::set<std::string>& names, const std::string& name, std::string& error) {
+    if (valid_name(name) && names.insert(lower(name)).second) return true;
+    error = std::format("invalid or duplicate card entry '{}'", name);
+    return false;
 }
 
 } // namespace
@@ -183,16 +201,17 @@ bool parse_card_image(std::span<const u8> bytes, CardImageContents& contents, st
     Card card(reader, alloc_offset, alloc_end);
     card.fat.assign(alloc_end, kFree);
     std::array<u8, kCluster> indirect{}, fat{};
+    std::set<u32> fat_clusters;
     for (u32 k = 0; k < alloc_end; k += kFatPerCluster) {
         const u32 fat_index = k / kFatPerCluster, ifc = load<u32>(super, 0x50 + 4 * (fat_index / kFatPerCluster));
-        if (ifc >= kClusters) {
+        if (!ifc || ifc >= alloc_offset) {
             error = "the card image's FAT is out of range";
             return false;
         }
         reader.cluster(ifc, indirect.data());
         const u32 fat_cluster = load<u32>(indirect.data() + 4 * (fat_index % kFatPerCluster));
-        if (fat_cluster >= kClusters) {
-            error = "the card image's FAT is out of range";
+        if (!fat_cluster || fat_cluster >= alloc_offset || fat_cluster == ifc || !fat_clusters.insert(fat_cluster).second) {
+            error = "the card image's FAT is out of range or overlaps another table";
             return false;
         }
         reader.cluster(fat_cluster, fat.data());
@@ -200,14 +219,15 @@ bool parse_card_image(std::span<const u8> bytes, CardImageContents& contents, st
     }
     // The root: its "." entry holds the number of entries.
     std::array<u8, kCluster> first{};
-    if (root >= alloc_end) {
-        error = "the card image's root directory is out of range";
+    if (root != 0) {
+        error = "the card image's root directory must start at allocation cluster zero";
         return false;
     }
     card.read(root, first.data());
     std::vector<Entry> root_entries;
     if (!read_directory(card, root, load<u32>(first.data() + 4), root_entries, error)) return false;
     std::array<u8, kCluster> data{};
+    std::set<std::string> folders;
     for (size_t i = 2; i < root_entries.size(); ++i) {
         const Entry& d = root_entries[i];
         if (!(d.mode & kExists)) continue; // a deleted entry
@@ -219,10 +239,12 @@ bool parse_card_image(std::span<const u8> bytes, CardImageContents& contents, st
             contents.skipped.push_back(std::format("{} (a name this build's cards cannot hold)", d.name));
             continue;
         }
+        if (!unique_name(folders, d.name, error)) return false;
         std::vector<Entry> entries;
         if (!read_directory(card, d.cluster, d.length, entries, error)) return false;
         PsuSave save;
         save.folder = d.name, save.created = d.created, save.modified = d.modified;
+        std::set<std::string> files;
         std::string why;
         for (size_t j = 2; j < entries.size() && why.empty(); ++j) {
             const Entry& f = entries[j];
@@ -231,6 +253,7 @@ bool parse_card_image(std::span<const u8> bytes, CardImageContents& contents, st
             else if (!valid_name(f.name)) why = std::format("it holds a file named '{}'", f.name);
             else if (f.length > (8u << 20)) why = "it holds a file larger than a card";
             if (!why.empty()) break;
+            if (!unique_name(files, f.name, error)) return false;
             PsuFile file;
             file.name = f.name, file.created = f.created, file.modified = f.modified;
             if (f.length) {
@@ -259,14 +282,28 @@ bool parse_card_image(std::span<const u8> bytes, CardImageContents& contents, st
 }
 
 std::vector<u8> write_card_image(const std::vector<PsuSave>& saves, bool ecc, std::string& error) {
+    if (saves.size() > kMaxDirectoryEntries - 2) {
+        error = "too many saves for a card directory";
+        return {};
+    }
+    std::set<std::string> folders;
     const auto dir_clusters = [](size_t entries) { return static_cast<u32>((entries + 1) / kEntriesPerCluster); };
     u64 needed = dir_clusters(saves.size() + 2);
     for (const PsuSave& s : saves) {
+        if (!unique_name(folders, s.folder, error)) return {};
+        if (s.files.size() > kMaxDirectoryEntries - 2) {
+            error = "too many files for a save directory";
+            return {};
+        }
+        std::set<std::string> files;
         needed += dir_clusters(s.files.size() + 2);
-        for (const PsuFile& f : s.files) needed += clusters_for(f.data.size());
+        for (const PsuFile& f : s.files) {
+            if (!unique_name(files, f.name, error)) return {};
+            needed += clusters_for(f.data.size());
+        }
     }
-    if (needed > kAllocEnd) {
-        error = std::format("the saves need {} KB, more than one 8 MB card holds ({} KB)", needed, kAllocEnd);
+    if (needed > kAllocatableClusters) {
+        error = std::format("the saves need {} KB, more than one 8 MB card holds ({} KB)", needed, kAllocatableClusters);
         return {};
     }
     // The data area, cluster by cluster (allocated in order from the root), and the FAT.
@@ -372,10 +409,27 @@ bool import_card_image(const fs::path& image, const fs::path& card, std::vector<
 
 bool export_card_image(const fs::path& card, const fs::path& image, std::string& error) {
     std::vector<PsuSave> saves;
-    for (const SaveInfo& info : list_saves(card)) {
-        PsuSave save;
-        if (!read_save(card, info.folder, save, error)) return false;
-        saves.push_back(std::move(save));
+    try {
+        // The overlay's best-effort listing can omit inaccessible saves.
+        // An export must fail before replacing a backup with an incomplete image.
+        if (linked_entry(card) || !fs::is_directory(card) || used_clusters(card) > kAllocatableClusters) {
+            error = "the card folder is inaccessible or too large to export";
+            return false;
+        }
+        for (const auto& entry : fs::directory_iterator(card)) {
+            if (linked_entry(entry.path())) {
+                error = "the card contains a linked entry";
+                return false;
+            }
+            if (!entry.is_directory()) continue;
+            PsuSave save;
+            if (!read_save(card, entry.path().filename().string(), save, error)) return false;
+            saves.push_back(std::move(save));
+        }
+        std::ranges::sort(saves, {}, &PsuSave::folder);
+    } catch (const std::exception& e) {
+        error = std::format("the card folder could not be read: {}", e.what());
+        return false;
     }
     const std::vector<u8> bytes = write_card_image(saves, true, error);
     if (bytes.empty()) return false;

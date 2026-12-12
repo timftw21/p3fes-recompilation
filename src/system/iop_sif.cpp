@@ -127,8 +127,8 @@ Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
     sound.spu2_ram.resize((2u << 20) / audio::kVagBlockBytes);
     audio->mixer.synth().bind_memory(sound.spu2_ram);
     if (!options.audio_capture.empty()) audio->mixer.enable_capture(true);
-    mc2_open_cards(*this);
     try {
+        mc2_open_cards(*this);
         install_graphics_hooks(*this);
     } catch (...) {
         mc2_close_cards(*this);
@@ -307,6 +307,8 @@ void sif_reboot_iop(Context& c) {
     s.iop.reset();
     s.modules.clear();
     s.cdvd.initialised = false;
+    s.cdvd.media_mode = 0;
+    s.cdvd.error = 0;
     set_result(c, 1);
 }
 
@@ -522,7 +524,8 @@ void fio_lseek(Context& c) {
     case 2: base = static_cast<s64>(total); break;
     default: return set_result(c, -22);
     }
-    if (base + offset < 0) return set_result(c, -22);
+    // fioLseek returns a signed 32-bit offset. A failed seek must not move the cursor.
+    if (base + offset < 0 || base + offset > INT32_MAX) return set_result(c, -22);
     f->position = static_cast<u64>(base + offset);
     set_result(c, static_cast<s32>(f->position));
 }

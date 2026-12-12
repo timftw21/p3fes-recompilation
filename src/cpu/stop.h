@@ -86,6 +86,8 @@ public:
     StopReason reason;
     u32 pc;
     u64 arg0, arg1;
+    // Captured before the guest window is released, only for a readable, unresolved target.
+    std::optional<std::array<u8, 4>> target_bytes;
     char text[96];
     u32 function = 0;
     u32 caller = 0;

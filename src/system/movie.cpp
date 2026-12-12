@@ -233,6 +233,7 @@ void update(Services& s, MoviePlayer& p) {
         if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
                                     std::numeric_limits<double>::infinity());
         if (!open_decoder(s, p, record)) {
+            stop_audio(s, p);
             p.state = kError;
             movies().played[p.record].error = record.error;
             return;
@@ -322,6 +323,7 @@ void start_movie(Context& c, bool loop) {
     record.started_cycle = s.kernel.now();
     ++s.movie.starts;
     if (!open_decoder(s, *p, record)) {
+        stop_audio(s, *p);
         p->state = kError;
         std::fputs(std::format("mwPlyStartFname: {}: {}\n", p->path, record.error).c_str(), stderr);
     } else {

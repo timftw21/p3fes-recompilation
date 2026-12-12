@@ -142,6 +142,7 @@ public:
     bool stop(u32 handle, u64 now);
     void stop_track(u32 track, u64 now); // every sequence of a track (its player was deleted)
     bool active(u32 handle) const { return handle < instances_.size() && instances_[handle].active; }
+    bool active(u32 handle, u32 track) const { return active(handle) && instances_[handle].track == track; }
     u32 active_count() const;
     u32 active_on_track(u32 track) const;
     // Runs every sequence to the mixer sample `now`.

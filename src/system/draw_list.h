@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <atomic>
+#include <utility>
 #include <vector>
 
 #include "common/bytes.h"
@@ -103,6 +104,14 @@ static_assert(sizeof(SkinVertex) == 20);
 // reference (DrawList::draw_cached) instead of copying its vertices into every list. Immutable once recorded: the renderer
 // keeps one GPU copy per id for as long as the mesh lives (a new mesh, even of the same contents, has a new id).
 struct CachedMesh {
+    // A copy can be edited before recording. It must never share the source's GPU buffers.
+    CachedMesh() = default;
+    CachedMesh(const CachedMesh& m)
+        : vertices(m.vertices), normals(m.normals), skin(m.skin), source(m.source), uv2(m.uv2) {}
+    CachedMesh(CachedMesh&& m) noexcept
+        : vertices(std::move(m.vertices)), normals(std::move(m.normals)), skin(std::move(m.skin)),
+          source(std::move(m.source)), uv2(std::move(m.uv2)) {}
+
     std::vector<Vertex> vertices;           // a triangle list in model space
     std::vector<float> normals;             // three floats a vertex, or empty
     std::vector<SkinVertex> skin;           // a skinned geometry's bones, one a vertex, or empty
@@ -161,6 +170,19 @@ struct GsState {
     bool dither = false;                // DTHE
     bool alpha_blend_per_pixel = false; // PABE
     bool fba = false;                   // FBA: force the alpha MSB
+
+    // RenderWare keeps all three tests together in each context's TEST image.
+    void set_tests(u64 test) {
+        alpha_test = test & 1;
+        alpha_method = (test >> 1) & 7;
+        alpha_ref = static_cast<u8>(test >> 4);
+        alpha_fail = (test >> 12) & 3;
+        dest_alpha_test = (test >> 14) & 1;
+        dest_alpha_method = (test >> 15) & 1;
+        depth_test = (test >> 16) & 1;
+        depth_method = (test >> 17) & 3;
+    }
+
     bool operator==(const GsState&) const = default;
 };
 

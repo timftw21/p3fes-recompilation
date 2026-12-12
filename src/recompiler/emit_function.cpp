@@ -160,9 +160,7 @@ std::string FunctionEmitter::go(u32 target, u32 from, bool as_jump) {
         // The runtime reads the context only on the slow path, so only that path writes the registers back
         // (the runtime puts the context back as it found it: runtime.h).
         text = ctx_.promoted
-                   ? std::format("barrier(); if (__builtin_expect(--c.budget < 0 || stop_requested(), 0)) {{ {}"
-                                 "safe_point(c, {}); }} ",
-                                 kWriteBack, hex32(from))
+                   ? std::format("if (poll_loop_due(c)) {{ {}safe_point(c, {}); }} ", kWriteBack, hex32(from))
                    : std::format("poll_loop(c, {}); ", hex32(from));
         if (primary_) ++state_.report.back_edges;
     }

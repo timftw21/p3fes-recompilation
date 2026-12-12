@@ -144,6 +144,7 @@ void sk_voice_trans(Context& c) {
     if (!services_.iop.contains(iop, size) || spu2 > kSpu2Size || size > kSpu2Size - spu2)
         stop_iop(c, "SKSOUND voice transfer", 0x8000'0701u, 0x90F0,
                  std::format("IOP 0x{:x} to sound memory 0x{:x}, {} bytes: out of range", iop, spu2, size));
+    tick(); // render the preceding interval before replacing any samples
     audio::upload_sound(s.spu2_ram, spu2, {services_.iop.data(iop), size});
     ++s.voice_trans_calls;
     s.voice_trans_bytes += size;
@@ -160,6 +161,7 @@ void hsyn_create(Context& c) {
         s32 index = allocate_request(id) ? first_free(s.banks, 3, 0) : static_cast<s32>(id);
         if (index < 0 || index >= static_cast<s32>(s.banks.size())) return set_result(c, kNoSlot);
         KitBank& bank = s.banks[static_cast<size_t>(index)];
+        if (bank.flags & type) tick();
         audio::SoundKit& kit = audio().kit;
         if (type & 2) {
             const u32 address = type == 2 ? p2 : p4, size = type == 2 ? p3 : p5;
@@ -218,6 +220,7 @@ void hsyn_delete(Context& c) {
     if (type >= 1 && type <= 3) {
         if (id >= s.banks.size()) return set_result(c, kNoSlot);
         KitBank& bank = s.banks[id];
+        tick();
         if (type & 1) bank.hd_address = bank.hd_size = 0;
         if (type & 2) bank.bd_address = bank.bd_size = 0;
         bank.flags &= ~type;
@@ -235,6 +238,7 @@ void sesq_create(Context& c) {
     if (type == 0) {
         s32 index = allocate_request(id) ? first_free(s.sequence_data, 1, 0) : static_cast<s32>(id);
         if (index < 0 || index >= static_cast<s32>(s.sequence_data.size())) return set_result(c, kNoSlot);
+        if (s.sequence_data[static_cast<size_t>(index)].flags) tick();
         std::string error;
         if (!audio().kit.data_created(static_cast<u32>(index), iop_bytes(p2, p3), error)) {
             s.kit_error = "sequence data: " + error;
@@ -266,6 +270,7 @@ void sesq_delete(Context& c) {
     const u32 type = arg32(c, 0), id = arg32(c, 1);
     if (type == 0) {
         if (id >= s.sequence_data.size()) return set_result(c, kNoSlot);
+        tick();
         s.sequence_data[id] = KitSequenceData{};
         audio().kit.data_deleted(id);
         return set_result(c, 0);
@@ -275,7 +280,7 @@ void sesq_delete(Context& c) {
         if (!(s.tracks[id].flags & 1)) return set_result(c, kNotLoaded);
         tick();
         audio().kit.stop_track(id, now_samples());
-        s.tracks[id].flags &= ~0x80001u;
+        s.tracks[id].flags &= ~1u;
         return set_result(c, 0);
     }
     set_result(c, kBadCommand);
@@ -290,20 +295,22 @@ void sesq_ctl(Context& c) {
     const u32 player = arg32(c, 0), op = arg32(c, 1), kind = arg32(c, 2);
     if (kind != 10) return set_result(c, 0);
     if (player >= s.tracks.size()) return set_result(c, kNoSlot);
-    KitTrack& track = s.tracks[player];
+    const KitTrack& track = s.tracks[player];
     if ((track.flags & 3) != 3) return set_result(c, kNotLoaded);
     tick();
     if (op == 0 || op == 7) {
+        if ((s.banks[track.bank].flags & 3) != 3 || !(s.sequence_data[track.data].flags & 1))
+            return set_result(c, kNotLoaded);
         const u32 handle = s.sequence_handle_counter++ & 31;
         audio().kit.start(handle, player, track.bank, track.data, arg32(c, 3) & 0xFFFF, arg32(c, 4) & 0xFFFF,
                           now_samples());
-        track.flags |= 0x80010;
         ++s.sequences_started;
         return set_result(c, static_cast<s32>(handle));
     }
     if (op == 2) {
-        if (!audio().kit.stop(arg32(c, 3) & 31, now_samples())) return set_result(c, kBadParameter);
-        if (audio().kit.active_on_track(player) == 0) track.flags &= ~0x80000u;
+        const u32 handle = arg32(c, 3);
+        if (!audio().kit.active(handle, player)) return set_result(c, kBadParameter);
+        audio().kit.stop(handle, now_samples());
         ++s.sequences_stopped;
         return set_result(c, 0);
     }
@@ -321,7 +328,7 @@ void sesq_query(Context& c) {
     tick();
     switch (selector) {
     case 0: return set_result(c, static_cast<s32>(audio().kit.active_on_track(player)));
-    case 1: return set_result(c, audio().kit.active(arg32(c, 3) & 31) ? 1 : 0);
+    case 1: return set_result(c, audio().kit.active(arg32(c, 3), player) ? 1 : 0);
     case 3: return set_result(c, 0);
     default: return set_result(c, kBadCommand);
     }

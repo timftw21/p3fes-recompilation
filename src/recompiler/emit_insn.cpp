@@ -502,12 +502,11 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             })
             : std::function<std::string(const std::string&)>());
     };
-    const auto store = [&](const char* helper, bool needs_pc) {
+    const auto store = [&](const char* helper) {
         return memory_access(
             s, in, pc, mem_ref, true, result.hardware,
             [&](const std::string& a) {
-                return needs_pc ? std::format("{}({}, {}, {});", helper, a, RT(), P)
-                                : std::format("{}({}, {});", helper, a, RT());
+                return std::format("{}({}, {}, {});", helper, a, RT(), P);
             },
             in.op != Op::SW ? std::function<std::string(const std::string&)>() : [&](const std::string& a) {
                 return std::format("timer_store(c, {}, {}, static_cast<u32>({}));", P, a, RT());
@@ -523,11 +522,6 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
     const auto lanes = [&](const char* helper) {  // LWL, LWR, LDL, LDR: merge into rt
         return memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
             return s.put_gpr(rt, std::format("{}({}, {})", helper, RT(), a), true);
-        });
-    };
-    const auto lanes_store = [&](const char* helper) {  // SWL, SWR, SDL, SDR
-        return memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
-            return std::format("{}({}, {});", helper, a, RT());
         });
     };
     // A float operation that sets FCR31's cause and sticky bits through `status`, or its value-only twin.
@@ -725,17 +719,17 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
                 return rt ? s.put_whole(rt, std::format("lq({})", a)) : std::format("(void)lq({});", a);
             }));
-        case Op::SB: return done(store("sb", true));
-        case Op::SH: return done(store("sh", true));
-        case Op::SW: return done(store("sw", true));
-        case Op::SD: return done(store("sd", true));
-        case Op::SWL: return done(lanes_store("swl"));
-        case Op::SWR: return done(lanes_store("swr"));
-        case Op::SDL: return done(lanes_store("sdl"));
-        case Op::SDR: return done(lanes_store("sdr"));
+        case Op::SB: return done(store("sb"));
+        case Op::SH: return done(store("sh"));
+        case Op::SW: return done(store("sw"));
+        case Op::SD: return done(store("sd"));
+        case Op::SWL: return done(store("swl"));
+        case Op::SWR: return done(store("swr"));
+        case Op::SDL: return done(store("sdl"));
+        case Op::SDR: return done(store("sdr"));
         case Op::SQ:
             return done(memory_access(s, in, pc, mem_ref, true, result.hardware, [&](const std::string& a) {
-                return std::format("sq({}, {});", a, s.whole(rt));
+                return std::format("sq({}, {}, {});", a, s.whole(rt), P);
             }));
         case Op::LWC1:
             return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {

@@ -21,12 +21,13 @@ and is only recalled is UNVERIFIED until a real .psu or card image is read.
   models (`list.ico`, ...) and the data files. The game's path "/DIR/FILE"
   maps to `<slot>/DIR/FILE`. Headless runs keep the scratch card in
   `data/local/scratch_card/run<pid>`, made fresh and removed at the end.
+  If the process ID has been reused, a numeric suffix keeps the previous folder intact.
   chosen. (libmc2 itself: `iop_services.md` S-MC2-*.)
-- **M-CLUSTERS** A card has 8,135 allocatable 1,024-byte clusters. A
+- **M-CLUSTERS** A formatted card has 8,001 usable 1,024-byte clusters. A
   directory takes ceil(entries / 2) with "." and ".." counted (the root
   too), a file ceil(size / 1024). libmc2's `GetInfo` free-cluster count and
-  the overlay's "KB used" both use `memcard::free_clusters`. recalled
-  (S-MC2-GEOMETRY), UNVERIFIED.
+  the overlay use the same accounting. The root uses one cluster on an
+  empty card. See S-MC2-ACCOUNTING in `iop_services.md`.
 - **M-WRITE** Each write stages a replacement beside the card on the same
   volume. A file write preserves its creation time. A save import credits
   the space occupied by the previous save and finishes writing the new save
@@ -123,7 +124,7 @@ hand. The selftest checks only that what is written reads back.
   0xFFFFFFFF at the end of a chain, 0x7FFFFFFF when free. Entry k is word
   k % 256 of the FAT cluster that word (k / 256) % 256 of indirect cluster
   ifc[k / 65536] names. Import refuses a chain that leaves the area, passes a
-  free entry or is longer than the area (a loop).
+  free entry, visits a cluster twice or shares it with another imported entry.
 - **M-RAW-DIR** A directory is 512-byte entries in the .psu layout
   (M-PSU-ENTRY), two a cluster. The root's "." entry holds the number of
   entries; a save's count is in its entry in the root. A save's "." names the
@@ -135,4 +136,8 @@ hand. The selftest checks only that what is written reads back.
   rules apply). A file in the root, a save holding a folder or a name a card
   folder cannot hold is left out and named in the message. Export writes all
   of a slot's saves, with ECC, in name order, clusters allocated in order;
-  saves that need more than 8,135 clusters are refused.
+  saves that need more than 8,001 clusters including the root are refused.
+  The [physical allocation area](https://www.ps2savetools.com/ps2memcardformat.html)
+  still spans 8,135 clusters. Its last 134 remain available as replacements.
+  Import checks the root index and the two special directory entries and
+  rejects duplicate save destinations before writing to a slot.

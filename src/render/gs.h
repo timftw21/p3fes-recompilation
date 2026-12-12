@@ -34,7 +34,7 @@ constexpr u32 Textured = 1u << 0, Tcc = 1u << 1, Bilinear = 1u << 2, Blend = 1u 
               DestAlphaTest = 1u << 5, DestAlphaOne = 1u << 6, DepthTest = 1u << 7, DepthWrite = 1u << 8,
               Clamp = 1u << 9, PerPixelAlpha = 1u << 10, ForceAlpha = 1u << 11, HasDepth = 1u << 12, Indexed = 1u << 13,
               Palette4 = 1u << 14, Fog = 1u << 15, ExactDepth = 1u << 16,
-              FlatMesh = 1u << 17, Packed16 = 1u << 18;
+              FlatMesh = 1u << 17, Packed16 = 1u << 18, PixelGrid = 1u << 19;
 }
 
 // The constant buffer of a draw (cbuffer Draw in both vertex shaders and the pixel shader).
@@ -60,8 +60,10 @@ struct DrawConstants {
     // left edge and one at or right of edge_hi to its right edge.
     float edge_lo = 0, edge_hi = 0;
     u32 edges = 0, pad0 = 0;
+    // Nearest-filtered rectangular art. Top left in GS pixels, its ST, and the change in ST per pixel.
+    float grid_xy[2] = {}, grid_st[2] = {}, grid_dx[2] = {}, grid_dy[2] = {};
 };
-static_assert(sizeof(DrawConstants) == 192);
+static_assert(sizeof(DrawConstants) == 224);
 
 // What the renderer knows about the texture and palette a draw samples.
 struct TextureInfo {
@@ -87,7 +89,7 @@ inline DrawConstants make_constants(const graphics::GsState& s, const TextureInf
         k.texfmt = texture->format;
         k.palfmt = palette_format;
         k.index_shift = texture->index_shift;
-        k.max_level = std::min<u32>(texture->levels, s.mip_levels) - 1;
+        k.max_level = std::max(1u, std::min<u32>(texture->levels, s.mip_levels)) - 1;
         k.mip_filter = s.mip_filter;
         k.lod_bias = s.lod_bias, k.lod_scale = s.lod_scale;
     }

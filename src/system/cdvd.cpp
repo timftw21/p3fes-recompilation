@@ -74,15 +74,16 @@ void DiscReader::run() {
         // Positional reads of the sectors the disc has; the rest of a request past the end of the image is an error.
         const u64 total = file_.size() / kSectorSize;
         std::vector<u8> data;
-        u32 error = 0;
         const u64 available = request->lsn >= total ? 0 : std::min<u64>(request->sectors, total - request->lsn);
+        u32 error = 0;
+        if (available < request->sectors) error = available ? 0x32 : 0x20; // SCECdErEOM or SCECdErIPI
         try {
-            data.resize(u64{request->sectors} * kSectorSize);
-            if (available) file_.read(u64{request->lsn} * kSectorSize, {data.data(), available * kSectorSize});
+            data.resize(available * kSectorSize);
+            if (available) file_.read(u64{request->lsn} * kSectorSize, data);
         } catch (const std::exception&) {
+            data.clear(); // a failed host read has no confirmed sector count
             error = 0x30; // SCECdErREAD
         }
-        if (available < request->sectors) error = 0x30;
         {
             std::lock_guard lock(mutex_);
             request->data = std::move(data);
@@ -105,8 +106,10 @@ void cdvd_complete(u64 generation, u64) {
     if (!request.data.empty()) std::memcpy(guest_ptr(cd.pending_buffer), request.data.data(), request.data.size());
     cd.error = request.error;
     if (request.failed) ++cd.failed_reads;
-    cd.sectors_read += request.sectors;
+    cd.sectors_read += request.data.size() / kSectorSize;
     cd.pending.reset();
+    cd.pending_buffer = 0;
+    cd.completion_time = 0;
     cd.busy = false;
     --s.kernel.io_in_flight;
     s.signal_event(Services::kCdvdEvent);
@@ -123,6 +126,9 @@ void cdvd_abort(Services& s) {
     s.disc->abandon(cd.pending);
     ++cd.generation;
     cd.pending.reset();
+    cd.pending_buffer = 0;
+    cd.completion_time = 0;
+    cd.error = 1; // SCECdErABRT, including when the host finished before the virtual deadline
     cd.busy = false;
     --s.kernel.io_in_flight;
     s.signal_event(Services::kCdvdEvent);
@@ -139,6 +145,7 @@ void cd_init(Context& c) {
     cdvd_abort(s);
     ++s.cdvd.inits;
     s.cdvd.initialised = arg32(c, 0) != 5;
+    if (!s.cdvd.initialised) s.cdvd.media_mode = 0;
     s.cdvd.error = 0;
     set_result(c, 1);
 }

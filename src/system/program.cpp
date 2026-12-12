@@ -38,6 +38,12 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
         outcome.result = kernel.run(entry);
         watchdog.finish();
         outcome.watchdog_fired = watchdog.fired();
+        // Both front ends format the stop after the arena is gone. The target can be a bad
+        // pointer, so check the complete range before copying one instruction's worth of bytes.
+        if (auto& stop = outcome.result.stop; stop && stop->reason == cpu::StopReason::UnknownIndirectTarget) {
+            const u32 address = static_cast<u32>(stop->arg0);
+            if (arena.accessible(address, 4)) std::memcpy(stop->target_bytes.emplace().data(), arena.host(address), 4);
+        }
         // A diagnostic: P3FES_DUMP_ON_STOP="<hex address>:<hex bytes>;..." prints those guest bytes to stderr when the
         // run ends (the guest window is still mapped here).
         if (const char* dump = std::getenv("P3FES_DUMP_ON_STOP")) {

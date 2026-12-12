@@ -350,7 +350,6 @@ private:
     cpu::Context handler_context_;
     bool in_handler_ = false;
     bool want_reschedule_ = false;
-    bool deferred_reschedule_ = false;
     bool in_scheduler_ = false;
     std::optional<cpu::GuestStop> stop_;
     std::optional<cpu::Context> stop_context_;

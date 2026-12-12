@@ -87,7 +87,9 @@ Each step uses elapsed time from the start of this tick. The game runs movement,
 callbacks again and submits a fresh draw list. It has no future frame to blend with. A journal saves
 the first write to each touched block of guest memory. After issuing the draws it restores those
 blocks, so only the full tick can advance a timer or commit a collision, sound or other game event.
-The scratchpad copies made by RenderWare use the same journal. A call that needs an external side
+The scratchpad copies made by RenderWare use the same journal. The saved 4:3 camera settings
+also roll back with the guest camera on each display step, including steps that stop early.
+A call that needs an external side
 effect defers to the full tick. The show-raster callback 0x00199140 and its queue run on the
 original schedule. Extra frames show the back buffer directly.
 
@@ -98,7 +100,8 @@ removed task's cleared link lost the remaining layers and the presentation.
 
 On camp entry the game can run the scheduler again before flipping the display. In the
 Tartarus route at tick 4306 there were already 101 sprite draws and 21 uploads on the list.
-Keep the sprites, their states, clears and mesh draws for each draw of this tick. Social
+Keep the sprites, their states, clears and mesh draws for each draw of this tick. A clear
+queued before the first task must repeat even when there are no earlier draws. Social
 Link and System also queue cached meshes. Creates and uploads go through once. Each
 display step still runs the active callbacks and renders a new image.
 The audit preserves those earlier contributions to each task across display samples. This
@@ -180,6 +183,8 @@ whole sequence.
   passes the result to the tile draw task. Projection of each symbol repeats the same
   multiply-subtract followed by a float to integer to float round trip. Preserve the
   fractional pixel on both paths. Tile indices and clipping tests keep their integer math.
+  The renderer places the whole tile on the output pixel grid and samples from the tile's
+  own origin. See R-SAMPLING in [the renderer rules](render_rules.md).
 - **Party HUD and menus** share panel code at 0x0018b700. It advances age at +0x18 up
   to the end at +0x20. Use 1024 units per tick for elapsed time since the delay (+0x1c)
   and for duration in the position and opacity ratios. This keeps the game's easing curves
@@ -234,6 +239,13 @@ Hold the right stick fully right from 6630 to 6650. Use `--fps 144 --fps-from 65
 attachment hashes within each tick. Before the fix, all 494 such comparisons were identical.
 Afterward, all 494 changed. The tile layer went from 52 to 491 changes across the 624
 display samples, including the stops. The map symbols and tiles had no held ticks.
+
+**Minimap regression check, 2026-12-11.** Use the same 144 fps route with the renderer enabled.
+Check the straight corridor at output frames 6775, 6810 and 7030. The long wall should stay in one
+column through the joins. Before the fix, frame 6775 split the wall between columns 103 and 104.
+Afterward it occupied column 104 for 54 rows. Across 17 sampled 640 × 448 images, all 1,865 changed
+pixels fell inside the minimap. The 624 displayed samples had 597 changes to the tile draw task's
+inputs, 147 to the direction symbol's and no timing differences from the original ticks.
 
 For the camp menu, start again with the same eight lines. Press Triangle at 4300.
 For each row starting with Skill at zero, press Down once per row starting at 4365,

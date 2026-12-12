@@ -24,9 +24,12 @@ record the list, `vu1_programs.md` the microprograms' place.
   targets, textures, palettes) are handles that persist across lists.
   Headless runs render offscreen on the GPU (WARP when there is none; the
   device must have rasterizer-ordered views, see R-ROV).
-- **R-FORMATS** DESIGN.txt asked for 16-bit float render targets with
-  fixed-function blending where that gives the GS's result. The renderer
-  instead keeps a frame buffer and a depth buffer as `R32_UINT` textures
+  Startup exercises the 2D, mesh, fill, skin and presentation shaders at 1x and 2x.
+  A frame callback reads the results available at that callback. Waiting for
+  its own list would deadlock the render thread. GPU timings remain pending
+  until all three queries are available, following the
+  [Direct3D GetData contract](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-getdata).
+- **R-FORMATS** The renderer keeps a frame buffer and a depth buffer as `R32_UINT` textures
   holding the GS's own 32-bit words (R in the low byte, A in the high byte;
   Z as the integer the GS keeps) and does the whole pixel pipeline in the
   pixel shader on rasterizer-ordered views. Every operation is then the GS's
@@ -38,6 +41,10 @@ record the list, `vu1_programs.md` the microprograms' place.
   against). Textures are `R32_UINT` (one RGBA8 word per texel) or `R8_UINT`
   (a palette index per texel, 4-bit indexes unpacked); a palette is a 256 x 1
   `R32_UINT` texture, looked up in the pixel shader.
+  Word textures and targets share the same partial transfer masks. A 24-bit transfer keeps
+  the high byte. T8H replaces that byte and T4HL or T4HH replaces just the selected nibble.
+  Packed Z16 and Z16S words expand on sampling, including when uploaded as standalone textures.
+  See sections 3.9 and 8.3 of the [GS manual](https://www.scribd.com/document/784545197/GS-Users-Manual).
 - **R-ROV** Rasterizer-ordered views serialize fragment updates within a draw. WARP is selected
   if the hardware device lacks this feature. The hardware copy fallback in DESIGN.txt is pending.
 - **R-VERTEX** The draw list's vertex: x and y in window pixels (XYOFFSET
@@ -97,11 +104,26 @@ rest.
   use the high byte or its low or high nibble when a 32-bit target supplies palette indexes.
 - **R-SAMPLING** Texel coordinates use four fractional bits. Bilinear filtering subtracts a half texel
   and truncates each horizontal interpolation and the vertical interpolation. Point sampling uses the
-  integer part. For screen-space draws, the vertex shader discards the low eight mantissa bits
+  integer part. Each unscaled texture axis truncates signed coordinates toward zero before the
+  filter offset, including on an enlarged display. See the [GS coordinate model](https://github.com/aap/libgpu2/blob/master/src/txm.c#L169-L229).
+  For screen-space draws, the vertex shader discards the low eight mantissa bits
   of S, T and Q before interpolation, as specified in section 3.4.4 of the GS manual. The pixel
   shader multiplies S and T by a reciprocal with a 16-bit significand. For the minimap's Q
   (about 0.01), this gives a reciprocal of 100. The shader approximates the divider's lookup
   table with a truncated GPU reciprocal. [Reference texture divider](https://github.com/aap/libgpu2/blob/master/src/txm_div.c)
+
+  Commit `26f0755` fixed the minimap's STQ precision. The extra frames introduced in `0b5a763`
+  move the map by fractional pixels. Sampling relative to the screen then shifted flipped tiles by
+  one pixel at some positions, even with the correct Q. For nearest-filtered rectangular strips
+  with constant Q and one texel per GS pixel, `set_pixel_grid` computes the change in S and T along
+  each edge from the same truncated endpoints as the vertex shader. Both triangles use one origin
+  rounded to the nearest output pixel. Extra frames can move the art by one output pixel at a time.
+  Enlarged tiles at whole GS positions also use this path to avoid rounding differences between
+  adjacent samples in one block. The original 1× game path retains its GS coordinates.
+  A temporary check replayed five captured tile geometries with a numbered texture at the captured
+  offset and 16 more translations. All 1,360 comparisons per device matched on the RTX 5060 Ti and
+  WARP across 1× to 8× at 4:3 and 16:9. See the [Thebel 2F run](frame_rate.md#coverage-and-limits).
+
   For mipmapped RenderWare textures, TEX1 selects the level from
   `K / 16 - (1 << L) * log2(abs(Q))`, clamped to 0 through MXL. Fixed LOD
   uses the bias alone. Perspective meshes use reciprocal camera depth for Q.
@@ -189,10 +211,10 @@ rest.
   linear pixels (the driver converts them after our record) and is uploaded
   as it is. Evidence for T4: the game's glyph table at 0x006a28f0 equals
   this layout for all 1,024 texels of a 32 x 32 glyph (`run --selftest
-  render`), and the dialogue text is legible. T8 has no raw user yet: its
-  column layout (words by row parity, halves swapped by row bit 1 xor column
-  parity) is recalled from ps2tek and only checked as a one-to-one mapping:
-  UNVERIFIED. The level-zero upload at 0x004efd70 (T4) or 0x004f01d8 (T8) passes
+  render`), and the dialogue text is legible. A digest over every address in a page for
+  each of T4, T8, CT16 and CT32 matched the corresponding
+  [published block and column tables](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/GSTables.cpp#L18-L203).
+  A raw T8 upload in the game remains unverified. The level-zero upload at 0x004efd70 (T4) or 0x004f01d8 (T8) passes
   raster width and height shifted right by one to the transfer builder at 0x004ef540.
   A texel outside that rectangle reads as zero. The conversion bounds each source row.
 - A high-byte or high-nibble target view uses the draw's palette. A frame buffer used as the palette
@@ -221,9 +243,13 @@ rest.
   - Presentation: 4:3 at the display width times s. Where the output is smaller (a window smaller than
     the image, `_native.png`) the present pass averages up to 4 x 4 bilinear taps a pixel. Screenshots and fingerprints are
     of the scaled image, so `bench --scale` compares only with a baseline at the same scale.
-  - A change of scale is taken at the start of the next list: every target is made again and resampled from the
-    nearest old pixel (s to 1 keeps each block's top left, the GS's sample). The scale is lowered so that no target
-    passes D3D11's 16,384 pixels. `read_target` returns the top left pixel of each block; `read_target_scaled` all.
+  - Each list checks the current targets and the sizes that creates, clears, uploads, scissors and presents
+    can require. Width and height must each fit the
+    [Direct3D limit of 16,384 pixels](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits).
+    Widescreen multiplies only the width by 4/3. A change of scale or aspect ratio resamples within each GS
+    pixel's block, preserving its top-left sample even when adjacent blocks have different widths. The new
+    mode takes effect once all replacements are ready. `read_target` returns each block's top-left sample.
+    `read_target_scaled` returns the physical pixels.
   - The scaled paths are a pixel shader of their own (`PSMainScaled`, bound only above 1x), so 1x runs the same
     shader as before: with them in `PSMain` the 1x GPU time rose 8 to 19% (an integer divide a pixel and the
     flattened address code). Median GPU ms a present on the reference machine (`bench --quick`, 1x / 3x / 4x): title
@@ -243,8 +269,10 @@ rest.
   picture keeps the native density across. It is presented at 16:9 (640 x 448 at 1x: 854 x 480; `_native.png` 854 x
   448). A list says whether it is widescreen (`DrawList::widescreen`), so the targets change mode with the frames
   recorded in it and are resampled like a change of scale.
-  - 2D into a display buffer (a target a present showed) is placed by element (`anchor_elements` cuts a list into runs,
-    `render/wide_layout.h` places each). The game draws its HUD, menus and text boxes as runs of 2D draws, each run ended
+  - The renderer places 2D elements when the first draw of a run reaches a display buffer.
+    `anchor_elements` uses the width of the last successful present and `render/wide_layout.h` places the run.
+    A copy of a display remains a screen effect across mode changes. A full overwrite, destruction or reuse of
+    its handle ends that association. The game draws its HUD, menus and text boxes as runs of 2D draws, each run ended
     by a clear (one comes before each HUD element in the dormitory, the school and Tartarus; none in a battle's command
     phase), 3D, a present or a draw into another target. In a run:
     - A transparent depth mask begins a new group with the artwork it clips. Tartarus draws four such rectangles

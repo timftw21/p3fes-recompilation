@@ -111,7 +111,7 @@ struct DiscRequest {
     u32 lsn = 0, sectors = 0;
     std::vector<u8> data;
     bool done = false, failed = false;
-    u32 error = 0; // sceCdGetError code (0x30 SCECdErREAD for a short or failed read)
+    u32 error = 0; // sceCdGetError code, independent of how many sectors were delivered
 };
 
 class DiscReader {
@@ -237,6 +237,7 @@ struct Mc2Command {
 
 struct Mc2State {
     bool initialised = false;
+    bool owns_scratch = false;
     std::array<Mc2Socket, 2> sockets;
     Mc2Command command;
     std::array<bool, 2> present = {true, false}, formatted = {true, false};
@@ -256,7 +257,7 @@ struct KitBank {
     u32 hd_address = 0, bd_address = 0, hd_size = 0, bd_size = 0;
 };
 struct KitTrack {
-    u32 flags = 0; // bit 0 sequence player attached, bit 1 hardware-synth entry attached, 0x80000 sequence active
+    u32 flags = 0; // bit 0 sequence player attached, bit 1 hardware-synth entry attached
     u32 bank = 0, kind = 0;
     u32 data = 0; // the sequence data the player plays
 };
@@ -300,7 +301,7 @@ struct RnaHandle {
     bool playing = false;
     u32 sfreq = 0;
     s32 volume = 0, pan[2] = {0, 0};
-    u8 shadow_play = 0, shadow_flush = 0;
+    u8 shadow_flush = 0;
     u64 last_cycle = 0, accumulator = 0;
     u64 consumed = 0, underrun = 0;
     // What the mixer was last told (audio/mixer.h): a change is posted at the next ExecServer.

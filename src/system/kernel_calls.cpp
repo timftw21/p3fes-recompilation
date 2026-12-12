@@ -46,11 +46,18 @@ Thread* target(Kernel& k, s32 id, bool self_allowed) {
 
 // ---- threads ----
 
+// A handler can run while the scheduler is idle, or with an interrupted
+// thread still selected. It must never block, exit or reinitialise that thread.
+Thread& calling_thread(Kernel& k, u32 pc) {
+    if (k.in_handler() || !k.current()) k.kernel_error(pc, "this call requires a running thread");
+    return *k.current();
+}
+
 // SetupThread(gp, stack, stack_size, args, root): initialises the thread the program starts in and returns its
 // stack pointer (ps2tek 3Ch: stack == -1 puts the stack at the end of RAM, otherwise sp = stack + stack_size).
 // The kernel also fills the argument block: argc, then the argv pointers and the strings (K-ARGS, recalled).
-void sys_SetupThread(Kernel& k, Context& c, u32) {
-    Thread& t = *k.current();
+void sys_SetupThread(Kernel& k, Context& c, u32 pc) {
+    Thread& t = calling_thread(k, pc);
     const u32 gp = arg32(c, 0);
     u32 stack = arg32(c, 1);
     const u32 size = arg32(c, 2);
@@ -81,8 +88,8 @@ void sys_SetupThread(Kernel& k, Context& c, u32) {
 }
 
 // SetupHeap(heap, size) returns the end of the heap; size -1 means up to the thread's stack (ps2tek 3Dh).
-void sys_SetupHeap(Kernel& k, Context& c, u32) {
-    Thread& t = *k.current();
+void sys_SetupHeap(Kernel& k, Context& c, u32 pc) {
+    Thread& t = calling_thread(k, pc);
     const u32 heap = arg32(c, 0), size = arg32(c, 1);
     k.heap_end_global = size == 0xFFFF'FFFFu ? t.stack : heap + size;
     t.heap_start = heap;
@@ -93,7 +100,7 @@ void sys_SetupHeap(Kernel& k, Context& c, u32) {
 // EndOfHeap returns the end of the program's heap whatever thread asks (K-HEAP, recalled: the kernel keeps one heap per program).
 // A worker thread's malloc grows the heap through sbrk, which asks for it: a per-thread answer of 0 made every growth fail.
 void sys_EndOfHeap(Kernel& k, Context& c, u32) {
-    set_result(c, static_cast<s32>(k.heap_end_global ? k.heap_end_global : k.current()->heap_end));
+    set_result(c, static_cast<s32>(k.heap_end_global));
 }
 
 void sys_CreateThread(Kernel& k, Context& c, u32) {
@@ -119,8 +126,14 @@ void sys_StartThread(Kernel& k, Context& c, u32) {
     k.request_reschedule();
 }
 
-void sys_ExitThread(Kernel& k, Context&, u32) { k.exit_current(false); }
-void sys_ExitDeleteThread(Kernel& k, Context&, u32) { k.exit_current(true); }
+void sys_ExitThread(Kernel& k, Context&, u32 pc) {
+    calling_thread(k, pc);
+    k.exit_current(false);
+}
+void sys_ExitDeleteThread(Kernel& k, Context&, u32 pc) {
+    calling_thread(k, pc);
+    k.exit_current(true);
+}
 
 void terminate(Kernel& k, Context& c, bool reschedule) {
     Thread* t = k.thread_by_id(static_cast<s32>(arg32(c, 0)));
@@ -199,9 +212,9 @@ void trace_thread_call(const char* what, Kernel& k, u32 target_id) {
     std::fprintf(stderr, "THREAD t=%llu %s by=%u target=%u\n", static_cast<unsigned long long>(k.now()), what,
                  k.current_thread_id(), target_id);
 }
-void sys_SleepThread(Kernel& k, Context& c, u32) {
+void sys_SleepThread(Kernel& k, Context& c, u32 pc) {
     trace_thread_call("sleep", k, 0);
-    Thread& t = *k.current();
+    Thread& t = calling_thread(k, pc);
     if (t.wakeups > 0) {
         --t.wakeups;
     } else {
@@ -309,7 +322,8 @@ void sys_iSignalSema(Kernel& k, Context& c, u32) {
     set_result(c, releases && result >= 0 ? -2 : result);
 }
 
-void sys_WaitSema(Kernel& k, Context& c, u32) {
+void sys_WaitSema(Kernel& k, Context& c, u32 pc) {
+    Thread& t = calling_thread(k, pc);
     const s32 id = static_cast<s32>(arg32(c, 0));
     Semaphore* s = k.semaphore_by_id(id);
     if (!s) return set_result(c, -1);
@@ -317,7 +331,6 @@ void sys_WaitSema(Kernel& k, Context& c, u32) {
         --s->count;
         return set_result(c, id);
     }
-    Thread& t = *k.current();
     k.wait_queue_push(*s, t);
     k.block_current(WaitKind::Sema, static_cast<u32>(id));
     set_result(c, t.wait_result);
@@ -431,9 +444,18 @@ void sys_GsPutIMR(Kernel& k, Context& c, u32) {
 }
 void sys_GsGetIMR(Kernel& k, Context& c, u32) { set_result64(c, k.gs_imr); }
 
-void sys_SetVSyncFlag(Kernel& k, Context& c, u32) {
-    k.vsync_flag_pointer = arg32(c, 0);
-    k.vsync_csr_pointer = arg32(c, 1);
+void sys_SetVSyncFlag(Kernel& k, Context& c, u32 pc) {
+    // The scheduler can fire a blank outside the guest fault handler.
+    const u32 flag = arg32(c, 0), csr = arg32(c, 1);
+    const auto writable = [](u32 address, u32 bytes) {
+        return guest_ram_range(address, bytes) || address - layout::kScratchpad <= layout::kScratchpadSize - bytes ||
+               address - layout::kVu0Micro <= layout::kVu0MicroSize - bytes ||
+               address - layout::kVu0Data <= layout::kVu0DataSize - bytes;
+    };
+    if (!writable(flag, sizeof(u32)) || !writable(csr, sizeof(u64)))
+        k.kernel_error(pc, "SetVSyncFlag destination outside guest memory");
+    k.vsync_flag_pointer = flag;
+    k.vsync_csr_pointer = csr;
 }
 
 // The board-specific display offsets a later kernel reports (K-DXDY): the virtual console has no board

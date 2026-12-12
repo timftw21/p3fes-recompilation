@@ -120,25 +120,43 @@ void mc2_open_cards(Services& s) {
         }
         return;
     }
-    fs::remove_all(s.options.card_directory, ec);
-    if (ec) fail("cannot reset scratch card {}", display(s.options.card_directory));
+    // The seed can be anywhere, including above the requested scratch path.
+    // Check existing ancestors before creating anything inside it.
+    const fs::path& seed = s.options.card_seed;
+    if (!seed.empty()) {
+        if (!fs::is_directory(seed)) fail("the card seed {} is not a folder", display(seed));
+        for (auto p = fs::weakly_canonical(fs::absolute(s.options.card_directory));; p = p.parent_path()) {
+            if (fs::exists(p) && fs::equivalent(p, seed)) fail("the scratch card cannot be inside its seed");
+            if (p == p.root_path()) break;
+        }
+    }
+    if (!fs::create_directories(s.options.card_directory))
+        fail("scratch card folder already exists: {}", display(s.options.card_directory));
+    m.owns_scratch = true;
     m.folder[0] = s.options.card_directory / "slot1";
     m.folder[1] = s.options.card_directory / "slot2";
     fs::create_directories(m.folder[0]);
-    if (!s.options.card_seed.empty()) {
-        if (!fs::is_directory(s.options.card_seed)) fail("the card seed {} is not a folder", display(s.options.card_seed));
-        fs::copy(s.options.card_seed, m.folder[0], fs::copy_options::recursive, ec);
-        if (ec) fail("cannot copy the card seed {} into the scratch card: {}", display(s.options.card_seed), ec.message());
+    if (!seed.empty()) {
+        fs::copy(seed, m.folder[0], fs::copy_options::recursive | fs::copy_options::skip_symlinks, ec);
+        if (ec) fail("cannot copy the card seed {} into the scratch card: {}", display(seed), ec.message());
     }
 }
 
 void mc2_close_cards(Services& s) {
     std::error_code ec;
-    if (!s.options.card_directory.empty() && !s.options.persistent_cards) fs::remove_all(s.options.card_directory, ec);
+    if (s.mc2.owns_scratch) {
+        fs::remove_all(s.options.card_directory, ec);
+        s.mc2.owns_scratch = false;
+    }
 }
 
 fs::path scratch_card_directory(const fs::path& local) {
-    return local / "scratch_card" / std::format("run{}", static_cast<unsigned>(P3FES_GETPID()));
+    // Process IDs are reused. Leave a previous run's folder alone after an interruption.
+    const auto root = local / "scratch_card";
+    const auto name = std::format("run{}", static_cast<unsigned>(P3FES_GETPID()));
+    auto path = root / name;
+    for (unsigned n = 1; fs::exists(path); ++n) path = root / std::format("{}-{}", name, n);
+    return path;
 }
 namespace natives {
 

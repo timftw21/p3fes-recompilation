@@ -292,7 +292,6 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer, bool pa
         else g.frames.back() = std::move(f);
     }
     g.current = FrameSummary{};
-    if (g.options.present_observer) g.options.present_observer(g.list);
     // The frame's widescreen (G-WIDE) goes with its list; the next frame takes what is asked for now. A diagnostic:
     // P3FES_WIDESCREEN_AT=<present>[,<present>...] turns the request over at those presents (a switch in mid-run).
     if (static const char* flips = std::getenv("P3FES_WIDESCREEN_AT"); flips && !partial) {
@@ -307,6 +306,7 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer, bool pa
     g.list.widescreen = g.widescreen;
     g.list.fps_millihz = rate.millihz;
     g.list.offscreen_tick = !visible;
+    if (g.options.present_observer) g.options.present_observer(g.list);
     if (!partial) g.widescreen = widescreen_requested();
     // The next tick's effects can sample this buffer. Complete it even between display
     // deadlines, without a Present command or a frame in the performance capture.
@@ -460,7 +460,7 @@ void spr_start(u32 index, DmacChannel& ch, u32 pc, u32 chcr_address) {
         else std::memcpy(spr + offset, memory + done, chunk);
         done += chunk;
     }
-    ch.madr += bytes;
+    ch.madr = (ch.madr & ~15u) + bytes;
     ch.sadr = (sadr + bytes) & 0x3FF0;
     ch.qwc = 0;
     ch.chcr &= ~0x100u; // STR clears when the transfer is done
@@ -537,9 +537,9 @@ void dmac_write(u32 address, u64 value, u32 pc, u32 size) {
                 spr_start(i, ch, pc, address);
             }
             return;
-        case 0x10: ch.madr = v; return;
+        case 0x10: ch.madr = v & ~15u; return;
         case 0x20: ch.qwc = v & 0xFFFF; return;
-        case 0x30: ch.tadr = v; return;
+        case 0x30: ch.tadr = v & ~15u; return;
         case 0x80: ch.sadr = v & 0x3FF0; return;
         default: break;
         }
@@ -741,10 +741,7 @@ bool draw_env_context2(GraphicsState& g, u32 address) {
                         static_cast<u32>((zbuf >> 24) & 0xF), true);
     s.offset[0] = static_cast<s32>(xyoffset & 0xFFFF), s.offset[1] = static_cast<s32>((xyoffset >> 32) & 0xFFFF);
     for (u32 i = 0; i < 4; ++i) s.scissor[i] = static_cast<s32>((scissor >> (16 * i)) & 0x7FF);
-    s.alpha_test = test & 1, s.alpha_method = static_cast<u8>((test >> 1) & 7), s.alpha_ref = static_cast<u8>((test >> 4) & 0xFF);
-    s.alpha_fail = static_cast<u8>((test >> 12) & 3), s.dest_alpha_test = (test >> 14) & 1;
-    s.dest_alpha_method = static_cast<u8>((test >> 15) & 1), s.depth_test = (test >> 16) & 1;
-    s.depth_method = static_cast<u8>((test >> 17) & 3);
+    s.set_tests(test);
     g.state2 = s;
     ++g.draw_env2_calls;
     return true;
@@ -782,7 +779,7 @@ void start_transfer(Context& c, const Channel& ch, u32 address, u32 qwc, bool to
         if (chain) cpu::hardware_access(sender, chcr_address, 4, true);
         spr.madr = address & 0x7FFF'FFF0u;
         spr.qwc = qwc;
-        spr.chcr = 0x100;
+        spr.chcr = to_memory ? 0x100 : 0x101;
         spr_start(ch.number - 8, spr, sender, chcr_address);
         return;
     }
@@ -955,6 +952,7 @@ void rw_raster_create(Context& c) {
     if (r.type == 2 || r.type == 1 || r.type == 5) { // camera, depth buffer, camera texture
         cmd.op = Cmd::CreateTarget;
         cmd.prim = r.type == 1 ? 1 : 0;
+        cmd.d = kNoBase;
         r.handle = static_cast<Handle>(g.targets.size() + 1);
         TargetRecord t;
         t.handle = r.handle, t.base = kNoBase, t.width = r.width, t.height = r.height, t.format = r.psm,
@@ -1256,7 +1254,6 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
     s.blend_fix = r.blend_fix;
     s.fog = r.fog;
     std::memcpy(s.fog_colour, r.fog_colour, sizeof s.fog_colour);
-    s.depth_test = r.depth_test, s.depth_mask = r.depth_mask;
     s.function = r.function, s.tcc = r.tcc, s.gouraud = r.gouraud;
     // The blend and the alpha test are what the driver's own register images hold when the draw is made (G-RW-BLEND):
     // fpRenderStateSet keeps PRIM at gp - 0x4f30 (ABE, bit 6: VERTEXALPHAENABLE or a texture raster whose format is
@@ -1275,12 +1272,10 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
         s.blend_a = a & 3, s.blend_b = (a >> 2) & 3, s.blend_c = (a >> 4) & 3, s.blend_d = (a >> 6) & 3;
         s.blend_fix = static_cast<u8>(a >> 32);
     }
-    s.alpha_test = (test & 1) != 0;
-    s.alpha_method = (test >> 1) & 7, s.alpha_ref = static_cast<u8>(test >> 4), s.alpha_fail = (test >> 12) & 3;
-    // DATE and DATM (G-RW-DATE): no render state sets them, but the game writes them into the image itself (the field
-    // shadow's mask quads draw only where the protagonist's pixels have alpha bit 7 set), and the driver sends the
-    // image as it is.
-    s.dest_alpha_test = ((test >> 14) & 1) != 0, s.dest_alpha_method = static_cast<u8>((test >> 15) & 1);
+    // The setter selects GEQUAL or ALWAYS in TEST_1 and independently masks
+    // writes in ZBUF_1. The field shadow also sets DATE and DATM directly.
+    s.set_tests(test);
+    s.depth_mask = (rd64(kGp - 0x42C0) >> 32) & 1;
     return s;
 }
 
@@ -1348,16 +1343,16 @@ void rw_im2d_render_primitive(Context& c) {
 // RwIm2DRenderLine (0x004eca60): (vertices, count, index 1, index 2): a line between two of the vertices.
 void rw_im2d_render_line(Context& c) {
     set_result(c, 1);
-    const u32 vertices = arg32(c, 0);
-    if (!vertices) return;
+    const u32 vertices = arg32(c, 0), count = arg32(c, 1);
+    if (!vertices || arg32(c, 2) >= count || arg32(c, 3) >= count) return;
     im2d_draw(gfx(), graphics::Prim::Line, {im2d_vertex(vertices + 0x40 * arg32(c, 2)), im2d_vertex(vertices + 0x40 * arg32(c, 3))});
 }
 
 // RwIm2DRenderTriangle (0x004ecce0): (vertices, count, index 1, 2 and 3).
 void rw_im2d_render_triangle(Context& c) {
     set_result(c, 1);
-    const u32 vertices = arg32(c, 0);
-    if (!vertices) return;
+    const u32 vertices = arg32(c, 0), count = arg32(c, 1);
+    if (!vertices || arg32(c, 2) >= count || arg32(c, 3) >= count || arg32(c, 4) >= count) return;
     im2d_draw(gfx(), graphics::Prim::Triangle,
               {im2d_vertex(vertices + 0x40 * arg32(c, 2)), im2d_vertex(vertices + 0x40 * arg32(c, 3)),
                im2d_vertex(vertices + 0x40 * arg32(c, 4))});
@@ -1369,7 +1364,12 @@ void rw_im2d_render_indexed(Context& c) {
     const u32 type = arg32(c, 0), vertices = arg32(c, 1), indices = arg32(c, 3), count = std::min<u32>(arg32(c, 4), 0xFFFF);
     if (type < 1 || type > 5 || !vertices || !indices || !count) return;
     std::vector<graphics::Vertex> v(count);
-    for (u32 i = 0; i < count; ++i) v[i] = im2d_vertex(vertices + 0x40 * guest_read<u16>(indices + 2 * i));
+    const u32 vertex_count = arg32(c, 2);
+    for (u32 i = 0; i < count; ++i) {
+        const u32 index = guest_read<u16>(indices + 2 * i);
+        if (index >= vertex_count) return;
+        v[i] = im2d_vertex(vertices + 0x40 * index);
+    }
     im2d_draw(gfx(), kIm2dPrims[type], v);
 }
 
@@ -1629,8 +1629,8 @@ std::array<u32, 4> view_window_words(u32 camera) {
 // is a display camera in widescreen, else the game's own.
 bool camera_needs_sync(const GraphicsState& g, u32 camera) {
     const bool want = g.widescreen && display_perspective_camera(camera);
-    const auto it = g.wide_cameras.find(camera);
-    const bool have = it != g.wide_cameras.end() && it->second.applied && view_window_words(camera) == it->second.ours;
+    const auto it = std::ranges::find(g.wide_cameras, camera, &GraphicsState::WideCamera::address);
+    const bool have = it != g.wide_cameras.end() && view_window_words(camera) == it->ours;
     return want != have;
 }
 
@@ -1641,22 +1641,22 @@ bool camera_needs_sync(const GraphicsState& g, u32 camera) {
 bool widen_camera(GraphicsState& g, u32 camera) {
     if (!camera) return false;
     const bool want = g.widescreen && display_perspective_camera(camera);
-    auto it = g.wide_cameras.find(camera);
+    auto it = std::ranges::find(g.wide_cameras, camera, &GraphicsState::WideCamera::address);
     if (!want && it == g.wide_cameras.end()) return false;
     const std::array<u32, 4> cur = view_window_words(camera);
-    GraphicsState::WideCamera& w = g.wide_cameras[camera];
-    const bool ours_now = w.applied && cur == w.ours;
-    const std::array<u32, 4> base = ours_now ? w.game : cur;
+    const bool ours_now = it != g.wide_cameras.end() && cur == it->ours;
+    const std::array<u32, 4> base = ours_now ? it->game : cur;
     if (want) {
         const float x = std::bit_cast<float>(base[0]) * (4.0f / 3.0f);
         const std::array<u32, 4> wide{std::bit_cast<u32>(x), base[1], std::bit_cast<u32>(1.0f / x), base[3]};
         for (u32 k = 0; k < 4; ++k) wr32(camera + 0x68 + 4 * k, wide[k]);
-        w.game = base, w.ours = wide, w.applied = true;
+        if (it == g.wide_cameras.end()) g.wide_cameras.push_back({camera, base, wide});
+        else *it = {camera, base, wide};
         return true;
     }
     if (ours_now)
         for (u32 k = 0; k < 4; ++k) wr32(camera + 0x68 + 4 * k, base[k]);
-    g.wide_cameras.erase(camera);
+    g.wide_cameras.erase(it);
     return false;
 }
 
@@ -1745,14 +1745,7 @@ bool draw_env_clear(GraphicsState& g, u32 entries, u32 count) {
     if ((data(1) & 7) != 6) return false; // a sprite
     const u64 test = data(0), rgbaq = data(2), a = data(3), b = data(4);
     graphics::GsState s = g.state;
-    s.alpha_test = test & 1;
-    s.alpha_method = static_cast<u8>((test >> 1) & 7);
-    s.alpha_ref = static_cast<u8>((test >> 4) & 0xFF);
-    s.alpha_fail = static_cast<u8>((test >> 12) & 3);
-    s.dest_alpha_test = (test >> 14) & 1;
-    s.dest_alpha_method = static_cast<u8>((test >> 15) & 1);
-    s.depth_test = (test >> 16) & 1;
-    s.depth_method = static_cast<u8>((test >> 17) & 3);
+    s.set_tests(test);
     s.blend = false, s.textured = false, s.fog = false;
     graphics::Vertex v[2];
     const auto xy = [&](u64 xyz, float& x, float& y) {
@@ -1767,6 +1760,7 @@ bool draw_env_clear(GraphicsState& g, u32 entries, u32 count) {
     v[1].b = static_cast<float>((rgbaq >> 16) & 255), v[1].a = static_cast<float>((rgbaq >> 24) & 255);
     g.list.set_state(s);
     g.list.draw(graphics::Prim::Sprite, v, 2);
+    g.state.set_tests(data(5));
     g.list.set_state(g.state);
     ++g.draw_env_clears;
     return true;
@@ -1810,14 +1804,7 @@ void gs_put_draw_env(Context& c) {
     state.scissor[3] = static_cast<s32>((scissor >> 48) & 0x7FF);
     state.colour_clamp = colclamp & 1;
     state.dither = dthe & 1;
-    state.alpha_test = test & 1;
-    state.alpha_method = static_cast<u8>((test >> 1) & 7);
-    state.alpha_ref = static_cast<u8>((test >> 4) & 0xFF);
-    state.alpha_fail = static_cast<u8>((test >> 12) & 3);
-    state.dest_alpha_test = (test >> 14) & 1;
-    state.dest_alpha_method = static_cast<u8>((test >> 15) & 1);
-    state.depth_test = (test >> 16) & 1;
-    state.depth_method = static_cast<u8>((test >> 17) & 3);
+    state.set_tests(test);
     TargetRecord& fb = g.targets[fb_handle - 1];
     fb.height = std::max<u32>(fb.height, static_cast<u32>(state.scissor[3] + 1));
     g.state = state;

@@ -37,6 +37,8 @@ void set_call_trace(CallTraceHandler handler);
 // Optional EE-thread hooks for the task scheduler and writes made during a partial time step or a timing audit.
 // A partial step can change guest memory temporarily, but cannot issue a kernel call or an external request.
 extern GuestFn g_frame_hook;
+// One notification before each write. Partial stores report just the selected bytes.
+// value holds the little-endian data for up to four bytes, or zero for wider writes.
 using StoreHook = void (*)(u32 address, u32 bytes, u32 pc, u32 value);
 extern StoreHook g_store_hook;
 extern float g_frame_fraction; // zero outside a partial step

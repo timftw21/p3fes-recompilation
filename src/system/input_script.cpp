@@ -117,14 +117,12 @@ InputScript InputScript::parse(std::string_view text, std::string& error) {
 }
 
 u16 InputScript::buttons(u64 frame) const {
-    u16 down = 0, held = 0;
+    u16 down = 0;
     for (const Event& e : events_) {
         if (e.frame > frame) break;
-        if (e.op == Op::Hold) held |= e.mask;
-        if (e.op == Op::Release) held &= static_cast<u16>(~e.mask);
-        if (e.op == Op::Press && frame - e.frame < e.duration) down |= e.mask;
+        if (e.op == Op::Hold || (e.op == Op::Press && frame - e.frame < e.duration)) down |= e.mask;
+        if (e.op == Op::Release) down &= static_cast<u16>(~e.mask);
     }
-    down |= held;
     return down;
 }
 

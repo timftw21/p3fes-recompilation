@@ -268,8 +268,8 @@ void memory_card(Context& c) {
            "a command is taken at once and a second before the first is collected is busy (0x81010010)");
     expect(call32(c, 0x00514900, kA + 0x100, kA + 0x104) == 0, "the first poll right after the call says still running");
     const s32 first = mc2_wait(c);
-    expect(static_cast<u32>(first) == 0x8101'9003u && rd32(info) == 2 && rd32(info + 4) == 1 && rd32(info + 8) == 8134,
-           "the first GetInfo after CreateSocket answers 'media changed' with {2, formatted, 8134 free}",
+    expect(static_cast<u32>(first) == 0x8101'9003u && rd32(info) == 2 && rd32(info + 4) == 1 && rd32(info + 8) == 8000,
+           "the first GetInfo after CreateSocket answers 'media changed' with {2, formatted, 8000 free}",
            std::format("{:#x} {} {}", static_cast<u32>(first), rd32(info + 8), rd32(info + 4)));
     call32(c, 0x005136F8, static_cast<u32>(sock), info);
     expect(mc2_wait(c) == 0, "the second GetInfo answers 0");
@@ -296,9 +296,9 @@ void memory_card(Context& c) {
     const s32 written = mc2_wait(c);
     call32(c, 0x005136F8, static_cast<u32>(sock), info);
     mc2_wait(c);
-    // root (2 + 1 entries: 2 clusters) + the save's directory (2 + 1: 2) + the file (36): 8,135 - 40 = 8,095
+    // root (2 + 1 entries: 2 clusters) + the save's directory (2 + 1: 2) + the file (36): 8,001 - 40 = 7,961
     const u32 free_after = rd32(info + 8);
-    expect(created == 0 && written == 36182 && free_after == 8095,
+    expect(created == 0 && written == 36182 && free_after == 7961,
            "CreateFile and Write store the file; the free clusters fall by the directory and the file's 1,024-byte clusters",
            std::format("created {:#x} written {} free {}", static_cast<u32>(created), written, free_after));
     call32(c, 0x005137B8, static_cast<u32>(sock), kA + 0x300, kB + 0x100);
@@ -317,7 +317,7 @@ void memory_card(Context& c) {
     const s32 formatted = mc2_wait(c);
     call32(c, 0x005136F8, static_cast<u32>(sock), info);
     mc2_wait(c);
-    expect(formatted == 0 && rd32(info + 8) == 8134, "Format erases the card: every cluster but the root's is free again");
+    expect(formatted == 0 && rd32(info + 8) == 8000, "Format erases the card: every cluster but the root's is free again");
     // Slot 2 holds no card.
     wr32(kB, 2), wr32(kB + 4, 3), wr32(kB + 8, 0), wr32(kB + 12, 0);
     const s32 sock2 = call32(c, 0x00513368, kB, 0);

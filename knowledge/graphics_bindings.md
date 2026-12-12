@@ -61,7 +61,10 @@ HardwareReached naming it.
   QWC, TADR and SADR. A CHCR store with STR set in normal mode copies `QWC`
   quadwords at once between the scratchpad at SADR (14 bits, wrapping at
   16 KB) and main memory at MADR, then clears STR, zeroes QWC, advances MADR
-  and SADR and sets the channel's `D_STAT` bit. DMAE and the enable bits are
+  and SADR and sets the channel's `D_STAT` bit. MADR, TADR and SADR are
+  quadword aligned. DIR remains 0 for transfers from scratchpad and 1 for
+  transfers to scratchpad ([PS2tek](https://psi-rockin.github.io/ps2tek/)).
+  DMAE and the enable bits are
   ignored; chain and interleave modes stop naming D8_CHCR or D9_CHCR (never
   reached). So the game's copy helper 0x0010e630, the packet buffer's flush
   (0x004d4a60, 0x004d5e90) and the pipelines' transfers stay translated. The
@@ -358,12 +361,17 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
     ALPHATESTFUNCTIONREF (30: `value * 0.50196`) set ATST and AREF and turn
     AFAIL to KEEP.
 
-  An image of 0 (the setter never ran) keeps the old defaults. **observed**
-  from the setter's code; exact by construction for every state the game
-  sets. Evidence: the title screen's glow, logo and "press any button" box
+  Zero is a valid register image. The title screen's glow, logo and "press any button" box
   match `data/local/references/user-2026-12-07/4-title-reference.jpg`. The
   PS2All bridges set ABE, ATE and CLAMP themselves (`vu1_programs.md`
   V-PS2ALL-BLEND).
+- **G-RW-DEPTH** The setter at 0x004d7000–0x004d70f0 selects GEQUAL
+  or ALWAYS in TEST_1 and controls depth writes separately through bit 32
+  of ZBUF_1 at gp - 0x42c0. Draws take the alpha, destination alpha and
+  depth tests together. The MatFX bridges at 0x0046cd94, 0x0046e1d0 and
+  0x004729d4 combine the pass's test word with bits 16–18 of TEST_1.
+  A clear ends with the test word supplied after the sprite. Observed on
+  the disc and checked against the [GS register layout](https://psi-rockin.github.io/ps2tek/).
 - **G-BLEND-UNMAPPED** Superseded by G-RW-BLEND. The movie sets source blend 5
   (source alpha) and destination blend 9 (destination colour); 9 is outside
   the driver's table, so the destination stays what it was.

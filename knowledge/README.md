@@ -141,11 +141,12 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
 
 - **Generated code:** `recompile --stage all` translates every function and every extra entry point (an address
   inside a function that branches from other functions land on); run again, it rewrites none of its 141 files.
-  Nothing is unsupported. The forms that stop by design are `break` (166 sites), `eret` (1), a COP0 write other than
-  K-COP0-STATUS's, and MFSA and MTSA (not reached); `syscall` runs the native kernel and `bc0f`/`bc0t` answer "idle"
-  (G-FLOW).
+  Nothing is unsupported. The forms that stop by design are `break` (166 sites), `eret` (1) and a COP0 write other than
+  K-COP0-STATUS's. MFSA and MTSA are implemented but unreached. `syscall` runs the native kernel and `bc0f`/`bc0t`
+  answer "idle" (G-FLOW).
 - **Control flow:** jump tables become `switch` statements; `jalr` and tail calls through pointers go through the
-  sorted function table (an unknown target stops with `unknown_indirect_target`). Returns check that `$ra` holds the
+  sorted function table. An unknown target stops with `unknown_indirect_target`. Its report includes `target_bytes`
+  when all four bytes at the destination are readable. Returns check that `$ra` holds the
   caller's 32-bit return address (`P3FES_CHECK_RETURNS`). Loop back edges are safe points and count down
   `Context::budget` (the clock advances when it runs out). A function that falls through into the next calls it as a
   tail call. Loads and stores the analysis proves are at hardware addresses become runtime calls (timers, the registers
@@ -202,6 +203,30 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
   memory, SA, EI/DI, MFC0, no-op forms) 5,200. Every reached instruction form is checked by one of these. The
   whole-function comparisons confirmed two R5900 choices against MIPS64: LWR's upper bits (F-INT-LWR) and 32-bit
   address wrap (F-INT-EA). Step 2's checks found one generator error (an unbraced conditional call for `bltzal`).
+- **CPU audit (2026-12-11).** The executable header and code at 0x00100008 (528 bytes), 0x00194100 (228 bytes)
+  and 0x004d6b10 (80 bytes) matched the read-only disc image. The second range includes SD and SQ stores.
+  The third reads and writes FBRST twice each. Partial frames now defer FBRST writes because that register is
+  shared across contexts. The CPU now reports the instruction address and byte range once per wide or partial
+  store to the write hook. The timing audit examines writes up to four bytes wide. Budgets of 1, 2, 31, 32,
+  8191, 8192 and 8193 reached the scheduler on the last budgeted back edge. The previous check ran one edge late.
+  All 4,023 selected results matched the [ps2autotests console captures](https://github.com/unknownbrackets/ps2autotests/tree/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu)
+  across integer and memory operations (778), floating point (901) and multimedia instructions (2,344).
+  The captures cover selected outputs. The hardware uncertainties in [fp_semantics.md](fp_semantics.md) remain.
+
+  | Files under `src/cpu` | What the audit checked |
+  | --- | --- |
+  | `arena.cpp`, `arena.h`, `layout.h`, `selftest.cpp`, `selftest.h` | RAM mirrors, inaccessible pages, segment bounds and first and last bytes. The image test now checks the load address before reading its mirror. |
+  | `context.h`, `guest.h`, `runtime.cpp`, `runtime.h` | Register widths and reset state, integer and multimedia results, every left and right store offset, interrupt deadlines and both register storage modes in the emitter. |
+  | `fault.cpp`, `fault.h`, `stop.cpp`, `stop.h` | Fault handling and reports for readable targets, page crossings, address wrap and hardware pages. |
+  | `ps2float.cpp`, `ps2float.h`, `fpfast.h` | Scalar arithmetic, rounding and exception flags against the [EE instruction manual](https://docs.alexrp.com/mips/ee_insns.pdf), console results and model comparisons. |
+  | `vu0.cpp`, `vu0.h`, `vu0_fast.h` | Lane masks, accumulator flags, control transfers and partial-frame isolation against the [VU manual](https://docs.alexrp.com/mips/ee_vu.pdf) and focused checks. |
+  | `unicorn_api.h` | Constants against the pinned Unicorn headers and execution of the shared MIPS III subset. Six inputs hit the documented F-INT-EA difference. |
+
+  With the rebuilt guest and refreshed profile, the release CPU checks repeated the counts above with zero
+  unexpected mismatches. All 15 sampled images and five audio windows matched the previous benchmark.
+  The Answer reached 12,000 presents. In Tartarus, switching to 120 fps at tick 4,300 added 90 frames
+  through tick 4,330. The clock, mixed audio and original-tick draws matched, with no differences across
+  the 72 audited tasks (`--frame-audit 4301 --check-timing`).
 
 ## The boot, kernel and timers
 
@@ -299,7 +324,7 @@ Bound at the library functions the game calls (`iop_services.md`; rows in `platf
   output, timers).
 - **UNVERIFIED** (`iop_services.md`): S-SIF-MODULES (the second SKHSYNTH load), S-IOP-MEMORY, S-FIO-ROMVER
   (`rom0:ROMVER` in the display set-up 0x004f90b8), S-FIO-DIR, S-CDVD-TIME, S-CDVD-BREAK, S-CDVD-SEARCH, S-PAD-TIME,
-  S-PAD-DATA, S-MC2-ACCOUNTING (8,135 clusters), S-SOUND-PARAMS, S-KIT-OBJECTS, S-RNA-EXEC.
+  S-PAD-DATA, S-MC2-ACCOUNTING (8,001 usable clusters including the root), S-SOUND-PARAMS, S-KIT-OBJECTS, S-RNA-EXEC.
 
 ## Graphics: bindings and the renderer
 
@@ -371,6 +396,8 @@ Bound at the library functions the game calls (`iop_services.md`; rows in `platf
   for each, rotating the same artwork for different corridor directions. The Im2D vertices carry
   Q = 1/100. Discarding Q made flipped tiles sample transparent padding and shifted the walls by
   one pixel. G-IM2D and R-SAMPLING keep the driver's texture coordinates and their GS precision.
+  Higher frame rates also move the tiles by fractional pixels. The [renderer](render_rules.md)
+  now moves the texture samples with each tile. See the [Thebel 2F check](frame_rate.md#coverage-and-limits).
 - **Palettes** (G-RW-PALETTE, G-RW-PAL-CSM1): the driver copies the entries verbatim (0x004f0c70); the game's palettes
   already hold the GS's 0 to 0x80 alpha, and values above it survive. Halving the alpha (step 5's first rule) dimmed
   every blended indexed texture. The map and character textures' 256-entry palettes are CSM1-ordered like their pixels;
@@ -639,6 +666,76 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
 
 ## Correctness audits
 
+### Renderer audit · 2026-12-11
+
+Reviewed all nine files under `src/render`. Read the supported ISO at the indexed executable offsets.
+The 1,024 font positions derived from the table at `0x006a28f0` agreed with the published GS layouts.
+The two transfer sites at `0x004efd70` and `0x004f01d8` halve both dimensions. The culling setter and
+both bridge reads, the two fog calculations and the environment-map constants agreed with the
+[renderer rules](render_rules.md). For all 118 VU1 entries, checked the upload headers, 543 chunk
+descriptors, their first and last instructions and their load ranges against the extraction and index.
+This checks the inputs to the renderer. It does not verify every microprogram's behaviour.
+
+| Files reviewed | Findings and changes |
+| --- | --- |
+| `renderer.cpp`, `renderer.h` | Fixed scale selection as targets grow, pixel loss when switching aspect ratios, independent colour and depth clears, invalid captures, and a deadlock on readback from frame callbacks. Startup now exercises every shader. CPU totals include measured lists and GPU timings wait for both timestamps. |
+| `gs.h`, `shaders/gs.hlsl` | Checked the pixel pipeline against the GS manual and the existing C++ model. Corrected empty mip limits, signed texture coordinates on enlarged displays, region repeats across unequal columns and mixed upsampling and downsampling. The renderer now preserves untouched bits on partial uploads and expands packed 16-bit depth textures on sampling. |
+| `gs_layout.h` | Checked all four page layouts against independent [block and column tables](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/GSTables.cpp#L18-L203) and checked the font's 4-bit layout against the ISO. |
+| `wide_layout.h` | Checked grouping and anchors. The renderer now places a run using the actual display width and tracks screen copies through mode changes, clears and handle reuse. |
+| `vu1_model.h`, `shaders/vu1_ps2all.hlsl` | Compared transforms, depth, lighting, fog, skinning, fills and environment mapping. Cached draws now fall back to the primary texture coordinates when needed. Copies of a mesh get distinct GPU identities in the shared `src/system/draw_list.h`. |
+| `png.cpp` | Checked invalid dimensions and null pixels. A synthetic RGBA image round-tripped through the PNG encoder and an independent decoder. |
+
+Both release executables built. The tool passed 273 general checks and 492 runtime checks.
+All 134 render checks passed on the RTX 5060 Ti and WARP. Temporary checks on each device
+covered all 256 ordered pairs of scale and aspect-ratio settings. All 557 measured lists per
+device completed with no skipped draws or D3D11 debug warnings or errors. At 2× resolution
+the Tartarus run switched widescreen three times and drew 760 extra frames at 144 fps through
+tick 4,500. No draws were skipped and all 72 audited tasks passed the timing comparison.
+
+The title, station, movie, lobby and Tartarus benchmarks at the original settings matched
+all 15 image hashes and five audio hashes in the PGO training baseline. The Answer reached
+36,500 presents with 6,772,279 draws, no skipped draws and no renderer error.
+
+The [Tartarus VU1 sample](vu1_programs.md#checks-the-reference-machine) again paired
+1,384,993 of 1,398,994 vertices. The 14,001 unmatched positions were previously traced to
+offscreen geometry. Interpolation precision, ambiguous vertex matches and full console
+parity remain unverified.
+
+### System audit · 2026-12-11
+
+Reviewed all 38 files under `src/system`. The executable header, 32 bytes at each of the 148 function
+addresses in `platform-bindings.tsv` and 20 bytes around each of the 68 indexed system calls matched the
+read-only ISO. All 68 call numbers matched their preceding instructions. The native tables cover all 132
+required function names and 55 bound kernel calls. The four kernel patch helpers marked unbound remain
+unreachable through their replaced installers.
+
+| Files reviewed | Checks and corrections |
+| --- | --- |
+| `kernel.cpp`, `kernel.h`, `kernel_calls.cpp`, `timers.cpp`, `fiber.cpp`, `fiber.h` | Checked priority queues, alarms, timer events and context switches. Interrupts now finish the handler chain before selecting a thread. An idle selection uses up the scheduling request. Invalid handler calls stop before changing a thread or its wait queue. See [kernel rules](kernel_semantics.md). |
+| `program.cpp`, `program.h`, `watchdog.h`, `guest_memory.h`, `natives.cpp`, `natives.h` | Traced startup, fault reports, timeouts, memory aliases and native arguments. The kernel now validates both vertical blank output addresses before an idle callback can write to them. |
+| `services.h`, `cdvd.cpp`, `iop_sif.cpp`, `console_clock.cpp`, `console_clock.h`, `pacer.cpp`, `pacer.h` | Checked clock conversion, pacing, service lifetimes and reads at the last sector. Reads count and copy only available sectors. Aborts, reboots and failed seeks now leave consistent drive and file state. See [disc and file rules](iop_services.md). |
+| `input_script.cpp`, `input_script.h`, `live_pad.h`, `pad.cpp` | Releases cancel overlapping timed presses in script order. The live pad reflects the settled mode before the next read and returns to digital mode on reset. |
+| `mc2.cpp`, `memcard.cpp`, `memcard.h`, `memcard_image.cpp` | The game's formatter and free-space walk give 8,000 free clusters on an empty card. Preserved the raw geometry, checked shared chains and duplicate names, bounded reads and protected existing folders from scratch cleanup. See [memory cards](memory_cards.md). |
+| `audio_source.cpp`, `audio_source.h`, `cri.cpp`, `sound.cpp`, `movie.cpp` | Checked audio handoff, delayed stereo data, sequence ownership and decoder restart. Past playback uses previously queued samples. A bad handle cannot stop another track and failed movie opens stop their audio. See [audio rules](audio_rules.md). |
+| `draw_list.h`, `graphics.cpp`, `graphics.h`, `rw_pipelines.cpp`, `frame_rate.cpp`, `frame_rate.h` | Checked scratchpad transfers, render targets, vertex indices and [driver test registers](graphics_bindings.md). Draws now use the game's depth comparison and write mask. [Extra frames](frame_rate.md) preserve earlier clears and restore the camera settings. |
+
+The release tool passed 273 general checks and 492 checks across the nine runtime suites. Another 52
+temporary checks exercised interrupt ordering, idle callbacks, the end of the ISO, controller changes,
+malformed cards, delayed audio, sequence handles and graphics state. The [Tartarus vertex comparison](vu1_programs.md)
+found all 14,001 unmatched positions outside the screen. Every large fog difference had another plausible
+match. These checks cannot verify full campaigns or hardware timing. The exact partial-read behaviour and
+the error codes for stale sound handles remain unverified on a console.
+
+Both release binaries built. The title, station, movie, lobby and Tartarus benchmarks matched all
+15 image and five audio fingerprints from before the audit and from PGO training. The Answer reached
+36,500 presents with 6,772,279 draws, 7,772 movie pictures, no skipped draws, no disc errors and no
+audio underruns. In Tartarus, switching to 120 fps at tick 4,300 added 90 frames through tick 4,330.
+At 144 fps through tick 4,500 the renderer drew 760 extra frames with no skipped draws. Both runs
+switched widescreen at ticks 4,304, 4,312 and 4,321. The clock, audio and original-tick draws matched
+the reference runs with no timing differences across 72 audited tasks.
+
+### Earlier audits
+
 - **CPU (2026-12-07, all 19 files in `src/cpu`):** five 128-byte reads of the indexed executable matched the extracted
   bytes. Fixed: memory-range, loader, partial-store, alignment and return checks and packed halfword multiplies'
   HI/LO; float exponent-255 results, adder alignment and underflow, multiplier rounding, division, square root,
@@ -674,8 +771,8 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   ([VU manual](https://studylib.net/doc/25815876/vuusersmanual.158394566), [PS2SDK syscall
   numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h)). All 552 switch guards and
   6,686 entries were checked against the disc; the VU census decoded all 118 uploads.
-- **Latest results:** 273 general checks and 445 runtime checks (nine suites: fault, threads, services, graphics,
-  render, audio, cards, input, play) pass; the CPU checks are under "The recompiler and CPU semantics"; regeneration
+- **Results from 2026-12-08** included 273 general checks and 445 runtime checks (nine suites: fault, threads, services, graphics,
+  render, audio, cards, input, play). All passed. The CPU checks are under "The recompiler and CPU semantics". Regeneration
   reproduces all 141 files byte for byte; `extract` and `census` leave `knowledge/` unchanged. Both builds gave
   identical hashes for the title, station and movie scenarios' nine images and three audio captures. Across the audits
   both campaign scripts ran 36,500 presents: The Journey 10,722 movie pictures, 4,635 Im3D draws, 4,958,858 draws; The

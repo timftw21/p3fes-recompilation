@@ -102,7 +102,8 @@ public:
     // vectors keep their capacity, so the next frame is recorded without growing every vector again. False when there is no
     // such list (the caller clears its own).
     bool recycle(graphics::DrawList& list);
-    // Waits until every submitted list has been drawn.
+    // Waits until every submitted list has been drawn. Inside a frame sink, reads see the current point in
+    // the command stream and never wait for the callback itself or a later list.
     void wait_idle();
 
     // The words of a rectangle of a render target as the GS keeps them (R in the low byte, A in the high byte for a
@@ -123,7 +124,7 @@ public:
     // ---- for a FrameSink, on the render thread only ----
     void* d3d_device() const;  // ID3D11Device*
     void* d3d_context() const; // ID3D11DeviceContext*, the immediate context
-    // The 4:3 size the presented display area is shown at (its width times the scale, three quarters of that high).
+    // The scaled presentation size, 4:3 in the original mode or 16:9 in widescreen.
     bool presented_size(u32& width, u32& height) const;
     // Draws the last presented display area, stretched to width x height, into an ID3D11RenderTargetView (the
     // presentation pass). False when nothing was presented.

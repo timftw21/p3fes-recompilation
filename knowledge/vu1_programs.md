@@ -224,7 +224,7 @@ applies FOGCOL (`render_rules.md` R-FOG). It travels in
 `MeshTransform::colour_unit` y (fogged), z (end), w (scale); `vu1_model.h`
 `ps2all_fog` is the model, `run --selftest render` checks four cases. 473,463 of
 529,570 meshes are fogged in the Journey run to the lobby. UNVERIFIED: the clamp
-and the use of camera z (the reference machine finds every fog value within 1).
+and the use of camera z (fog was within 1 in the Journey sample below).
 
 ### V-PS2ALL-UV
 
@@ -540,6 +540,18 @@ fingerprints changed with these rules (intended).
   of the shadow raster (q = 1 for every vertex of a parallel camera) lie within
   a pixel and the q tolerance of others, so some pairs are the wrong vertices;
   their differences go both ways.
+
+**Tartarus check, 2026-12-11.** With `tartarus_walk.txt` through present 4,530,
+`--vu-check-from 4100 --vu-check-every 100` compared 1,398,994 vertices.
+Of these, 1,384,993 matched and all 14,001 unmatched positions fell outside
+640 × 448. A separate check searched the same two frames for alternative
+matches satisfying the position and q tolerances with RGB, alpha and fog
+all within one unit after rounding. All 5,075 fog differences of two or
+more had such a candidate within 1.05 sixteenths of a pixel on each axis
+and 0.01% in q. All 988 alpha differences and 285 of 289 RGB differences
+of two or more also had candidates within the usual tolerances. The other
+four RGB differences were offscreen in program 1779. This establishes
+ambiguity in the pairing. It does not establish pixel parity on hardware.
 
 **Open.** About 4,400 vertices off by 16 or more sit at the same place and depth
 in two meshes (seams). Program 1121 leaves 31,364 vertices unmatched in The

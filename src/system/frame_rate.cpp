@@ -61,6 +61,7 @@ bool continuous(u32 task, u32 function) {
 // Save each touched block just once, including aliases. No copying or scanning the RAM image per
 // frame. The game's renderer builds a self-contained draw list before these writes are discarded.
 struct FrameRate::Journal {
+    std::vector<GraphicsState::WideCamera> wide_cameras;
     // Menu entry can queue sprites and Maestro meshes before the scheduler starts. Resource operations
     // travel with the first list only. Keep the draw commands for the other samples
     // and the committed pass, without copying upload data or reusing a rendered image.
@@ -269,7 +270,8 @@ void FrameRate::begin(cpu::Context& c) {
             return;
         }
     }
-    const bool prefix = s.graphics.list.draws != 0;
+    const u32 clears = s.graphics.current.clears;
+    const bool prefix = s.graphics.list.draws != 0 || clears != 0;
     if (prefix && !rate.journal_->save_prefix(s.graphics.list)) return;
     // Express both clocks in the same integer units. At 144 Hz a tick spans 4.8048 periods.
     // Sample at 1, 2, 3, 4, then 0.1952 periods into the next tick, continuing the same clock.
@@ -287,7 +289,10 @@ void FrameRate::begin(cpu::Context& c) {
         // start of a tick must have time to run, even when the two clocks nearly coincide.
         if (pacer && pacer->frame_late(s.kernel.display().fields, time + period, span)) continue;
         const bool drawn = rate.draw_step(c, static_cast<float>(time) / static_cast<float>(span));
-        if (prefix) rate.journal_->restore_prefix(s.graphics.list);
+        if (prefix) {
+            rate.journal_->restore_prefix(s.graphics.list);
+            s.graphics.current.clears = clears;
+        }
         if (!drawn) break;
     }
     if (prefix) rate.journal_->prefix.cached.clear();
@@ -300,6 +305,9 @@ bool FrameRate::draw_step(const cpu::Context& start, float fraction) {
     c.budget = cpu::kUnlimitedBudget;
     const auto run = cpu::lookup_function(kRunTask);
     if (!run) cpu::stop(cpu::StopReason::UnknownIndirectTarget, 0x0019412c, kRunTask);
+    // A partial camera sync can replace the saved 4:3 projection or remove it
+    // during a mode change. Roll it back with the guest camera words.
+    journal_->wide_cameras = g.wide_cameras;
     // Leave display state as the complete tick found it, including the driver's cached render states.
     struct Step {
         Journal& journal;
@@ -321,6 +329,7 @@ bool FrameRate::draw_step(const cpu::Context& start, float fraction) {
             cpu::g_store_hook = hook;
             Journal::active = nullptr;
             journal.restore();
+            g.wide_cameras.swap(journal.wide_cameras);
             g.state = state, g.state2 = state2, g.rw_state = rw, g.camera = camera;
             g.rw_texture_raster = texture, g.rw_source_blend = source, g.rw_dest_blend = dest;
             g.rw_vertex_alpha = vertex, g.rw_alpha_seen = seen, g.rw_alpha_last = alpha;

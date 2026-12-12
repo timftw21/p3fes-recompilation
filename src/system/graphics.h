@@ -158,10 +158,10 @@ struct GraphicsState {
     // display cameras it widened (the four words at camera +0x68: the game's and the ones written in their place).
     bool widescreen = false;
     struct WideCamera {
+        u32 address = 0;
         std::array<u32, 4> game{}, ours{};
-        bool applied = false;
     };
-    std::unordered_map<u32, WideCamera> wide_cameras;
+    std::vector<WideCamera> wide_cameras; // display cameras, saved with the guest view windows on a partial step
     u64 wide_camera_syncs = 0, wide_camera_resyncs = 0;
     std::map<u32, u64> packet_opens_by_builder; // the functions that opened a packet in the driver's buffer, by count
     std::map<u64, u64> rw_unmapped_states; // (state << 32 | value) of the render states nothing maps, by count

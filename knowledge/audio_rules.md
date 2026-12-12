@@ -66,7 +66,10 @@ every rule it can check (the case names say which).
   the same rate, so the mixer plays what the counter says was consumed, with
   the ring's content (up to 8,192 samples) queued ahead of it; it starves only
   when the IOP ring itself runs dry. `PS2RNA_GetNumData` and `GetNumRoom` are
-  unchanged. A flush drops what the mixer holds. A stream that runs dry is
+  unchanged. At each exchange, the mixer advances to the current time before
+  receiving more PCM. The counter uses only samples available during the
+  elapsed interval. In stereo it consumes one sample from each channel
+  together, even when one side arrives late. A flush drops what the mixer holds. A stream that runs dry is
   silent until it has samples again; the mixer counts each starvation once.
   Until 2026-12-09 the samples went to the mixer only as ExecServer counted
   them consumed, so the mixer had no lead: every time it rendered past the
@@ -219,7 +222,11 @@ holds are asserted by `run --selftest audio`.
   and sequence numbers the files hold). A handle that comes round while its
   sequence still plays takes it over (its voices are released). UNVERIFIED.
 - **A-KIT-STOP** `sesq_ctl(player, 2, 10, handle)` releases the sequence's
-  voices and answers 0; for a handle that is not playing it answers -102.
+  voices and answers 0. An inactive handle, a handle outside 0–31 or one
+  owned by a different player gives -102. A query for any of these gives 0.
+  The start command requires a loaded bank and sequence data. SKSESQ's
+  control and query routines (offsets 0xcfc and 0xfe0) select a track.
+  The exact errors for stale handles are UNVERIFIED.
   The query `sesq_query(player, 1, 10, handle)` answers 1 while the sequence
   plays and 0 when it has ended or was stopped; selector 0 answers how many
   sequences play on the track, 3 answers 0. The game ignores every result

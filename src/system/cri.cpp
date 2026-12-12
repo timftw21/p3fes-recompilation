@@ -123,6 +123,12 @@ void ps2rna_create(Context& c) {
     CriState& cri = services().cri;
     const u32 sources = arg32(c, 0), channels = arg32(c, 1);
     if (!cri.references || !sources || channels == 0 || channels > 2) return set_result(c, 0);
+    if (!guest_ram_range(sources, channels * 4)) return set_result(c, 0);
+    std::array<u32, 2> rings{};
+    for (u32 ch = 0; ch < channels; ++ch) {
+        rings[ch] = rd32(sources + 4 * ch);
+        if (!rings[ch] || !guest_ram_range(rings[ch], kDataHandedOut + 4)) return set_result(c, 0);
+    }
     u32 slot = kHandleCount;
     for (u32 i = 0; i < kHandleCount; ++i)
         if (!cri.handles[i].used && rd8(kHandleTable + i * kHandleStride) == 0) {
@@ -154,13 +160,13 @@ void ps2rna_create(Context& c) {
     h.voice = voices;
     h.last_cycle = services().kernel.now();
     for (u32 ch = 0; ch < channels; ++ch) {
-        const u32 sj = rd32(sources + 4 * ch);
+        const u32 sj = rings[ch];
         h.ch[ch].ring.assign(kRingSamples, 0);
         h.ch[ch].source = sj;
         wr32(guest + 0x08 + 4 * ch, kVoiceTable + 0x18 * static_cast<u32>(voices[ch]));
         wr32(guest + kSources + 4 * ch, sj);
     }
-    const u32 first = rd32(sources);
+    const u32 first = rings[0];
     wr32(guest + kChannelsAllocated, channels);
     wr32(guest + kIopHandle, 1);
     wr32(guest + kCapacity, rd32(first + kDataBytes) + rd32(first + kFreeBytes));
@@ -230,6 +236,8 @@ void ps2rna_exec_server(Context&) {
     CriState& cri = s.cri;
     ++cri.exec_calls;
     const u64 now = s.kernel.now();
+    // Samples arriving at this exchange cannot fill a gap in the preceding interval.
+    s.audio->advance(now);
     for (RnaHandle& h : cri.handles) {
         if (!h.used) continue;
         const u32 guest = h.guest, active = std::min<u32>(rd8(guest + kActive), h.channels);
@@ -243,29 +251,29 @@ void ps2rna_exec_server(Context&) {
                 wr8(guest + kFlush, 0);
             }
         }
-        // (b) the transfers: the previous chunk is complete, the next one is issued
-        for (u32 ch = 0; ch < active; ++ch) {
-            if (!h.ch[ch].running) continue;
+        // (b) The old configuration played until now. Stereo channels advance together.
+        // Keep the previous fill for accounting, but issue using the room the EE saw.
+        u32 queued = h.ch[0].fill;
+        if (h.posted_channels == 2) queued = std::min(queued, h.ch[1].fill);
+        for (u32 ch = 0; ch < h.channels; ++ch) {
             complete_transfer(h.ch[ch]);
-            issue_transfer(s, slot_of(cri, h), ch, h.ch[ch]);
+            if (ch < active && h.ch[ch].running) issue_transfer(s, slot_of(cri, h), ch, h.ch[ch]);
         }
         // (c) the IOP side: consumption since the last exchange under the state that held then, then the new commands
         if (h.playing && h.sfreq != 0) {
             const unsigned __int128 elapsed = static_cast<unsigned __int128>(now - h.last_cycle) * h.sfreq + h.accumulator;
             const u64 samples = static_cast<u64>(elapsed / kEeHz);
             h.accumulator = static_cast<u64>(elapsed % kEeHz);
-            for (u32 ch = 0; ch < active; ++ch) {
+            const u32 take = static_cast<u32>(std::min<u64>(samples, queued));
+            for (u32 ch = 0; ch < h.posted_channels; ++ch) {
                 RnaChannel& r = h.ch[ch];
-                const u32 take = static_cast<u32>(std::min<u64>(samples, r.fill));
                 r.read = (r.read + take) % kRingSamples;
                 r.fill -= take;
-                if (ch == 0) {
-                    h.consumed += take;
-                    h.underrun += samples - take;
-                    cri.samples_consumed += take;
-                    cri.samples_underrun += samples - take;
-                }
             }
+            h.consumed += take;
+            h.underrun += samples - take;
+            cri.samples_consumed += take;
+            cri.samples_underrun += samples - take;
         }
         h.last_cycle = now;
         if (const u8 flush = rd8(guest + kFlush); flush != h.shadow_flush) {
@@ -279,9 +287,8 @@ void ps2rna_exec_server(Context&) {
         h.volume = static_cast<s32>(rd32(guest + kVolume));
         h.pan[0] = static_cast<s32>(rd32(guest + kPan0));
         h.pan[1] = static_cast<s32>(rd32(guest + kPan1));
-        if (const u8 play = rd8(guest + kPlay); play != h.shadow_play) {
-            h.shadow_play = play;
-            h.playing = play == 1;
+        if (const bool play = active && rd8(guest + kPlay) == 1; play != h.playing) {
+            h.playing = play;
             h.accumulator = 0;
             s.audio->mixer.stream_play(audio::Mixer::samples_at(now), slot_of(cri, h), h.playing);
         }
@@ -299,7 +306,6 @@ void ps2rna_exec_server(Context&) {
             h.posted_pan1 = h.pan[1];
         }
     }
-    s.audio->advance(now);
 }
 
 } // namespace natives

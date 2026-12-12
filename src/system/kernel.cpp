@@ -300,7 +300,7 @@ s32 Kernel::i_wakeup_thread(u32 id) {
         release_waiter(*t, 0);
     else
         ++t->wakeups;
-    deferred_reschedule_ = true;
+    request_reschedule();
     return static_cast<s32>(t->id);
 }
 
@@ -309,7 +309,7 @@ s32 Kernel::i_signal_sema(u32 id) {
     if (!s) return -1;
     if (Thread* waiter = wait_queue_pop(*s)) {
         release_waiter(*waiter, static_cast<s32>(id));
-        deferred_reschedule_ = true;
+        request_reschedule();
         return static_cast<s32>(id);
     }
     if (s->count >= s->max_count) return -1;
@@ -381,6 +381,8 @@ void Kernel::scheduler_loop() {
             }
             continue;
         }
+        // This selection also satisfies requests made by events or handlers while idle.
+        want_reschedule_ = false;
         switch_to(*next);
     }
 }
@@ -752,7 +754,6 @@ void Kernel::fire_alarm(size_t index, u32 pc) {
 }
 
 void Kernel::deliver_interrupts(u32 pc) {
-    bool ran = false;
     for (;;) {
         const u32 intc_ready = intc_stat & intc_mask;
         const u32 ready = intc_ready ? intc_ready : dmac_pending & dmac_mask;
@@ -760,7 +761,6 @@ void Kernel::deliver_interrupts(u32 pc) {
             const u32 cause = static_cast<u32>(std::countr_zero(ready));
             (intc_ready ? intc_stat : dmac_pending) &= ~(1u << cause);
             ++delivered_;
-            ran = true;
             // Registered handlers may change the chain while this interrupt is being delivered.
             handler_snapshot = intc_ready ? intc_handlers[cause] : dmac_handlers[cause];
             if (handler_snapshot.empty()) ++unhandled_;
@@ -776,15 +776,10 @@ void Kernel::deliver_interrupts(u32 pc) {
         if (!pending_alarms_.empty()) {
             const size_t index = pending_alarms_.front();
             pending_alarms_.erase(pending_alarms_.begin());
-            ran = true;
             fire_alarm(index, pc);
             continue;
         }
         break;
-    }
-    if (ran && deferred_reschedule_) {
-        deferred_reschedule_ = false;
-        want_reschedule_ = true;
     }
 }
 
@@ -796,18 +791,19 @@ void Kernel::finish_entry(cpu::Context& c, u32 pc) {
     if (&c == &handler_context_) {
         // A kernel call or slow safe point inside a handler: time and events only; a reschedule waits until the
         // handler returns.
-        if (want_reschedule_) {
-            want_reschedule_ = false;
-            deferred_reschedule_ = true;
-        }
         run_due_events();
         refill_budget(c);
         return;
     }
     run_due_events();
-    if (!in_handler_ && interrupts_pending() && cpu::interrupts_enabled(c)) deliver_interrupts(pc);
-    if (want_reschedule_ || deferred_reschedule_) {
-        want_reschedule_ = deferred_reschedule_ = false;
+    if (!in_handler_ && interrupts_pending() && cpu::interrupts_enabled(c)) {
+        deliver_interrupts(pc);
+        // iResumeThread and iRotateThreadReadyQueue can change the ready
+        // queues without requesting a switch. Recheck after the entire chain.
+        request_reschedule();
+    }
+    if (want_reschedule_) {
+        want_reschedule_ = false;
         reschedule_if_needed();
     }
     // The thread may have waited and come back, or been preempted: its budget starts fresh either way.

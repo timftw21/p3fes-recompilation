@@ -2,7 +2,7 @@
 
 #include <immintrin.h>
 
-#include "cpu/stop.h"
+#include "cpu/runtime.h"
 #include "cpu/vu0_fast.h"
 
 namespace p3fes::cpu::vu0 {
@@ -575,6 +575,8 @@ void ctc2(Context& c, unsigned reg, u32 value, u32 pc) {
         case 26: case 29: break;  // TPC and VPU_STAT are read-only.
         case 28:
             // Break and reset are commands. Only the D/T enables read back; a reset clears its unit.
+            // FBRST is shared, so restoring a partial frame's Context cannot undo this write.
+            require_full_tick(pc);
             if (value & 0x2) {
                 c.vu_mac = c.vu_status = c.vu_clip = 0;
                 c.vu_acc_overflow = 0;

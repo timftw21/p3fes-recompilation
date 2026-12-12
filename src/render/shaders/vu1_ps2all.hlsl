@@ -33,6 +33,7 @@ cbuffer Draw : register(b0)
     float g_sx, g_sy, g_ox; uint g_tsy;       // the GS's pixels to the target's (R-SCALE, R-WIDE), the texture's down
     uint g_pw, g_ph, g_tnum, g_tden;          // the target as allocated; the texture's across (tnum / tden)
     float g_edge_lo, g_edge_hi; uint g_edges, g_pad0; // R-WIDE: vertices on the display's edges go to the target's
+    float2 g_grid_xy, g_grid_st, g_grid_dx, g_grid_dy;
 };
 
 cbuffer Mesh : register(b1)

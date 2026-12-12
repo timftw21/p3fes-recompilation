@@ -41,8 +41,6 @@ void set_file_times(const fs::path& path, const system::DateTime& created, const
     if (!saved) fail("cannot set the time on {}", display(path));
 }
 
-std::vector<u8> read_all(const fs::path& path) { return read_file(path); }
-
 } // namespace
 
 EntryTimes entry_times(const fs::path& path, int offset_minutes) {
@@ -202,7 +200,11 @@ std::vector<SaveInfo> list_saves(const fs::path& card) {
         const fs::path icon = e.path() / "icon.sys";
         if (!linked_entry(icon) && fs::is_regular_file(icon, ec)) {
             try {
-                s.title = icon_sys_title(read_all(icon));
+                InputFile file(icon);
+                std::array<u8, 0xC0 + 68> header;
+                const auto bytes = std::span(header).first(std::min<u64>(file.size(), header.size()));
+                if (!bytes.empty()) file.read(0, bytes);
+                s.title = icon_sys_title(bytes);
             } catch (const std::exception&) {
             }
         }
@@ -265,7 +267,7 @@ bool parse_psu(std::span<const u8> bytes, PsuSave& save, std::string& error) {
         return false;
     }
     const u32 count = load<u32>(bytes, 4);
-    if (count < 2 || count > 4096) {
+    if (count < 2 || count > kMaxDirectoryEntries) {
         error = "the .psu save claims an impossible number of files";
         return false;
     }
@@ -333,6 +335,10 @@ bool read_save(const fs::path& card, std::string_view folder, PsuSave& save, std
     try {
         std::vector<fs::path> names;
         for (const auto& f : fs::directory_iterator(dir)) {
+            if (names.size() >= kMaxDirectoryEntries - 2) {
+                error = "the save contains too many files to export";
+                return false;
+            }
             if (linked_entry(f.path()) || !f.is_regular_file() || !valid_name(f.path().filename().string())) {
                 error = "the save contains an entry that cannot be exported";
                 return false;
@@ -340,10 +346,18 @@ bool read_save(const fs::path& card, std::string_view folder, PsuSave& save, std
             names.push_back(f.path());
         }
         std::ranges::sort(names);
+        u64 needed = (names.size() + 3) / 2;
         for (const fs::path& p : names) {
             PsuFile f;
             f.name = p.filename().string();
-            f.data = read_all(p);
+            const InputFile file(p);
+            needed += clusters_for(file.size());
+            if (needed > kAllocatableClusters) {
+                error = "the save is larger than a memory card";
+                return false;
+            }
+            f.data.resize(file.size());
+            if (!f.data.empty()) file.read(0, f.data);
             const auto times = entry_times(p);
             f.created = times.created, f.modified = times.modified;
             save.files.push_back(std::move(f));
@@ -451,7 +465,7 @@ bool import_psu(const fs::path& psu, const fs::path& card, bool replace, std::st
                 std::string& error) {
     std::vector<u8> bytes;
     try {
-        if (fs::file_size(psu) > kAllocatableClusters * kDataAlign + 4097ull * kEntrySize) {
+        if (fs::file_size(psu) > kAllocatableClusters * kDataAlign + (kMaxDirectoryEntries + 1) * kEntrySize) {
             error = "the archive is larger than a single memory card save";
             return false;
         }

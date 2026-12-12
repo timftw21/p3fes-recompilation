@@ -104,7 +104,7 @@ int cards_selftest(const Paths& paths, JsonWriter& out) {
             saves.size() == 2 ? saves[1].title : "");
     t.check("a file that is not an icon.sys has no title",
             icon_sys_title(data_b).empty() && icon_sys_title({}).empty());
-    t.check("an empty card has 8,134 free clusters (the root directory takes one)", [&] {
+    t.check("an empty card has 8,000 free clusters (the root directory takes one)", [&] {
         const fs::path blank = work / "blank";
         fs::create_directories(blank);
         return free_clusters(blank) == kAllocatableClusters - 1;
