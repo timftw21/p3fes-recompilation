@@ -12,7 +12,7 @@
   <em>From the creator of the <a href="https://github.com/timftw21/switchTTYD-recompilation">Paper Mario: The Thousand-Year Door</a>, <a href="https://github.com/timftw21/burnout2-recompilation">Burnout 2</a>, <a href="https://github.com/timftw21/scoobymm-recompilation">Scooby-Doo! Mystery Mayhem</a> and <a href="https://github.com/timftw21/smbd-recompilation">Super Monkey Ball Deluxe</a> recompilations.</em>
 </p>
 
-New Moon is an unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. The game's code is translated to C++ ahead of time, and everything it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively where the game calls it. Nothing emulates PlayStation 2 hardware. This fan project is independent of Atlus, SEGA and Sony.
+New Moon is an unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. <i>The game's code is translated to C++ ahead of time, and everything it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively where the game calls it. Nothing emulates PlayStation 2 hardware</i>.
 
 **There are no downloads.** You build the game yourself from your own copy of the disc. Game files and compiled game code are not distributed here. See [Legal](#legal).
 
@@ -39,6 +39,8 @@ This section describes the project's policy. It is not legal advice, and you are
 
 - Point and spot lights are not drawn yet, so scenes that use them are lit wrongly.
 - The game's 118 VU1 programs do not have shaders of their own yet. Its 3D is drawn through one shared shader, so effects that need a program's own maths can be missing or approximate.
+- Timing issues at frame rates above 30.
+- Certain rendering issues while using the widescreen enhancement.
 - Bugs and stops in parts of the game that have not been played yet.
 
 ### What works
