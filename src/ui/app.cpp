@@ -372,6 +372,19 @@ void App::set_overlay_open(bool open) {
     presenter_.request_redraw();
 }
 
+void App::update_cursor() {
+    constexpr u64 kCursorTimeoutMs = 3000;
+    const u64 now = SDL_GetTicks();
+    if (overlay_.wants_event() || SDL_GetMouseFocus() != window_ || SDL_GetKeyboardFocus() != window_)
+        last_mouse_activity_ms_ = now;
+    const bool visible = now - last_mouse_activity_ms_ < kCursorTimeoutMs;
+    if (visible == SDL_CursorVisible()) return;
+    if (visible)
+        SDL_ShowCursor();
+    else
+        SDL_HideCursor();
+}
+
 void App::update_input() {
     if (overlay_.is_open() || rebind_control_.load() >= 0) {
         live_pad_.store_frame({});
@@ -396,6 +409,14 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
     switch (e.type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit = true; break;
+    case SDL_EVENT_MOUSE_MOTION:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+    case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        last_mouse_activity_ms_ = SDL_GetTicks();
+        break;
     case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
     case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
         update_frame_rate();
@@ -665,6 +686,7 @@ int App::run_game_loop() {
     start_game();
 
     const auto started = std::chrono::steady_clock::now();
+    last_mouse_activity_ms_ = SDL_GetTicks();
     auto last_save_check = started;
     bool quit = false, stop_shown = false, smoke_done = false;
     std::string screenshot;
@@ -688,6 +710,7 @@ int App::run_game_loop() {
             stop_shown = false;
         }
         if (input_.overlay_shortcut()) set_overlay_open(!overlay_.is_open());
+        update_cursor();
         update_input();
         process_jobs();
         if (const std::string message = captures_.poll(); !message.empty()) overlay_.toast(message);

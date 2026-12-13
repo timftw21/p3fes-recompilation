@@ -137,6 +137,7 @@ private:
     void refresh_lists();
     void process_jobs();
     void handle_event(const SDL_Event& event, bool& quit);
+    void update_cursor();
     void update_input();
     void start_game();
     void ee_main();
@@ -168,6 +169,7 @@ private:
     DisplaySettings applied_display_;
     bool display_applied_ = false;
     SDL_Window* window_ = nullptr;
+    u64 last_mouse_activity_ms_ = 0;
     std::atomic<u32> pixel_w_{0}, pixel_h_{0};
     std::atomic<bool> vsync_{true};
     std::atomic<u32> render_scale_{1};

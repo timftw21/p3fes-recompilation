@@ -135,6 +135,11 @@ void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11R
     const bool stats = app_.settings().display.stats_overlay;
     if (!wants_frames() && !stats) return;
     if (!host_.ready() && !host_.init(app_.window(), device, context)) return;
+    // The SDL backend normally shows the cursor every frame, even for stats and notifications.
+    if (wants_event())
+        ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    else
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     host_.begin_frame();
     if (stats) draw_stats();
     if (open_.load()) draw_settings();

@@ -20,13 +20,26 @@
 //   --smoke-restart <seconds> with --smoke-test: restart the game at that second, as the settings' Restart game does
 //   --mute                   the audio device runs at volume 0
 
+#include <cstdio>
 #include <cstdlib>
 #include <print>
 #include <string_view>
 
+#include <windows.h>
+
 #include "ui/app.h"
 
 namespace {
+
+// Explorer launches have no console. Keep an existing terminal's diagnostics and any redirected streams.
+void connect_output() {
+    if (_fileno(stdout) >= 0 && _fileno(stderr) >= 0) return;
+    const bool console = AttachConsole(ATTACH_PARENT_PROCESS) || (IsDebuggerPresent() && AllocConsole());
+    // std::println can throw on a stream with no backing handle.
+    const char* output = console ? "CONOUT$" : "NUL";
+    if (_fileno(stdout) < 0) std::freopen(output, "w", stdout);
+    if (_fileno(stderr) < 0) std::freopen(output, "w", stderr);
+}
 
 constexpr const char* kUsage =
     R"(usage: p3fes [--install [--source <iso>] [--target <folder>] [--copy-only] [--exit-when-done]]
@@ -38,6 +51,7 @@ Without options it starts the game. F1 opens the settings, F9 captures the next 
 
 int main(int argc, char** argv) {
     using namespace p3fes;
+    connect_output();
     ui::AppOptions options;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
