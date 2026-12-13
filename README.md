@@ -18,6 +18,16 @@ New Moon is an unofficial native version of the PlayStation 2 game *Shin Megami 
 
 **Early development, with no release yet.** The game starts, plays its opening and has been played into the first days of The Journey. Most of the game has not been tested yet, so expect bugs, missing effects and stops.
 
+## Screenshots
+
+<p align="center">
+  <a href="resources/screenshots/title-screen.jpg"><img src="resources/screenshots/title-screen.jpg" alt="Persona 3 FES title screen" width="49%"></a>
+  <a href="resources/screenshots/yukari-dialogue.jpg"><img src="resources/screenshots/yukari-dialogue.jpg" alt="Yukari talking about the archery club in the dorm lounge" width="49%"></a>
+  <br>
+  <a href="resources/screenshots/dorm-entrance.jpg"><img src="resources/screenshots/dorm-entrance.jpg" alt="The protagonist outside the dorm entrance in the evening" width="49%"></a>
+  <a href="resources/screenshots/tartarus-battle.jpg"><img src="resources/screenshots/tartarus-battle.jpg" alt="The party facing a Shadow in Tartarus with the Skill command selected" width="49%"></a>
+</p>
+
 ## AI disclosure
 
 Anthropic Claude has assisted with development and research. Changes are checked using known-answer self-tests, deterministic censuses of the disc and its executable, CPU checks against the Unicorn reference emulator and exact C++ models, scripted headless runs with image and audio fingerprints, and comparison with footage from real hardware. Those checks establish specific results, rather than complete game compatibility.
