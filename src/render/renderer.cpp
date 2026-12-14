@@ -212,9 +212,9 @@ struct Renderer::Impl {
     u32 scale = 1;
     bool wide = false;
     std::atomic<u32> requested_scale{1};
-    // Widescreen's 4:3 area (R-WIDE): the render targets a present showed, and the last display area's width.
+    // Widescreen's 4:3 area (R-WIDE): the render targets a present showed, and the last display area's size.
     std::set<Handle> displays;
-    u32 display_w = 640;
+    u32 display_w = 640, display_h = 448;
     // Render targets holding a copy of the screen (a 2D draw into them read a display buffer or another copy): an element
     // that reads one is a screen effect (R-WIDE).
     std::set<Handle> screen_copies;
@@ -1143,9 +1143,11 @@ struct Renderer::Impl {
     struct DrawRange {
         u32 first = 0, count = 0;
         bool lines = false;
-        bool flat2d = false; // a Draw: vertices in the GS's window pixels (R-WIDE may keep it in the 4:3 area)
         const Vertex* quad = nullptr; // four corners of a nearest-filtered 2D strip
         u8 anchor = 0;       // R-WIDE: where a 2D draw into a display buffer goes (Anchor; 0 none: anamorphic)
+        bool extend = false; // stretch the outer edge of a horizontal texture strip
+        float origin_x = 0;  // the point mapped onto the wide picture for a fixed-size sprite
+        float zoom = 1;      // uniform enlargement of the movie quad
         const graphics::MeshTransform* mesh = nullptr; // a DrawMesh: drawn through the VU1 equivalent vertex shader
         const graphics::FillBrush* fill = nullptr;
         const float* bones = nullptr;                  // a skinned DrawMesh: its bone matrices (12 floats a bone)
@@ -1275,18 +1277,28 @@ struct Renderer::Impl {
         // The enhancements' mapping (R-SCALE, R-WIDE); every target is at the renderer's scale and widescreen (apply_scale).
         // In widescreen a 2D element in a display buffer (anchor_elements) that is not a screen effect keeps the GS's
         // proportions, s pixels across for each GS pixel, flush with the picture's left edge, in the middle or flush with
-        // its right edge; an untextured one also takes its vertices on the display's edges to the picture's.
+        // its right edge. Extend centred flat fills and texture strips, leaving offscreen corners of side art
+        // alone so clipping preserves the slope of diagonals.
         const u32 sc = viewport.s;
         const bool mapped = sc > 1 || viewport.wide;
-        const u8 anchor = viewport.wide && range.flat2d && fbt ? range.anchor : u8(kNoAnchor);
+        const u8 anchor = viewport.wide && fbt ? range.anchor : u8(kNoAnchor);
         const bool in_43 = anchor == kLeft || anchor == kMiddle || anchor == kRight;
-        const bool edges = in_43 && (!s.textured || !s.texture);
+        const bool edges = in_43 && (range.extend || (anchor == kMiddle && (!s.textured || !s.texture)));
         const u32 spare = in_43 ? viewport.px(display_w) - display_w * sc : 0; // the picture's columns beyond the 4:3 area
         const u32 area_x0 = anchor == kRight ? spare : anchor == kMiddle ? spare / 2 : 0;
         k.sx = in_43 ? float(sc) : float(viewport.num()) / float(viewport.den());
         k.sy = float(sc);
         k.ox = float(area_x0);
-        if (range.quad && k.sx == k.sy) set_pixel_grid(k, range.quad);
+        if (anchor == wide::kPosition) {
+            // Only the origin moves across the wide picture. Sprite and gauge offsets stay in GS pixels.
+            k.ox = std::round(range.origin_x * (k.sx - k.sy));
+            k.sx = k.sy;
+        } else if (anchor == wide::kMovie || anchor == wide::kCover) {
+            k.sx = k.sy = anchor == wide::kCover ? float(viewport.px(display_w)) / display_w : range.zoom * sc;
+            k.ox = (viewport.px(display_w) - display_w * k.sx) * 0.5f;
+            k.oy = (display_h * sc - display_h * k.sy) * 0.5f;
+        }
+        if (range.quad && k.sx == sc && k.sy == sc) set_pixel_grid(k, range.quad);
         if (edges) k.edges = 1, k.edge_lo = 0.0f, k.edge_hi = float(display_w);
         k.pw = viewport.pw(), k.ph = viewport.ph();
         if (texture_target) k.tnum = texture_target->num(), k.tden = texture_target->den(), k.tsy = texture_target->s;
@@ -1366,6 +1378,34 @@ struct Renderer::Impl {
 
     Target* bound_frame = nullptr;
 
+    // Some menus draw a sidebar as an unlit mesh behind the 2D controls. Keep a narrow vertical rectangle at
+    // the corner at the same scale as the controls, including while it grows to full height.
+    u8 panel_anchor(const DrawList& list, const Command& c, const DrawRange& r, const GsState& s) const {
+        if (r.count != 6 || r.bones || r.fill || s.textured || !s.depth_mask || s.fog || r.mesh->lit != 0 ||
+            !displays.contains(s.frame)) return kNoAnchor;
+        const auto& t = *r.mesh;
+        const auto& m = t.model_view;
+        const Vertex* vertices = c.op == Cmd::DrawCached ? list.cached[c.a]->vertices.data() : list.vertices.data() + c.a;
+        // The projected corners must use just two columns and two rows, to the nearest display pixel.
+        float x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        for (u32 i = 0; i < r.count; ++i) {
+            const Vertex& v = vertices[i];
+            const auto coord = [&](unsigned j) { return v.x * m[j] + v.y * m[j + 4] + v.z * m[j + 8] + m[j + 12]; };
+            const float w = t.projection == 2.0f ? 1.0f : coord(2);
+            if (w <= 0) return kNoAnchor;
+            const float x = std::round(coord(0) * t.raster_w / w), y = std::round(coord(1) * t.raster_h / w);
+            if (!i) x0 = x1 = x, y0 = y1 = y;
+            if ((x0 != x1 && x != x0 && x != x1) || (y0 != y1 && y != y0 && y != y1)) return kNoAnchor;
+            x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+        }
+        if (y1 <= 0 || y0 >= float(display_h) || (y0 > 0 && y1 < float(display_h))) return kNoAnchor;
+        const float width = x1 - x0;
+        if (width <= 0 || width > float(display_w) / 4 || width >= y1 - y0) return kNoAnchor;
+        if (x0 == 0) return kLeft;
+        if (x1 == float(display_w)) return kRight;
+        return kNoAnchor;
+    }
+
     // Screen effects can span lists and a change of aspect ratio. Track copies in command order, including
     // when the current picture is 4:3, and forget them when a different image takes over the handle.
     static bool reads_screen(const GsState& s, const std::set<Handle>& shown, const std::set<Handle>& copies) {
@@ -1388,13 +1428,12 @@ struct Renderer::Impl {
         return w && h && w >= std::max(t.w, t.want_w) && h >= std::max(t.h, t.want_h);
     }
 
-    // Place one run when its first draw reaches the display. Earlier commands have now resolved the actual
-    // display width and the images each handle refers to, including targets made or reused within this list.
+    // Place one run when its first draw or sidebar reaches the display. Earlier commands have resolved the
+    // display size and the images each handle refers to, including targets made or reused within this list.
     std::vector<wide::Draw> element_run;
     std::vector<size_t> element_commands;
-    std::vector<u8> element_anchors;
 
-    void anchor_elements(const DrawList& list, size_t first, u32 state_index) {
+    void anchor_elements(const DrawList& list, size_t first, u32 state_index, bool sidebar = false) {
         const Handle frame = list.states[state_index].frame;
         element_run.clear();
         element_commands.clear();
@@ -1420,24 +1459,69 @@ struct Renderer::Impl {
             const GsState& s = list.states[state_index];
             if (s.frame != frame) break;
             wide::Draw d;
-            d.textured = s.textured && s.texture;
-            d.depth_only = !d.textured && s.depth && s.depth_test && !s.depth_mask && s.blend && !s.alpha_blend_per_pixel &&
-                           s.blend_c == 0 && s.blend_d == 1;
+            d.texture = s.textured ? s.texture : 0;
+            d.controls = graphics::DrawSpace(c.b) == graphics::DrawSpace::Controls;
+            if (graphics::DrawSpace(c.b) == graphics::DrawSpace::Movie) d.anchor = wide::kMovie;
+            if (graphics::DrawSpace(c.b) == graphics::DrawSpace::Projected) {
+                d.anchor = wide::kPosition;
+                d.origin_x = std::bit_cast<float>(c.c);
+            }
+            // With this blend, zero source alpha leaves RGB unchanged. Only MODULATE or vertex-only
+            // alpha guarantees that a textured sprite with zero vertex alpha is hidden.
+            const bool source_alpha = s.blend && !s.alpha_blend_per_pixel && s.blend_c == 0 && s.blend_d == 1;
+            // Hidden menu controls can have depth writes enabled but fail the alpha test without
+            // writing depth. Outside a menu, transparent tiles still define the extent of a map.
+            const bool hidden_control = d.controls && s.alpha_test && s.alpha_fail != 2 &&
+                                        !model::compare(s.alpha_method, 0, s.alpha_ref);
+            d.transparent = source_alpha && (s.depth_mask || hidden_control) && (!d.texture || !s.tcc || s.function == 0);
+            d.alpha_only = (s.frame_mask & 0x00ffffffu) == 0x00ffffffu && s.frame_mask != ~0u && s.depth_mask;
+            // A bar can have its depth mask between the frame and fill. Keep all three in the same run.
+            d.depth_only = source_alpha && !d.texture && s.depth && s.depth_test && !s.depth_mask;
             d.x0 = d.y0 = std::numeric_limits<float>::max(), d.x1 = d.y1 = std::numeric_limits<float>::lowest();
             for (u32 k = r.first; k < r.first + r.count; ++k) {
                 const Vertex& v = expanded[k].v;
                 d.depth_only &= v.a == 0.0f;
+                d.transparent &= v.a == 0.0f;
                 d.x0 = std::min(d.x0, v.x), d.x1 = std::max(d.x1, v.x), d.y0 = std::min(d.y0, v.y), d.y1 = std::max(d.y1, v.y);
             }
             d.reads_screen = reads_screen(s, displays, screen_copies);
-            // A depth mask starts the next element with the artwork it clips.
-            if (d.depth_only && !element_run.empty() && !element_run.back().depth_only) break;
+            const Vertex& first_vertex = expanded[r.first].v;
+            if (s.depth_mask && s.depth_method == 1) {
+                d.owner = c.address;
+                d.background = first_vertex.z == 0 && !d.screen_layer();
+            }
+            if (s.depth && s.depth_test && s.depth_method >= 2 && s.depth_mask) d.plane = std::round(first_vertex.z);
+            d.wipe = !d.texture && s.depth && s.depth_test && s.depth_method == 1 && !s.depth_mask;
+            d.grid = c.prim == u8(Prim::Triangle) && r.count > 6;
+            // Bars, lines and their shadows use a repeated texel column. Check the span in texels, since
+            // the game uses both equal U coordinates and the two boundaries of the same column.
+            if (d.texture && !d.screen_layer() && d.x1 - d.x0 >= display_w / 2 && (d.x0 <= 0 || d.x1 >= display_w)) {
+                if (const auto it = textures.find(d.texture); it != textures.end() && first_vertex.w != 0) {
+                    float lo = first_vertex.u, hi = lo;
+                    bool constant_q = true;
+                    for (u32 k = r.first + 1; k < r.first + r.count; ++k) {
+                        const Vertex& v = expanded[k].v;
+                        constant_q &= v.w == first_vertex.w;
+                        lo = std::min(lo, v.u), hi = std::max(hi, v.u);
+                    }
+                    d.strip = constant_q && std::round((hi - lo) * it->second.w * 16 / std::abs(first_vertex.w)) <= 16;
+                }
+            }
             element_run.push_back(d);
             element_commands.push_back(i);
         }
-        element_anchors.resize(element_run.size());
-        wide::place_run(element_run, float(display_w), element_anchors);
-        for (size_t i = 0; i < element_run.size(); ++i) ranges[element_commands[i]].anchor = element_anchors[i];
+        wide::place_run(element_run, float(display_w), float(display_h), sidebar);
+        for (size_t i = 0; i < element_run.size(); ++i) {
+            DrawRange& r = ranges[element_commands[i]];
+            const wide::Draw& d = element_run[i];
+            r.anchor = d.anchor;
+            r.extend = d.strip;
+            r.origin_x = d.origin_x;
+            if (r.anchor == wide::kMovie && d.x1 > d.x0 && d.y1 > d.y0) {
+                // Fit the movie manager's centred quad, excluding its letterbox, without changing its aspect.
+                r.zoom = std::min(display_w * (4.0f / 3.0f) / (d.x1 - d.x0), display_h / (d.y1 - d.y0));
+            }
+        }
     }
 
     bool copy_to_scratch(Target& t) {
@@ -1726,7 +1810,6 @@ struct Renderer::Impl {
                     r.first = static_cast<u32>(expanded.size());
                     const bool thick = scale > 1 || wide;
                     r.lines = !thick && (c.prim == u8(Prim::Line) || c.prim == u8(Prim::LineStrip));
-                    r.flat2d = true;
                     if (!c.count) continue;
                     if (size_t(c.a) + c.count > list.vertices.size()) throw std::runtime_error("invalid draw vertex range");
                     const auto& state = list.states[state_index];
@@ -1941,7 +2024,7 @@ struct Renderer::Impl {
                 }
                 presented = p;
                 have_presented = p.valid;
-                if (p.valid) displays.insert(p.target), display_w = p.w;
+                if (p.valid) displays.insert(p.target), display_w = p.w, display_h = p.h;
                 cur.present = p.valid;
                 if (!hash_frames.empty() && hash_frames.contains(c.a)) {
                     unbind_uavs();
@@ -1982,7 +2065,12 @@ struct Renderer::Impl {
             case Cmd::DrawFill:
             case Cmd::DrawCached:
                 if (state_index < list.states.size() && ranges[i].count) {
-                    if (!draw(list.states[state_index], ranges[i])) ++cur.skipped_draws;
+                    const GsState& s = list.states[state_index];
+                    if (wide) {
+                        ranges[i].anchor = panel_anchor(list, c, ranges[i], s);
+                        if (ranges[i].anchor != kNoAnchor) anchor_elements(list, i + 1, state_index, true);
+                    }
+                    if (!draw(s, ranges[i])) ++cur.skipped_draws;
                 }
                 break;
             case Cmd::Program:

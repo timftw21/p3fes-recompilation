@@ -1338,6 +1338,25 @@ void rw_im2d_render_primitive(Context& c) {
                                rd64(kRwTest), v[0].r, v[0].g, v[0].b, v[0].a, v[count - 1].r, v[count - 1].g, v[count - 1].b,
                                v[count - 1].a).c_str(), stderr);
     im2d_draw(g, kIm2dPrims[type], v);
+    if (!g.widescreen || type != 4 || count != 4) return;
+    Command& draw = g.list.commands.back();
+    // The movie manager draws the same strip even on ticks without a new upload (M-DRAW).
+    if (sender_of(c) == 0x0010'A860) {
+        draw.b = u32(graphics::DrawSpace::Movie);
+        return;
+    }
+    // The sprite helpers serve many widgets. The active task set by 0x00193ec0 distinguishes
+    // the shop controls from the moving background and the dialogue over them (G-WIDE).
+    const u32 task = rd32(kGp - 0x4C68);
+    if (!task) return;
+    const u32 function = rd32(task + 0x34);
+    if (function == 0x003E'0870) draw.b = u32(graphics::DrawSpace::Controls);
+    else if (function == 0x0040'12C0) {
+        // Each sprite travels along a separate background ribbon. Map its centre with the
+        // ribbon and keep the lettering at the original size throughout the animation.
+        draw.b = u32(graphics::DrawSpace::Projected);
+        draw.c = std::bit_cast<u32>((v[0].x + v[3].x) * 0.5f);
+    }
 }
 
 // RwIm2DRenderLine (0x004eca60): (vertices, count, index 1, index 2): a line between two of the vertices.
@@ -1353,9 +1372,23 @@ void rw_im2d_render_triangle(Context& c) {
     set_result(c, 1);
     const u32 vertices = arg32(c, 0), count = arg32(c, 1);
     if (!vertices || arg32(c, 2) >= count || arg32(c, 3) >= count || arg32(c, 4) >= count) return;
-    im2d_draw(gfx(), graphics::Prim::Triangle,
+    GraphicsState& g = gfx();
+    im2d_draw(g, graphics::Prim::Triangle,
               {im2d_vertex(vertices + 0x40 * arg32(c, 2)), im2d_vertex(vertices + 0x40 * arg32(c, 3)),
                im2d_vertex(vertices + 0x40 * arg32(c, 4))});
+    if (!g.widescreen) return;
+    Command& draw = g.list.commands.back();
+    draw.address = sender_of(c);
+    // The target-selection loop draws each actor's marker and gauge from one record in s0. The first
+    // quad is the rotating reticle. Its opposite corners give the projected centre for every piece.
+    // The name banner following the loop is ordinary UI (G-WIDE).
+    const u32 ra = static_cast<u32>(c.gpr[31].lo);
+    if (ra >= 0x0024'3278 && ra < 0x0024'3A18) {
+        const u32 ring = static_cast<u32>(c.gpr[16].lo) + 0x10;
+        const float x = (guest_read<float>(ring) + guest_read<float>(ring + 0x80)) * 0.5f;
+        draw.b = u32(graphics::DrawSpace::Projected);
+        draw.c = std::bit_cast<u32>(x);
+    }
 }
 
 // RwIm2DRenderIndexedPrimitive (0x004eeb50): (primitive type, vertices, vertex count, 16-bit indices, index count).

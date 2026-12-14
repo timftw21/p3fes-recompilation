@@ -27,6 +27,10 @@ using Handle = u32; // 0 is none; render targets, textures and palettes are thre
 // Which handle namespace a create, upload or destroy command names (Command::prim of those commands).
 enum class Kind : u8 { Target, Texture, Palette };
 
+// How the game positioned an Im2D draw. Controls belong to a menu independent of the surrounding scene.
+// Projected artwork has a screen-space origin and fixed-size offsets.
+enum class DrawSpace : u32 { Layout, Movie, Projected, Controls };
+
 // Added to the pixel format of a 256-entry palette upload (Command::reserved) when the entries are in the order the GS
 // stores a CT32 palette in (CSM1: entries 8 to 15 and 16 to 23 swapped in every group of 32, as a TMX file keeps it):
 // the renderer un-swizzles them.
@@ -45,7 +49,8 @@ enum class Cmd : u8 {
               // units, b = flags (1 colour, 2 depth), c = depth, address = x | y << 16 and reserved = w | h << 16
               // of the rectangle (0: the whole target)
     SetState, // handle = an index into DrawList::states
-    Draw,     // prim, count vertices from DrawList::vertices[a]
+    Draw,     // prim, count vertices from DrawList::vertices[a]. For widescreen, address is the Im2D owner,
+              // b the DrawSpace and c the projected origin's x (float bits) for projected artwork.
     Program,  // a = the VU1 microprogram's index in knowledge/vu_code.tsv (the program the following draws run)
     Wait,     // a = what the game waits for: 1 the end of drawing, 2 a vertical blank, 3 a transfer
     Present,  // handle = the render target now shown, a = frame number, b = display width, c = display height,

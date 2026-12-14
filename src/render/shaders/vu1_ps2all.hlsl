@@ -32,7 +32,7 @@ cbuffer Draw : register(b0)
     float g_lod_bias, g_lod_scale;
     float g_sx, g_sy, g_ox; uint g_tsy;       // the GS's pixels to the target's (R-SCALE, R-WIDE), the texture's down
     uint g_pw, g_ph, g_tnum, g_tden;          // the target as allocated; the texture's across (tnum / tden)
-    float g_edge_lo, g_edge_hi; uint g_edges, g_pad0; // R-WIDE: vertices on the display's edges go to the target's
+    float g_edge_lo, g_edge_hi; uint g_edges; float g_oy; // same layout as gs.hlsl
     float2 g_grid_xy, g_grid_st, g_grid_dx, g_grid_dy;
 };
 
@@ -106,7 +106,8 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v)
     // The raster over the target as allocated, through the enhancements' mapping (R-SCALE, R-WIDE: sx and sy are 1 and pw x
     // ph the GS's target at the reference). The half-pixel term is a pixel of the target as allocated.
     float sx = m_raster.x * g_sx / float(g_pw), sy = m_raster.y * g_sy / float(g_ph);
-    float cx = 2.0 * sx * p.x - w + w / float(g_pw);
+    // A menu panel can share the horizontal offset of its controls. Scene meshes always have zero offset.
+    float cx = 2.0 * sx * p.x - w + (1.0 + 2.0 * g_ox) * w / float(g_pw);
     float cy = w - 2.0 * sy * p.y - w / float(g_ph);
     float range = max(m_depth.w - m_depth.z, 1.0e-6);
     float cz = parallel ? (p.z - m_depth.z) / range : (p.z - m_depth.z) * m_depth.w / range;

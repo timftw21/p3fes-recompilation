@@ -269,46 +269,95 @@ rest.
   picture keeps the native density across. It is presented at 16:9 (640 x 448 at 1x: 854 x 480; `_native.png` 854 x
   448). A list says whether it is widescreen (`DrawList::widescreen`), so the targets change mode with the frames
   recorded in it and are resampled like a change of scale.
-  - The renderer places 2D elements when the first draw of a run reaches a display buffer.
-    `anchor_elements` uses the width of the last successful present and `render/wide_layout.h` places the run.
+  - The renderer places 2D elements when a run or its sidebar reaches a display buffer.
+    `anchor_elements` uses the size of the last successful present and `render/wide_layout.h` places the run.
     A copy of a display remains a screen effect across mode changes. A full overwrite, destruction or reuse of
     its handle ends that association. The game draws its HUD, menus and text boxes as runs of 2D draws, each run ended
     by a clear (one comes before each HUD element in the dormitory, the school and Tartarus; none in a battle's command
     phase), 3D, a present or a draw into another target. In a run:
-    - A transparent depth mask begins a new group with the artwork it clips. Tartarus draws four such rectangles
-      around the minimap immediately after the Dark Hour shadow passes. The rectangles and floor tiles share the left anchor.
-    - Visible untextured draws are grouped among themselves first. A group that spans the display width (the dims the game tiles
-      8 x 7 at 80 x 64, a fade) or is wider than a quarter of it (the battle help bar's band) is a backdrop: it stays in
-      the 4:3 area's middle and never joins the elements drawn over it. (Before this, a battle's tiled dim joined its
-      command wheel, help text and party panel into one element across the display, kept in the middle.)
-    - Draws whose boxes touch (6 GS pixels apart at most), directly or through others, are one element: a text box's
-      frame pieces (the game draws its top and bottom edges before the sides that join them), its glyphs and icons, the
-      command wheel and its button icon. The battle's wheel ends 15 pixels left of its help text.
-    - An element that reads the screen (a display buffer, or a target a 2D draw copied one into) is a screen effect,
-      anamorphic across the whole picture: the screen's own passes, and the Dark Hour's moving shadows (pairs of a mask
-      and a pass over the frame buffer, scattered over the screen and past its sides).
-    - A run with full-width art in it (a textured draw across the display from the disc: the title's layers) is one
-      composition, kept in the middle of the 4:3 area as a whole (the title, the game select).
-    - Any other element keeps the GS's proportions at the native density and is anchored to the picture's left edge
-      when it lies in the display's left third (its middle) and reaches within an eighth of the left edge, to the
-      right edge likewise, else to the middle of the 4:3 area. So the date and moon phase panel and the party panel sit
-      at the right edge, the location label ("1F, Entrance", "1st Floor, Main Lobby") at the left edge, a dialogue box
-      in the middle, a bust-up portrait that reaches the right edge at the right edge, and in a battle the command wheel
-      at the left edge, the party panel at the right and the help bar in the middle.
-    - An untextured element (fades, dimmed screens, boxes) also has its vertices on the display's edges (x <= 0,
+    - A transparent depth mask stays with the artwork it clips. Tartarus draws four such rectangles around the
+      minimap, which share the floor tiles' left anchor. The Command screen draws the masks for HP and SP between
+      the panel frame and each bar's fill. Starting a new group there separated the bars from their panel as it opened.
+    - A screen fill is independent of the elements on top of it. The loading card rotates in the bottom right
+      even though both it and the background are untextured. The Tartarus block transition draws a full-screen
+      grid of triangles with animated texture coordinates. The grid covers 16:9, with the heading and illustration
+      still in the middle. A horizontal rule stretched from a single texture column can extend to the edge
+      without stretching its cap or affecting the placement of other artwork.
+    - A full-width band groups the contents within its upper and lower edges. HELP stays centred as its text
+      appears, while the date panel crossing the top border stays at the right. The remaining visible untextured
+      draws are grouped first by plane. Groups wider than a quarter of the display are backdrops, including
+      tiled dims and the battle help bar. A backdrop reaching just one edge can stay against that edge.
+    - The Result screen reveals the foreground through a depth wipe. The oversized blue triangles write depth
+      unconditionally and cover the wide picture. The diagonal ribbon, lettering and rewards test depth with
+      writes off. They occupy distinct planes, identified by their rounded GS depth. The ribbon and lettering
+      stay on the left, the rewards in the middle and the portrait and status on the right.
+    - Within a layer, draws whose boxes touch (6 GS pixels apart at most) join directly or through others into
+      one element. This keeps a text box's frame pieces, glyphs and icons together. A battle's command wheel
+      ends 15 pixels left of its help text.
+    - Full-width strips along both horizontal edges frame a single composition. In the calendar transition
+      the days scroll in steps of 87 GS pixels. Keep the row and its moon phases in the middle, with the
+      original clipping and side fades. The top and bottom strips extend to the edges.
+    - Independent menu controls stay together when other tasks cross them (G-WIDE). The police station draws its lettering on
+      moving ribbons behind the controls. Each word follows its own centre across the widened background.
+      The buttons, price panel and dialogue keep their anchors as the ribbons pass. The controls can have
+      one character space in a row of values or prompts, or a label between
+      matching cells in a column. A hidden sprite cannot connect visible elements if its alpha test prevents
+      depth writes at zero alpha. Actual depth masks still belong to the controls they clip.
+    - Screen reads and alpha-only masks form a separate layer. The Dark Hour draws a mask with RGB and depth writes
+      disabled, then blends a copy of the display through it. The pair uses the whole picture. Previously, whenever
+      a moving shadow overlapped a dialogue portrait in the same run, the portrait stretched with it.
+    - A texture at least half the display height that meets the top or bottom forms its own layer. On the
+      Command screen, the two halves of the Persona stay together in the middle. The protagonist stays against
+      the right edge. The transparent parts of both images can overlap the menu controls without moving them.
+    - The title and game select draw a separate background at Z = 0 with depth set to ALWAYS and writes off.
+      When this layer contains a full-screen image, zoom the whole background uniformly to cover the display.
+      This trims its top and bottom. The logo, silhouettes and controls keep their size on the foreground
+      layer. Sliding elements move through the space remaining after their width is subtracted, reaching
+      the screen edges in the outer eighths. Other full-width artwork stays centred as a single composition.
+    - Foreground triangle groups drawn by separate Im2D routines keep their own anchors (G-WIDE). In target
+      selection the party stays on the right even when the enemy name overlaps it. The command wheel stays
+      left and the text and icon drawn inside the help band stay with it. Hidden controls do not join visible
+      groups. A target ring and its gauge share one projected centre. Map that point through the widened
+      camera and preserve the local offsets of the artwork.
+    - The Command screen draws its gold sidebar as a pair of unlit, untextured triangles with depth writes off.
+      `panel_anchor` recognises a narrow vertical rectangle at a display corner after projection. The mesh keeps
+      its original width as it grows into view. The controls drawn over it use the nearer edge, keeping the heading,
+      selection and status panels on the left and the button prompts on the right. The background curves fill 16:9.
+    - A group clipped at one side follows that edge, even when its translucent parts extend past the middle
+      (the glow behind the navigator's battle portrait). Other elements keep the GS's proportions at the native
+      density. An element goes left when its middle lies in the left third and it reaches within an eighth of
+      that edge. The same rule applies on the right. Remaining elements stay in the middle of the 4:3 area.
+      The date and moon phase panel and the party panel sit on the right, location labels on the left and
+      dialogue boxes in the middle.
+    - A centred untextured element (fades, dimmed screens, boxes) also has its vertices on the display's edges (x <= 0,
       x >= the display width) moved to the picture's: the dialogue screen dims with 8 x 7 untextured tiles of 80 x 64,
-      whose edge tiles reach the sides. Movies are pillarboxed over what the game drew behind them (the movie's own
-      letterbox colour). The scissor of a 2D draw moves with it.
-  - 3D (DrawMesh, Im3D, the Rt2d fills) and 2D into targets no present showed (render-to-texture) are anamorphic.
+      whose edge tiles reach the sides. The scissor of a 2D draw moves with it.
+    - Movies fit the display using a single scale factor for both axes (M-DRAW). The game draws a 640 × 368
+      picture 40 lines down, centred in 448 lines. Scale that quad by 448 / 368 about the display centre.
+      A full-height picture retains the original 4:3 presentation. Preserve any bars encoded in the movie.
+  - Other meshes, Rt2d fills and 2D into targets no present showed (render-to-texture) are anamorphic.
   - `run --selftest render` places whole runs taken from the game's frames (a battle's command phase from an F9
-    capture, the dormitory, Tartarus, the title) and checks each element's anchor.
-  - Not checked: menus (the in-field menu, shops, the Velvet Room), the rest of a battle (its other phases; the
-    navigator's Rt2d portrait follows the widened camera), and 2D the game places by projecting 3D positions (markers over characters), which is anchored like
-    the HUD and so drifts toward the edge it is anchored to. An element whose pieces are drawn in two runs, or near
-    another element, can be placed apart from them: the rule has no knowledge of the game's own layout.
-  - Shaders: the 2D vertex shader takes sx (4 s / 3, or s in the 4:3 area), the area's offset and the edges; the mesh
-    shader the target's size; a target read as a texture has tnum / tden columns for each GS texel (PSMainScaled's
-    addressing in whole columns: CLAMP and REPEAT at ceil(size * 4 s / 3)). At 4:3 none of it runs.
+    capture, the dormitory, Tartarus, full-width artwork) and checks each element's anchor.
+  - Headless checks on 2026-12-14 covered the Command screen and Mitsuru's dialogue at 1× and 2× in the Tartarus
+    entrance on 4/20, Akihiko's dialogue, the Command animation at 60 Hz and the minimap on Thebel 2F.
+    Seven 4:3 frames covering the menu and dialogue matched the previous build byte for byte.
+  - Further 1× and 2× headless checks covered the Tartarus block transition, loading card, both pages of HELP,
+    the navigator's weakness and victory messages and the Result screen. Twelve 4:3 frames covering the transition,
+    loading, HELP, battle targeting and Result matched the previous build byte for byte.
+  - The title, both game selections, skill selection, targeting and the two opening movies were checked headlessly
+    at 1× and 2×. At 1× the 640 × 368 opening draws 779 columns of the 854-column picture and the full-height
+    opening draws 640. The latter contains both full-frame and letterboxed shots. Twenty-seven sampled
+    4:3 frames matched the previous build byte for byte.
+  - Checked the 4/23 to 4/24 calendar and the police shop at 1× and 2×. At 1× the central calendar area
+    between the strips matched the 4:3 pixels in 13 frames including the scroll and fades. The shop buttons
+    and cash display held their positions in 20 samples across two lettering cycles. Checks included returning
+    to the menu, changing selection, browsing both item lists, confirming a purchase and comparing equipment.
+    All 33 sampled 4:3 frames matched the previous build byte for byte.
+  - Other shops, the Velvet Room, other battle phases and other projected markers remain unchecked. Pieces in separate
+    runs or near other elements can still receive different anchors.
+  - Both vertex shaders take the horizontal scale and offset. The 2D shader also centres vertically and moves edges. A target read
+    as a texture has tnum / tden columns for each GS texel (PSMainScaled addresses CLAMP and REPEAT in whole
+    columns at ceil(size * 4 s / 3)). At 4:3 the offset is zero.
   - Cost: a third more pixels. Median GPU ms a present (`bench --quick`; 4:3 / 16:9 / 16:9 at 3x): title 0.77 / 0.92 /
     4.87, station 1.26 / 1.46 / 2.97, movie 0.25 / 0.28 / 0.98, tartarus 1.58 / 2.06 / 4.61. Play at 3x and 16:9 keeps
     59.94 vertical blanks a second with no hitch. 4:3 is unchanged: the same fingerprints and GPU time as before.

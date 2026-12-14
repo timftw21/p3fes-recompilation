@@ -44,7 +44,7 @@ cbuffer Draw : register(b0)
     float g_lod_bias, g_lod_scale;
     float g_sx, g_sy, g_ox; uint g_tsy;       // the GS's pixels to the target's (R-SCALE, R-WIDE), the texture's down
     uint g_pw, g_ph, g_tnum, g_tden;          // the target as allocated; the texture's across (tnum / tden)
-    float g_edge_lo, g_edge_hi; uint g_edges, g_pad0; // R-WIDE: vertices on the display's edges go to the target's
+    float g_edge_lo, g_edge_hi; uint g_edges; float g_oy; // R-WIDE: edge extension and vertical offset
     float2 g_grid_xy, g_grid_st, g_grid_dx, g_grid_dy;
 };
 
@@ -83,7 +83,7 @@ PSIn VSMain(VSIn v)
     PSIn o;
     // The GS's sixteenths of a pixel, then the scale (R-SCALE: a GS pixel's sample point is the top left of its
     // scale x scale block) and D3D's half-pixel centre. At scale 1 this is the GS's own position.
-    float2 xy = floor(v.pos.xy * 16.0) / 16.0 * float2(g_sx, g_sy) + float2(g_ox, 0.0) + 0.5;
+    float2 xy = floor(v.pos.xy * 16.0) / 16.0 * float2(g_sx, g_sy) + float2(g_ox, g_oy) + 0.5;
     if ((g_flags & F_PIXEL_GRID) != 0u) {
         // Move the whole quad in output pixels, keeping each texel block intact.
         xy = grid_origin() + round(v.pos.xy - g_grid_xy) * g_sy + 0.5;
@@ -268,7 +268,7 @@ void pixel(PSIn i, bool scaled)
             stq.xy = g_grid_st + cell.x * g_grid_dx + cell.y * g_grid_dy;
         } else if (scaled && !mesh && g_sy > 1.0 && g_tsy == 1u && (g_flags & F_BILINEAR) == 0u) {
             float2 scale = float2(g_sx, g_sy);
-            float2 xy = float2(p) - float2(g_ox, 0.0);
+            float2 xy = float2(p) - float2(g_ox, g_oy);
             float2 offset = xy - floor(xy / scale) * scale;
             stq -= ddx_fine(stq) * offset.x + ddy_fine(stq) * offset.y;
         }
@@ -354,7 +354,7 @@ void pixel(PSIn i, bool scaled)
     // The dither matrix is the GS pixel's (R-SCALE). An entry of 0 adds nothing: a draw without dithering skips the lookup.
     int entry = 0;
     [branch] if ((g_dimx_lo | g_dimx_hi) != 0u) {
-        uint2 dp = scaled ? uint2(max(float2(p) - float2(g_ox, 0.0), 0.0) / float2(g_sx, g_sy)) : p;
+        uint2 dp = scaled ? uint2(max(float2(p) - float2(g_ox, g_oy), 0.0) / float2(g_sx, g_sy)) : p;
         uint rows = (dp.y & 2u) != 0u ? g_dimx_hi : g_dimx_lo;
         entry = int((rows >> (16u * (dp.y & 1u) + 4u * (dp.x & 3u))) & 7u);
     }

@@ -454,6 +454,31 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   constants of its own (none seen yet: the scenes checked show no objects
   missing at the sides); the Rt2d paths drawn through a widened camera (the
   battle navigator's portrait, `vu1_programs.md`) move with it.
+  - Im2D triangles carry the drawing function in widescreen. In a battle,
+    0x0022df10 draws the party and 0x00243150 draws target selection. Their
+    boxes overlap even when their visible pixels do not. For example the name
+    banner extends to x = 480 and the first portrait begins at x = 476.
+  - Within 0x00243150 the loop at 0x00243278 advances through one record per
+    target (s0, stride 0xa40). Each quad consists of two calls through
+    0x0096009c using corners 0,1,2 and 0,2,3. The rotating ring uses s0 + 0x10
+    at 0x002436a8 and 0x002436c8. Its opposite corners give the projected
+    centre. All pieces of the marker and its gauge use that centre, including
+    when the camera moves. The loop advances at 0x00243a18. The name banner
+    after it uses the ordinary HUD layout. Observed on Thebel 2F.
+  - The movie manager 0x0010a860 issues a four-vertex strip through the
+    primitive slot (return address 0x0010b75c). Identifying it at the draw
+    also covers repeated pictures and aspect changes between uploads (M-DRAW).
+  - Four-vertex Im2D strips often share the same sprite helper 0x001127d0.
+    The dispatcher stores the active task at gp − 0x4c68 at 0x00193f94,
+    loads its function from task + 0x34 at 0x00194040 and calls it at
+    0x0019405c. This identifies which task placed a shop sprite in widescreen.
+    On 4/24 at the police station, 0x004012c0 draws the animated lettering
+    via 0x0040e930, 0x003e0870 draws the shop controls and 0x003a84c0 draws
+    the dialogue. Mark the controls as an independent menu. Each moving strip
+    follows its own centre on the diagonal background. Other tasks may cooperate
+    on one element, as with the minimap and its markers, so task boundaries
+    alone do not separate them. The calendar transition runs in 0x00184f00, distinct from
+    the date in the corner of the HUD (0x00183410).
 
 ## 2D drawing (Im2D)
 

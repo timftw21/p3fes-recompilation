@@ -1744,16 +1744,15 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         // The placement of whole runs of the game's 2D (render/wide_layout.h), on boxes taken from its own frames.
         {
             using render::wide::Draw;
-            const auto tex = [](float x0, float y0, float x1, float y1) { return Draw{x0, x1, y0, y1, true, false}; };
-            const auto flat = [](float x0, float y0, float x1, float y1) { return Draw{x0, x1, y0, y1, false, false}; };
-            const auto place = [](const std::vector<Draw>& run) {
-                std::vector<u8> a(run.size(), 0);
-                render::wide::place_run(run, 640.0f, a);
-                return a;
+            const auto tex = [](float x0, float y0, float x1, float y1) { return Draw{x0, x1, y0, y1, 1}; };
+            const auto flat = [](float x0, float y0, float x1, float y1) { return Draw{x0, x1, y0, y1}; };
+            const auto place = [](std::vector<Draw> run) {
+                render::wide::place_run(run, 640.0f, 448.0f);
+                return run;
             };
-            const auto all = [](const std::vector<u8>& a, size_t from, size_t to, u8 want) {
+            const auto all = [](const std::vector<Draw>& a, size_t from, size_t to, u8 want) {
                 for (size_t i = from; i < to; ++i)
-                    if (a[i] != want) return false;
+                    if (a[i].anchor != want) return false;
                 return true;
             };
             // A battle (the command phase, one run: the screen's dim in 8 x 7 untextured tiles, the help bar's untextured
@@ -1761,7 +1760,6 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             std::vector<Draw> battle;
             for (int y = 0; y < 448; y += 64)
                 for (int x = 0; x < 640; x += 80) battle.push_back(flat(float(x), float(y), float(x + 80), float(y + 64)));
-            const size_t band = battle.size();
             for (const auto& b : {flat(233, 379, 485, 448), flat(98, 379, 233, 448), flat(485, 379, 620, 448)}) battle.push_back(b);
             const size_t text = battle.size();
             for (float x = 251; x <= 478; x += 10) battle.push_back(tex(x, 381, x + 26, 407));
@@ -1810,14 +1808,15 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             const auto t = place(tartarus);
             expect(all(t, 0, panel, kLeft) && all(t, panel, tartarus.size(), kRight) && tdate > panel,
                    "widescreen: Tartarus's location label goes to the left edge, its party and date panels to the right");
-            // The title: full-width art makes the run one composition in the middle; a screen effect is anamorphic.
+            // Full-width art without separate background layers stays one composition in the middle.
             const auto title = place({tex(0, 0, 640, 448), tex(0, 100, 250, 448), tex(60, 330, 200, 420), tex(500, 20, 630, 120)});
             Draw shadow = tex(438, 339, 648, 549);
             Draw pass = shadow;
+            shadow.alpha_only = true;
             pass.reads_screen = true;
             const auto effect = place({shadow, pass});
             expect(all(title, 0, 4, kMiddle) && all(effect, 0, 2, kWide),
-                   "widescreen: the title stays one composition and a screen effect covers the picture");
+                   "widescreen: full-width art stays one composition and a screen effect covers the picture");
         }
         // Back to 4:3: the next list without widescreen makes the targets the GS's size again, keeping what they hold.
         Scene d(8, 8);

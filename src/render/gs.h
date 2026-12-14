@@ -59,7 +59,8 @@ struct DrawConstants {
     // With `edges` (R-WIDE: an untextured 2D draw kept in the 4:3 area), a vertex at or left of edge_lo goes to the target's
     // left edge and one at or right of edge_hi to its right edge.
     float edge_lo = 0, edge_hi = 0;
-    u32 edges = 0, pad0 = 0;
+    u32 edges = 0;
+    float oy = 0; // vertical offset for a centred, uniformly scaled image
     // Nearest-filtered rectangular art. Top left in GS pixels, its ST, and the change in ST per pixel.
     float grid_xy[2] = {}, grid_st[2] = {}, grid_dx[2] = {}, grid_dy[2] = {};
 };
