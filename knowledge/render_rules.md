@@ -297,6 +297,9 @@ rest.
     - Full-width strips along both horizontal edges frame a single composition. In the calendar transition
       the days scroll in steps of 87 GS pixels. Keep the row and its moon phases in the middle, with the
       original clipping and side fades. The top and bottom strips extend to the edges.
+    - Keep the Velvet Room's fan of cards centred throughout its animation. Its corner prompts draw
+      separately (G-WIDE). Otherwise the box around a tilted card can touch the top-right prompt and
+      pull part of the fan to the right, or the folding fan can snap to the left as its bounds shrink.
     - Independent menu controls stay together when other tasks cross them (G-WIDE). The police station draws its lettering on
       moving ribbons behind the controls. Each word follows its own centre across the widened background.
       The buttons, price panel and dialogue keep their anchors as the ribbons pass. The controls can have
@@ -353,7 +356,11 @@ rest.
     and cash display held their positions in 20 samples across two lettering cycles. Checks included returning
     to the menu, changing selection, browsing both item lists, confirming a purchase and comparing equipment.
     All 33 sampled 4:3 frames matched the previous build byte for byte.
-  - Other shops, the Velvet Room, other battle phases and other projected markers remain unchecked. Pieces in separate
+  - Checked the Velvet Room on 4/23 at 1× and 2×, including the fan opening, all four choices, the fold
+    into Normal Spread, returning and selecting Talk. In 15 settled frames, the shapes of all four icons
+    matched the 4:3 samples after centring at both scales. All 36 sampled 4:3 frames matched the previous
+    build byte for byte.
+  - Other shops, other Velvet Room menus, other battle phases and other projected markers remain unchecked. Pieces in separate
     runs or near other elements can still receive different anchors.
   - Both vertex shaders take the horizontal scale and offset. The 2D shader also centres vertically and moves edges. A target read
     as a texture has tnum / tden columns for each GS texel (PSMainScaled addresses CLAMP and REPEAT in whole

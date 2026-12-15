@@ -1345,12 +1345,19 @@ void rw_im2d_render_primitive(Context& c) {
         draw.b = u32(graphics::DrawSpace::Movie);
         return;
     }
-    // The sprite helpers serve many widgets. The active task set by 0x00193ec0 distinguishes
-    // the shop controls from the moving background and the dialogue over them (G-WIDE).
+    // The sprite helpers serve many widgets. The active task set by 0x00193ec0 identifies
+    // the menu drawing them (G-WIDE).
     const u32 task = rd32(kGp - 0x4C68);
     if (!task) return;
     const u32 function = rd32(task + 0x34);
-    if (function == 0x003E'0870) draw.b = u32(graphics::DrawSpace::Controls);
+    if (function == 0x003D'0400) {
+        // The Velvet Room draws the card fan (state 9) as one composition, then sets bit 1
+        // for the corner labels and buttons. Keep the fan centred even as it folds to one side.
+        const u32 menu = rd32(kGp - 0x466C);
+        const u32 room = rd32(rd32(menu + 0x24) + 0x0C);
+        if (rd32(room) & 2) draw.b = u32(graphics::DrawSpace::Controls);
+        else if (rd32(room + 8) == 9) draw.b = u32(graphics::DrawSpace::Centered);
+    } else if (function == 0x003E'0870) draw.b = u32(graphics::DrawSpace::Controls);
     else if (function == 0x0040'12C0) {
         // Each sprite travels along a separate background ribbon. Map its centre with the
         // ribbon and keep the lettering at the original size throughout the animation.

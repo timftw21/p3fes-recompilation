@@ -1461,6 +1461,7 @@ struct Renderer::Impl {
             wide::Draw d;
             d.texture = s.textured ? s.texture : 0;
             d.controls = graphics::DrawSpace(c.b) == graphics::DrawSpace::Controls;
+            if (graphics::DrawSpace(c.b) == graphics::DrawSpace::Centered) d.anchor = wide::kMiddle;
             if (graphics::DrawSpace(c.b) == graphics::DrawSpace::Movie) d.anchor = wide::kMovie;
             if (graphics::DrawSpace(c.b) == graphics::DrawSpace::Projected) {
                 d.anchor = wide::kPosition;

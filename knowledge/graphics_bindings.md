@@ -471,7 +471,7 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   - Four-vertex Im2D strips often share the same sprite helper 0x001127d0.
     The dispatcher stores the active task at gp − 0x4c68 at 0x00193f94,
     loads its function from task + 0x34 at 0x00194040 and calls it at
-    0x0019405c. This identifies which task placed a shop sprite in widescreen.
+    0x0019405c. This identifies which task placed a menu sprite in widescreen.
     On 4/24 at the police station, 0x004012c0 draws the animated lettering
     via 0x0040e930, 0x003e0870 draws the shop controls and 0x003a84c0 draws
     the dialogue. Mark the controls as an independent menu. Each moving strip
@@ -479,6 +479,15 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
     on one element, as with the minimap and its markers, so task boundaries
     alone do not separate them. The calendar transition runs in 0x00184f00, distinct from
     the date in the corner of the HUD (0x00183410).
+  - The Velvet Room task 0x003d0400 gets the menu at gp − 0x466c and calls
+    0x003c5460 to follow its +0x24 pointer and then +0x0c to the room state.
+    The switch at 0x003d2244 reads state +8. The card menu enters phase 9 at
+    0x003d23d0. On 4/23 this covered the fan (0x003dfae0) and the selected
+    icon during the closing animation (0x003d38b0). The fusion list and Talk
+    used phases 13 and 17. After drawing the menu, the task sets bit 1 of
+    the flags at state +0 at 0x003d0428 and clears it at 0x003d0454.
+    The callback 0x003d1df0 checks that bit before drawing the corner labels
+    and button prompts. Both passes use the same sprite helper 0x001127d0.
 
 ## 2D drawing (Im2D)
 
