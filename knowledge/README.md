@@ -13,7 +13,7 @@ recalled, own choice, owner-approved or UNVERIFIED).
 | `supported_target.json` | the disc's identity (size, sectors, SHA-256, volume descriptor), SYSTEM.CNF, the root files, the three CVM archives, the executable's layout, the IOP modules the game loads |
 | `disc_index.tsv` | every file of the disc and the CVM archives: container, path, LBA, ISO offset, size, SHA-256 |
 | `iop_modules.tsv` | every IOP module on the disc (LIB31, IOPRP310's entries, DATA.CVM's IRX_NEW and FTP_IRX): version, exports, imports |
-| `census.json` | the census summary: code, functions, instruction classes, indirect jumps, kernel calls, hardware accesses, VU microcode, library stamps, where ADX is decoded, assets |
+| `census.json` | Summary of code, functions, instructions, indirect jumps, kernel calls, hardware accesses, VU programs, libraries, ADX decoding and assets, including the RenderWare light count, types and file offsets |
 | `functions.tsv` | every function: range, reached instructions, how it was found, whether the entry point reaches it directly, name, library and evidence where known |
 | `instruction_mnemonics.tsv` | reached instructions by mnemonic: class, count, functions |
 | `syscall_sites.tsv` | every reached `syscall`, its number and kernel call name (PS2SDK's numbering) |
@@ -33,7 +33,7 @@ recalled, own choice, owner-approved or UNVERIFIED).
 | `iop_services.md` | **hand-written:** the native IOP services: SIF, heap, module loads, fileio, cdvd, pad, memory cards, the sound kit, PS2RNA (S-…) |
 | `graphics_bindings.md` | **hand-written:** the virtual display, the registers the services answer, libgraph, libdma, the driver's queue, rasters and render states, the draw list (G-…) |
 | `render_rules.md` | **hand-written:** the renderer: formats, the GS pixel pipeline in the pixel shader, sampling, presentation, reinterpretations (R-…) |
-| `vu1_programs.md` | **hand-written:** the 118 VU1 microprograms, the generic vertex shader that stands in for them, the reference machine's checks (V-…) |
+| `vu1_programs.md` | Shader selection for the 118 VU1 uploads, offline checks and comparisons with the reference machine (V-…) |
 | `audio_rules.md` | **hand-written:** the mixer, the sound kit's files, sequences and voices, PS2RNA's output (A-…; F-… for the kit's files) |
 | `movies.md`, `memory_cards.md` | **hand-written:** the Sofdec player binding and movie draw; the host card model, .psu and raw images (M-…) |
 | `fp_semantics.md` | **hand-written:** R5900 and VU0 float, flag, integer and MMI results (F-…) |
@@ -53,21 +53,22 @@ school lobby with no stop. In order of work:
 3. **Done 2026-12-09: ThinLTO and PGO** (DESIGN.txt section 7; "Performance and the benchmark", round 3).
 4. **Settled 2026-12-09: the "undrawn" hallway region is correct.** The owner confirmed that the map's geometry cuts a
    wall down when the camera is near it (`vu1_programs.md`, "A region nothing submits").
-5. **Point and spot lights** (`vu1_programs.md` V-PS2ALL-LIGHTING): counted, not applied. Neither campaign's
-   37,000-present script meets one (`ps2all_local_lights_not_applied` 0), so no scene yet shows what they do.
+5. **Point and spot lights are unused in NTSC-U 1.00.** Startup creates one ambient and two
+   directional lights. All three lights in the disc's RenderWare assets are ambient. The
+   [light usage audit](vu1_programs.md#light-usage-in-slus-21621) traces the constructor,
+   world lists and draws. The renderer retains support for all three local light types.
 6. **Scenario coverage** (step 6): `run --card-seed` starts a run from a copy of a save, and the bench has `tartarus`
    (the 1F Entrance from the owner's 4/20 save, with a walk). Still missing: a battle and a Tartarus floor (a save inside
    a block would reach them); the accuracy scenarios cover the two openings only. (The movie scenario's 99th
    percentile is fixed: 2.4 ms, round 3.)
-7. **The 118 VU1 programs one by one** (DESIGN.txt section 4): one generic vertex shader stands in for PS2All and the
-   Atlus bridges. `run --vu-census` and `run --vu-check` run the game's own microprograms in a tool-only reference
-   machine (the owner approved it as a tool-only oracle on 2026-12-09) and compare the shader with them vertex by vertex
-   (`vu1_programs.md`, "Checks: the reference machine"). With the rules it found (V-PS2ALL-NORMALS, V-PS2ALL-COLOUR-TRUNC,
-   V-PS2ALL-LIGHT-SCALE, the last real difference) colour is exact for 95% of vertices and within 1 for 99.9%, fog
-   exact; the unmatched ones are the programs' near-plane clipper. Checked through the dormitory, the walk to school,
-   the school entrance, Tartarus and The Answer's opening; what remains is matching noise. Open: a program's own HLSL
-   only where a later scene shows the generic shader cannot match; program 1121 (31,364 unmatched vertices in The
-   Answer); native (instanced-only) geometry, none met yet.
+7. **VU1 programs** (DESIGN.txt section 4). `inspect --vu-programs` accounts for 166 table slots
+   selecting 90 of the 118 uploads. One ends without drawing. The tool checks selected arithmetic
+   in the other 89. The [28 unused uploads](vu1_programs.md#unused-uploads-in-slus-21621) have
+   no selector in this build. `run --headless --vu-usage` counts loads, starts and resumes
+   without executing VU code. The bridges select each draw's shader by the same program
+   address as RenderWare. `run --vu-check` compares the native model with the tool-only reference
+   machine by upload and entry point. See [program coverage](vu1_programs.md) for the remaining
+   effects and clipping differences. Native (instanced-only) geometry has not been observed yet.
 8. **A renderer without rasterizer ordered views** and the fixed-function mapping (`render_rules.md`, "Remaining
    implementation work").
 9. **Done 2026-12-09, unverified: raw memory card images** (`.ps2`; `memory_cards.md` M-RAW-*): the format is recalled
@@ -461,7 +462,9 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   (an earlier memory scan for RpLight objects found none and was wrong). Ambient and directional lights add to the prelit colour of lit
   geometry (575,736 of 591,514 meshes in the Journey run). The material colour is scaled by 128 / 255 / 255 for a
   textured draw and 1 / 255 for an untextured one (untextured walls had been at half brightness), and each vertex's
-  light is capped at 255 before it (the school entrance note). Point and spot lights are counted, not applied.
+  light is capped at 255 before it (the school entrance note). The binding collects point and spot lights
+  from the intersecting sectors, counting a shared light once per mesh. The shaders apply distance falloff
+  and the hard or soft cone in model space after skinning.
 - **Textures and fog:** `rpGEOMETRYTEXTURED2` without `rpGEOMETRYTEXTURED` is textured (V-PS2ALL-UV). Fog is
   RenderWare's linear fog from the constants the camera update 0x004eec20 gives the program (V-PS2ALL-FOG; UNVERIFIED:
   the clamp and the distance).
@@ -478,7 +481,7 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   Answer the dormitory window gets a faint sheen from present 5,156 to 13,263 (no reference catalogued).
 - **Blend and culling:** the bridges' own blend (V-PS2ALL-BLEND: ABE when the material alpha is not 255 or the texture
   has alpha, ALPHA_1 from the render state, CLAMP and TEX1 from the RwTexture); the game's cull mode is honoured.
-- **Skinning** (V-PS2ALL-SKIN; UNVERIFIED: vertices with no weight) is in `VSMeshSkin`, from the matrix cache
+- **Skinning** (V-PS2ALL-SKIN, vertices with no weight unverified) uses `skin_vertex` and the matrix cache
   RenderWare's skin set-up 0x0046b510 (observed) fills, uploaded once per set-up. The five skin stubs (0x00472130 to
   0x00472230) upload a bone palette with 0x0046b8e0 and call the stock bridge. 672,490 meshes are skinned in the
   Journey run.
@@ -494,7 +497,8 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
 - **Diagnostics** (off unless set): `P3FES_PIPE_DUMP`, `P3FES_PIPE_DEEP` (pipe data), `P3FES_PS2ALL_DEBUG` (meshes in
   red), `P3FES_DUMP_DRAWS_AT=<present>`, `P3FES_EXT_DEBUG` (MatFX data), `P3FES_TEX_DEBUG`, `P3FES_IM3D_DEBUG`,
   `P3FES_NO_ENVMAP`, `P3FES_NO_IM3D`. The report counts `ps2all_bridge_index`, `ps2all_dual_passes`,
-  `ps2all_uv_transformed`, `ps2all_blended`, `ps2all_opaque`, `ps2all_bone_sets`, `ps2all_local_lights_not_applied`,
+  `ps2all_bump_passes`, `ps2all_uv_transformed`, `ps2all_blended`, `ps2all_opaque`, `ps2all_bone_sets`, `ps2all_point_lights`,
+  `ps2all_spot_lights`, `ps2all_soft_spot_lights`,
   `skinned_draws` and `bone_uploads`.
 
 ## Audio and movies

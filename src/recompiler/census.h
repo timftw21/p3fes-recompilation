@@ -24,4 +24,7 @@ std::array<std::optional<u32>, 8> constant_call_arguments(const ee::Analysis& an
 // Writes the executable's census into knowledge/ and its summary into `out` (an open JSON object).
 void census_executable(const ee::Analysis& analysis, const fs::path& knowledge, JsonWriter& out);
 
+// Reassemble one known upload and verify its load range. Returns the hash used by vu_code.tsv.
+std::string read_vu_program(const ee::Analysis& analysis, u32 header, std::span<u64> code);
+
 }  // namespace p3fes

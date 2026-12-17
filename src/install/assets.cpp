@@ -308,6 +308,13 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
     };
     std::map<AudioKey, AudioStat> audio;
     std::map<std::pair<u32, std::string>, u64> rw_chunks;  // (type, version text) -> count
+    u64 declared_lights = 0;
+    struct StreamLight {
+        std::string file;
+        u64 offset;
+        u8 type, flags;
+    };
+    std::vector<StreamLight> lights;
     struct MatFxStat {
         u64 materials = 0;
         std::set<std::string> files;
@@ -391,8 +398,15 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
                             const bool container = type != 0x01 && type != 0x02 && type != 0x03;
                             if (container && !rw_chunk_name(type).empty() && size >= 12 && size <= b.size() - at - 12 &&
                                 load<u32>(b, at + 12) == 0x01 && load<u32>(b, at + 20) == stamp &&
-                                load<u32>(b, at + 16) <= size - 12)
+                                load<u32>(b, at + 16) <= size - 12) {
                                 ++rw_chunks[{type, rw_version_text(stamp)}];
+                                // Clump reader 0x4920a0 takes the light count from the second word.
+                                // 0x494618 passes bits 16..23 of the sixth light word to RpLightCreate.
+                                const u32 length = load<u32>(b, at + 16);
+                                if (type == 0x10 && length >= 12) declared_lights += load<u32>(b, at + 24 + 4);
+                                if (type == 0x12 && length >= 24)
+                                    lights.push_back({cvm.name + "/" + e.path, at, b[at + 24 + 22], b[at + 24 + 20]});
+                            }
                             // MatFX's material data has no struct chunk: it must read whole as the layout says.
                             if (type == 0x120 && size >= 12 && size <= b.size() - at - 12)
                                 if (const auto m = parse_matfx_material(b, at + 12, at + 12 + size)) {
@@ -496,6 +510,13 @@ void census_assets(const Disc& disc, const fs::path& knowledge, JsonWriter& out)
     out.key("renderware_chunk_versions").begin_object();
     for (const auto& [v, n] : rw_versions) out.field(v, n);
     out.end_object();
+    out.field("renderware_clump_light_count", declared_lights);
+    out.key("renderware_lights").begin_array();
+    for (const auto& light : lights) {
+        out.begin_object().field("file", light.file).field("offset", light.offset);
+        out.field("type", light.type).field("flags", light.flags).end_object();
+    }
+    out.end_array();
     out.end_object();
 }
 

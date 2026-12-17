@@ -613,6 +613,6 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
 - The IPU and its DMA channels 3 and 4 are never reached: Sofdec's player is
   bound at its API (`movies.md`), so IPU_CTRL (0x004ffdb8) is never touched.
 - The second draw context is decoded but unused (G-DRAWENV-2).
-- Native PS2 geometry, point and spot lights (`vu1_programs.md`) and Im3D
-  lines and points are not drawn.
+- Native PS2 geometry and Im3D lines and points are not drawn. Local light
+  selection and falloff are covered in `vu1_programs.md` under V-PS2ALL-LOCAL.
 - The PS2All bridges' packets stop `--stop-on-opaque` (G-PS2ALL-PACKETS).

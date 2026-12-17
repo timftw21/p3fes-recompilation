@@ -177,19 +177,26 @@ void matrix_from_rw(u32 address, float out[16]) {
         out[row * 4 + 3] = row == 3 ? 1.0f : 0.0f;
     }
 }
-// The environment matrix of MatFX's environment map (0x0046b060, V-PS2ALL-ENVMAP), its 3 x 3 part as rows: the atomic's
-// LTM times the inverse of the environment frame's LTM (only the inverse when the atomic's object type byte is 0xff),
-// made orthonormal (0x004c2fb0 when the product is not flagged so). Translations do not move normals, so only the 3 x 3
-// parts are used. False when the frame's matrix cannot be inverted.
-bool env_matrix(u32 atomic_ltm, u32 env_ltm, bool with_atomic, float out[9]) {
+bool inverse_basis(u32 ltm, float out[9]) {
     float e[9];
     for (u32 r = 0; r < 3; ++r)
-        for (u32 c = 0; c < 3; ++c) e[r * 3 + c] = rdf(env_ltm + 16 * r + 4 * c);
+        for (u32 c = 0; c < 3; ++c) e[r * 3 + c] = rdf(ltm + 16 * r + 4 * c);
     const float det = e[0] * (e[4] * e[8] - e[5] * e[7]) - e[1] * (e[3] * e[8] - e[5] * e[6]) + e[2] * (e[3] * e[7] - e[4] * e[6]);
     if (!(std::abs(det) > 1e-12f)) return false;
     const float inv[9] = {(e[4] * e[8] - e[5] * e[7]) / det, (e[2] * e[7] - e[1] * e[8]) / det, (e[1] * e[5] - e[2] * e[4]) / det,
                           (e[5] * e[6] - e[3] * e[8]) / det, (e[0] * e[8] - e[2] * e[6]) / det, (e[2] * e[3] - e[0] * e[5]) / det,
                           (e[3] * e[7] - e[4] * e[6]) / det, (e[1] * e[6] - e[0] * e[7]) / det, (e[0] * e[4] - e[1] * e[3]) / det};
+    std::copy_n(inv, 9, out);
+    return true;
+}
+
+// The environment matrix of MatFX's environment map (0x0046b060, V-PS2ALL-ENVMAP), its 3 x 3 part as rows: the atomic's
+// LTM times the inverse of the environment frame's LTM (only the inverse when the atomic's object type byte is 0xff),
+// made orthonormal (0x004c2fb0 when the product is not flagged so). Translations do not move normals, so only the 3 x 3
+// parts are used. False when the frame's matrix cannot be inverted.
+bool env_matrix(u32 atomic_ltm, u32 env_ltm, bool with_atomic, float out[9]) {
+    float inv[9];
+    if (!inverse_basis(env_ltm, inv)) return false;
     if (with_atomic) {
         for (u32 r = 0; r < 3; ++r) {
             const u32 row = atomic_ltm + 16 * r;
@@ -275,6 +282,88 @@ bool use_texture(GraphicsState& g, graphics::GsState& st, u32 texture) {
 } // namespace
 
 // Records one PS2All mesh as a DrawMesh (see rw_probe_4a0e00).
+// The callbacks' code array is already offset by the MatFX dispatcher (0x46ead8).
+// Read only the selected identity, as 0x4a122c does. No upload data is needed.
+u32 select_program(u32 pd, u32 index) {
+    const u32 callbacks = rd32(pd + 4);
+    if (!guest_ok(callbacks)) return 0;
+    const u32 table = rd32(callbacks + 0x18);
+    return guest_ok(table) ? rd32(table + 4 * index) : 0;
+}
+
+u32 mesh_program(u32 pd) {
+    const u32 flags = guest_read<u8>(pd + 0x28);
+    return select_program(pd, ((flags & 0x20) >> 5) | ((flags & 0x18) >> 2));
+}
+
+// Atomics visit every attached sector. Use the world sphere already updated by 0x4912b0,
+// and deduplicate by light address without modifying RenderWare's own visit stamps.
+void local_lights(GraphicsState& g, graphics::MeshTransform& t, u32 object, u32 frame, bool sector, float diffuse, u32 used) {
+    float inverse[9]{1,0,0, 0,1,0, 0,0,1}, scale = 1.0f;
+    std::array<u32, std::tuple_size_v<graphics::LocalLights>> accepted;
+    const auto visit = [&](u32 light) {
+        if (!guest_ok(light) || used >= 124 || t.local_count >= accepted.size()) return;
+        const u32 kind = guest_read<u8>(light + 1);
+        if (kind < 0x80 || kind > 0x82 || !(guest_read<u8>(light + 2) & (sector ? 2 : 1))) return;
+        const float radius = rdf(light + 0x14);
+        const u32 lf = rd32(light + 4);
+        if (!(radius > 0) || !guest_ok(lf)) return;
+        const auto end = accepted.begin() + t.local_count;
+        if (std::find(accepted.begin(), end, light) != end) return;
+        float pos[3];
+        for (u32 i = 0; i < 3; ++i) pos[i] = rdf(lf + 0x80 + 4*i);
+        if (!sector) {
+            float d2 = 0;
+            for (u32 i = 0; i < 3; ++i) {
+                const float delta = pos[i] - rdf(object + 0x2c + 4*i);
+                d2 += delta * delta;
+                pos[i] -= rdf(frame + 0x80 + 4*i);
+            }
+            const float reach = radius + rdf(object + 0x38);
+            if (!(d2 < reach * reach)) return;
+            if (!t.local_count) {
+                if (!inverse_basis(frame + 0x50, inverse)) return;
+                const float x = inverse[3], y = inverse[4], z = inverse[5];
+                scale = 1.0f / std::sqrt(x*x + y*y + z*z);
+            }
+        }
+        if (!t.local_count) {
+            t.local_index = static_cast<u32>(g.list.local_lights.size());
+            g.list.local_lights.emplace_back();
+        }
+        accepted[t.local_count] = light;
+        auto& l = g.list.local_lights.back()[t.local_count++];
+        // 0x49ff10 supplies the inverse LTM and its up length. The programs work
+        // in the mesh's space, after skinning, with radius and direction rescaled.
+        for (u32 i = 0; i < 3; ++i) {
+            l.colour[i] = rdf(light + 0x18 + 4*i) * diffuse;
+            for (u32 j = 0; j < 3; ++j) {
+                l.position[i] += pos[j] * inverse[j*3 + i];
+                if (kind != 0x80) l.axis[i] += rdf(lf + 0x70 + 4*j) * inverse[j*3 + i] * scale;
+            }
+        }
+        l.position[3] = scale / radius;
+        if (kind != 0x80) {
+            // MULw.xyzw scales the cone threshold too, even though the
+            // direction has already been through the inverse basis.
+            l.axis[3] = rdf(light + 0x28) * scale;
+            const float width = scale + l.axis[3];
+            l.colour[3] = kind == 0x82 && width > 0 ? 1.0f / width : -1.0f;
+        }
+        used += kind == 0x80 ? 2 : 3;
+        ++g.ps2all_local_lights[kind - 0x80];
+    };
+    const auto visit_sector = [&](u32 address) {
+        const u32 head = address + 0x40;
+        for (u32 link = rd32(head), k = 0; link != head && guest_ok(link) && k < 1024; link = rd32(link), ++k)
+            visit(rd32(link + 8));
+    };
+    if (sector) return visit_sector(object);
+    const u32 head = object + 0x64;
+    for (u32 tie = rd32(head), k = 0; tie != head && guest_ok(tie) && k < 1024; tie = rd32(tie), ++k)
+        if (const u32 attached = rd32(tie + 8); guest_ok(attached)) visit_sector(attached);
+}
+
 void ps2all_record(Context& c) {
     GraphicsState& g = graphics_state();
     const u32 pd = arg32(c, 0);
@@ -354,8 +443,7 @@ void ps2all_record(Context& c) {
     std::shared_ptr<const GraphicsState::Ps2AllMesh> cached;
     // A mesh seen before is drawn by reference: the draw list holds the cached mesh and the renderer its GPU copy. A mesh
     // seen for the first time is copied into the list as before, so one whose arrays change every frame (a new key each
-    // time, never a hit) never gets a GPU copy. The draws below that make their own vertices (a UV transform, MatFX's
-    // second pass with a matrix, the diagnostic colour) copy as well.
+    // time, never a hit) never gets a GPU copy. Animated UVs keep the same buffers.
     bool by_reference = false;
     if (const auto it = g.ps2all_cache.find(key); it != g.ps2all_cache.end()) {
         cached = it->second;
@@ -435,7 +523,9 @@ void ps2all_record(Context& c) {
     // shader (VSMeshSkin) weights each vertex through its four bones, as the program does.
     const graphics::SkinVertex* skin_of = nullptr;
     u32 first_bone = 0, bone_set = 0;
-    if (skinned_geometry && object == g.skin_atomic && cached->skin.size() == triangles->size()) {
+    const u32 upload = mesh_program(pd);
+    const auto program = render::vu1::program(upload);
+    if ((!program.ps2all() || program.skin) && skinned_geometry && object == g.skin_atomic && cached->skin.size() == triangles->size()) {
         if (const u32 cache = rd32(0x0095'DE1C); guest_ok(cache)) {
             if (g.skin_done_serial != g.skin_serial || g.skin_list_generation != g.list.generation) {
                 g.skin_bones.resize(size_t{bone_count} * 12);
@@ -457,6 +547,7 @@ void ps2all_record(Context& c) {
     // recipViewWindow +0x70 and viewOffset +0x78 for the record, near +0x80, far +0x84, zScale +0x8c, zShift +0x90, the
     // frame buffer raster +0x60).
     graphics::MeshTransform t = camera_transform(camera, is_sector ? 0 : frame + 0x50);
+    t.program = upload;
     // The material: its colour modulates the vertex colour (rpGEOMETRYMODULATEMATERIALCOLOR), its texture is the raster
     // of its RwTexture.
     const u32 colour = rd32(material + 4);
@@ -466,8 +557,7 @@ void ps2all_record(Context& c) {
     // at the moment of the draw (the game changes the set between its passes): the current world (the word at 0x00960074)
     // and its global light list (+0x3c; a light's link is at +0x34). Each light that lights atomics (flags bit 0) adds:
     // an ambient light (subType 2) its colour times the material's ambient coefficient (+0xc), a directional one (1) its
-    // colour times the diffuse coefficient (+0x14) along the `at` axis of its frame's LTM. The point and spot lights of
-    // the world sectors the atomic is in (atomic +0x64, a sector's lights at +0x40) are counted, not applied.
+    // colour times the diffuse coefficient (+0x14) along the `at` axis of its frame's LTM.
     if (lights) {
         t.lit = 1.0f;
         if (!is_sector) {
@@ -482,7 +572,7 @@ void ps2all_record(Context& c) {
                 for (u32 k = 0; k < 3; ++k) t.normal_matrix[r * 4 + k] = rdf(frame + 0x50 + 16 * r + 4 * k) * inv;
         }
         const float surface_ambient = rdf(material + 0xC), surface_diffuse = rdf(material + 0x14);
-        u32 directional = 0;
+        u32 directional = 0, used = 4;
         if (guest_ok(world)) {
             for (u32 link = rd32(world + 0x3C), k = 0; link != world + 0x3C && guest_ok(link) && k < 64; link = rd32(link), ++k) {
                 const u32 light = link - 0x34, word = rd32(light);
@@ -490,8 +580,10 @@ void ps2all_record(Context& c) {
                 const u32 kind = (word >> 8) & 255;
                 const float rgb[3] = {rdf(light + 0x18), rdf(light + 0x1C), rdf(light + 0x20)};
                 if (kind == 2) {
+                    ++used;
                     for (u32 c3 = 0; c3 < 3; ++c3) t.ambient[c3] += rgb[c3] * surface_ambient;
                 } else if (kind == 1 && directional < 4) {
+                    used += 2;
                     const u32 lf = rd32(light + 4);
                     if (!guest_ok(lf)) continue;
                     float d[3] = {rdf(lf + 0x70), rdf(lf + 0x74), rdf(lf + 0x78)};
@@ -506,29 +598,22 @@ void ps2all_record(Context& c) {
             }
         }
         t.ambient[3] = static_cast<float>(directional);
-        const auto count_local_lights = [&](u32 sector_address) {
-            const u32 head = sector_address + 0x40;
-            for (u32 lt = rd32(head), m = 0; lt != head && guest_ok(lt) && m < 32; lt = rd32(lt), ++m)
-                if (guest_ok(rd32(lt + 8))) ++g.ps2all_local_lights;
-        };
-        if (is_sector) {
-            count_local_lights(object);
-        } else {
-            const u32 head = object + 0x64;
-            for (u32 tie = rd32(head), k = 0; tie != head && guest_ok(tie) && k < 32; tie = rd32(tie), ++k) {
-                const u32 attached_sector = rd32(tie + 8);
-                if (guest_ok(attached_sector)) count_local_lights(attached_sector);
-            }
-        }
+        local_lights(g, t, object, frame, is_sector, surface_diffuse, used);
         ++g.ps2all_lit;
     }
     graphics::GsState s = natives::rw_mesh_state(g);
+    if (program.ps2all() && !program.face_tests) s.mesh_cull = graphics::MeshCull::None;
     s.textured = false, s.texture = 0, s.palette = 0, s.texture_is_target = false;
     s.target_texture_size[0] = s.target_texture_size[1] = 0;
     // A texture's raster (the RwTexture's word +0) as the renderer's handle, and its own addressing and filter: the bridges
     // set CLAMP from the RwTexture's address modes (+0x50 bits 8-11 for U, 12-15 for V; 3 is clamp) and TEX1 from its
     // filter mode (the low byte of +0x50, through 0x0049ca50 or 0x004f1e40), not from the render states.
-    if (textured) use_texture(g, s, rd32(material));
+    constexpr u32 kGpWord = 0x007D'2CF0;
+    const u32 fx_offset = rd32(kGpWord - 0x45B8), fx = fx_offset ? rd32(material + fx_offset) : 0;
+    const u32 effect = !guest_ok(fx) ? 0 : program.ps2all() ? program.effect() : rd32(fx + 0x80);
+    const bool bump = effect == 1 || effect == 3;
+    const u32 base_texture = bump && guest_ok(rd32(fx + 4)) ? rd32(fx + 4) : rd32(material);
+    if (textured) use_texture(g, s, base_texture);
     if (static const bool ext_debug = std::getenv("P3FES_EXT_DEBUG") != nullptr; ext_debug) {
         const u32 ext_offset = rd32(0x007D'2CF0 - 0x45B8), ext = ext_offset ? rd32(material + ext_offset) : 0;
         static std::map<u32, int> seen_ext;
@@ -570,7 +655,7 @@ void ps2all_record(Context& c) {
     }
     // The GS colour of 1.0: the bridge scales the material colour by 128 / 255 / 255 when the draw is textured (PRIM's TME,
     // the word at gp - 0x4f30) and by 1 / 255 when it is not (0x004a1038; V-PS2ALL-LIGHTING).
-    t.colour_unit[0] = textured && guest_ok(rd32(material)) ? 128.0f : 255.0f;
+    t.colour_unit[0] = textured && guest_ok(base_texture) ? 128.0f : 255.0f;
     // The fog (V-PS2ALL-FOG): with FOGENABLE (PRIM's FGE) the program computes each vertex's F from the constants the
     // driver's camera update 0x004eec20 puts in VU memory: the end is RwCamera::farPlane (+0x84) when the word at gp - 0x41dc
     // is set, else the driver's own fog distance (the float at gp - 0x41e0, set by 0x004d7ff8), and the scale is
@@ -584,13 +669,7 @@ void ps2all_record(Context& c) {
             ++g.ps2all_fogged;
         }
     }
-    // MatFX (V-PS2ALL-MATFX): RenderWare's material effects data, the material extension whose offset is the word at
-    // gp - 0x45b8 (two effect slots of 0x40 bytes, each with its type at +0x20, the effect at +0x80), chooses the bridge
-    // (0x0046ea80 and the table at 0x006b4ee4: 0 none, the stock bridge; 1 bump map; 2 environment map; 3 bump and
-    // environment map; 4 dual; 5 UV transform; 6 dual with UV transform).
-    constexpr u32 kGpWord = 0x007D'2CF0;
-    const u32 fx_offset = rd32(kGpWord - 0x45B8), fx = fx_offset ? rd32(material + fx_offset) : 0;
-    const u32 effect = guest_ok(fx) ? rd32(fx + 0x80) : 0;
+    // MatFX (V-PS2ALL-MATFX). The dispatcher has already selected the effect's program.
     ++g.ps2all_bridge_index[(effect & 0xFFFF) | ((flags & 0x80) ? 0x10000u : 0u)];
     // The blend (V-PS2ALL-BLEND), as the bridges set PRIM's ABE and TEST's ATE in the driver's images: the material colour's
     // alpha is not 255 (pipe data +0x47, written to the vertex alpha flag at gp - 0x423c), or the base texture has alpha.
@@ -599,28 +678,39 @@ void ps2all_record(Context& c) {
     // 0x0046e170, 0x00472970) count anything but 888 (6) and always turn it on. ALPHA_1 is the render state's: no bridge
     // writes it, so it stays what rw_draw_state read.
     {
-        const u32 base_texture = rd32(material), base_raster = textured && guest_ok(base_texture) ? rd32(base_texture) : 0;
+        const u32 base_raster = textured && guest_ok(base_texture) ? rd32(base_texture) : 0;
         const u32 format = guest_ok(base_raster) ? (guest_read<u8>(base_raster + 0x23) & 0xFu) : 6u;
         const bool dual_rules = effect == 2 || effect == 3 || effect == 4 || effect == 6;
         const bool texture_alpha = guest_ok(base_raster) && (dual_rules ? format != 6 : (format == 1 || format == 5));
         const bool vertex_alpha = guest_read<u8>(pd + 0x47) != 0xFF;
         s.blend = texture_alpha || vertex_alpha;
         s.alpha_test = dual_rules || texture_alpha;
+        if (bump) {
+            // 0x46c7e4: the first sample contributes Cs * (1 - As), depth test only.
+            s.blend = true;
+            s.blend_a = 2, s.blend_b = 0, s.blend_c = 0, s.blend_d = 0;
+            s.alpha_test = s.dest_alpha_test = false;
+        }
         ++g.ps2all_blended[s.blend ? 1 : 0];
     }
     // The UV transform (effects 5 and 6): the base coordinates go through the 2D affine part of the RwMatrix at slot +0
     // (right.xy, up.xy, pos.xy: u' = u right.x + v up.x + pos.x, v' = u right.y + v up.y + pos.y; a null matrix is the
     // identity, 0x00472ffc), which the bridge 0x00472970 puts in the program's constants beside the dual one.
-    const auto uv_transform = [](u32 matrix, float& u, float& v) {
-        if (!guest_ok(matrix)) return;
-        const float nu = u * rdf(matrix) + v * rdf(matrix + 0x10) + rdf(matrix + 0x30);
-        const float nv = u * rdf(matrix + 4) + v * rdf(matrix + 0x14) + rdf(matrix + 0x34);
-        u = nu, v = nv;
+    const auto set_uv = [](graphics::MeshTransform& draw, u32 matrix) {
+        draw.pass = guest_ok(matrix) ? graphics::MeshPass::TransformUV : graphics::MeshPass::Base;
+        if (!guest_ok(matrix)) {
+            draw.uv[0] = draw.uv[3] = 1;
+            draw.uv[1] = draw.uv[2] = draw.uv[4] = draw.uv[5] = 0;
+            return;
+        }
+        for (u32 i = 0; i < 2; ++i) {
+            draw.uv[i] = rdf(matrix + 4*i);
+            draw.uv[2+i] = rdf(matrix + 0x10 + 4*i);
+            draw.uv[4+i] = rdf(matrix + 0x30 + 4*i);
+        }
     };
     if ((effect == 5 || effect == 6) && s.textured && guest_ok(rd32(fx))) {
-        g.matfx_vertices = *triangles;
-        for (graphics::Vertex& v : g.matfx_vertices) uv_transform(rd32(fx), v.u, v.v);
-        triangles = &g.matfx_vertices;
+        set_uv(t, rd32(fx));
         ++g.ps2all_uv_transformed;
     }
     // A diagnostic: P3FES_PS2ALL_DEBUG=1 draws every mesh as opaque red, to see where the transform puts it.
@@ -638,15 +728,19 @@ void ps2all_record(Context& c) {
     // The bones a skinned draw takes (none when the mesh is not skinned for this draw).
     const u32 draw_first_bone = skin_of ? first_bone : 0, draw_bones = skin_of ? bone_set : 0;
     const bool cached_triangles = by_reference && triangles == &cached->vertices;
-    if (cached_triangles)
-        g.list.draw_cached(cached, t, false, draw_first_bone, draw_bones);
-    else
-        g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), t, mesh_normals, skin_of, first_bone, bone_set);
+    const auto draw_original_uv = [&](const graphics::MeshTransform& transform) {
+        if (cached_triangles)
+            g.list.draw_cached(cached, transform, false, draw_first_bone, draw_bones);
+        else
+            g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), transform, mesh_normals, skin_of,
+                             draw_first_bone, draw_bones);
+    };
+    draw_original_uv(t);
     // The dual pass (effects 4 and 6): the program draws the triangles a second time in the GS's second context with the
     // second texture (slot +0x00 for effect 4, the second slot +0x40 for effect 6), the second coordinate set (through the
     // RwMatrix at +0x04 for effect 6), PRIM TME, ABE and IIP (0x258, FGE from the pipe data), ALPHA_2 the slot's word +0x28,
     // FOGCOL the slot's +0x30 (0x01000000: the render state's), TEST_2 the slot's +0x38 with the depth test of TEST_1
-    // (0x00472970, 0x0046e170). The vertex colours are the first pass's (UNVERIFIED: what the program gives the second).
+    // (0x00472970, 0x0046e170). The second kick replaces only the ST coordinates.
     if ((effect == 4 || effect == 6) && textured2 && cached->uv2.size() == cached->vertices.size() * 2) {
         const u32 slot = effect == 4 ? fx : fx + 0x40, dual_matrix = effect == 6 ? rd32(fx + 4) : 0;
         graphics::GsState s2 = s;
@@ -661,43 +755,59 @@ void ps2all_record(Context& c) {
                 s2.fog_colour[0] = static_cast<u8>(fogcol), s2.fog_colour[1] = static_cast<u8>(fogcol >> 8),
                 s2.fog_colour[2] = static_cast<u8>(fogcol >> 16);
             g.list.set_state(s2);
-            if (by_reference && !guest_ok(dual_matrix) && triangles != &debug_copy) {
-                // No matrix (effect 4): the cached triangles with the second coordinate set as they are.
-                g.list.draw_cached(cached, t, true, draw_first_bone, draw_bones);
+            graphics::MeshTransform second = t;
+            set_uv(second, dual_matrix);
+            if (cached_triangles) {
+                g.list.draw_cached(cached, second, true, draw_first_bone, draw_bones);
             } else {
                 g.matfx_dual_vertices = *triangles;
                 for (size_t i = 0; i < g.matfx_dual_vertices.size(); ++i) {
                     graphics::Vertex& v = g.matfx_dual_vertices[i];
                     v.u = cached->uv2[2 * i], v.v = cached->uv2[2 * i + 1];
-                    uv_transform(dual_matrix, v.u, v.v);
                 }
-                g.list.draw_mesh(g.matfx_dual_vertices.data(), static_cast<u32>(g.matfx_dual_vertices.size()), t, mesh_normals,
+                g.list.draw_mesh(g.matfx_dual_vertices.data(), static_cast<u32>(g.matfx_dual_vertices.size()), second, mesh_normals,
                                  skin_of, first_bone, bone_set);
             }
             ++g.ps2all_dual_passes;
         }
     }
-    // The environment map pass (effect 2, V-PS2ALL-ENVMAP): the bridge 0x0046cd90 reads slot 0 (+0 the environment
-    // frame, null for the camera's; +4 the texture; +8 the coefficient; +0x28 ALPHA; +0x30 FOGCOL; +0x38 TEST), computes
-    // the environment matrix with 0x0046b060 and gives the program its rows with the coefficient (0x0046d5a0 to
-    // 0x0046d5c0); the program (the group at 0x006d16d0) draws the triangles again in the second context with texture
-    // coordinates from the normal and the first pass's colour times the coefficient.
-    // P3FES_NO_ENVMAP=1 (a diagnostic) leaves the environment pass out, to compare.
-    static const bool no_envmap = std::getenv("P3FES_NO_ENVMAP") != nullptr;
-    if (effect == 2 && mesh_normals && !no_envmap) {
-        graphics::GsState s2 = s;
-        u32 env_frame = rd32(fx);
-        if (!guest_ok(env_frame))
-            if (const u32 cam = rd32(0x0096'0070); guest_ok(cam)) env_frame = rd32(cam + 4);
-        graphics::MeshTransform te = t;
+    // Both MatFX normal effects use the matrix built by 0x46b060. A null frame selects the camera frame.
+    const auto effect_matrix = [&](graphics::MeshTransform& draw, u32 slot) {
+        u32 effect_frame = rd32(slot);
+        if (!guest_ok(effect_frame)) effect_frame = rd32(camera + 4);
         float m[9];
-        if (guest_ok(env_frame) && use_texture(g, s2, rd32(fx + 4)) &&
-            env_matrix(frame + 0x50, env_frame + 0x50, !is_sector, m)) {
-            for (u32 r = 0; r < 3; ++r)
-                for (u32 c3 = 0; c3 < 3; ++c3) te.env[r * 4 + c3] = m[r * 3 + c3];
-            te.env[12] = 1.0f, te.env[13] = rdf(fx + 8);
-            const u64 alpha = rd64(fx + 0x28), fogcol = rd64(fx + 0x30);
-            const u64 test = rd64(fx + 0x38) | (rd64(kGpWord - 0x42B0) & 0x70000ull);
+        if (!guest_ok(effect_frame) || !env_matrix(frame + 0x50, effect_frame + 0x50, !is_sector, m)) return false;
+        for (u32 r = 0; r < 3; ++r)
+            for (u32 k = 0; k < 3; ++k) draw.env[r * 4 + k] = m[r * 3 + k];
+        return true;
+    };
+    // 0x46c5e4 and 0x46d734. Offset the same texture by the normal in the bump frame,
+    // with displacement fading to zero at the far plane. ALPHA_2 adds Cs * As to Cd.
+    if (bump && mesh_normals && s.textured && t.far_plane > t.near_plane) {
+        graphics::MeshTransform tb = t;
+        if (effect_matrix(tb, fx)) {
+            tb.pass = graphics::MeshPass::Bump;
+            tb.env[13] = rdf(fx + 0xc) * rdf(fx + 0x10);
+            tb.env[14] = 1.0f / (t.far_plane - t.near_plane);
+            tb.env[15] = t.far_plane;
+            graphics::GsState s2 = s;
+            s2.blend_a = 0, s2.blend_b = 2, s2.blend_c = 0, s2.blend_d = 1;
+            g.list.set_state(s2);
+            draw_original_uv(tb);
+            ++g.ps2all_bump_passes;
+        }
+    }
+    // Environment is the second effect slot when it follows bump mapping (0x46d750).
+    static const bool no_envmap = std::getenv("P3FES_NO_ENVMAP") != nullptr;
+    if ((effect == 2 || effect == 3) && mesh_normals && !no_envmap) {
+        const u32 slot = effect == 3 ? fx + 0x40 : fx;
+        graphics::GsState s2 = s;
+        graphics::MeshTransform te = t;
+        if (effect_matrix(te, slot) && use_texture(g, s2, rd32(slot + 4))) {
+            te.pass = graphics::MeshPass::Environment;
+            te.env[13] = rdf(slot + 8);
+            const u64 alpha = rd64(slot + 0x28), fogcol = rd64(slot + 0x30);
+            const u64 test = rd64(slot + 0x38) | (rd64(kGpWord - 0x42B0) & 0x70000ull);
             s2.blend = true;
             s2.blend_a = alpha & 3, s2.blend_b = (alpha >> 2) & 3, s2.blend_c = (alpha >> 4) & 3, s2.blend_d = (alpha >> 6) & 3;
             s2.blend_fix = static_cast<u8>(alpha >> 32);
@@ -706,11 +816,7 @@ void ps2all_record(Context& c) {
                 s2.fog_colour[0] = static_cast<u8>(fogcol), s2.fog_colour[1] = static_cast<u8>(fogcol >> 8),
                 s2.fog_colour[2] = static_cast<u8>(fogcol >> 16);
             g.list.set_state(s2);
-            if (cached_triangles)
-                g.list.draw_cached(cached, te, false, draw_first_bone, draw_bones);
-            else
-                g.list.draw_mesh(triangles->data(), static_cast<u32>(triangles->size()), te, mesh_normals, skin_of, first_bone,
-                                 bone_set);
+            draw_original_uv(te);
             ++g.ps2all_env_passes;
             if (static const bool ext_debug = std::getenv("P3FES_EXT_DEBUG") != nullptr; ext_debug) {
                 static u64 last_present = ~0ull;
@@ -744,50 +850,72 @@ static float ptank_sine(float x) {
          + std::bit_cast<float>(0x3c08873eu) * x * x4 + x + std::bit_cast<float>(0x362e9c14u) * x * x8;
 }
 
-void natives::rw_bridge_ptank(Context& c) {
+// The material bridges supply pipe data. The PS2PTank node receives an
+// atomic directly and keeps the selected program on its tank extension.
+static void record_ptank(u32 atomic, u32 pd) {
+    using render::vu1::Path;
     GraphicsState& g = graphics_state();
-    const u32 pd = arg32(c, 0), camera = g.camera.address;
-    if (!guest_ok(pd) || !guest_ok(camera)) return;
-    const u32 atomic = rd32(pd + 8);
+    const u32 camera = g.camera.address;
+    if (!guest_ok(camera)) return;
     if (!guest_ok(atomic)) return;
     const u32 tank = rd32(atomic + rd32(0x007D'2CF0 - 0x4580));
     if (!guest_ok(tank)) return;
     const u32 count = rd32(tank + 4), data = tank + 0x50;
     if (!count || count > rd32(tank) || count > 0xffff) return;
 
-    // These instancers build camera-facing quads with a position, size,
-    // rotation and RGBA per particle, and a shared or per-particle UV rectangle.
+    const u32 driver = rd32(data + 0x4c);
+    if (!guest_ok(driver)) return;
+    auto transform = camera_transform(camera, 0);
+    auto state = natives::rw_draw_state(g);
+    u32 texture, material_colour;
+    if (pd) {
+        texture = rd32(pd + 0x40);
+        material_colour = pd + 0x44;
+        state.fog = (guest_read<u8>(pd + 0x28) & 1) != 0;
+        // 0x4788a0 and 0x479c80 choose the partial-batch pair unless forced to use full batches.
+        const bool partial = rd32(driver + 0xdc) != 1 && count != rd32(tank);
+        transform.program = select_program(pd, (partial ? 2u : 0u) + (state.fog ? 0u : 1u));
+    } else {
+        const u32 geometry = rd32(atomic + 0x18);
+        if (!guest_ok(geometry)) return;
+        const u32 materials = rd32(geometry + 0x20);
+        if (!guest_ok(materials) || !guest_ok(rd32(materials))) return;
+        const u32 material = rd32(materials);
+        texture = rd32(material);
+        material_colour = material + 4;
+        state.fog = (rd64(0x007D'2CF0 - 0x4f30) & 0x20) != 0;
+        transform.program = rd32(driver + 0xf8);
+    }
+    const auto path = render::vu1::program(transform.program).path;
+    const bool sprite = path == Path::Sprite || path == Path::RotatedSprite;
+    // The PTank format flags at +0x58 select the cluster callbacks at 0x47bf80 and 0x476030.
+    // A zero stride represents an attribute shared by the tank.
     const u32 flags = rd32(data + 0x58);
-    const bool shared_uv = rd32(tank + 0x2c) == 0x0048'5ef0;
-    if (rd32(tank + 0x28) != 0x0047'e9e0 || rd32(tank + 0x30) != 0x0048'38e0 ||
-        (!shared_uv && rd32(tank + 0x2c) != 0x0048'5750)) return;
     struct Cluster {
         u32 base, stride;
         u32 at(u32 i) const { return base + stride * i; }
     };
     const auto cluster = [&](u32 offset) { return Cluster{rd32(data + offset), rd32(data + offset + 4)}; };
-    const Cluster pos = cluster(4), size = cluster(0x1c), colour = cluster(0x24), rotation = cluster(0x34);
-    const Cluster uv = shared_uv ? Cluster{data + 0x90, 0} : cluster(0x3c);
     const auto valid = [count](Cluster src, u32 bytes) {
         return src.base && guest_ram_range(src.base, u64{count - 1} * src.stride + bytes);
     };
-    if (!valid(pos, 12) || !valid(size, 8) || !valid(colour, 4) || !valid(rotation, 4) || !valid(uv, 16)) return;
-
-    // 0x00479590 prepares the horizontal and vertical axes for the position callback.
-    const bool fixed_axes = (flags & 0x8000) != 0;
+    const bool matrices = (flags & 8) != 0, fixed_axes = (flags & 0x8000) != 0;
+    const bool four_colours = !(flags & 2) && (flags & (0x40 | 0x40000));
+    const bool four_uv = !(flags & 0x80) && (flags & (0x100 | 0x100000));
+    const bool has_uv = (flags & 0x180180) != 0;
+    const bool rotate = !matrices && !fixed_axes && (flags & 0x20);
+    const Cluster pos = cluster(matrices ? 0xc : 4);
+    const Cluster size = (flags & 4) && !fixed_axes ? cluster(0x1c) : Cluster{data + 0x70, 0};
+    const Cluster colour = flags & 2 ? cluster(0x24) : flags & 0x40 ? cluster(0x2c)
+                         : Cluster{data + (four_colours ? 0x80u : 0x7cu), 0};
+    const Cluster rotation = cluster(0x34);
+    const Cluster uv = flags & 0x80 ? cluster(0x3c) : flags & 0x100 ? cluster(0x44) : Cluster{data + 0x90, 0};
+    if (!valid(pos, matrices ? 64 : 12) || (!matrices && !valid(size, 8)) || !valid(colour, four_colours ? 16 : 4) ||
+        (rotate && !valid(rotation, 4)) || (has_uv && !valid(uv, four_uv ? 32 : 16))) return;
     const u32 basis = fixed_axes ? data + 0xb0 : rd32(camera + 4) + 0x50;
-    float right[3], up[3];
-    for (u32 k = 0; k < 3; ++k) {
-        right[k] = rdf(basis + 4 * k) * (fixed_axes ? 0.5f : -0.5f);
-        up[k] = rdf(basis + 0x10 + 4 * k) * 0.5f;
-    }
-
-    auto state = rw_draw_state(g);
+    if (!sprite && !matrices && !guest_ok(basis)) return;
     state.textured = false, state.texture = state.palette = 0, state.texture_is_target = false;
-    const u32 texture = rd32(pd + 0x40);
     if (texture && !use_texture(g, state, texture)) return;
-    const u32 driver = rd32(data + 0x4c);
-    if (!guest_ok(driver)) return;
     const u64 alpha = rd64(driver + 0xb8);
     const u64 test = rd64(driver + 0xc8) | (rd64(0x007D'2CF0 - 0x42b0) & 0x70000);
     state.blend = rd32(data + 0x64) == 1;
@@ -796,8 +924,6 @@ void natives::rw_bridge_ptank(Context& c) {
     state.set_tests(test);
     state.alpha_test = texture && (guest_read<u8>(rd32(texture) + 0x23) & 15) != 6;
     state.depth_mask = (rd64(0x007D'2CF0 - 0x42c0) >> 32) & 1;
-    state.fog = (guest_read<u8>(pd + 0x28) & 1) != 0;
-    auto transform = camera_transform(camera, 0);
     if (state.fog) {
         const float end = rd32(0x007D'2CF0 - 0x41dc) ? rdf(camera + 0x84) : rdf(0x007D'2CF0 - 0x41e0);
         const float range = end - rdf(camera + 0x88);
@@ -808,68 +934,101 @@ void natives::rw_bridge_ptank(Context& c) {
         }
     }
     transform.colour_unit[0] = state.textured ? 128.0f : 255.0f;
-    for (u32 k = 0; k < 4; ++k) transform.colour_scale[k] = guest_read<u8>(pd + 0x44 + k) / 255.0f;
+    for (u32 k = 0; k < 4; ++k) transform.colour_scale[k] = guest_read<u8>(material_colour + k) / 255.0f;
 
     auto& vertices = g.im3d_vertices;
     vertices.clear();
     vertices.reserve(size_t{count} * 6);
+    auto& offsets = g.particle_offsets;
+    offsets.clear();
+    if (sprite) offsets.reserve(size_t{count} * 18);
+    const float dx = flags & 0x1000000 ? rdf(data + 0x68) : 0;
+    const float dy = flags & 0x1000000 ? rdf(data + 0x6c) : 0;
     for (u32 i = 0; i < count; ++i) {
         constexpr float pi = 3.14159265358979323846f;
-        const float angle = rdf(rotation.at(i));
-        const float cs = ptank_sine(pi * 0.5f - std::abs(angle));
-        const float sn = ptank_sine(std::max(-pi - angle, std::min(angle, pi - angle)));
-        const float width = rdf(size.at(i)), height = rdf(size.at(i) + 4);
-        float center[3], horizontal[3], vertical[3];
+        const float angle = rotate ? rdf(rotation.at(i)) : (flags & 0x20000) ? rdf(data + 0x78) : 0;
+        const float width = matrices ? 1 : rdf(size.at(i)), height = matrices ? 1 : rdf(size.at(i) + 4);
+        float center[3], horizontal[3]{}, vertical[3]{};
+        const float cs = angle == 0 || sprite ? 1 : ptank_sine(pi * 0.5f - std::abs(angle));
+        const float sn = angle == 0 || sprite ? 0 : ptank_sine(std::max(-pi - angle, std::min(angle, pi - angle)));
         for (u32 k = 0; k < 3; ++k) {
-            center[k] = rdf(pos.at(i) + 4 * k);
-            horizontal[k] = (right[k] * cs - up[k] * sn) * width;
-            vertical[k] = (up[k] * cs + right[k] * sn) * height;
+            const u32 p = pos.at(i) + 4*k;
+            center[k] = rdf(p + (matrices ? 0x30 : 0));
+            if (sprite) continue;
+            // 0x483434 emits +right,-up first for a matrix particle. The camera-facing
+            // callbacks negate right. Both emit the lower edge first.
+            const u32 row = matrices ? p : basis + 4*k;
+            const float right = rdf(row) * (fixed_axes ? 0.5f : -0.5f);
+            const float up = rdf(row + 0x10) * 0.5f;
+            horizontal[k] = (right * cs - up * sn) * width;
+            vertical[k] = (up * cs + right * sn) * height;
+            center[k] += 2 * ((matrices ? -dx : dx) * right + dy * up);
         }
-        graphics::Vertex vertex;
-        constexpr float unit = 128.0f / 255.0f;
-        const u32 rgba = rd32(colour.at(i));
-        vertex.r = (rgba & 255) * unit;
-        vertex.g = ((rgba >> 8) & 255) * unit;
-        vertex.b = ((rgba >> 16) & 255) * unit;
-        vertex.a = (rgba >> 24) * unit;
-        vertex.fog = 255.0f;
-        graphics::Vertex corners[4];
-        for (u32 j = 0; j < 4; ++j) {
-            auto& v = corners[j];
-            v = vertex;
+        for (u32 j : {0u, 1u, 2u, 0u, 2u, 3u}) {
             const bool plus_x = j == 1 || j == 2, plus_y = j >= 2;
             const auto coord = [&](u32 k) {
                 return center[k] + (plus_x ? horizontal[k] : -horizontal[k]) + (plus_y ? vertical[k] : -vertical[k]);
             };
-            v.x = coord(0), v.y = coord(1), v.z = coord(2);
-            v.u = rdf(uv.at(i) + (plus_x ? 8 : 0)), v.v = rdf(uv.at(i) + (plus_y ? 4 : 12));
+            graphics::Vertex v{coord(0), coord(1), coord(2)};
+            if (sprite) {
+                offsets.push_back(((plus_x ? 1.0f : -1.0f) + 2*dx) * width);
+                offsets.push_back(((plus_y ? -1.0f : 1.0f) - 2*dy) * height);
+                offsets.push_back(angle);
+            }
+            constexpr float unit = 128.0f / 255.0f;
+            const u32 rgba = rd32(colour.at(i) + (four_colours ? j*4 : 0));
+            v.r = (rgba & 255) * unit, v.g = ((rgba >> 8) & 255) * unit;
+            v.b = ((rgba >> 16) & 255) * unit, v.a = (rgba >> 24) * unit;
+            v.fog = 255;
+            if (has_uv) {
+                v.u = rdf(uv.at(i) + (four_uv ? j*8 : plus_x ? 8 : 0));
+                v.v = rdf(uv.at(i) + (four_uv ? j*8+4 : plus_y ? 4 : 12));
+            }
+            vertices.push_back(v);
         }
-        for (u32 j : {0u, 1u, 2u, 0u, 2u, 3u}) vertices.push_back(corners[j]);
     }
     g.list.set_state(state);
-    g.list.draw_mesh(vertices.data(), static_cast<u32>(vertices.size()), transform);
+    g.list.draw_mesh(vertices.data(), static_cast<u32>(vertices.size()), transform, sprite ? offsets.data() : nullptr);
 }
 
-// Rt2dPathFill's PS2fill bridge. The instancer (0x00470e10) walks the two ends of the flattened path
-// toward each other, one point from each end per pair in a triangle strip.
+void natives::rw_bridge_ptank(Context& c) {
+    const u32 pd = arg32(c, 0);
+    if (guest_ok(pd)) record_ptank(rd32(pd + 8), pd);
+}
+
+void natives::rw_bridge_ptank_node(Context& c) {
+    const u32 params = arg32(c, 1);
+    if (guest_ok(params)) record_ptank(rd32(params), 0);
+}
+
+// PS2font's instancer consumes the string, replacing the pen position with the
+// total advance at 0x4706d4. Keep the two inputs until its material bridge.
+void natives::rw_2d_font_begin(Context&) {
+    GraphicsState& g = graphics_state();
+    g.font_text = rd32(0x0095'ef94);
+    g.font_origin = rdf(0x0095'efa8);
+}
+
+// RenderWare's three 2D brush bridges share the camera, path and brush globals.
+// Their program tables distinguish a flattened fill, a stroke and a glyph run.
 void natives::rw_2d_fill(Context& c) {
+    using render::vu1::Path;
     GraphicsState& g = graphics_state();
     const u32 pd = arg32(c, 0), camera = g.camera.address;
     if (!guest_ok(pd) || !guest_ok(camera)) return;
     const u32 stash = rd32(pd + 8), brush = rd32(0x0095'EF88);
     const u32 first = rd32(0x0095'EF98), last = rd32(0x0095'EF9C), count = rd32(0x0095'EFC4);
-    if (!guest_ok(stash) || !guest_ok(brush) || count < 4 || count > 0xFFFF || (count & 1)) return;
-    const u32 span = (count / 2 - 1) * 24;
-    if (last < span || !guest_ram_range(first, span + 24) || !guest_ram_range(last - span, span + 24)) return;
-
-    // PS2fill emits the projected path strip in order, with no face test (0x00741a88-0x00741b28).
+    if (!guest_ok(stash) || !guest_ok(brush) || !count || count > 0xFFFF) return;
+    auto transform = camera_transform(camera, rd32(stash + 4));
+    transform.program = select_program(pd, transform.projection == 2.0f ? 1u : 0u);
+    const auto path = render::vu1::program(transform.program).path;
     graphics::GsState state = rw_draw_state(g);
     state.blend = true; // the bridge sets material alpha to 0xfe and enables ABE
     graphics::FillBrush fill;
     fill.bounds[0] = rdf(0x0095'EFAC), fill.bounds[1] = rdf(0x0095'EFB0);
     fill.bounds[2] = rdf(0x0095'EFBC), fill.bounds[3] = rdf(0x0095'EFC0);
     constexpr float alpha_scale = std::bit_cast<float>(0x3F009A34u);
-    const float rgb_scale = rd32(brush + 0x68) ? alpha_scale : 1.0f;
+    const float rgb_scale = path == Path::Font || rd32(brush + 0x68) ? alpha_scale : 1.0f;
     for (u32 i = 0; i < 4; ++i) {
         const u32 row = brush + 24 * i;
         for (u32 k = 0; k < 4; ++k)
@@ -877,29 +1036,86 @@ void natives::rw_2d_fill(Context& c) {
         fill.uv[i][0] = rdf(row + 0x10), fill.uv[i][1] = rdf(row + 0x14);
     }
     const float inset = rdf(0x0095'EFA0), z = rdf(0x0095'EF58);
-    const auto vertex = [&](u32 i) {
-        const u32 offset = (i / 2) * 24, p = (i & 1) ? last - offset : first + offset;
-        graphics::Vertex v;
-        v.x = rdf(p + 4), v.y = rdf(p + 8), v.z = z, v.fog = 255.0f;
-        if (inset != 0.0f) {
-            v.x -= rdf(p + 0xC) * inset;
-            v.y -= rdf(p + 0x10) * inset;
-        }
-        return v;
-    };
     auto& triangles = g.im3d_vertices;
     triangles.clear();
-    graphics::Vertex a = vertex(0), b = vertex(1);
-    for (u32 i = 2; i < count; ++i) {
-        const graphics::Vertex next = vertex(i);
-        triangles.push_back((i & 1) ? b : a);
-        triangles.push_back((i & 1) ? a : b);
-        triangles.push_back(next);
-        a = b, b = next;
+    graphics::Vertex a, b;
+    const auto strip = [&](u32 index, graphics::Vertex v) {
+        v.fog = 255.0f;
+        if (index >= 2) {
+            triangles.push_back((index & 1) ? b : a);
+            triangles.push_back((index & 1) ? a : b);
+            triangles.push_back(v);
+        }
+        a = b, b = v;
+    };
+    if (path == Path::Stroke) {
+        // 0x46f400 instances each flattened point, its path normal and the distance along the line.
+        if (count < 2 || !guest_ram_range(first, count * 24)) return;
+        fill.bounds[0] = rdf(brush + 0x70);
+        fill.bounds[1] = inset;
+        const float length = rdf(0x0095'efa4);
+        fill.bounds[2] = length != 0 ? 1.0f / length : 0;
+        for (u32 i = 0; i < count; ++i) {
+            const u32 p = first + 24*i;
+            graphics::Vertex v{rdf(p+4), rdf(p+8), z};
+            v.r = rdf(p+12), v.g = rdf(p+16);
+            v.u = rdf(p+20);
+            v.v = 1;
+            strip(2*i, v);
+            v.v = 0;
+            strip(2*i+1, v);
+        }
+    } else if (path == Path::Font) {
+        // 0x470200 reads a byte or a little-endian halfword, maps it to a signed
+        // glyph index and looks up a 32-byte metric and UV record in the RwSList.
+        const u32 font = rd32(0x0095'ef8c);
+        if (!guest_ok(font)) return;
+        const u32 glyphs = rd32(font + 0x134), stride = (rd32(font + 0x10) & 2) ? 2u : 1u;
+        if (!guest_ok(glyphs) || !g.font_text || !guest_ram_range(g.font_text, count * stride)) return;
+        const u32 metrics = rd32(glyphs), total = rd32(glyphs + 4);
+        if (!total || !guest_ok(metrics) || !guest_ram_range(metrics, u64{total} * 32)) return;
+        const float width = rdf(0x0095'efa4);
+        fill.bounds[2] = width != 0 ? 1.0f / width : 0;
+        float x = g.font_origin;
+        for (u32 i = 0; i < count; ++i) {
+            const u32 text = g.font_text + i*stride;
+            const u32 code = stride == 1 ? guest_read<u8>(text) : guest_read<u16>(text);
+            const u32 offset = code - rd32(font + 0x124);
+            const u32 lookup = code < 128 ? font + 0x24 + 2*code
+                               : offset < rd32(font + 0x128) ? rd32(font + 0x12c) + 2*offset : 0;
+            const u32 index = lookup && guest_ram_range(lookup, 2) ? guest_read<u16>(lookup) : 0xffff;
+            if (index < 0x8000 && index < total) {
+                const u32 glyph = metrics + 32*index;
+                const float right = x + rdf(glyph);
+                for (u32 j = 0; j < 4; ++j) {
+                    graphics::Vertex v{j >= 2 ? right : x, float(j & 1), z};
+                    v.u = rdf(glyph + (j >= 2 ? 16 : 8));
+                    v.v = rdf(glyph + ((j & 1) ? 12 : 20));
+                    strip(j, v);
+                }
+                x = right;
+            }
+            x += rdf(font + 0xc);
+        }
+    } else {
+        // PS2fill's instancer 0x470e10 alternates points from the two ends of the path.
+        if (count < 4 || (count & 1)) return;
+        const u32 span = (count / 2 - 1) * 24;
+        if (last < span || !guest_ram_range(first, span + 24) || !guest_ram_range(last - span, span + 24)) return;
+        for (u32 i = 0; i < count; ++i) {
+            const u32 offset = (i / 2) * 24, p = (i & 1) ? last - offset : first + offset;
+            graphics::Vertex v{rdf(p+4), rdf(p+8), z};
+            if (inset != 0.0f) {
+                v.x -= rdf(p+12) * inset;
+                v.y -= rdf(p+16) * inset;
+            }
+            strip(i, v);
+        }
     }
-    g.list.set_state(state);
-    const auto transform = camera_transform(camera, rd32(stash + 4));
-    g.list.draw_fill(triangles.data(), static_cast<u32>(triangles.size()), transform, fill);
+    if (!triangles.empty()) {
+        g.list.set_state(state);
+        g.list.draw_fill(triangles.data(), static_cast<u32>(triangles.size()), transform, fill);
+    }
 }
 
 // RenderWare's immediate mode 3D (G-RW-IM3D): RwIm3DTransform keeps the vertices in the engine's stash (0x00960548: +0 the
@@ -957,6 +1173,7 @@ void natives::im3d_record(Context& c) {
     // The transform: the stash's LTM (null: the vertices are in world space) then the camera's view matrix, as the object
     // set-up 0x004a2560 multiplies them (0x004c2f30), and the camera's projection constants (V-PS2ALL-TRANSFORM).
     graphics::MeshTransform t = camera_transform(camera, ltm);
+    t.program = mesh_program(pd);
     // The colour: the vertex colour times the pipe data's material colour (+0x44), scaled by 128 / 255 / 255 when PRIM's
     // TME is set and by 1 / 255 when it is not (0x004a28dc to 0x004a2900, 0x0049cab0), as for PS2All.
     const u32 colour = rd32(pd + 0x44);

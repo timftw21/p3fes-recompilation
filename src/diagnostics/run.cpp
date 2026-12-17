@@ -18,6 +18,7 @@
 #include "recompiler/ps2_tables.h"
 #include "recompiler/recompile.h"
 #include "recompiler/vu.h"
+#include "render/vu1_programs.h"
 #include "install/disc.h"
 #include "system/program.h"
 #include "system/guest_memory.h"
@@ -609,21 +610,24 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     // With --vu-check the kicks of each frame are also compared with the renderer's vertex shader model (vu1_compare.h).
     std::unique_ptr<vu1check::Machine> vu1;
     std::unique_ptr<vu1check::Compare> vu1_compare;
-    if (options.contains("vu-census") || options.contains("vu-check") || options.contains("vu-listing")) {
+    const bool execute_vu = options.contains("vu-census") || options.contains("vu-check") || options.contains("vu-listing");
+    if (execute_vu || options.contains("vu-usage")) {
         vu1 = std::make_unique<vu1check::Machine>();
+        vu1->set_running(execute_vu);
         if (options.contains("vu-check")) {
             vu1_compare = std::make_unique<vu1check::Compare>();
             const auto number = [&](const char* key) -> u64 {
                 const auto it = options.find(key);
                 return it == options.end() ? 0 : std::stoull(it->second);
             };
-            vu1_compare->set_window(number("vu-check-from"), number("vu-check-every"));
+            vu1_compare->set_window(number("vu-check-from"), number("vu-check-every"),
+                                    options.contains("vu-check-length") ? std::max<u64>(2, number("vu-check-length")) : 12);
             vu1->set_running(vu1_compare->machine_needed_after(0));
         }
         vu1->enable_listing(options.contains("vu-listing"));
         vu1->capture_constants(options.contains("vu-dump-constants"));
-        program.services.transfer_observer = [&vu1, &vu1_compare](u32 path, u32 address, u32 qwords, u32) {
-            if (path == 2) return vu1->send_gif(address, qwords); // GIF (PATH3): the register writes (XYOFFSET)
+        program.services.transfer_observer = [&vu1, &vu1_compare, execute_vu](u32 path, u32 address, u32 qwords, u32) {
+            if (path == 2 && execute_vu) return vu1->send_gif(address, qwords); // GIF (PATH3): the register writes (XYOFFSET)
             if (path != 1) return;                                // VIF1
             if (qwords) vu1->send_normal(address, qwords);
             else vu1->send_chain(address);
@@ -739,36 +743,21 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     if (!outcome.services_json.empty())
         out.key("services").json(std::string_view(outcome.services_json).substr(0, outcome.services_json.size() - 1));
     if (vu1) {
-        // Each program by the instruction index MSCAL started it at, named by the upload of knowledge/vu_code.tsv its code
-        // came from (the upload with the greatest header at or below the code's address).
-        std::vector<std::pair<u32, u32>> uploads; // header, load address
-        {
-            const auto bytes = read_file(paths.knowledge / "vu_code.tsv");
-            std::istringstream lines(std::string(bytes.begin(), bytes.end()));
-            std::string line;
-            while (std::getline(lines, line)) {
-                if (!line.starts_with("0x")) continue;
-                std::istringstream cols(line);
-                std::string header, chunks, tags, count, load;
-                std::getline(cols, header, '\t'), std::getline(cols, chunks, '\t'), std::getline(cols, tags, '\t');
-                std::getline(cols, count, '\t'), std::getline(cols, load, '\t');
-                uploads.emplace_back(static_cast<u32>(std::stoul(header, nullptr, 16)),
-                                     static_cast<u32>(std::stoul(load, nullptr, 16)));
-            }
-            std::ranges::sort(uploads);
-        }
+        // The reference machine captures the upload identity at each invocation.
         out.key("vu1_census").begin_object();
         out.field("chains", vu1->chains()).field("vif_unsupported", vu1->vif_unsupported());
         out.field("problem", vu1->last_problem());
+        out.key("usage").begin_array();
+        for (const auto& [header, s] : vu1->usage()) {
+            out.begin_object().field("upload", hex32(header)).field("path", render::vu1::program(header).name());
+            out.field("loads", s.loads).field("starts", s.starts).field("resumes", s.resumes).end_object();
+        }
+        out.end_array();
         out.key("programs").begin_array();
-        for (const auto& [pc, s] : vu1->programs()) {
-            const u32 source = vu1->code_source(pc);
-            const auto it = std::ranges::upper_bound(uploads, std::pair<u32, u32>{source, ~0u});
-            out.begin_object().field("start", pc).field("code_from", hex32(source));
-            if (source && it != uploads.begin()) {
-                const auto& [header, load] = *std::prev(it);
-                out.field("upload", hex32(header)).field("load_address", load / 8).field("entry_in_upload", pc - load / 8);
-            }
+        for (const auto& [entry, s] : vu1->programs()) {
+            out.begin_object().field("start", entry.second).field("code_from", hex32(s.source));
+            if (entry.first)
+                out.field("upload", hex32(entry.first)).field("load_address", 0u).field("entry_in_upload", entry.second);
             out.field("runs", s.runs).field("kicks", s.kicks).field("vertices", s.vertices).field("cycles", s.cycles);
             out.field("efu_ops", s.efu_ops).field("unsupported", s.unsupported).field("overruns", s.overruns);
             out.end_object();
@@ -784,7 +773,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
         // Per entry point, every instruction it executed, in address order: pc, where the code came from, how often it ran.
         std::string text;
         for (const auto& [entry, lines] : vu1->listing()) {
-            text += std::format("entry {} ({} instructions executed)\n", entry, lines.size());
+            text += std::format("upload {} entry {} ({} instructions executed)\n", hex32(entry.first), entry.second, lines.size());
             for (const auto& [pc, x] : lines)
                 text += std::format("  {:4} {:08x} {:9}  {}\n", pc, x.source, x.count,
                                     vu::disassemble(vu::decode(static_cast<u32>(x.code), static_cast<u32>(x.code >> 32)), pc));

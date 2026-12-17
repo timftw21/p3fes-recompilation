@@ -47,6 +47,8 @@ private:
     struct Expected {
         float x16, y16; // GS coordinates (1/16 pixel, XYOFFSET added)
         float r, g, b, a, fog, q;
+        float u, v;
+        u32 upload;
         u32 mesh;       // the DrawMesh command's number in its frame
         float camera_z = 0, fog_end = 0, fog_scale = 0;
         bool fogged = false, textured = false;
@@ -61,7 +63,7 @@ private:
         std::vector<graphics::MeshTransform> transforms; // by Expected::mesh
     };
     static u64 cell(s64 x, s64 y) { return (static_cast<u64>(static_cast<u32>(x)) << 32) | static_cast<u32>(y); }
-    const Expected* match(const GifVertex& v, float x, float y, const Frame& f) const;
+    const Expected* match(const GifVertex& v, float x, float y, const Frame& f, const Kick& kick, float& best_d) const;
 
     std::deque<Frame> frames_; // the newest last, at most two
     u64 frames_seen_ = 0, model_vertices_ = 0, kicked_ = 0, matched_ = 0, unmatched_ = 0, skipped_not_drawing_ = 0;
@@ -73,14 +75,18 @@ private:
     u64 q_close_ = 0, q_far_ = 0;
     struct ProgramResult {
         u64 matched = 0, unmatched = 0, colour_exact = 0, colour_off = 0;
+        u64 uv_checked = 0, uv_off = 0;
+        u64 colour_off_inside = 0, uv_off_inside = 0;
+        u32 examples = 0;
+        std::string uv_example;
     };
-    std::map<u32, ProgramResult> programs_;
+    std::map<Machine::Entry, ProgramResult> programs_;
+    std::map<u32, u64> draw_programs_;
     std::vector<std::string> examples_, fog_examples_, alpha_examples_, constant_dumps_;
-    std::set<u64> example_keys_; // (program, mesh) pairs already given as an example
+    std::set<std::pair<Machine::Entry, u32>> example_keys_; // entry and mesh
     std::vector<std::string> unmatched_examples_;
-    std::set<u64> unmatched_keys_; // (program, prim) pairs already given
-    std::map<u32, u32> unmatched_per_program_;
-    std::set<u32> dump_keys_; // one constant dump per program
+    std::set<std::pair<Machine::Entry, u32>> unmatched_keys_; // entry, primitive and screen region
+    std::set<Machine::Entry> dump_keys_;
     u64 from_ = 0, every_ = 0, length_ = 12;
     // Per present: vertices whose colour is off by 2 or more, by 4 or more, and whose fog is off by 2 or more.
     std::map<u64, std::array<u64, 3>> bad_by_present_;

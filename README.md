@@ -47,8 +47,7 @@ This section describes the project's policy. It is not legal advice, and you are
 
 ### Known issues
 
-- Point and spot lights are not drawn yet, so scenes that use them are lit wrongly.
-- The game's 118 VU1 programs do not have shaders of their own yet. Its 3D is drawn through one shared shader, so effects that need a program's own maths can be missing or approximate.
+- Some VU1 effects and clipping still need visual checks. The renderer covers the 89 programs available to drawing pipelines. Of the remaining 29, one ends execution and [28 are unused in this build](knowledge/vu1_programs.md#unused-uploads-in-slus-21621).
 - Timing issues at frame rates above 30.
 - Certain rendering issues while using the widescreen enhancement.
 - Bugs and stops in parts of the game that have not been played yet.
@@ -59,6 +58,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - The Journey from its opening through the first days in April: the dialogue with the speakers' portraits, the dormitory, the walk to school, the school, the Dark Hour and the first battle tutorial in Tartarus.
 - The Answer starts and plays its opening scenes.
 - 3D with lighting, fog, skinned characters, RenderWare's material effects (light maps, environment maps and UV transforms) and the protagonist's shadow, checked against footage from real hardware.
+- The game uses ambient and directional lights. RenderWare also supports [point lights and spotlights](knowledge/vu1_programs.md#light-usage-in-slus-21621), which this version of the game leaves unused.
 - The original 29.97 fps at 4:3 by default, with optional higher frame rates, widescreen and internal resolution scaling. Extra frames run the game's movement, animation and drawing code without interpolation. The same setting covers held items, menu transitions and the field HUD.
 - Sound: one native 48 kHz mixer with a synthesizer for the game's sound kit, ADX music and voices, and the game's Sofdec movies.
 - Keyboard and controller input with rebinding and rumble. A controller's round stick gate is mapped onto the DualShock 2's square one, so diagonals run as they do on the console.
@@ -68,7 +68,7 @@ This section describes the project's policy. It is not legal advice, and you are
 ### What still needs work
 
 - Testing the rest of both campaigns.
-- The rest of the renderer: point and spot lights, the game's own VU1 programs and native geometry.
+- The rest of the renderer, including remaining VU1 effects and native geometry.
 - Visual and audio comparisons against real-hardware footage across the game.
 - Performance across the game, toward the 360 fps benchmark target (2.778 ms a frame). The two benchmarked 3D scenes, the dormitory at night and the school lobby, take 1.5 and 2.7 ms on the reference machine.
 - Checking higher frame rates and widescreen in more scenes, including battles. See [frame timing and coverage](knowledge/frame_rate.md).

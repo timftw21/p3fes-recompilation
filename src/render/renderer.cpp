@@ -24,11 +24,13 @@
 #include <chrono>
 #include <mutex>
 #include <set>
+#include <span>
 #include <thread>
 #include <unordered_map>
 
 #include "common/sha256.h"
 #include "render/gs.h"
+#include "render/vu1_programs.h"
 #include "render/wide_layout.h"
 
 #include "gs_ps_main.h"
@@ -36,9 +38,31 @@
 #include "gs_ps_present.h"
 #include "gs_vs_full.h"
 #include "gs_vs_main.h"
-#include "vu1_vs_ps2all.h"
-#include "vu1_vs_fill.h"
-#include "vu1_vs_ps2all_skin.h"
+#include "vu1_Mesh.h"
+#include "vu1_MeshSkin.h"
+#include "vu1_MeshParallel.h"
+#include "vu1_MeshParallelSkin.h"
+#include "vu1_TransformUV.h"
+#include "vu1_TransformUVSkin.h"
+#include "vu1_TransformUVParallel.h"
+#include "vu1_TransformUVParallelSkin.h"
+#include "vu1_Environment.h"
+#include "vu1_EnvironmentSkin.h"
+#include "vu1_EnvironmentParallel.h"
+#include "vu1_EnvironmentParallelSkin.h"
+#include "vu1_Bump.h"
+#include "vu1_BumpSkin.h"
+#include "vu1_BumpParallel.h"
+#include "vu1_BumpParallelSkin.h"
+#include "vu1_Fill.h"
+#include "vu1_FillParallel.h"
+#include "vu1_Stroke.h"
+#include "vu1_StrokeParallel.h"
+#include "vu1_Font.h"
+#include "vu1_FontParallel.h"
+#include "vu1_Particle.h"
+#include "vu1_ParticleSprite.h"
+#include "vu1_ParticleRotated.h"
 
 namespace p3fes::render {
 
@@ -158,6 +182,36 @@ u32 expand16(u32 v) {
 
 } // namespace
 
+// Each PS2All pass has the same four combinations of camera and bone input.
+// The environment program uses the base transform on its first kick.
+static constexpr std::span<const BYTE> mesh_code[] = {
+    g_vs_Mesh, g_vs_MeshSkin, g_vs_MeshParallel, g_vs_MeshParallelSkin,
+    g_vs_TransformUV, g_vs_TransformUVSkin, g_vs_TransformUVParallel, g_vs_TransformUVParallelSkin,
+    g_vs_Environment, g_vs_EnvironmentSkin, g_vs_EnvironmentParallel, g_vs_EnvironmentParallelSkin,
+    g_vs_Bump, g_vs_BumpSkin, g_vs_BumpParallel, g_vs_BumpParallelSkin,
+    g_vs_Fill, g_vs_FillParallel, g_vs_Stroke, g_vs_StrokeParallel, g_vs_Font, g_vs_FontParallel,
+    g_vs_Particle, g_vs_ParticleSprite, g_vs_ParticleRotated
+};
+
+static size_t mesh_shader(const graphics::MeshTransform& t, bool skin, bool fill) {
+    const auto program = vu1::program(t.program);
+    const bool parallel = program.ps2all() || program.brush() ? program.parallel : t.projection == 2;
+    constexpr size_t fill_index = 4 * (static_cast<size_t>(graphics::MeshPass::Bump) + 1);
+    constexpr size_t stroke_index = fill_index + 2, font_index = stroke_index + 2, particle_index = font_index + 2;
+    static_assert(std::size(mesh_code) == particle_index + 3);
+    if (fill) {
+        const auto first = program.path == vu1::Path::Stroke ? stroke_index
+                         : program.path == vu1::Path::Font ? font_index : fill_index;
+        return first + size_t(parallel);
+    }
+    if (program.path == vu1::Path::Particle && !parallel) return particle_index;
+    if (program.path == vu1::Path::Sprite) return particle_index + 1;
+    if (program.path == vu1::Path::RotatedSprite) return particle_index + 2;
+    const auto pass = program.path == vu1::Path::UV || program.path == vu1::Path::DualUV
+                          ? graphics::MeshPass::TransformUV : t.pass;
+    return 4 * static_cast<size_t>(pass) + size_t(parallel) * 2 + size_t(skin);
+}
+
 struct Renderer::Impl {
     RendererOptions options;
     DeviceInfo info;
@@ -165,11 +219,11 @@ struct Renderer::Impl {
 
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh, vs_mesh_skin, vs_fill;
+    ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh[std::size(mesh_code)];
     ComPtr<ID3D11PixelShader> ps_main, ps_main_scaled, ps_present; // ps_main_scaled: above 1x (R-SCALE)
     ID3D11PixelShader* bound_ps = nullptr;
     ComPtr<ID3D11InputLayout> layout, layout_skin; // the second adds the bones of a skinned DrawMesh (stream 1)
-    ComPtr<ID3D11Buffer> cb_draw, cb_present, cb_mesh, cb_fill, vertex_buffer;
+    ComPtr<ID3D11Buffer> cb_draw, cb_present, cb_mesh, cb_fill, cb_lights, vertex_buffer;
     size_t vertex_capacity = 0;
     // Skinned DrawMesh commands (V-PS2ALL-SKIN): the bones of each expanded vertex (stream 1, filled only for skinned
     // ranges; the others are never read), and the bone matrices of the draw in a constant buffer (b2), uploaded when they
@@ -380,13 +434,9 @@ struct Renderer::Impl {
         if (!check(dev->CreateVertexShader(g_vs_full, sizeof(g_vs_full), nullptr, &vs_full),
                    "CreateVertexShader(full)"))
             return false;
-        if (!check(dev->CreateVertexShader(g_vs_mesh_skin, sizeof(g_vs_mesh_skin), nullptr, &vs_mesh_skin),
-                   "CreateVertexShader(mesh skin)"))
-            return false;
-        if (!check(dev->CreateVertexShader(g_vs_mesh, sizeof(g_vs_mesh), nullptr, &vs_mesh), "CreateVertexShader(mesh)"))
-            return false;
-        if (!check(dev->CreateVertexShader(g_vs_fill, sizeof(g_vs_fill), nullptr, &vs_fill), "CreateVertexShader(fill)"))
-            return false;
+        for (size_t i = 0; i < std::size(mesh_code); ++i)
+            if (!check(dev->CreateVertexShader(mesh_code[i].data(), mesh_code[i].size(), nullptr, &vs_mesh[i]),
+                       "CreateVertexShader(VU1)")) return false;
         if (!check(dev->CreatePixelShader(g_ps_main, sizeof(g_ps_main), nullptr, &ps_main), "CreatePixelShader(main)"))
             return false;
         if (!check(dev->CreatePixelShader(g_ps_main_scaled, sizeof(g_ps_main_scaled), nullptr, &ps_main_scaled),
@@ -404,13 +454,13 @@ struct Renderer::Impl {
             {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
         // Made against the mesh shader, whose inputs are the widest (the 2D shader ignores the normal).
-        if (!check(dev->CreateInputLayout(elements, 6, g_vs_mesh, sizeof(g_vs_mesh), &layout), "CreateInputLayout"))
+        if (!check(dev->CreateInputLayout(elements, 6, g_vs_Mesh, sizeof(g_vs_Mesh), &layout), "CreateInputLayout"))
             return false;
         D3D11_INPUT_ELEMENT_DESC skin_elements[8];
         std::copy_n(elements, 6, skin_elements);
         skin_elements[6] = {"BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
         skin_elements[7] = {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 4, D3D11_INPUT_PER_VERTEX_DATA, 0};
-        if (!check(dev->CreateInputLayout(skin_elements, 8, g_vs_mesh_skin, sizeof(g_vs_mesh_skin), &layout_skin),
+        if (!check(dev->CreateInputLayout(skin_elements, 8, g_vs_MeshSkin, sizeof(g_vs_MeshSkin), &layout_skin),
                    "CreateInputLayout(skin)"))
             return false;
         const auto make_cb = [&](u32 bytes, ComPtr<ID3D11Buffer>& out) {
@@ -421,7 +471,8 @@ struct Renderer::Impl {
             return check(dev->CreateBuffer(&d, nullptr, &out), "CreateBuffer(constants)");
         };
         if (!make_cb(sizeof(DrawConstants), cb_draw) || !make_cb(32, cb_present) || !make_cb(sizeof(graphics::MeshTransform), cb_mesh) ||
-            !make_cb(sizeof(graphics::FillBrush), cb_fill) || !make_cb(static_cast<u32>(sizeof(bone_constants)), cb_bones))
+            !make_cb(sizeof(graphics::LocalLights), cb_lights) || !make_cb(sizeof(graphics::FillBrush), cb_fill) ||
+            !make_cb(static_cast<u32>(sizeof(bone_constants)), cb_bones))
             return false;
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
@@ -505,12 +556,31 @@ struct Renderer::Impl {
             range.count = 3;
             if (!draw(state, range)) return false;
             range.mesh = &mesh;
-            if (!draw(state, range)) return false;
-            range.fill = &brush;
-            if (!draw(state, range)) return false;
-            range.fill = nullptr;
-            range.bones = bone, range.bone_count = 1;
-            if (!draw(state, range)) return false;
+            using graphics::MeshPass;
+            for (bool parallel : {false, true}) {
+                mesh.projection = parallel ? 2.0f : 1.0f;
+                range.fill = &brush;
+                for (const auto& group : vu1::groups) {
+                    if (!vu1::Program{group.path}.brush()) continue;
+                    mesh.program = group.header[parallel ? 2 : 0];
+                    if (!draw(state, range)) return false;
+                }
+                range.fill = nullptr;
+                mesh.program = 0;
+                for (MeshPass pass : {MeshPass::Base, MeshPass::TransformUV, MeshPass::Environment, MeshPass::Bump}) {
+                    mesh.pass = pass;
+                    if (!draw(state, range)) return false;
+                    range.bones = bone, range.bone_count = 1;
+                    if (!draw(state, range)) return false;
+                    range.bones = nullptr, range.bone_count = 0;
+                }
+                mesh.pass = MeshPass::Base;
+            }
+            mesh.projection = 1;
+            for (u32 header : {0x5cc190u, 0x5ca720u, 0x77b260u}) {
+                mesh.program = header;
+                if (!draw(state, range)) return false;
+            }
             if (!draw_present(t, 0, 0, 8, 8, rtv.Get(), 8, 8)) return false;
             targets.erase(state.frame);
             bound_frame = nullptr;
@@ -1150,6 +1220,7 @@ struct Renderer::Impl {
         float zoom = 1;      // uniform enlargement of the movie quad
         const graphics::MeshTransform* mesh = nullptr; // a DrawMesh: drawn through the VU1 equivalent vertex shader
         const graphics::FillBrush* fill = nullptr;
+        const graphics::LocalLights* lights = nullptr;
         const float* bones = nullptr;                  // a skinned DrawMesh: its bone matrices (12 floats a bone)
         u32 bone_count = 0;
         // A cached mesh drawn by reference: its own vertex buffer (stream 0, `first` is 0) and, when skinned, its bones'.
@@ -1340,6 +1411,11 @@ struct Renderer::Impl {
         }
         if (range.mesh) {
             ctx->UpdateSubresource(cb_mesh.Get(), 0, nullptr, range.mesh, 0, 0);
+            if (range.lights) {
+                ctx->UpdateSubresource(cb_lights.Get(), 0, nullptr, range.lights, 0, 0);
+                ID3D11Buffer* lights = cb_lights.Get();
+                ctx->VSSetConstantBuffers(4, 1, &lights);
+            }
             ID3D11Buffer* sb = range.skin_buffer ? range.skin_buffer : skin_buffer.Get();
             const bool skinned = range.bones && range.bone_count && sb;
             if (skinned) {
@@ -1348,12 +1424,11 @@ struct Renderer::Impl {
                 const UINT stride = sizeof(graphics::SkinVertex), offset = 0;
                 ctx->IASetVertexBuffers(1, 1, &sb, &stride, &offset);
             }
-            ID3D11VertexShader* shader = skinned ? vs_mesh_skin.Get() : vs_mesh.Get();
+            ID3D11VertexShader* shader = vs_mesh[mesh_shader(*range.mesh, skinned, range.fill != nullptr)].Get();
             if (range.fill) {
                 ctx->UpdateSubresource(cb_fill.Get(), 0, nullptr, range.fill, 0, 0);
                 ID3D11Buffer* brush_cb = cb_fill.Get();
                 ctx->VSSetConstantBuffers(3, 1, &brush_cb);
-                shader = vs_fill.Get();
             }
             ctx->VSSetShader(shader, nullptr, 0);
             ctx->RSSetState(mesh_rasterizers.at(static_cast<size_t>(s.mesh_cull)).Get());
@@ -1843,6 +1918,7 @@ struct Renderer::Impl {
                     }
                     r.count = static_cast<u32>(expanded.size()) - r.first;
                     r.mesh = &list.meshes[c.b];
+                    if (r.mesh->local_count) r.lights = &list.local_lights.at(r.mesh->local_index);
                     if (c.op == Cmd::DrawFill) r.fill = &list.fills.at(c.handle);
                     // A skinned mesh: its vertices' bones into stream 1 at the same places, and its bone matrices.
                     if (c.address != 0 && size_t{c.address} - 1 + r.count <= list.skin.size() &&
@@ -1872,6 +1948,7 @@ struct Renderer::Impl {
                     r.count = gpu->count;
                     r.buffer = gpu->vertices[variant].Get();
                     r.mesh = &list.meshes[c.b];
+                    if (r.mesh->local_count) r.lights = &list.local_lights.at(r.mesh->local_index);
                     if (skinned) {
                         r.skin_buffer = gpu->skin.Get();
                         r.bones = list.bones.data() + size_t{c.reserved} * 12, r.bone_count = c.handle;

@@ -30,6 +30,7 @@ struct GifVertex {
 // One XGKICK: the program that sent it (the instruction index MSCAL started at) and what its packet drew.
 struct Kick {
     u32 program = 0;     // the MSCAL address (instruction index)
+    u32 upload = 0;      // the current upload, captured before this slot is overwritten
     u32 code_source = 0; // guest address the instruction at `program` was uploaded from (0: unknown)
     u64 run = 0;         // the program run it belongs to (counts MSCALs)
     u64 xyoffset = 0;    // XYOFFSET_1 as the GS held it at the kick (0: no write seen yet), from any path
@@ -40,6 +41,7 @@ struct Kick {
 };
 
 struct ProgramStats {
+    u32 source = 0;
     u64 runs = 0, kicks = 0, vertices = 0, cycles = 0, efu_ops = 0, unsupported = 0, overruns = 0;
 };
 
@@ -52,11 +54,13 @@ public:
     void send_normal(u32 address, u32 qwc);
     // A GIF-path transfer (PATH3: chain or normal mode, no tags transferred): only its register writes are kept (XYOFFSET).
     void send_gif(u32 address, u32 qwc);
-    // The guest address the instruction at `pc` of micro memory was uploaded from (0: never uploaded).
-    u32 code_source(u32 pc) const { return code_from_[pc & 2047]; }
+    using Entry = std::pair<u32, u32>; // upload header, entry PC
     // Kicks since the last take (the caller compares and discards them).
     std::vector<Kick> take_kicks();
-    const std::map<u32, ProgramStats>& programs() const { return programs_; }
+    const std::map<Entry, ProgramStats>& programs() const { return programs_; }
+    // The VIF commands are visible even when execution is disabled between samples.
+    struct Usage { u64 loads = 0, starts = 0, resumes = 0; };
+    const std::map<u32, Usage>& usage() const { return usage_; }
     u64 chains() const { return chains_; }
     u64 vif_unsupported() const { return vif_unsupported_; }
     std::string last_problem() const { return problem_; }
@@ -72,10 +76,11 @@ public:
     // programs between its windows.
     void set_running(bool on) { running_ = on; }
     void capture_constants(bool on) { capture_constants_ = on; }
-    const std::map<u32, std::map<u32, Executed>>& listing() const { return executed_; }
+    const std::map<Entry, std::map<u32, Executed>>& listing() const { return executed_; }
 
     // For the checks: run the program at `pc` on the present state (as MSCAL does), and access VU1's memories.
-    void run_program(u32 pc);
+    void run_program(u32 pc, u32 stop_before = 2048);
+    u32 next_pc() const { return program_; }
     std::array<u8, 16384>& data() { return mem_; }
     std::array<u64, 2048>& code() { return code_; }
     cpu::Context& registers() { return vu_; }
@@ -95,6 +100,9 @@ private:
     std::array<u8, 16384> mem_{};
     std::array<u64, 2048> code_{};
     std::array<u32, 2048> code_from_{};
+    // All uploads in the census start at slot zero, 16 bytes past their header.
+    u32 current_upload() const { return code_from_[0] >= 16 ? code_from_[0] - 16 : 0; }
+    std::map<u32, Usage> usage_;
     cpu::Context vu_{};
     // VIF1's registers
     u32 cycle_cl_ = 1, cycle_wl_ = 1, mode_ = 0, mask_ = 0, base_ = 0, offset_ = 0, tops_ = 0, top_ = 0, itops_ = 0,
@@ -123,14 +131,15 @@ private:
     u64 run_serial_ = 0, chains_ = 0, vif_unsupported_ = 0;
     u32 program_ = 0;
     std::vector<Kick> kicks_;
-    std::map<u32, ProgramStats> programs_;
+    std::map<Entry, ProgramStats> programs_;
+    Entry entry_{};
     std::string problem_;
     bool listing_ = false;
     std::array<vu::Pair, 2048> decoded_{};
     std::array<bool, 2048> decoded_ok_{};
     ProgramStats* stats_ = nullptr;
     bool running_ = true, capture_constants_ = false;
-    std::map<u32, std::map<u32, Executed>> executed_;
+    std::map<Entry, std::map<u32, Executed>> executed_;
 };
 
 } // namespace p3fes::vu1check

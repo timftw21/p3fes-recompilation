@@ -2,6 +2,7 @@
 
 #include <map>
 #include <set>
+#include <cstring>
 
 #include "common/sha256.h"
 #include "recompiler/ps2_tables.h"
@@ -361,6 +362,32 @@ std::array<std::optional<u32>, 8> call_arguments(const Analysis& a, u32 call_pc)
 
 std::array<std::optional<u32>, 8> constant_call_arguments(const Analysis& a, u32 call_pc) {
     return call_arguments(a, call_pc);
+}
+
+// Reassemble a single known upload in instruction address order. Chunk
+// boundaries are not instructions and need not coincide with basic blocks.
+std::string read_vu_program(const Analysis& a, u32 header, std::span<u64> code) {
+    const EeImage& img = a.image();
+    std::set<u32> seen;
+    Sha256 hash;
+    u32 at = header, loaded = 0;
+    for (;;) {
+        const auto packet = code_packet(a, at);
+        if (!packet || !seen.insert(at).second) fail("bad upload chain at {}", hex32(at));
+        for (const auto& c : packet->chunks) {
+            // Machine::run_program uses the first instruction's source to name the active upload.
+            if (c.address != loaded || (!loaded && c.code != header + 16) || c.address + c.count > code.size())
+                fail("unexpected VU load range at {}", hex32(at));
+            loaded += c.count;
+            const auto bytes = img.image().subspan(c.code - img.base(), c.count * 8);
+            hash.update(bytes);
+            std::memcpy(code.data() + c.address, bytes.data(), bytes.size());
+        }
+        if (packet->dma_id == 6 || packet->dma_id == 7) break;
+        at = packet->dma_id == 2 ? img.word(at + 4) : at + 16 + packet->qwc * 16;
+    }
+    if (loaded != code.size()) fail("incomplete VU program at {}", hex32(header));
+    return hex(hash.finish());
 }
 
 void census_executable(const Analysis& a, const fs::path& knowledge, JsonWriter& out) {

@@ -531,6 +531,28 @@ void ps2all(Context& c) {
     natives::rw_probe_4a0e00(c);
     g_trace.counters[3] = g.ps2all_native;
     g_trace.counters[4] = g.ps2all_draws;
+    // A scaled atomic overlaps two sectors sharing one lamp. The PS2All selector
+    // and the lamp's model-space constants are observable without sending any packets.
+    const u32 tie = kA + 0x900, sector = kA + 0xa00, link = kA + 0xc00, light = kA + 0xd00, lamp = kA + 0xe00;
+    wr32(geometry + 8, 0x73), wr32(target + 0x18, positions), wf(material + 0x14, 0.5f);
+    wr32(pipe + 4, kA + 0xf00), wr32(kA + 0xf18, kA + 0xf40), wr32(kA + 0xf44, 0x6b8d40);
+    guest_write<u8>(pipe + 0x28, 0x20);
+    for (u32 i = 0; i < 3; ++i) wf(frame + 0x50 + 20*i, 2.0f);
+    wf(atomic + 0x34, 10), wf(atomic + 0x38, 4), wr32(atomic + 0x64, tie);
+    for (u32 i = 0; i < 2; ++i) {
+        const u32 head = sector + 0x100*i + 0x40, node = link + 16*i;
+        wr32(tie + 16*i, i ? atomic + 0x64 : tie + 16), wr32(tie + 16*i + 8, head - 0x40);
+        wr32(head, node), wr32(node, head), wr32(node + 8, light);
+    }
+    wr32(light, 0x00018203), wr32(light + 4, lamp), wf(light + 0x14, 8), wf(light + 0x18, 1);
+    wf(light + 0x28, -0.25f), wf(lamp + 0x78, 1), wf(lamp + 0x88, 6);
+    natives::rw_probe_4a0e00(c);
+    const auto& draw = g.list.meshes.back();
+    if (draw.local_count == 1 && draw.program == 0x6b8d40) {
+        const auto& l = g.list.local_lights.at(draw.local_index)[0];
+        g_trace.values[9] = l.position[2] == -2 && l.position[3] == 0.25f && l.axis[2] == 1 &&
+                            l.axis[3] == -0.5f && l.colour[0] == 0.5f;
+    }
     finish(c);
 }
 // ---- step 5: RenderWare's Im3D bridge records the stash's vertices as a DrawMesh (G-RW-IM3D) ----
@@ -1225,6 +1247,7 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
                    "a mesh drawn again is referenced by the list (DrawCached, no vertices copied) and resolves to the first draw's vertices");
             expect(t.counters[3] == 1 && t.counters[4] == 3,
                    "a native geometry (no vertex arrays) is counted and not drawn (three meshes were drawn before it)");
+            expect(t.values[9] == 1, "the selected program receives a shared sector lamp once in scaled object space");
             flush();
         }
         {

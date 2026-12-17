@@ -192,11 +192,14 @@ struct GraphicsState {
     u32 skin_first_bone = 0, skin_bone_count = 0;
     std::vector<float> skin_bones;
     u64 ps2all_bone_sets = 0;
-    // MatFX (V-PS2ALL-MATFX): reused buffers for UV-transformed and dual-pass vertices, and counters.
-    std::vector<graphics::Vertex> matfx_vertices, matfx_dual_vertices;
-    u64 ps2all_dual_passes = 0, ps2all_env_passes = 0, ps2all_uv_transformed = 0, ps2all_blended[2] = {};
-    u64 ps2all_lit = 0, ps2all_local_lights = 0; // meshes lit (V-PS2ALL-LIGHTING); sector lights met and not applied
+    // MatFX (V-PS2ALL-MATFX): second coordinate set for an uncached draw.
+    std::vector<graphics::Vertex> matfx_dual_vertices;
+    u64 ps2all_dual_passes = 0, ps2all_env_passes = 0, ps2all_bump_passes = 0, ps2all_uv_transformed = 0, ps2all_blended[2] = {};
+    u64 ps2all_lit = 0, ps2all_local_lights[3]{}; // lit meshes and applied point, spot and soft spot lights
     u64 ps2all_fogged = 0;                       // meshes drawn with fog (V-PS2ALL-FOG)
+    std::vector<float> particle_offsets; // signed corner size and rotation for the VU-expanded particle paths
+    u32 font_text = 0; // PS2font's string and pen before the instancer advances them
+    float font_origin = 0;
     std::vector<graphics::Vertex> im3d_vertices; // RenderWare Im3D (G-RW-IM3D): the triangles of the current draw
     u64 im3d_draws = 0, im3d_triangles = 0, im3d_skipped = 0;
     u64 ps2all_skinned = 0, ps2all_skin_vertices = 0; // skinned meshes and the vertices skinned (V-PS2ALL-SKIN)

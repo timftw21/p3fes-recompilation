@@ -196,9 +196,13 @@ if(WIN32)
     p3fes_add_shader(gs_vs_full g_vs_full vs_5_0 VSFull)
     p3fes_add_shader(gs_ps_present g_ps_present ps_5_0 PSPresent)
     # Step 5 (RenderWare 3D): the VU1 equivalents (vertex shaders that feed gs.hlsl's pixel shader).
-    p3fes_add_shader(vu1_vs_ps2all g_vs_mesh vs_5_0 VSMesh ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
-    p3fes_add_shader(vu1_vs_fill g_vs_fill vs_5_0 VSFill ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
-    p3fes_add_shader(vu1_vs_ps2all_skin g_vs_mesh_skin vs_5_0 VSMeshSkin ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
+    set(vu_entries Fill FillParallel Stroke StrokeParallel Font FontParallel Particle ParticleSprite ParticleRotated)
+    foreach(path Mesh TransformUV Environment Bump)
+        list(APPEND vu_entries ${path} ${path}Skin ${path}Parallel ${path}ParallelSkin)
+    endforeach()
+    foreach(entry IN LISTS vu_entries)
+        p3fes_add_shader(vu1_${entry} g_vs_${entry} vs_5_0 VS${entry} ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
+    endforeach()
     add_custom_target(p3fes_shaders DEPENDS ${P3FES_SHADER_HEADERS})
     add_dependencies(p3fes_core p3fes_shaders)
     target_include_directories(p3fes_core PRIVATE ${P3FES_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/stb)
@@ -226,6 +230,7 @@ add_executable(p3fes-tool
     src/diagnostics/unicorn_oracle.cpp
     src/diagnostics/vu1_compare.cpp
     src/diagnostics/vu1_machine.cpp
+    src/diagnostics/vu1_programs.cpp
 )
 target_link_libraries(p3fes-tool PRIVATE p3fes_core)
 target_compile_options(p3fes-tool PRIVATE ${P3FES_WARNINGS})

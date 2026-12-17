@@ -174,6 +174,27 @@
     "renderware_chunk_versions": {
       "3.7.0.2 build 0x2d": 490,
       "3.7.0.2 build 0x37": 74222
-    }
+    },
+    "renderware_clump_light_count": 3,
+    "renderware_lights": [
+      {
+        "file": "DATA.CVM/FIELD/PACK/F001_000.FPC",
+        "offset": 607544,
+        "type": 2,
+        "flags": 3
+      },
+      {
+        "file": "DATA.CVM/FIELD/PACK/F006_014.FPC",
+        "offset": 857428,
+        "type": 2,
+        "flags": 3
+      },
+      {
+        "file": "DATA.CVM/FIELD/PACK/F013_003.FPC",
+        "offset": 1085228,
+        "type": 2,
+        "flags": 3
+      }
+    ]
   }
 }

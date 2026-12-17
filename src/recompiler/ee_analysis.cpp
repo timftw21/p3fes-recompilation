@@ -5,6 +5,7 @@
 #include <set>
 #include <unordered_set>
 
+#include "cpu/layout.h"
 #include "recompiler/ps2_tables.h"
 
 namespace p3fes::ee {
@@ -169,7 +170,7 @@ std::string_view seed_name(Seed s) {
     return "?";
 }
 
-Analysis::Analysis(const EeImage& image) : image_(image), code_(image.image().size() / 4, 0) {
+Analysis::Analysis(const EeImage& image, bool index_image_pointers) : image_(image), code_(image.image().size() / 4, 0) {
     if ((image_.entry() & 3) || !image_.contains(image_.entry(), 4)) fail("invalid EE entry point 0x{:08x}", image_.entry());
     add_seed(image_.entry(), Seed::Entry);
     // Explore everything the seeds reach, then look for function starts held in code and data, until no
@@ -203,7 +204,7 @@ Analysis::Analysis(const EeImage& image) : image_(image), code_(image.image().si
         }
         if (jump_tables_.size() == tables_before && pending_.empty()) break;
     }
-    build_functions();
+    build_functions(index_image_pointers);
     find_flow_refs();
 }
 
@@ -808,7 +809,7 @@ void Analysis::scan_pointers() {
         }
 }
 
-void Analysis::build_functions() {
+void Analysis::build_functions(bool index_image_pointers) {
     code_words_ = 0;
     code_start_ = ~0u;
     code_end_ = 0;
@@ -818,6 +819,11 @@ void Analysis::build_functions() {
             const u32 va = image_.base() + static_cast<u32>(i * 4);
             code_start_ = std::min(code_start_, va);
             code_end_ = std::max(code_end_, va + 4);
+        } else if (index_image_pointers) {
+            const u32 va = image_.base() + static_cast<u32>(i * 4);
+            u32 target;
+            if (layout::ram_offset(image_.word(va), target) && image_.contains(target))
+                image_pointers_.emplace_back(va, target);
         }
     std::vector<u32> starts;
     for (const auto& [va, seed] : seeds_)

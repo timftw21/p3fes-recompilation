@@ -11,50 +11,124 @@ instructions, `renderware.tsv` the pipelines. Sources: the game's code and data
 RenderWare 3.7's public structures (librw as the format reference). No emulator
 source was read.
 
-## State (2026-12-10)
+## Program coverage
 
-- **Done.** One generic vertex shader (`src/render/shaders/vu1_ps2all.hlsl`:
-  `VSMesh`, `VSMeshSkin`; C++ model `src/render/vu1_model.h`) stands in for
-  RenderWare's PS2All bridge and the skin and MatFX bridges on it, for geometry
-  with vertex arrays (the rules below). Im3D (the field shadow), battle world
-  sectors, PS2fill and particle tanks are recorded at their bridges. In the
-  tool-only reference machine the shader matches the game's own programs:
-  colour exact for 95% of vertices and within 1 for 99.9%, fog within 1,
-  positions within 1/16 pixel for 99.9% (the dormitory, the walk to school, the
-  school entrance, Tartarus, The Answer's opening).
-- **Pending.**
-  - The 118 programs one by one: none has HLSL of its own; one gets its own
-    only where a scene shows the generic shader cannot match.
-  - Point and spot lights: counted (`ps2all_local_lights_not_applied`), not
-    applied.
-  - Native (instanced-only) geometry, the PS2xyz, PS2uv, PS2rgba and PS2normal
-    clusters in their VIF unpack formats: counted (`ps2all_native_skipped`),
-    not drawn; none met yet.
-  - Bump maps (MatFX effects 1 and 3): not drawn; nothing on the disc uses them.
-  - Clipping and culling are D3D11's; the programs' clipper and any back-face
-    culling are not modelled.
-  - In the comparison: program 1121 in The Answer, the seams, entries 1282 and
-    1365.
+`p3fes-tool inspect --vu-programs` checks each entry in `vu_code.tsv` against
+the executable, reassembles its instruction chunks, lists the callback table
+slots pointing to it and records each path's shader sequence. The `checks`
+field separates arithmetic checks from identity checks. `ok` means the checks
+listed for that entry passed.
+It takes about one second here. The report contains an entry for every
+upload. `src/render/vu1_programs.h` records the identities and variants.
+All 118 hashes and load ranges match. Of the 90 referenced uploads, one
+only ends execution and 89 have arithmetic checks. These checks cover
+parts of each program. They cannot establish full frame parity.
+A table reference establishes that a program is available to a pipeline.
+It does not establish that a scene uses it.
 
-## The 118 programs, by shape
+| Uploads | Evidence | Native treatment |
+|---:|---|---|
+| 28 | 0x005a1d80 through 0x005c7750. [Reference and upload audit](#unused-uploads-in-slus-21621). | Unused in this build. No shader required. |
+| 8 | Table at 0x0077b1e0. The builders at 0x00478c54 and 0x00479fe0 register four slots apiece. | Sprite and quad tanks, full and partial batches with fog on or off. |
+| 4 | Im2D tables at 0x007bcf74 and 0x007bcf84. | `im2d_vertex` and `gs.hlsl` handle colour conversion and projected texture coordinates. |
+| 1 | 0x005cdb10 is the four-instruction end in all 32 default slots at 0x0077f130 (0x004a356c). | No drawing instructions. |
+| 62 | PS2All tables at 0x006b4f00, 0x006b5170, 0x006b5380, 0x006b5450, 0x006b5490 and 0x006b5d40. | Stock transforms and lights, skinning and all six MatFX combinations. The tool checks the local light loop in all 62 programs and 66 material passes. No bump material was found in the material census. |
+| 6 | Three projection pairs at 0x007cdb78, 0x007cdb88 and 0x007cdb98. | Stroke, font and fill have a shader for each projection. Only fills have been observed during play. |
+| 9 | Two slots per descriptor at 0x0077ac5c + 0xa0 × i for i from 0 to 7. Four uploads starting at 0x0077b260 contain angle reduction and sine polynomials. | PS2PTank node 0x0047a710. Straight and rotated sprite shaders. These layouts still need a captured draw. |
 
-The shapes are facts (from `vu_code.tsv`); the pipeline each group serves is a
-hypothesis (UNVERIFIED) from addresses and sizes.
+### Unused uploads in SLUS-21621
 
-| Programs | Addresses | Instructions | XGKICKs | Hypothesis |
-|---|---|---|---|---|
-| 16 | 0x005a1d80 to 0x005a8b10 | 126 to 419 | 1 each | small single-kick programs; RenderWare's 2D and simple transform paths (the PS2stroke, PS2font and PS2fill pipelines of `renderware.tsv` have their names at 0x006b5658 to 0x006b5910, not here) |
-| 12 | 0x005a9770 to 0x005c7750 | 1,134 to 1,531 | 5 or 6 | large programs in pairs and fours that differ by about 100 to 400 instructions: the stock PS2All and PS2AllMat transform and light paths (lit or unlit, clipped or not, skinned or not) |
-| 13 | 0x005c9f30 to 0x005cdb10 | 4 to 333 | 0 to 2 | the small helpers around them (a 4-instruction program is a bare end) |
-| 68 | 0x006b5e90 to 0x00777980 | 845 to 2,020 | 4 to 12 | the game's own microcode: sets of four consecutive programs share their XGKICK and LOI counts and differ by 100 to 600 instructions (variants of one effect) |
-| 4 | 0x0077b260 to 0x0077c4f0 | 193 to 199 | 1 each, 31 LOIs | PS2PTank (the particle tank pipeline's data is at 0x0077b200, 0x60 bytes before the first program) |
-| 5 | 0x0077cb40 to 0x0077d910 | 98 to 113 | 1 or 2 | PS2Im3DFastTransform (its data is at 0x0077ddf0, just after the last program) |
+**Conclusion for NTSC-U 1.00, checked 2026-12-17.** The first 28 records
+in `vu_code.tsv` are present in the executable but unused by its drawing
+pipelines. The 28 packets occupy 0x005a1d80 up to, but excluding, 0x005c9f30.
+They contain 20,416 VU instruction pairs. Each packet starts its load at
+slot zero and ends with a DMA RET. The next packet in memory cannot run
+by falling through. The packet at 0x005c9f30 is the first with a table
+reference. The last reached EE instruction ends at 0x005a1cec, before
+the first packet.
 
-Read since, in the fourth group: the code array at 0x006b5170 holds 28
-programs indexed by MatFX effect x 4 + variant (the first 0x006c2940; effect
-2's four from 0x006d16d0); 0x006b5e90 and 0x006b8d40 are stock lit programs,
-0x0074eb80 the UV-transform one, 0x0075a900 the school entrance floor's. The
-uploads seen running in the dormitory are 0x0074b110, 0x006f8b10 and 0x007634a0.
+**Independent reference check.** Run `p3fes-tool inspect --vu-programs`.
+The earlier table list alone could only show which uploads we had mapped.
+The tool now also indexes data words that point into the executable during
+EE analysis. It checks all five RAM aliases, ignoring the low four DMA
+address bits, for pointers to either the packet header or its first
+instruction. It also checks address constants and constant loads and stores
+in reached EE code against the *entire* packet, including later chunks.
+All 166 matching data words are accounted for by the known tables. They
+select 90 distinct headers, including the end program. No extra reference
+was found. The command fails if a reference is unaccounted for, a slot is
+missing or a packet no longer returns. In `data/local/reports/inspect.json`
+the 28 records have `unreferenced` set, `returns` set and empty
+`table_slots` and `other_references`. The per-record `path` is still
+`unassigned` because there is no shader selection for these addresses.
+
+**Indirect selection.** The driver remembers the previous program at
+gp − 0x41f8. The 31 accesses using that displacement comprise 16 reads
+and 15 writes. At 0x004a1234 through 0x004a1278 the bridge loads a
+pointer from the selected slot, compares it with this cache, puts that
+same pointer into a DMA CALL on change and saves it. The scaled index
+selects a word in a table. It does not step through a block of VU code.
+The other selectors use the same source of addresses.
+
+| Program source | Writes to the program cache |
+|---|---|
+| PS2All, Im3D and MatFX callback arrays | 0x004a1278, 0x004a2a88, 0x0046cb70, 0x0046d2e8, 0x0046dcb0, 0x0046e6bc, 0x00472770, 0x00472ed8 |
+| Stroke, font and fill arrays | 0x004700dc, 0x00470cec, 0x0047177c |
+| Sprite and quad tank arrays | 0x00478960, 0x00479d40 |
+| PTank driver +0xf8, populated from the descriptor pair at 0x00475a20 through 0x00475a30 | 0x0047aa2c |
+| Im2D helper 0x004ec100, argument t0 saved in s0. Its two callback slots immediately precede the Im2D pairs. | 0x004ec274 |
+
+**Additional checks on this executable.** Targeted native searches for
+split address construction included the high halves 0x005a through
+0x005d, allowing both signed ADDIU and unsigned ORI low halves. The 30
+LUI sites with 0x005a formed addresses from 0x0059a298 to 0x0059e558.
+None used 0x005b or 0x005c. The 279 with 0x005d formed addresses starting
+at 0x005cdb80. No mirror supplied a missing high half. Searches for the
+28 headers encoded as word or quadword indices, image or file offsets,
+or displacements from gp or the adjacent PTank table target 0x005c9f30
+found no aligned words. As a positive control, the same little-endian
+address search found all 166 slots for the 90 referenced headers.
+
+**Runtime cross-check.** `run --headless --vu-usage` tracks the source
+of MPG writes to slot zero and counts MSCAL/MSCALF starts and MSCNT
+resumes without executing any VU instructions. `--vu-check` and
+`--vu-census` also record `vu1_census.usage` across *all* transfers,
+even between comparison windows. These counts cover the VIF1 chains
+that reach the tool. A draw intercepted before its packet is built
+can only be checked statically this way.
+
+| Input and last present | VIF1 transfers | Uploads | Starts | Resumes | Distinct headers |
+|---|---:|---:|---:|---:|---:|
+| `tartarus_walk.txt`, card seed `user-20261209`, 4250, `--vu-usage` | 4,251 | 47,900 | 258,611 | 1,073,177 | 8 |
+| `answer_text.txt`, 6020, `--vu-check-from 3600 --vu-check-every 300 --vu-check-length 3` with `--vu-check` | 6,021 | 11,657 | 60,652 | 280,711 | 9 |
+
+All 59,557 uploads resolved to known programs, including 21 loads of
+the adjacent particle family at 0x005cb8e0. No VIF command was unsupported.
+Repeating The Answer with `--vu-usage` alone gave the same transfer,
+upload, start and resume counts without executing the reference programs.
+These samples corroborate the static result. They do not cover every
+scene. A future trace showing one of the 28 headers, a copied program
+or a new address builder would warrant reopening the finding.
+
+### Selection at the draw
+
+The PS2All bridge at 0x004a1210 and Im3D at 0x004a2a20 form the index
+`((flags & 0x20) >> 5) | ((flags & 0x18) >> 2)` from the byte at pipe data
++0x28. The callback set at +4 holds the code array at +0x18. The MatFX
+dispatcher at 0x0046ead8 has already moved this array by 16 bytes per effect
+when the observed bridge starts. Applying the offset again would select the
+wrong program. PS2fill at 0x00471720 uses the projection. PTank at 0x00479c80
+selects by batch and fog.
+
+The binding carries only the selected header address in `MeshTransform::program`.
+All mesh paths use hand-written HLSL because a fixed packet layout has not
+been established. Several programs write the vertex count from a register
+or issue a different set of kicks after clipping. FXC compiles the base, UV transform, environment and bump
+passes for rigid and skinned vertices with both projections. The six
+brush variants and three particle variants bring the total to 25 vertex shaders. Programs with the same vertex arithmetic reuse
+bytecode. Face rejection is a D3D11 rasterizer state (R-MESH-CULL), and dual
+texturing is two draws. The native clipper still differs at the guard band.
+Native geometry with no vertex arrays is still skipped.
 
 ## What a program's HLSL is fed
 
@@ -86,10 +160,9 @@ registers would set.
 - **Bridge.** 0x004a0e00 builds the VU1 packet (texture state 0x004f0f30 and
   0x004f1020; material colour, surface properties and clip data with 0x0049ca50,
   0x0049cab0 and 0x0049cbd0; the instance's DMA chain 0x004d51c0) and selects
-  the program by an index (0x0049cab0 gets 0x68 in the first call: UNVERIFIED
-  which upload; row 104 of `vu_code.tsv`, 0x0076c4e0, is only a guess from the
-  number). The translated bridge still builds the packet and nothing reads it;
-  with the texture packet helper 0x004ec2b0 (TEX0, TEX1, CLAMP and palette from
+  the program through the callback array described above. The translated
+  bridge still builds the packet. Only the tool's reference machine reads it.
+  With the texture packet helper 0x004ec2b0 (TEX0, TEX1, CLAMP and palette from
   a texture description; also called by 0x0047a710 at 0x0047a7c0) it is the
   builder accounted to the mesh's `DrawMesh` (`graphics_bindings.md`
   G-PS2ALL-PACKETS).
@@ -101,7 +174,7 @@ registers would set.
   header) stayed empty in the runs recorded here: the programs reach VU1 as MPG
   codes inside the queue's VIF1 chains, which only the reference machine reads.
 
-## The generic vertex shader
+## The mesh vertex shaders
 
 `rw_probe_4a0e00` records each mesh as a `DrawMesh` from the standard
 RpGeometry the game created: morph target 0's positions, the texture coordinate
@@ -112,7 +185,7 @@ pixels, depth and coverage against the model; `run --selftest graphics` checks
 the binding on prepared guest memory (a tristrip with a degenerate triangle, the
 transform, the colours, a native geometry skipped).
 
-### V-PS2ALL-TRANSFORM (the PS2All path, done as a generic vertex shader)
+### V-PS2ALL-TRANSFORM
 
 - `p' = (position, 1) * model_view`, `model_view = LTM * view` (row vectors).
 - RenderWare's view matrix (`RwCamera` +0x20) already holds the projection: it
@@ -162,7 +235,8 @@ own). Per vertex, in normalized units:
   colour * surface.diffuse * max(0, -N . at)` (up to four directional). A lit
   geometry without prelit colours starts from 0. `N` is the normal (morph
   target 0, +0x18) as V-PS2ALL-NORMALS gives it, through the LTM over s
-  (V-PS2ALL-LIGHT-SCALE); `at` the light frame's LTM `at` axis; the surface
+  (V-PS2ALL-LIGHT-SCALE). Local lights add the contributions below.
+  `at` is the light frame's LTM `at` axis; the surface
   ambient and diffuse are the material's +0xc and +0x14.
 - Each RGB channel is `min(light, 1) * material colour * unit`, truncated
   (V-PS2ALL-COLOUR-TRUNC); alpha passes through unlit. `unit`, the GS colour of
@@ -179,13 +253,106 @@ own). Per vertex, in normalized units:
 - The school's main pass: ambient (0.7, 0.8, 1.0), one directional light (0.9,
   1.0, 1.0) along (0, -0.707, -0.707); materials ambient 0.65, diffuse 0.5.
 
-Point and spot lights are counted, not applied: neither campaign's
-37,000-present script meets one. Captures of the reference run about 1.27 times
+Captures of the reference run about 1.27 times
 brighter than the console's output (the 2D date banner and dialogue box, from
 the game's own palettes, measure 1.24 to 1.35 times ours). Doubling every colour
 (prelit bytes as GS colours) gave walls 40% too bright and contradicts the
 bridge's 128 / 255 / 255. UNVERIFIED: the hallway's brightness after the cap,
-the specular coefficient (unused here), point and spot lights.
+the specular coefficient (unused here).
+
+### Light usage in SLUS-21621
+
+**Point lights and both kinds of spotlight are unused in NTSC-U 1.00**
+(2026-12-17). RenderWare includes the calculations, but the game only
+supplies ambient and directional lights. Pools of light on surfaces can
+also come from prelit vertex colours and textures, including the dormitory
+light maps described under V-PS2ALL-MATFX.
+
+**Creation.** `p3fes-tool inspect --callers 4947c0` finds four calls to
+`RpLightCreate` and no references to it as a function pointer. The
+constructor writes object type 3 at +0, its argument as the subtype at
++1 (0x00494818) and the flags at +2. The light writer 0x0049ff10 reads
+the subtype at 0x0049ff1c. Its branches at 0x004a00d8 through 0x004a010c
+distinguish soft spot (0x82), hard spot (0x81), point (0x80), ambient
+(2) and directional (1).
+
+| Constructor call | Source | Result |
+|---|---|---|
+| 0x00197b7c | Startup 0x00197350 | Ambient, stored at gp − 0x4c48 |
+| 0x00197bd0 | Startup | Directional, gp − 0x4c44 |
+| 0x00197c74 | Startup | Directional, gp − 0x4c40 |
+| 0x00494624 | Light reader 0x00494580, called by the clump reader at 0x004927d0 | Subtype from the file |
+
+**Model files.** The clump reader takes its light count from the second
+word of its 12-byte structure. The light reader at 0x00494618 through
+0x00494628 extracts bits 16 to 23 of the sixth word of the light's
+24-byte structure. The low byte supplies the flags at 0x004946dc.
+`p3fes-tool census` now records both the sum of the declared counts and
+the light chunks it finds independently in [census.json](census.json)
+under `assets.renderware_clump_light_count` and `assets.renderware_lights`.
+The 2,090 clumps declare three lights in total. All three chunks have
+subtype 2 and flags 3. The offsets below are bytes from the start of the
+named file to the light chunk header.
+
+| File in DATA.CVM/FIELD/PACK | Offset | Type |
+|---|---:|---|
+| F001_000.FPC | 607544 | Ambient |
+| F006_014.FPC | 857428 | Ambient |
+| F013_003.FPC | 1085228 | Ambient |
+
+**Changes during play.** The world insertion routine 0x0049c3d0 reads
+the subtype at 0x0049c3f4 and separates local lights (at least 0x80)
+from the global list. Of its 29 calls, three use the lights just created
+at startup, 24 pass the results of the three getters 0x00198560,
+0x00198570 and 0x00198580, and two come from RenderWare callbacks
+0x0049b760 and 0x0049bbf0 for existing lights. The latter callback runs
+when a clump joins a world. Across the 16 functions that call the getters,
+no store changes a light's subtype. The byte writes to +2 change flags.
+The setter 0x004944b0 writes colour and a private flag at +3.
+
+**Draw checks.** In the original settings the headless Tartarus walk
+through present 4250 recorded 251,073 lit mesh draws. The Answer through
+present 6020 recorded 55,404. The three counters `ps2all_point_lights`,
+`ps2all_spot_lights` and `ps2all_soft_spot_lights` were zero in both runs.
+These are samples. The creation, asset and world insertion checks are
+the basis for the build-wide finding. There is no game scene identified
+for a visual test of local lights.
+
+### V-PS2ALL-LOCAL
+
+The atomic setup from 0x004a07c4 to 0x004a08bc follows the sector ties at
++0x64. It visits a light once, requires flag 1 and compares the distance
+from its position to the world sphere at +0x2c against the sum of radii.
+For sectors, 0x004a42c0 calls 0x00499ca0 with 0x004a3f20, which requires
+flag 2. The sector list starts at +0x40 and each link points to a light
+at +8. The native binding deduplicates without touching guest visit stamps.
+0x0049ff10 limits the list to 124 quadwords including four for the inverse
+matrix. Points cost two, spots three. The draw list allocates a separate
+constant block only on draws with local lights.
+
+The loops in 0x006b5e90 start at 0x006b64e8 (point), 0x006b6660 (hard
+spot) and 0x006b6850 (soft spot). They use the post-skin position and normal.
+For inverse object basis B, let s be the reciprocal length of B's up row.
+The vector D points from the vertex to the lamp in object space. With
+q = 1 / length(D), light radius R (+0x14) and normal N, diffuse intensity is
+`max(0, dot(N,D)) * max(0, q - s/R)`. A coincident vertex contributes zero.
+For a spot, A is the frame's at axis through B times s. The cone value is
+`c = s * minusCosAngle - dot(A,D) * q` with minusCosAngle from +0x28.
+Type 0x81 rejects negative c. Type 0x82 multiplies by
+`max(0,c) / (s * (1 + minusCosAngle))`. The VU multiplies all four
+components of the spot direction by s, including the threshold. The scaled
+fixture exposed this difference. Alpha is unchanged.
+
+`inspect --vu-programs` enters the original light dispatch loop at
+`ILWR.w vi3,(vi2)` and stops when it reaches the next light. It checks
+RGB for six vertices, three scales and three light types in all 62 PS2All
+programs. All 10,044 channels agreed within 0.001 before quantization.
+`run --selftest graphics` checks two sectors sharing a spot on a scaled
+atomic. `run --selftest render` draws one tile per PS2All upload. Each
+tile checks the GPU result for a point, both kinds of spot and an excluded
+cone, with the skinned variants moving the vertices into place first.
+These checks use controlled inputs because the game leaves the local
+light paths unused. Degenerate cones remain unverified.
 
 ### Normals, colour and scale (from the reference machine)
 
@@ -307,8 +474,9 @@ state's), +0x38 TEST.
   the RwMatrix at slot +0 (u' = u right.x + v up.x + pos.x, v' = u right.y + v
   up.y + pos.y; a null matrix is the identity, 0x00472ffc); the bridge puts both
   matrices' right, up and pos x and y in the program's constants (0x004731e4 to
-  0x00473210). UNVERIFIED: the row-vector order (every matrix seen so far is an
-  identity).
+  0x00473210). The programs accumulate translation, then right times u
+  and up times v (0x0075b668 and 0x0075d790). The shaders take these rows
+  directly, so animating either matrix leaves cached vertices unchanged.
 - **Dual** (4, 6): the program draws the triangles again in the GS's second
   context (the packet at 0x00473090: PRIM 0x258, that is CTXT, ABE, TME and IIP,
   FGE from the pipe data; TEX0_2, TEX1_2 and CLAMP_2 of the second texture;
@@ -316,13 +484,20 @@ state's), +0x38 TEST.
   FOGCOL the slot's +0x30; ZBUF_2 the depth buffer) with the second texture
   (effect 4: slot 0 +0; effect 6: slot 1 +0x40) and the second coordinate set
   (through the matrix at +4 for effect 6). The binding records a second DrawMesh
-  with the first pass's vertex colours (UNVERIFIED: what the program gives the
-  second pass). The dormitory's second textures are light maps (`f007_002_k1`
+  with the first pass's vertex colours. Only the ST values change (0x006ec870). The dormitory's second textures are light maps (`f007_002_k1`
   to `k3`, source alpha over) and shadow maps (`f007_001_shadow01`); the
   school's draw the lobby's floor emblem and the light on the entrance's floor
   and lockers (reference frames 13:03 and 15:05). 82,649 dual passes in the
   Journey run.
-- **Bump maps** (1, 3) are not drawn; nothing on the disc uses them. The census
+- **Bump maps** (1, 3). 0x0046c5b0 and 0x0046d6f0 take the bump frame at
+  slot +0, the texture at +4 (falling back to the material texture), and the
+  product of the floats at +0xc and +0x10 as coefficient b. 0x006c7eb8 and
+  0x006e01d8 rotate the normal into this frame, then add
+  `N.xy * b * min(1 - far*q, 0) / (far - near)` to the first ST. The
+  shader applies the corresponding offset before perspective division. The
+  first sample contributes Cs × (1 − As) and the offset sample adds Cs × As
+  (0x0046c7e4 and 0x0046c818). Effect 3 takes a third pass with the environment
+  at slot +0x40. Blending in a real draw is unverified. The census
   reads every MatFX material chunk (0x120) in every file it reads whole
   (`renderware_material_effects.tsv`): effects 2 (321 materials, in 92 files), 4
   (60, 21), 5 (357, 195) and 6 (463, 140), no 1 or 3. 0x0046c5b0 and 0x0046d6f0
@@ -351,7 +526,7 @@ from the input buffer times the coefficient (rgb only), clamped to 255. The
 binding computes the matrix on the CPU (`env_matrix`; Gram-Schmidt, UNVERIFIED
 against RenderWare's order, which matters only for a scaled frame) and records a
 second DrawMesh whose `MeshTransform::env` holds the rows, the flag and the
-coefficient; `VSMesh` replaces the coordinates and scales the colour
+coefficient. `VSEnvironment` and its variants replace the coordinates and scale the colour
 (`vu1_model.h` `ps2all_env_st` and `ps2all_colour`; `run --selftest render`
 checks four cases). UNVERIFIED: that the input buffer's colour is the lit colour
 before the clamp (the lighting stage writes it back as floats), and that these
@@ -397,8 +572,8 @@ mesh's projected extent.
 
 - **V-IM3D** RenderWare's immediate mode 3D reaches VU1 through the bridge
   0x004a2790 (`graphics_bindings.md` G-RW-IM3D): the stash's vertices, one draw
-  per RwIm3DRender call. Its program is not read; the binding draws the
-  triangles with the generic shader, unlit: the vertex colour times the fixed
+  per RwIm3DRender call. Its callback chooses the program and the binding draws the
+  triangles with the selected mesh shader, unlit: the vertex colour times the fixed
   material's colour (0xfeffffff) in GS units, the stash's LTM (or world space)
   times the camera, fog as V-PS2ALL-FOG (UNVERIFIED for Im3D: the field shadow
   is not fogged), texture coordinates as given (the game computes a projected
@@ -438,6 +613,24 @@ portrait is three fills: the monitor outline, then two textured ones (the
 portrait, the scan lines). `run --selftest render` checks the textured pixels
 against the C++ brush model with colours varying along both axes.
 
+### 2D strokes and text
+
+The callback sets at 0x006b5710, 0x006b5860 and 0x006b59b0 select bridges at
+0x0046fdd0, 0x004709e0 and 0x00471470 respectively. They index their program
+pairs by camera projection. The brush colour rows are two bases with their
+horizontal deltas. Each channel has a GS scale of 128/255 for a textured
+brush. Untextured strokes and fills use full RGB.
+
+- PS2stroke's instancer 0x0046f400 reads position, path normal and distance
+  from each 24-byte point. 0x00738ee8 expands the two edges by the width
+  with inset, and uses distance divided by path length for colour and UV.
+- PS2font's instance callback 0x00470780 jumps to 0x00470200, which advances
+  the string and overwrites the initial pen position. The observer saves
+  these two inputs. The bridge looks up each glyph in the font's own
+  character map and metric list. 0x0073d158 draws a quad with the glyph's
+  UV rectangle and brush colour along the line of text. The native draw
+  omits the duplicate strip corners that separate glyphs.
+
 ### Battle particle tanks
 
 The All-Out Attack's smoke clouds and impact words go through the particle tank
@@ -451,6 +644,29 @@ particles. The colour callback is `0x004838e0`; the UV callback selects a
 rectangle per particle (`0x00485750`) or one for the tank (`0x00485ef0`). The
 native bridge reads the clusters with their strides and submits textured quads
 in particle order with the material's blend and test state.
+
+The callback selection at 0x0047bf80 and 0x00476030 distinguishes matrices,
+positions, constant and per-particle size and angle, shared or per-vertex
+colours and two or four UVs.
+
+0x00478520 and 0x00479900 select their batch program with the same test.
+0x00478520 supplies centre and size for sprites. 0x00478684 computes
+one quarter of the raster dimensions times the reciprocal view window.
+0x005ca8f0 multiplies this by size, and 0x005ca918 and 0x005ca930 apply
+the negative and positive offsets before perspective division. The sprite
+shader uses this scale in normalized camera coordinates. 0x00479900
+takes corners expanded by the EE callbacks.
+
+The PS2PTank node at 0x0047a710 takes the atomic from the parameter block,
+the texture and colour from the first material, and the upload identity
+from driver +0xf8. 0x0077b400 to 0x0077b4e8 reduces the angle in turns. A
+second lane starts a quarter turn earlier. Both lanes evaluate the same
+odd polynomial in the folded phase, with terms through degree nine.
+`VSParticleRotated` and `particle_cos` use these coefficients. The GPU
+check covers sprite extents and a quarter turn. The offline checks cover
+material modulation in eight programs, opposite corners in five, and
+six angles in each of the four rotating programs. The less common cluster
+layouts and exact edge clipping remain unverified in play.
 
 ### A region nothing submits
 
@@ -493,24 +709,58 @@ driver's queue starts (packets nothing else reads):
   (computed in double precision), RNEXT's generator, the latencies of lower VF
   writes.
 
-**The comparison.** `run --vu-check` also compares, each present, every kicked
-vertex with `render/vu1_model.h`'s for the frame's meshes
-(`src/diagnostics/vu1_compare.*`). A kick matches the nearest model vertex
-within one pixel on each axis and 0.5% in q (among equals, the nearest colour),
-in this frame's list or the previous one's (the queue sends a frame's packets
-after its present: 54% of kicks match the previous list); then colour, alpha,
-fog (only where PRIM.FGE is set: the GS ignores F otherwise) and q are compared.
-`--vu-check-from N` and `--vu-check-every N` compare 12 presents in every N and
-run the programs only around them (presents 24,000 to 36,000 every 500: 150 s
-instead of 40 minutes); `worst_presents` names where differences gather;
-`--vu-dump-constants` prints the VU1 memory a mismatching program read against
-the shader's lights.
+**Offline workflow.** `inspect --vu-programs` reassembles the original
+instructions for each census row. It starts the machine at a known arithmetic
+loop with synthetic registers, vertices and constants, and stops before
+the next stage. This isolates lights, both texture transforms, dual STQ,
+bump and reflection passes, the three brush paths, particle calculations
+and Im2D coordinates and colours. The Im2D checks cover two- and
+three-vertex batches, both with and without texture modulation. A failed check gives
+the upload and loop entry in `data/local/reports/inspect.json`. GPU checks
+in `run --selftest render` exercise the compiled shaders separately.
 
-**Results, The Journey to present 24,500 (the dormitory at night).** 24,501
+**The comparison.** `run --vu-check` captures the upload at invocation,
+before the next program can overwrite slot zero. It compares kicked vertices
+with the C++ shader model for draws with the same upload in this or the
+previous draw list. The queue can transfer a frame after its present.
+Candidates must be within one pixel on each axis and 0.5% in q. The score
+uses position, q, colour and UV to distinguish shared corners and MatFX
+passes. Colour and UV counts depend on that pairing. The check compares
+fog only with FGE on and compares UV after dividing ST by q for textured
+STQ vertices.
+
+Use `--vu-check-from N --vu-check-every K --vu-check-length L` for L
+presents every K starting at N. L defaults to 12 with a minimum of 2.
+The first present supplies the previous draw list. The reference machine
+also runs during the short lead-in to each sample. `worst_presents` names
+the largest colour and fog differences. `--vu-dump-constants` records
+the constants from a mismatching draw for diagnosis.
+
+**Samples by upload, 2026-12-17.** Three presents per window, original
+settings. The table counts individual vertices, with differences only
+among the matches. No sample reported an unsupported VIF operation.
+
+| Input | First, interval, last present | Matched | Unmatched | RGB off by more than 1 | Checked UV off by more than 0.0001 |
+|---|---|---:|---:|---:|---:|
+| `tartarus_walk.txt` with card seed `user-20261209` | 4230, 500, 4250 | 56,720 | 536 | 0 | 0 |
+| `answer_text.txt` | 3600, 300, 6020 | 30,491 | 840 | 0 | 0 |
+| `answer_text.txt` | 7000, 600, 17210 | 708,818 | 7,424 | 32 | 296 |
+
+The later Answer sample checked UV on 685,468 vertices. All 32 RGB
+differences greater than one were outside the draw's raster. Of the 296
+UV differences, 137 were inside. These comprised 124 at entry 1837 of
+0x006b8d40 and 13 at entries 0 and 1927 of 0x006f8b10. The report gives
+these subsets as `colour_off_inside` and `uv_off_inside`. Pairing a clipped
+vertex with an original corner or selecting the wrong side of a seam
+can give a false difference. The source of the remaining differences
+has not been established. This run recorded no point or spot lights.
+
+**Earlier results, The Journey to present 24,500 (the dormitory at night).** 24,501
 VIF1 transfers, no VIF code unhandled, no program past its instruction limit.
-Eight entry points of three uploads ran: 0x0074b110 at 0, 1282, 1365, 1779, 1837
-and 1858, 0x006f8b10 at 1927 and 0x007634a0 at 1948 (instruction indices in
-micro memory). Of 6,742,625 vertices kicked, 6,490,692 matched:
+The original report grouped entry indices 0, 1282, 1365, 1779, 1837,
+1858, 1927 and 1948 by PC alone. The same PC can occur in several uploads,
+so its upload attribution was unreliable. Of 6,742,625 vertices kicked,
+6,490,692 matched.
 
 | Value | Result |
 |---|---|
@@ -526,11 +776,10 @@ fingerprints changed with these rules (intended).
 
 **Findings.**
 
-- **Unmatched vertices are the programs' clipper.** They lie on the near plane
+- **Clipping accounts for many unmatched vertices.** They lie on the near plane
   (q = 1/100 for the camera 0x00c36880) or just outside the screen (window x
   645, y -5): the programs split triangles crossing the near plane or the guard
-  band into new vertices, which D3D11's clipping does not make. Nothing the
-  console draws is missing. Most are program 1837's (174,359, 13% of its
+  band into new vertices, which D3D11's clipping does not make. Most in that sample were entry 1837's (174,359, 13% of its
   vertices).
 - **Program 1927 is the skinned path:** per-vertex bone matrices at VU addresses
   696 to 699 through four `ilw` indices, then MULA/MADD chains. Before
@@ -553,7 +802,8 @@ of two or more also had candidates within the usual tolerances. The other
 four RGB differences were offscreen in program 1779. This establishes
 ambiguity in the pairing. It does not establish pixel parity on hardware.
 
-**Open.** About 4,400 vertices off by 16 or more sit at the same place and depth
-in two meshes (seams). Program 1121 leaves 31,364 vertices unmatched in The
-Answer. Entries 1282 and 1365 matched no model vertex in the first run. All
-three are still to be looked at.
+**Open.** The earlier run found about 4,400 large differences at seams,
+31,364 unmatched vertices at entry 1121 in The Answer, and no matches for
+entries 1282 and 1365. The new samples did not exercise those three
+continuations. A fresh capture using upload and entry is needed to
+attribute them reliably.

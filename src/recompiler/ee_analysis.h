@@ -72,7 +72,7 @@ struct Undecodable {
 
 class Analysis {
 public:
-    explicit Analysis(const EeImage& image);
+    explicit Analysis(const EeImage& image, bool index_image_pointers = false);
 
     const EeImage& image() const { return image_; }
     bool is_code(u32 va) const;
@@ -97,6 +97,9 @@ public:
     const std::vector<std::pair<u32, u32>>& bad_targets() const { return bad_targets_; }  // (pc, target)
     // Data words holding function starts: (word address, function).
     const std::vector<std::pair<u32, u32>>& data_pointers() const { return data_pointers_; }
+    // Optional reverse index for data inspection. Unlike data_pointers(), the target need
+    // not be a function. A matching word is a candidate, not proof that it is a pointer.
+    const std::vector<std::pair<u32, u32>>& image_pointers() const { return image_pointers_; }
 
 private:
     void explore(u32 fn_start, u32 entry);
@@ -107,7 +110,7 @@ private:
     void resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector<u32>& successors);
     void add_seed(u32 va, Seed seed);
     void scan_pointers();
-    void build_functions();
+    void build_functions(bool index_image_pointers);
     void find_flow_refs();
 
     const EeImage& image_;
@@ -129,6 +132,7 @@ private:
     std::vector<Undecodable> undecodable_;
     std::vector<std::pair<u32, u32>> bad_targets_;
     std::vector<std::pair<u32, u32>> data_pointers_;
+    std::vector<std::pair<u32, u32>> image_pointers_; // (word address, target with RAM mirror removed)
     u32 code_start_ = 0, code_end_ = 0;
     u64 code_words_ = 0;
 };

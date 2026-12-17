@@ -1105,8 +1105,32 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
                    std::format("z {} x {}", n.camera_z, n.x));
         }
     }
-    // PS2fill: compare the textured, shaded path with the same triangles evaluated by the brush model.
-    {
+    // Screen-facing tanks expand the centre before the perspective divide.
+    // A quarter turn exchanges the long and short axes of the rectangle.
+    for (u32 header : {0x5ca720u, 0x77cee0u, 0x77b260u}) {
+        Scene sc(16, 16);
+        sc.set(sc.base());
+        graphics::MeshTransform t;
+        t.program = header;
+        t.raster_w = t.raster_h = 16;
+        t.near_plane = 1, t.far_plane = 100, t.z_scale = 1000;
+        const bool rotated = render::vu1::program(header).path == render::vu1::Path::RotatedSprite;
+        const float angle = rotated ? 1.57079633f : 0;
+        const float corners[] = {-4,-2,angle, 4,-2,angle, -4,2,angle, -4,2,angle, 4,-2,angle, 4,2,angle};
+        Vertex vertices[6];
+        for (auto& v : vertices) v.x = v.y = 2, v.z = 4, v.r = v.a = 128;
+        sc.list.draw_mesh(vertices, 6, t, corners);
+        const auto corner = render::vu1::ps2all_transform(t, 2, 2, 4, corners);
+        std::vector<u32> frame;
+        // The original polynomial gives about 1.0000036 at pi/2. Check to one GS subpixel.
+        expect(std::abs(corner.x - (rotated ? 10 : 4)) < 1.0f/16 && std::abs(corner.y - (rotated ? 4 : 6)) < 1.0f/16 &&
+               run_scene(sc, frame) && at(frame, 16, rotated ? 8 : 11, rotated ? 11 : 8) == word(128,0,0,128) &&
+               at(frame, 16, rotated ? 11 : 8, rotated ? 8 : 11) == 0,
+               std::format("particle {} projects its signed corner sizes", hex8(header)));
+    }
+    // Compare each brush shader to the same triangles evaluated by the C++ model.
+    for (u32 header : {0x741470u, 0x7437c0u, 0x738d20u, 0x73ae90u, 0x73cf60u, 0x73f230u}) {
+        const auto program = render::vu1::program(header);
         Scene fill(16, 16), reference(16, 16);
         const u32 texels[] = {word(255, 128, 128, 128), word(128, 255, 128, 128),
                               word(128, 128, 255, 128), word(192, 192, 192, 128)};
@@ -1120,18 +1144,35 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             {{80, 64, 112, 110}, {32, -16, -24, 16}, {40, 100, 32, 80}, {16, 8, 48, -32}},
             {{0, 0}, {1, 0}, {0, 1}, {1, 0}}};
         graphics::MeshTransform t;
-        t.projection = 2, t.near_plane = 0, t.far_plane = 2, t.raster_w = t.raster_h = 16;
+        t.program = header;
+        t.projection = program.parallel ? 2 : 1;
+        t.near_plane = 0, t.far_plane = 2, t.raster_w = t.raster_h = 16;
         t.model_view[0] = 0.5f, t.model_view[5] = 0.25f, t.model_view[12] = t.model_view[13] = -1;
         Vertex vertices[6];
         const float xy[6][2] = {{2, 4}, {4, 4}, {2, 8}, {2, 8}, {4, 4}, {4, 8}};
-        for (u32 i = 0; i < 6; ++i) vertices[i].x = xy[i][0], vertices[i].y = xy[i][1], vertices[i].z = 1;
+        using render::vu1::Path;
+        if (program.path == Path::Font) {
+            t.model_view[0] = 0.5f, t.model_view[5] = 1;
+            t.model_view[12] = t.model_view[13] = 0;
+        }
+        for (u32 i = 0; i < 6; ++i) {
+            Vertex& v = vertices[i];
+            v.x = xy[i][0], v.y = xy[i][1], v.z = 1;
+            if (program.path == Path::Stroke) {
+                v.u = v.x - 2, v.v = v.y == 4 ? 1 : 0;
+                v.y = 10, v.g = 1;
+            } else if (program.path == Path::Font) {
+                v.x -= 2, v.y = (v.y - 4) * 0.25f;
+                v.u = 1 - v.x * 0.5f, v.v = 1 - v.y;
+            }
+        }
         fill.list.draw_fill(vertices, 6, t, brush);
-        for (Vertex& v : vertices) v = render::vu1::ps2fill_vertex(brush, v);
+        for (Vertex& v : vertices) v = render::vu1::ps2fill_vertex(brush, v, program.path);
         reference.list.draw_mesh(vertices, 6, t);
         std::vector<u32> actual, expected;
         expect(run_scene(fill, actual) && run_scene(reference, expected) && actual == expected &&
                at(actual, 16, 3, 3) != at(actual, 16, 11, 11),
-               "PS2fill colours and samples the path like the C++ brush model across both axes");
+               std::format("brush {} matches the model across both axes", hex8(header)));
     }
     // ---- step 5: RenderWare's lighting in the same shader (V-PS2ALL-LIGHTING) against the model ----
     {
@@ -1173,6 +1214,62 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
                    "the shader's lit colour is the model's (within one step of the conversion)",
                    std::format("pixel {}, model {} {} {}", hex8(px), out[0], out[1], out[2]));
         }
+    }
+    // One tile per PS2All upload. Each vertex ends up 13 units from all four lights.
+    // RGB separates point, hard spot and soft spot. The fourth cone must contribute nothing.
+    {
+        Scene sc(128, 128);
+        sc.set(sc.base());
+        graphics::MeshTransform t;
+        t.raster_w = t.raster_h = 16;
+        t.near_plane = 1, t.far_plane = 100, t.z_scale = 1000;
+        t.lit = 1, t.local_count = 4;
+        auto& lights = sc.list.local_lights.emplace_back();
+        lights[0] = {{0,0,-2,1.0f/26}, {}, {1,0,0,0}};
+        lights[1] = {{0,0,-2,1.0f/26}, {0,0,1,-0.75f}, {0,1,0,-1}};
+        lights[2] = {{0,0,-2,1.0f/26}, {0,0,1,-0.75f}, {0,0,1,4}};
+        lights[3] = {{0,0,-2,1.0f/26}, {0,0,1,-0.95f}, {1,1,1,-1}};
+        Vertex v[3];
+        v[0].x = -3, v[0].y = -4, v[1].x = 3, v[1].y = -4, v[2].x = 0, v[2].y = 5;
+        for (auto& q : v) q.z = 10, q.r = q.g = q.b = 0, q.a = 128;
+        const float normals[] = {0,0,-1, 0,0,-1, 0,0,-1};
+        const float bone[12] = {1,0,0, 0,1,0, 0,0,1, 0,0,3};
+        const u32 first = sc.list.add_bones(bone, 1);
+        graphics::SkinVertex skin[3];
+        for (auto& vertex : skin) vertex.weights[0] = 1;
+        std::vector<u32> headers;
+        for (const auto& group : render::vu1::groups) {
+            for (u32 header : group.header) {
+                const auto program = render::vu1::program(header);
+                if (!program.ps2all()) continue;
+                const u32 tile = static_cast<u32>(headers.size());
+                headers.push_back(header);
+                auto draw = t;
+                draw.program = header;
+                const float w = program.parallel ? 1.0f : 10.0f;
+                draw.model_view[0] = draw.model_view[5] = w * 0.05f;
+                draw.model_view[12] = (tile % 8 + 0.5f) * w;
+                draw.model_view[13] = (tile / 8 + 0.5f) * w;
+                if (program.path == render::vu1::Path::Environment) {
+                    draw.pass = graphics::MeshPass::Environment;
+                    draw.env[13] = 0.5f;
+                } else if (program.path == render::vu1::Path::Bump || program.path == render::vu1::Path::BumpEnvironment) {
+                    draw.pass = graphics::MeshPass::Bump;
+                }
+                for (auto& q : v) q.z = program.skin ? 7.0f : 10.0f;
+                sc.list.draw_mesh(v, 3, draw, normals, program.skin ? skin : nullptr, first, program.skin ? 1 : 0);
+            }
+        }
+        std::vector<u32> f;
+        bool ok = run_scene(sc, f, nullptr) && headers.size() == 62;
+        std::string detail;
+        for (u32 i = 0; ok && i < headers.size(); ++i) {
+            const u32 px = at(f, 128, 16*(i%8)+8, 16*(i/8)+8);
+            const bool env = render::vu1::program(headers[i]).path == render::vu1::Path::Environment;
+            ok = px == (env ? word(29,29,20,128) : word(59,59,40,128));
+            if (!ok) detail = std::format("upload {} pixel {}", hex8(headers[i]), hex8(px));
+        }
+        expect(ok, "point, hard spot and soft spot light falloff across all 62 PS2All uploads", detail);
     }
     // ---- step 5: RenderWare's linear fog in the same shader (V-PS2ALL-FOG) against the model and the GS's fog ----
     {
@@ -1258,7 +1355,8 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         t.z_scale = 1000, t.z_shift = -50, t.near_plane = 1, t.far_plane = 100;
         t.model_view[0] = 0.5f, t.model_view[8] = 0.5f, t.model_view[5] = 0.5f, t.model_view[9] = 0.5f;
         t.env[0] = t.env[5] = t.env[10] = 1.0f; // the identity: n' = n
-        t.env[12] = 1.0f, t.env[13] = 0.5f;     // the environment pass, coefficient 0.5
+        t.program = 0x6d6c00;
+        t.pass = graphics::MeshPass::Environment, t.env[13] = 0.5f;     // the environment pass, coefficient 0.5
         Vertex v[3];
         v[0].x = -5, v[0].y = -5, v[0].z = 10;
         v[1].x = 5, v[1].y = -5, v[1].z = 10;
@@ -1271,6 +1369,18 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         graphics::MeshTransform t2 = t;
         t2.model_view[14] = 10.0f; // further away: smaller and up to the left
         sc.list.draw_mesh(v, 3, t2, n2);
+        graphics::MeshTransform uv = t2;
+        uv.program = 0x756e80;
+        uv.model_view[13] = 10;
+        uv.pass = graphics::MeshPass::TransformUV;
+        uv.uv[0] = -1, uv.uv[4] = 1.15f, uv.uv[5] = -0.15f;
+        sc.list.draw_mesh(v, 3, uv);
+        graphics::MeshTransform bump = t2;
+        bump.program = 0x6caa60;
+        bump.pass = graphics::MeshPass::Bump;
+        bump.model_view[12] = bump.model_view[13] = 10;
+        bump.env[13] = 2, bump.env[14] = 1.0f/32, bump.env[15] = 40;
+        sc.list.draw_mesh(v, 3, bump, n1);
         // At camera depth 20, log2(20) - 3.8125 selects a half blend after quantization to four fractional bits.
         st.mip_levels = 2, st.mip_filter = 2, st.lod_bias = -3.8125f;
         sc.set(st);
@@ -1299,6 +1409,10 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
                    "and texel (1, 1) for the opposite normal", hex8(b));
             expect(at(f, 16, 12, 3) == word(40, 80, 60, 128),
                    "the reflection blends the two authored mip levels at the mesh's camera depth", hex8(at(f, 16, 12, 3)));
+            expect(at(f, 16, 4, 11) == texels[2], "the dual UV shader transforms (0.9, 0.9) to (0.25, 0.75)",
+                   hex8(at(f, 16, 4, 11)));
+            expect(at(f, 16, 12, 11) == texels[0], "the bump pass offsets UV by the transformed normal and depth",
+                   hex8(at(f, 16, 12, 11)));
         }
     }
     // ---- a mesh drawn by reference (Cmd::DrawCached, one immutable GPU buffer per mesh) against the same mesh copied ----

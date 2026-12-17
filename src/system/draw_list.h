@@ -10,6 +10,7 @@
 // appended only when it differs from the one the previous draw used (`DrawList::set_state`).
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -192,6 +193,18 @@ struct GsState {
     bool operator==(const GsState&) const = default;
 };
 
+struct LocalLight {
+    float position[4]{}; // model space, inverse radius
+    float axis[4]{};     // spot direction, minus cosine of cone angle
+    float colour[4]{};   // diffuse RGB, angular factor (0 point, -1 hard, positive soft)
+};
+// The lighting setup allows 124 quadwords, including four for the inverse transform.
+// Each local light costs at least two. Keep these out of the common mesh constants.
+using LocalLights = std::array<LocalLight, 60>;
+static_assert(sizeof(LocalLights) == 60 * 48);
+
+enum class MeshPass : u32 { Base, TransformUV, Environment, Bump };
+
 // The transform of a DrawMesh (RenderWare's PS2 camera, knowledge/vu1_programs.md V-PS2ALL-TRANSFORM): the model to
 // camera space matrix (the atomic's frame times the camera's view matrix, RenderWare's row-vector convention:
 // p' = p * M, 16 floats in row order). RenderWare's view matrix already holds the projection: it maps the view window to
@@ -200,7 +213,7 @@ struct GsState {
 // V-PS2ALL-LIGHTING): the atomic's LTM rows turn a model-space normal into world space; the ambient lights times the
 // material's ambient coefficient, and up to four directional lights (the world direction the light travels, its colour
 // times the material's diffuse coefficient) are added to the vertex colour. The layout is the constant buffer of the
-// vertex shader (twenty float4).
+// vertex shader.
 struct MeshTransform {
     float model_view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float recip_view_window[2] = {1, 1}; // RwCamera::recipViewWindow
@@ -221,12 +234,15 @@ struct MeshTransform {
     // F = clamp((camera z - end) * scale, 0, 255) with scale = -255 / (end - RwCamera::fogPlane).
     float colour_unit[4] = {128, 0, 0, 0};
     // MatFX's environment map pass (V-PS2ALL-ENVMAP): rows 0 to 2 the 3 x 3 environment matrix (the atomic's LTM times
-    // the inverse of the environment frame's, orthonormal; a model-space normal times it is n'), row 3 x 1 when this
-    // draw is the environment pass (s = (1 - n'.x) / 2, t = (1 - n'.y) / 2) and y the effect's coefficient (the colour
-    // is multiplied by it).
+    // the inverse of the effect frame's), row 3 y the colour coefficient. Bump uses the same normal transform
+    // with the displacement coefficient, reciprocal camera range and far plane in row 3 yzw.
     float env[16] = {};
+    u32 local_count = 0, local_index = 0;
+    u32 program = 0;
+    MeshPass pass = MeshPass::Base;
+    float uv[8] = {1, 0, 0, 1, 0, 0, 0, 0}; // right.xy, up.xy, translation.xy
 };
-static_assert(sizeof(MeshTransform) == 400);
+static_assert(sizeof(MeshTransform) == 448);
 
 struct FillBrush {
     float bounds[4];       // minimum x and y, reciprocal width and height
@@ -243,6 +259,7 @@ public:
     std::vector<GsState> states;
     std::vector<Vertex> vertices;
     std::vector<MeshTransform> meshes; // the transforms of the DrawMesh commands
+    std::vector<LocalLights> local_lights;
     std::vector<FillBrush> fills;
     std::vector<float> normals;        // model-space normals of DrawMesh vertices, three floats each (Command::c)
     // Skinned DrawMesh commands: their vertices' bones (Command::address is the first + 1, 0 when the mesh is not skinned)
@@ -402,6 +419,7 @@ public:
 
     void clear_draws() {
         meshes.clear();
+        local_lights.clear();
         fills.clear();
         normals.clear();
         skin.clear();

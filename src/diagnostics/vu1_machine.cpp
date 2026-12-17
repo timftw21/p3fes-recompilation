@@ -137,6 +137,9 @@ void Machine::vif_run(const std::vector<u32>& words, const std::vector<u32>& pha
             top_ = tops_, itop_ = itops_;
             dbf_ = !dbf_;
             tops_ = base_ + (dbf_ ? offset_ : 0);
+            auto& usage = usage_[current_upload()];
+            if (cmd == 0x17) ++usage.resumes;
+            else ++usage.starts;
             if (running_) run_program(cmd == 0x17 ? program_ : imm & 0x7FF);
             break;
         }
@@ -151,6 +154,7 @@ void Machine::vif_run(const std::vector<u32>& words, const std::vector<u32>& pha
                 code_[slot] = words[at] | (u64{words[at + 1]} << 32);
                 decoded_ok_[slot] = false;
                 code_from_[slot] = source[at];
+                if (slot == 0) ++usage_[current_upload()].loads;
             }
             break;
         }
@@ -243,11 +247,14 @@ size_t Machine::vif_unpack(const std::vector<u32>& w, size_t at, u32 code) {
 
 // ---- VU1 ----
 
-void Machine::run_program(u32 pc) {
+void Machine::run_program(u32 pc, u32 stop_before) {
     pc &= 2047;
     program_ = pc;
     ++run_serial_;
-    ProgramStats& stats = programs_[pc];
+    // MSCNT resumes at another PC, and a later upload can reuse the same slot.
+    entry_ = {current_upload(), pc};
+    ProgramStats& stats = programs_[entry_];
+    stats.source = code_from_[pc];
     stats_ = &stats;
     ++stats.runs;
     const u64 start = cycle_;
@@ -262,6 +269,7 @@ void Machine::run_program(u32 pc) {
         }
         const bool was_ending = ending;
         step(pc, ending, end_countdown, branch_pending, branch_target);
+        if (pc == stop_before) break; // isolated arithmetic loop in inspect --vu-programs
         if (was_ending) break; // the pair after the one with the E bit has run
     }
     program_ = pc; // MSCNT continues here
@@ -274,7 +282,7 @@ void Machine::step(u32& pc, bool& ending, u32& end_countdown, bool& branch_pendi
     (void)end_countdown;
     const u64 word = code_[pc & 2047];
     if (listing_) {
-        Executed& x = executed_[program_][pc & 2047];
+        Executed& x = executed_[entry_][pc & 2047];
         if (!x.count) x.code = word, x.source = code_from_[pc & 2047];
         ++x.count;
     }
@@ -644,6 +652,7 @@ void Machine::send_gif(u32 address, u32 qwc) {
 void Machine::xgkick(u32 address) {
     Kick kick;
     kick.program = program_;
+    kick.upload = entry_.first;
     kick.code_source = code_from_[program_ & 2047];
     kick.run = run_serial_;
     kick.xyoffset = xyoffset_;
@@ -651,7 +660,7 @@ void Machine::xgkick(u32 address) {
         kick.constants.resize(64 * 4);
         std::memcpy(kick.constants.data(), mem_.data() + 960 * 16, 64 * 16);
     }
-    ProgramStats& stats = programs_[program_];
+    ProgramStats& stats = *stats_;
     ++stats.kicks;
     u32 qa = address & 0x3FF;
     const auto qword = [&](u32 index, u32 w) {

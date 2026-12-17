@@ -50,7 +50,7 @@ constexpr bool starts(std::string_view s, std::string_view prefix) { return s.su
 // function's call in a scope of it).
 constexpr Zone zone_for_native(std::string_view n) {
     using detail::starts;
-    if (starts(n, "rw_bridge") || starts(n, "rw_probe") || starts(n, "rw_2d_fill") || starts(n, "skin_matrices") ||
+    if (starts(n, "rw_bridge") || starts(n, "rw_probe") || starts(n, "rw_2d_") || starts(n, "skin_matrices") ||
         starts(n, "im3d"))
         return Zone::Mesh;
     if (starts(n, "gs_") || starts(n, "dma_") || starts(n, "sky_") || starts(n, "spr_") || starts(n, "rw_") ||

@@ -146,8 +146,10 @@
     X(rw_bridge_46cd90)                                                                                                \
     X(rw_bridge_46d6f0)                                                                                                \
     X(rw_bridge_4a2790) /* the bridge of the second PS2All callback set (0x006b5060, 0x006b50f0) */                \
+    X(rw_bridge_ptank_node) /* PS2PTank node 0x47a710 */                                                          \
     X(rw_bridge_ptank)                                                                                             \
-    X(rw_2d_fill) /* RenderWare's PS2fill path bridge */                                                         \
+    X(rw_2d_font_begin) /* PS2font's input string and pen position */                                              \
+    X(rw_2d_fill) /* RenderWare's 2D brush bridges (fill, stroke and font) */                                     \
     X(skin_matrices_observe) /* RenderWare's skin set-up 0x0046b510, observed: whose bones the matrix cache holds */ \
 
 namespace p3fes::system {

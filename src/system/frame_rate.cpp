@@ -70,6 +70,7 @@ struct FrameRate::Journal {
         dest.vertices = source.vertices;
         dest.states = source.states;
         dest.meshes = source.meshes;
+        dest.local_lights = source.local_lights;
         dest.fills = source.fills;
         dest.normals = source.normals;
         dest.skin = source.skin;

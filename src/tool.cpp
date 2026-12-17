@@ -17,6 +17,7 @@
 #include "diagnostics/boot_plan.h"
 #include "diagnostics/cpu_command.h"
 #include "diagnostics/run.h"
+#include "diagnostics/vu1_programs.h"
 #include "diagnostics/movie_command.h"
 #include "diagnostics/perf_command.h"
 #include "install/assets.h"
@@ -50,6 +51,7 @@ commands:
   inspect    --address <hex> [--count <n>]   disassemble around an address and name its function
              --function <hex>                disassemble a whole function
              --vu <hex> [--count <n>]        disassemble VU microcode
+             --vu-programs                   index upload references and arithmetic across the VU1 census
              --data <hex> [--count <n>]      the image's bytes as rows of four words and text (n rows of 16 bytes)
              --callers <hex>                 every call, tail jump, address built in code and data word that
                                              refers to a function, with the constant arguments at each call
@@ -96,10 +98,12 @@ commands:
                                              up", "<frame> stick lx 255", "<frame> stick left 128 0"
              --card-seed <folder>            the scratch memory card's slot 1 starts with a copy of the save folders
                                              in <folder> (a copy of data/user/memcards/slot1): load a save headless
+             --vu-usage                      count VU1 uploads, starts and resumes without executing microprograms
              --vu-census                     run every VIF1 transfer through the tool-only VU1 reference machine and
                                              list the microprograms that ran (knowledge/vu1_programs.md, "Checks")
              --vu-check                      ... and compare each vertex they kicked with the vertex shader's model
              --vu-check-from <n>, --vu-check-every <n>   compare only from present n on, or 12 presents in every n
+             --vu-check-length <n>           presents per sample including one for the previous draw list (minimum 2)
              --stop-on-opaque                a transfer of GS packets whose builder is not bound ends the run naming
                                              its sender (the stop reason opaque_transfer)
              --no-render, --warp, --d3d-debug   skip the renderer, force WARP, enable the D3D11 debug layer
@@ -465,7 +469,12 @@ int inspect(const Args& args, JsonWriter& out) {
         return 0;
     }
     std::println(stderr, "Analysing the executable");
-    const ee::Analysis analysis(elf);
+    const ee::Analysis analysis(elf, args.has("vu-programs"));
+    if (args.has("vu-programs")) {
+        const bool ok = inspect_vu_programs(analysis, paths.knowledge, out);
+        out.end_object();
+        return ok ? 0 : 1;
+    }
     const auto named = identify_functions(analysis);
     u32 from = 0, to = 0;
     if (args.has("callers")) {

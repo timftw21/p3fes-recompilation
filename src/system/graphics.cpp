@@ -2171,10 +2171,12 @@ void write_graphics_report(JsonWriter& out, const GraphicsState& g) {
     out.field("ps2all_draws", g.ps2all_draws).field("ps2all_native_skipped", g.ps2all_native);
     out.field("ps2all_skipped", g.ps2all_skipped).field("ps2all_triangles", g.ps2all_triangles);
     out.field("ps2all_cache_hits", g.ps2all_cache_hits).field("ps2all_cache_misses", g.ps2all_cache_misses);
-    out.field("ps2all_lit", g.ps2all_lit).field("ps2all_local_lights_not_applied", g.ps2all_local_lights);
+    out.field("ps2all_lit", g.ps2all_lit).field("ps2all_point_lights", g.ps2all_local_lights[0]);
+    out.field("ps2all_spot_lights", g.ps2all_local_lights[1]).field("ps2all_soft_spot_lights", g.ps2all_local_lights[2]);
     out.field("ps2all_fogged", g.ps2all_fogged).field("ps2all_skinned", g.ps2all_skinned);
     out.field("ps2all_skin_vertices", g.ps2all_skin_vertices).field("ps2all_bone_sets", g.ps2all_bone_sets);
     out.field("ps2all_dual_passes", g.ps2all_dual_passes).field("ps2all_env_passes", g.ps2all_env_passes);
+    out.field("ps2all_bump_passes", g.ps2all_bump_passes);
     out.field("ps2all_uv_transformed", g.ps2all_uv_transformed);
     out.field("im3d_draws", g.im3d_draws).field("im3d_triangles", g.im3d_triangles).field("im3d_skipped", g.im3d_skipped);
     out.field("ps2all_opaque", g.ps2all_blended[0]).field("ps2all_blended", g.ps2all_blended[1]);
