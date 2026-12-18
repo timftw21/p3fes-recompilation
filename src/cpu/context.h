@@ -6,9 +6,6 @@
 //
 // The layout is fixed: generated code and runtime hooks index it by offset.
 
-#include <cstddef>
-#include <type_traits>
-
 #include "common/bytes.h"
 
 namespace p3fes::cpu {
@@ -72,7 +69,7 @@ struct alignas(16) Context {
 // A translated guest function: it reads its arguments from the context and leaves its results there.
 using GuestFn = void (*)(Context&);
 
-static_assert(std::is_standard_layout_v<Context>);
+static_assert(__is_standard_layout(Context));
 static_assert(sizeof(Context) % 16 == 0 && alignof(Context) == 16);
 // Offsets generated code relies on.
 static_assert(offsetof(Context, gpr) == 0);

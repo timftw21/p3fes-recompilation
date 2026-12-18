@@ -4,8 +4,6 @@
 // calls, hardware registers, COP0). The kernel binding (src/system/kernel.cpp) installs the handlers; a hook
 // with none stops the run with a named reason. Nothing here decodes or interprets guest instructions.
 
-#include <atomic>
-
 #include "cpu/context.h"
 #include "cpu/stop.h"
 
@@ -23,7 +21,7 @@ struct FunctionEntry {
 void set_function_table(const FunctionEntry* entries, size_t count);
 const FunctionEntry* function_table(size_t& count);
 // Binary search for a call target; null when the address is not a verified target.
-GuestFn lookup_function(u32 address);
+P3FES_API GuestFn lookup_function(u32 address);
 // The start of the function or extra entry at or below `pc` (0 when the table is empty or `pc` is below it): the
 // guest function whose code contains `pc`, for stop reports.
 u32 function_containing(u32 pc);
@@ -31,32 +29,33 @@ u32 function_containing(u32 pc);
 // Called with every indirect call or jump's target when a run asks for the census of them (run --trace-calls): the
 // functions the game reaches through pointers (RenderWare's device and pipeline callbacks, the engine's tables).
 using CallTraceHandler = void (*)(u32 target, u32 pc);
-extern CallTraceHandler g_call_trace;
+extern P3FES_API CallTraceHandler g_call_trace;
 void set_call_trace(CallTraceHandler handler);
 
 // Optional EE-thread hooks for the task scheduler and writes made during a partial time step or a timing audit.
 // A partial step can change guest memory temporarily, but cannot issue a kernel call or an external request.
-extern GuestFn g_frame_hook;
+extern P3FES_API GuestFn g_frame_hook;
 // One notification before each write. Partial stores report just the selected bytes.
 // value holds the little-endian data for up to four bytes, or zero for wider writes.
 using StoreHook = void (*)(u32 address, u32 bytes, u32 pc, u32 value);
-extern StoreHook g_store_hook;
-extern float g_frame_fraction; // zero outside a partial step
+extern P3FES_API StoreHook g_store_hook;
+extern P3FES_API float g_frame_fraction; // zero outside a partial step
 struct FullTickRequired { u32 pc; };
+[[noreturn]] P3FES_API void full_tick_required(u32 pc);
 inline void require_full_tick(u32 pc) {
-    if (__builtin_expect(g_frame_fraction != 0, 0)) throw FullTickRequired{pc};
+    if (__builtin_expect(g_frame_fraction != 0, 0)) full_tick_required(pc);
 }
 
 // The function an indirect call or jump goes to; stops with UnknownIndirectTarget at `pc` for an address that
 // is not a verified target.
 inline GuestFn resolve_function(u32 target, u32 pc) {
     GuestFn function = lookup_function(target);
-    if (__builtin_expect(function == nullptr, 0)) stop(StopReason::UnknownIndirectTarget, pc, target);
+    if (__builtin_expect(function == nullptr, 0)) unknown_target(pc, target);
     if (__builtin_expect(g_call_trace != nullptr, 0)) g_call_trace(target, pc);
     return function;
 }
 
-[[noreturn]] __attribute__((cold, noinline)) void stop_return_mismatch(u32 pc, u32 expected, u32 actual);
+[[noreturn]] __attribute__((cold, noinline)) P3FES_API void stop_return_mismatch(u32 pc, u32 expected, u32 actual);
 
 // Virtual time: one loop back-edge stands for this many EE cycles (294.912 MHz). Back-edges are the only way
 // guest code can wait without a kernel call, so counting them makes time advance in busy-wait loops, and does so
@@ -73,11 +72,11 @@ inline constexpr u32 kCyclesPerBackEdge = 16;
 // returns, as a thread switch or an interrupt return does on the real machine.
 using SafePointHandler = void (*)(Context& c, u32 pc);
 void set_safe_point_handler(SafePointHandler handler);
-__attribute__((cold, noinline)) void safe_point(Context& c, u32 pc);
+__attribute__((cold, noinline)) P3FES_API void safe_point(Context& c, u32 pc);
 // A watchdog can stop the EE at a safe point even while the scheduler is changing contexts.
-extern std::atomic<bool> g_stop_requested;
+extern P3FES_API bool g_stop_requested;
 void request_stop();
-inline bool stop_requested() { return g_stop_requested.load(std::memory_order_relaxed); }
+inline bool stop_requested() { return __atomic_load_n(&g_stop_requested, __ATOMIC_RELAXED); }
 // Clears a request (a watchdog that is disarmed).
 void clear_stop_request();
 
@@ -86,10 +85,10 @@ void clear_stop_request();
 // stops with UnboundKernelCall naming the number, its PS2SDK name, the caller and the thread.
 using SyscallHandler = bool (*)(Context& c, s32 number, u32 pc);  // false: not bound
 void set_syscall_handler(SyscallHandler handler);
-void syscall(Context& c, u32 pc);
+P3FES_API void syscall(Context& c, u32 pc);
 
 // A load or store whose address the analysis proved is a hardware register.
-[[noreturn]] __attribute__((cold, noinline)) void hardware_access(u32 pc, u32 address, u32 size, bool store);
+[[noreturn]] __attribute__((cold, noinline)) P3FES_API void hardware_access(u32 pc, u32 address, u32 size, bool store);
 
 // A word load or store the analysis proved is an EE timer register (T0-T3 at 0x10000000 + 0x800 * n: COUNT +0,
 // MODE +0x10, COMP +0x20, HOLD +0x30; the kseg mirrors too). The kernel binding reads the guest clock for a
@@ -98,8 +97,8 @@ void syscall(Context& c, u32 pc);
 using TimerLoadHandler = u32 (*)(Context& c, u32 pc, u32 address);
 using TimerStoreHandler = void (*)(Context& c, u32 pc, u32 address, u32 value);
 void set_timer_handlers(TimerLoadHandler load, TimerStoreHandler store);
-u32 timer_load(Context& c, u32 pc, u32 address);
-void timer_store(Context& c, u32 pc, u32 address, u32 value);
+P3FES_API u32 timer_load(Context& c, u32 pc, u32 address);
+P3FES_API void timer_store(Context& c, u32 pc, u32 address, u32 value);
 
 // A word or doubleword load or store the analysis proved is one of the hardware registers the native services answer
 // themselves (ps2::hardware_hooked: the DMAC's status and control registers and the scratchpad channels 8 and 9, and
@@ -109,34 +108,34 @@ void timer_store(Context& c, u32 pc, u32 address, u32 value);
 using HardwareLoadHandler = u64 (*)(Context& c, u32 pc, u32 address, u32 size);
 using HardwareStoreHandler = void (*)(Context& c, u32 pc, u32 address, u32 size, u64 value);
 void set_hardware_handlers(HardwareLoadHandler load, HardwareStoreHandler store);
-u32 hw_load32(Context& c, u32 pc, u32 address);
-u64 hw_load64(Context& c, u32 pc, u32 address);
-void hw_store32(Context& c, u32 pc, u32 address, u32 value);
-void hw_store64(Context& c, u32 pc, u32 address, u64 value);
+P3FES_API u32 hw_load32(Context& c, u32 pc, u32 address);
+P3FES_API u64 hw_load64(Context& c, u32 pc, u32 address);
+P3FES_API void hw_store32(Context& c, u32 pc, u32 address, u32 value);
+P3FES_API void hw_store64(Context& c, u32 pc, u32 address, u64 value);
 
 // What the generated thunk of an identified but unbound library function does: stop naming it, its caller and
 // the thread (UnboundFunction).
-[[noreturn]] __attribute__((cold, noinline)) void unbound_function(Context& c, u32 address, const char* name);
+[[noreturn]] __attribute__((cold, noinline)) P3FES_API void unbound_function(Context& c, u32 address, const char* name);
 
 // MFC0 reads the COP0 registers the game can see; Count comes from the guest clock when the kernel provides
 // one (otherwise it counts up on every read).
 using CountHandler = u32 (*)(Context& c);
 void set_count_handler(CountHandler handler);
-u32 mfc0(Context& c, unsigned reg, u32 pc = 0, u32 word = 0);
+P3FES_API u32 mfc0(Context& c, unsigned reg, u32 pc = 0, u32 word = 0);
 // MTC0: a write that only changes the coprocessor-usable bits of Status (CU0-CU3, bits 28-31: the game enables VU0's
 // macro mode that way) is stored; any other change to Status, and every other COP0 register, is the kernel's and stops
 // the run (UnsupportedInstruction naming the register). knowledge/kernel_semantics.md K-COP0-STATUS.
-void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value, u32 word = 0);
+P3FES_API void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value, u32 word = 0);
 
 // BC0 tests CPCOND0. The graphics service supplies it while a game is running.
 using Cop0ConditionHandler = bool (*)(Context& c, u32 pc);
 void set_cop0_condition_handler(Cop0ConditionHandler handler);
-bool cop0_condition(Context& c, u32 pc);
+P3FES_API bool cop0_condition(Context& c, u32 pc);
 // BC2 reads whether VU1 is executing a microprogram. Its work runs as native draws.
 inline constexpr bool vu1_busy() { return false; }
 
 // Instructions with no defined behaviour here: ERET, the TLB instructions, VCALLMS, VCALLMSR and the VU0
 // forms nothing reaches.
-[[noreturn]] __attribute__((cold, noinline)) void stop_unsupported(u32 pc, u32 word, const char* name);
+[[noreturn]] __attribute__((cold, noinline)) P3FES_API void stop_unsupported(u32 pc, u32 word, const char* name);
 
 }  // namespace p3fes::cpu

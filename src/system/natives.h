@@ -8,8 +8,10 @@
 // To bind another function: add the name to P3FES_NATIVES, define it in natives.cpp (or another file of
 // src/system), and add the row.
 
+#ifndef P3FES_MODULE
 #include <span>
 #include <string_view>
+#endif
 
 #include "cpu/context.h"
 
@@ -154,6 +156,7 @@
 
 namespace p3fes::system {
 
+#ifndef P3FES_MODULE
 using NativeFn = void (*)(cpu::Context&);
 
 struct NativeEntry {
@@ -163,21 +166,29 @@ struct NativeEntry {
 
 std::span<const NativeEntry> native_table();
 const NativeEntry* find_native(std::string_view name);
+#endif
 
 // Additional display steps only (system/frame_rate.cpp). The translated code calls these
 // to evaluate continuous motion without advancing gameplay or input.
 namespace motion {
-u32 camera_turn(u32 degrees);
-u32 steering_reference(u32 yaw);
-void steer(u32 pad);
-u32 transition_phase(u32 phase, u32 clip);
-bool shadow_pose(u32 model);
-bool reuse_pose(u32 model, u32 caller, bool skip_update);
-void panel_clock(u32 panel);
-u64 panel_units(u64 ticks, bool duration);
-u32 panel_slide(u64 tick, int delay, int duration, int distance);
-u64 fade_product(u64 product, bool screen);
+P3FES_API u32 camera_turn(u32 degrees);
+P3FES_API u32 steering_reference(u32 yaw);
+P3FES_API void steer(u32 pad);
+P3FES_API u32 transition_phase(u32 phase, u32 clip);
+P3FES_API bool shadow_pose(u32 model);
+P3FES_API bool reuse_pose(u32 model, u32 caller, bool skip_update);
+P3FES_API void panel_clock(u32 panel);
+P3FES_API u64 panel_units(u64 ticks, bool duration);
+P3FES_API u32 panel_slide(u64 tick, int delay, int duration, int distance);
+P3FES_API u64 fade_product(u64 product, bool screen);
 } // namespace motion
+
+// Keep profiling and its exception cleanup on the host side.
+namespace profiled {
+#define P3FES_DECLARE_PROFILED(name) P3FES_API void name(cpu::Context& c);
+P3FES_NATIVES(P3FES_DECLARE_PROFILED)
+#undef P3FES_DECLARE_PROFILED
+}
 
 namespace natives {
 #define P3FES_DECLARE_NATIVE(name) void name(cpu::Context& c);

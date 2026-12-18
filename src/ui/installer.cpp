@@ -36,6 +36,12 @@ std::string region_of(std::string_view boot) {
 } // namespace
 
 Installer::Installer(SDL_Window* window, InstallerOptions options) : window_(window), options_(std::move(options)) {
+#ifdef P3FES_PLAYER
+    destination_ = options_.target_folder;
+    options_.copy_only = false;
+    for (const char* label : {"Check disc image", "Copy and verify disc", "Translate game code", "Compile for Windows", "Finish installation"})
+        steps_.push_back({label, {}, {}});
+#else
     steps_ = {{"Check the disc image", {}, {}}, {"Copy the disc image and check it", {}, {}}};
     if (!options_.copy_only && options_.run_steps) {
         steps_.push_back({"Self-test the tool", {}, {}});
@@ -43,6 +49,7 @@ Installer::Installer(SDL_Window* window, InstallerOptions options) : window_(win
         steps_.push_back({"Record what the game contains", {}, {}});
         steps_.push_back({"Translate the game's code", {}, {}});
     }
+#endif
 }
 
 Installer::~Installer() {
@@ -107,7 +114,11 @@ bool Installer::check_source(const fs::path& source, std::string& problem) {
 bool Installer::copy_image(const fs::path& source, fs::path& installed, std::string& problem) {
     std::error_code ec;
     fs::create_directories(options_.target_folder, ec);
+#ifdef P3FES_PLAYER
+    installed = options_.target_folder / "disc.iso";
+#else
     installed = options_.target_folder / source.filename();
+#endif
     const u64 size = fs::file_size(source, ec);
     // The same file already in place needs no copy, only its check.
     const bool in_place = fs::exists(installed, ec) && fs::equivalent(installed, source, ec);
@@ -121,7 +132,8 @@ bool Installer::copy_image(const fs::path& source, fs::path& installed, std::str
     }
     try {
         const InputFile in(source);
-        const fs::path part = installed.string() + ".part";
+        fs::path part = installed;
+        part += ".part";
         std::unique_ptr<OutputFile> out;
         if (!in_place) out = std::make_unique<OutputFile>(part);
         Sha256 hash;
@@ -129,7 +141,7 @@ bool Installer::copy_image(const fs::path& source, fs::path& installed, std::str
         for (u64 at = 0; at < size; at += buffer.size()) {
             if (cancel_.load()) {
                 out.reset();
-                fs::remove(part, ec);
+                if (!in_place) fs::remove(part, ec);
                 problem = "Cancelled.";
                 return false;
             }
@@ -143,11 +155,10 @@ bool Installer::copy_image(const fs::path& source, fs::path& installed, std::str
         out.reset();
         const std::string digest = hex(hash.finish());
         if (!options_.copy_only && digest != supported::kIsoSha256) {
-            fs::remove(part, ec);
+            if (!in_place) fs::remove(part, ec);
             problem = std::format(
-                "The image's SHA-256 is {} but the supported disc (Redump 4125) is {}. The dump is damaged or "
-                "modified, so the game could not be recompiled from it reliably. Dump the disc again, or "
-                "pick the Redump image.",
+                "The disc image is damaged or modified. Its SHA-256 starts with {} and the supported "
+                "disc starts with {}. Make a fresh image of your US disc.",
                 digest.substr(0, 16) + "...", std::string(supported::kIsoSha256).substr(0, 16) + "...");
             return false;
         }
@@ -164,6 +175,7 @@ bool Installer::copy_image(const fs::path& source, fs::path& installed, std::str
     return true;
 }
 
+#ifndef P3FES_PLAYER
 bool Installer::run_tool(const std::vector<std::string>& arguments, std::string& problem) {
     wchar_t exe_path[MAX_PATH * 2] = {};
     GetModuleFileNameW(nullptr, exe_path, MAX_PATH * 2);
@@ -277,7 +289,7 @@ void Installer::worker(fs::path source) {
     working_.store(false);
 }
 
-void Installer::pick_file() {
+void Installer::pick_file(bool) {
     if (dialog_open_ || working_.load()) return;
     dialog_open_ = true;
     static const SDL_DialogFileFilter filters[] = {{"PS2 disc images", "iso"}, {"All files", "*"}};
@@ -294,7 +306,7 @@ void Installer::pick_file() {
         this, window_, filters, 2, nullptr, false);
 }
 
-void Installer::draw() {
+void Installer::draw(ImGuiHost&) {
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(io.DisplaySize);
@@ -385,6 +397,8 @@ void Installer::draw() {
     ImGui::End();
 }
 
+#endif
+
 int Installer::run() {
     // A Direct3D device of the installer's own (the game's is the renderer's).
     ComPtr<ID3D11Device> device;
@@ -424,7 +438,11 @@ int Installer::run() {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             host.process_event(e);
-            if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
+            if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                if (!dialog_open_.load()) quit = true;
+            }
+            if (e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED)
+                host.set_scale(SDL_GetWindowDisplayScale(window_) * host.base_scale());
         }
         if (options_.exit_when_done && finished_.load()) {
             exit_code = succeeded_.load() ? 0 : 1;
@@ -443,7 +461,7 @@ int Installer::run() {
             const D3D11_VIEWPORT vp{0, 0, static_cast<float>(pw), static_cast<float>(ph), 0, 1};
             context->RSSetViewports(1, &vp);
             host.begin_frame();
-            draw();
+            draw(host);
             host.render(rtv);
             if (options_.exit_when_done && finished_.load() && !options_.screenshot.empty() && !shot_taken &&
                 shown_at && SDL_GetTicks() - shown_at > 600) {

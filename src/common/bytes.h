@@ -2,6 +2,20 @@
 // Integer types, bounds-checked little-endian reads and the Failure exception
 // that every p3fes-tool command reports to the user.
 
+// The installer compiles the player's translated code with Clang's freestanding
+// headers. Only fixed-width values, pointers and CPU state cross the DLL boundary.
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(P3FES_MODULE)
+#define P3FES_API __declspec(dllimport)
+#elif defined(P3FES_PLAYER)
+#define P3FES_API __declspec(dllexport)
+#else
+#define P3FES_API
+#endif
+
+#ifndef P3FES_MODULE
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -16,18 +30,20 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#endif
 
 namespace p3fes {
 
-using u8 = std::uint8_t;
-using u16 = std::uint16_t;
-using u32 = std::uint32_t;
-using u64 = std::uint64_t;
-using s8 = std::int8_t;
-using s16 = std::int16_t;
-using s32 = std::int32_t;
-using s64 = std::int64_t;
+using u8 = uint8_t;
+using u16 = uint16_t;
+using u32 = uint32_t;
+using u64 = uint64_t;
+using s8 = int8_t;
+using s16 = int16_t;
+using s32 = int32_t;
+using s64 = int64_t;
 
+#ifndef P3FES_MODULE
 static_assert(std::endian::native == std::endian::little, "the host and the PS2 are both little-endian");
 
 // A failure the user should read: bad or unsupported files, missing keys, failed checks.
@@ -72,5 +88,7 @@ std::optional<std::vector<u8>> parse_hex(std::string_view text);
 std::string_view c_string(std::span<const u8> bytes);  // text up to the first NUL
 std::string lower(std::string_view text);
 std::string format_size(u64 bytes);                      // e.g. "5.08 GiB"
+
+#endif
 
 }  // namespace p3fes

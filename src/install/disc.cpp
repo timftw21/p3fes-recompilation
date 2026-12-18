@@ -69,11 +69,15 @@ fs::path project_root() {
 #else
     fs::path dir = fs::read_symlink("/proc/self/exe").parent_path();
 #endif
+#ifdef P3FES_PLAYER
+    return dir;
+#else
     for (fs::path p = dir; !p.empty(); p = p.parent_path()) {
         if (fs::exists(p / "DESIGN.txt")) return p;
         if (p == p.parent_path()) break;
     }
     return fs::current_path();
+#endif
 }
 
 fs::path find_iso(const fs::path& root) {

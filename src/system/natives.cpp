@@ -2,11 +2,22 @@
 
 #include <array>
 
+#include "diagnostics/perf_zones.h"
 #include "recompiler/ps2_tables.h"
 #include "system/guest_memory.h"
 #include "system/kernel.h"
 
 namespace p3fes::system {
+
+namespace profiled {
+#define P3FES_DEFINE_PROFILED(name)                                    \
+    void name(cpu::Context& c) {                                      \
+        perf::ZoneScope zone(perf::zone_for_native(#name));           \
+        natives::name(c);                                             \
+    }
+P3FES_NATIVES(P3FES_DEFINE_PROFILED)
+#undef P3FES_DEFINE_PROFILED
+} // namespace profiled
 
 namespace natives {
 

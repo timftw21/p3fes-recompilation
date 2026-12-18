@@ -1,6 +1,6 @@
 @echo off
 rem Builds the project with Clang/LLVM, CMake and Ninja.
-rem Usage: Build.cmd [windows-release ^| windows-debug ^| pgo]
+rem Usage: Build.cmd [windows-release ^| windows-debug ^| windows-setup ^| pgo]
 rem   pgo: trains profile-guided optimization on the benchmark scenarios (DESIGN.txt section 7): builds the
 rem   instrumented windows-pgo-gen preset, runs `p3fes-tool bench` with it (the scenarios' input scripts are local:
 rem   knowledge/bench_scenarios.tsv), merges the profiles into data\local\pgo\p3fes.profdata and builds windows-release,

@@ -17,6 +17,8 @@ struct SDL_Window;
 
 namespace p3fes::ui {
 
+class ImGuiHost;
+
 struct InstallerOptions {
     fs::path root;          // the project folder
     fs::path target_folder; // where the disc image is copied (default: the game folder under root)
@@ -49,8 +51,8 @@ private:
     bool copy_image(const fs::path& source, fs::path& installed, std::string& problem);
     bool run_tool(const std::vector<std::string>& arguments, std::string& problem);
     void set_step(size_t index, InstallerStep::State state, std::string detail = {});
-    void draw();
-    void pick_file();
+    void draw(ImGuiHost& host);
+    void pick_file(bool folder = false);
 
     SDL_Window* window_;
     InstallerOptions options_;
@@ -62,7 +64,11 @@ private:
     std::thread thread_;
     fs::path picked_;
     bool picked_ready_ = false;
-    bool dialog_open_ = false;
+    std::atomic<bool> dialog_open_{false};
+#ifdef P3FES_PLAYER
+    fs::path destination_;
+    bool picking_folder_ = false;
+#endif
 };
 
 } // namespace p3fes::ui

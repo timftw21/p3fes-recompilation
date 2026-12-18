@@ -12,8 +12,6 @@
 // site, that a stop reports. Non-MMI instructions never touch a GPR's upper 64 bits (EE Core User's Manual,
 // general-purpose registers, as recalled; knowledge/fp_semantics.md rule F-INT-UPPER).
 
-#include <bit>
-
 #include "cpu/context.h"
 #include "cpu/layout.h"
 #include "cpu/fpfast.h"
@@ -522,8 +520,8 @@ P3FES_INLINE V128 qfsrv(V128 rs, V128 rt, u32 sa) {
 // Only the low doubleword of rd is written.
 P3FES_INLINE u64 plzcw(V128 rs) {
     const U32x4 v = as<U32x4>(rs);
-    const u32 a = static_cast<u32>(std::countl_zero(v[0] ^ static_cast<u32>(static_cast<s32>(v[0]) >> 31))) - 1;
-    const u32 b = static_cast<u32>(std::countl_zero(v[1] ^ static_cast<u32>(static_cast<s32>(v[1]) >> 31))) - 1;
+    const u32 a = static_cast<u32>(__builtin_clzg(v[0] ^ static_cast<u32>(static_cast<s32>(v[0]) >> 31), 32)) - 1;
+    const u32 b = static_cast<u32>(__builtin_clzg(v[1] ^ static_cast<u32>(static_cast<s32>(v[1]) >> 31), 32)) - 1;
     return static_cast<u64>(a) | (static_cast<u64>(b) << 32);
 }
 

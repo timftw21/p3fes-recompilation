@@ -22,6 +22,8 @@
 
 #if P3FES_HAVE_GUEST
 #include "functions.h"
+#elif P3FES_PLAYER
+#include "setup/module.h"
 #endif
 
 namespace p3fes::ui {
@@ -63,10 +65,20 @@ App::~App() {
 
 bool App::create_window() {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
+    const auto flags = SDL_INIT_VIDEO | SDL_INIT_EVENTS | (options_.install ? 0 : SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
+    if (!SDL_Init(flags)) {
         std::println(stderr, "SDL could not start: {}", SDL_GetError());
         return false;
     }
+#ifdef P3FES_PLAYER
+    if (options_.install) {
+        const float scale = std::max(1.f, SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay()));
+        window_ = SDL_CreateWindow("New Moon Setup", static_cast<int>(760 * scale), static_cast<int>(510 * scale),
+                                   SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if (window_) SDL_SetWindowMinimumSize(window_, 560, 420);
+        return window_ != nullptr;
+    }
+#endif
     window_ = SDL_CreateWindow("New Moon", settings_.display.window_width, settings_.display.window_height,
                                SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window_) {
@@ -98,6 +110,8 @@ void App::check_game_files() {
     status_.extracted = fs::exists(paths_.executable(), ec);
 #if P3FES_HAVE_GUEST
     status_.guest_built = true;
+#elif P3FES_PLAYER
+    status_.guest_built = fs::is_regular_file(paths_.root / "p3fes-guest.dll", ec);
 #endif
 }
 
@@ -533,7 +547,7 @@ void App::stop_game() {
 
 void App::ee_main() {
     try {
-#if P3FES_HAVE_GUEST
+#if P3FES_HAVE_GUEST || P3FES_PLAYER
         const EeImage image = load_executable(paths_);
         system::ProgramOptions program;
         program.real_seconds = 0; // no watchdog: the host clock is the player's
@@ -556,13 +570,18 @@ void App::ee_main() {
         program.services.render_widescreen = effective_widescreen(settings.enhancements);
         program.services.live_fps = &fps_millihz_;
         program.services.live_pad = &live_pad_;
-    program.services.live_audio = true;
+        program.services.live_audio = true;
         program.services.persistent_cards = true;
         program.services.card_directory = memcards_directory();
         program.services.host_clock = true;
         program.services.clock_offset_minutes = offset;
+#if P3FES_PLAYER
+        static const auto module = setup::load_module(paths_.root);
+        system::ProgramOutcome outcome = system::run_program(image, module.table, module.count, module.entry, program);
+#else
         system::ProgramOutcome outcome =
             system::run_program(image, guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008, program);
+#endif
         const system::RunResult& r = outcome.result;
         stop_.stopped = true;
         if (r.stop) {
@@ -807,6 +826,12 @@ int App::run_game_loop() {
 int App::run_installer() {
     InstallerOptions io;
     io.root = paths_.root;
+#ifdef P3FES_PLAYER
+    if (options_.install_copy_only || (options_.install_exit_when_done && options_.install_source.empty())) return 2;
+    if (!options_.install_target.empty()) io.target_folder = fs::absolute(options_.install_target);
+    if (!options_.install_source.empty()) io.source = fs::absolute(options_.install_source);
+    io.exit_when_done = options_.install_exit_when_done;
+#else
     io.target_folder = options_.install_target.empty() ? paths_.root / supported::kGameFolder : options_.install_target;
     io.source = options_.install_source;
     // An image of the supported size already in the game folder is checked and used without asking.
@@ -821,6 +846,7 @@ int App::run_installer() {
                     : !status_.extracted ? "The game files have not been unpacked yet."
                                          : "The game's code has not been translated yet.";
     }
+#endif
     Installer installer(window_, io);
     return installer.run();
 }
@@ -829,6 +855,13 @@ int App::run() {
     if (!create_window()) return 3;
     check_game_files();
     if (options_.install) return run_installer();
+#if P3FES_PLAYER
+    if (!status_.iso_found || !status_.extracted || !status_.guest_built) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "New Moon",
+                                 "Game files are missing. Run New Moon Setup again.", window_);
+        return 1;
+    }
+#else
     if (!status_.iso_found || !status_.extracted) return run_installer();
     if (!status_.guest_built) {
         SDL_ShowSimpleMessageBox(
@@ -838,6 +871,7 @@ int App::run() {
             window_);
         return 1;
     }
+#endif
     return run_game_loop();
 }
 

@@ -14,9 +14,11 @@
 
 New Moon is an unofficial native version of the PlayStation 2 game *Shin Megami Tensei: Persona 3 FES* (North America, SLUS-21621) for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. <i>The game's code is translated to C++ ahead of time, and everything it uses (graphics, sound, movies, input, memory cards, disc access) is reimplemented natively where the game calls it. Nothing emulates PlayStation 2 hardware</i>.
 
-**There are no downloads.** You build the game yourself from your own copy of the disc. Game files and compiled game code are not distributed here. See [Legal](#legal).
+**[Download New Moon Setup for Windows x64](https://github.com/timftw21/p3fes-recompilation/releases/latest/download/NewMoonSetup.exe)** · [Installation instructions](#offline-setup-windows-x64) · [Release notes](https://github.com/timftw21/p3fes-recompilation/releases/latest)
 
-**Early development, with no release yet.** The game starts, plays its opening and has been played into the first days of The Journey. Most of the game has not been tested yet, so expect bugs, missing effects and stops.
+New Moon Setup builds the game offline from your own disc image. The installer contains the project runtime and compiler. All game code and assets come from your copy of the game. See [Legal](#legal).
+
+**Early development.** The game starts, plays its opening and has been played into the first days of The Journey. Most of the game has not been tested yet, so expect bugs, missing effects and stops.
 
 ## Screenshots
 
@@ -39,7 +41,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - **Not affiliated with Atlus, SEGA or Sony.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Atlus Co., Ltd., SEGA Corporation or Sony Interactive Entertainment. *Persona* and *Shin Megami Tensei* are trademarks of Atlus; *PlayStation* is a trademark of Sony Interactive Entertainment. Their names appear here only to identify the game this project works with. *New Moon* is this project's own name and not an Atlus product. The project icon is original artwork.
 - **No game content in this repository.** It holds original source code, third-party libraries under their own licenses, and factual records about the supported disc, used to verify your copy and work with it. These records are file names, sizes, hashes, addresses and instruction statistics. The repository contains no game code, graphics, sound, text, movies or system software.
 - **You need your own copy.** You must own the game and make the disc image from your own disc. Everything made from it, including the unpacked files in `data\local\` and the compiled game in `build\`, stays on your machine.
-- **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local\` or `build\` folders or your disc image either.
+- **Keep your installation private.** Only the standalone setup file is intended for distribution. The installed folder includes the disc copy, extracted executable and translated game module. Do not share that folder, your disc image or your developer build.
 - **No piracy.** Issues and pull requests that ask for, include or link to game files, disc images, BIOS files or builds will be closed. This project does not help anyone obtain the game other than by making an image of a disc they own.
 - **Rights holders:** if you have a concern about this repository, please open an issue or contact the owner through GitHub, and it will be addressed promptly.
 
@@ -74,7 +76,23 @@ This section describes the project's policy. It is not legal advice, and you are
 - Checking higher frame rates and widescreen in more scenes, including battles. See [frame timing and coverage](knowledge/frame_rate.md).
 - Linux through Proton, later. Windows comes first.
 
-## Building the game (Windows x64)
+## Offline setup (Windows x64)
+
+Use Windows 10 or 11 x64 with an AVX2-capable CPU, Direct3D 11 and your own unmodified US Persona 3 FES ISO (SLUS-21621, version 1.00). Allow 5 GB for the installation and another 1 GB of temporary space on the Windows drive.
+
+1. Open `NewMoonSetup.exe` and choose your ISO. The default destination is `%LOCALAPPDATA%\Programs\New Moon`. **Change** lets you select another parent folder. Setup creates a new `New Moon` folder and leaves existing installations alone.
+2. Select **Install**. Setup copies the disc, verifies its SHA-256, then translates and compiles the game on this PC. This can take several minutes. No network connection or developer tools are required.
+3. Select **Play**. Later, open `p3fes.exe` in the installed folder. Press **F1** for Settings.
+
+The installation is portable. To remove it, close the game and delete its folder. Back up `data\user` first to keep your memory cards and settings.
+
+### Building the installer
+
+With the developer tools below and the pinned Windows x64 LLVM 23.1.6 distribution, run `.\Build.cmd windows-setup`. The only release file is `build\setup\release\NewMoonSetup.exe`. No ISO is needed to build it.
+
+The setup preset excludes translated code, generated tests and local performance profiles. [The package list](src/setup/package.cmake) specifies the clean player and import library, project headers, native bindings, SDL, LLVM tools and headers, and notices. Setup builds `p3fes-guest.dll` from the player's verified disc using the bundled tools. The compiler and intermediate files stay in a temporary workspace and are removed when setup exits.
+
+## Building the game from source (Windows x64)
 
 ### What you need
 

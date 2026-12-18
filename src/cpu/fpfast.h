@@ -10,8 +10,6 @@
 
 #include <immintrin.h>
 
-#include <bit>
-
 #include "cpu/ps2float.h"
 
 #define P3FES_FAST inline __attribute__((always_inline))
@@ -22,13 +20,13 @@ namespace p3fes::cpu::fastf {
 P3FES_FAST double widen(u32 f) {
     const u64 sign = static_cast<u64>(f & 0x8000'0000u) << 32;
     const u32 magnitude = f & 0x7FFF'FFFFu;
-    if ((magnitude >> 23) == 0) return std::bit_cast<double>(sign);
-    return std::bit_cast<double>(sign | ((static_cast<u64>(magnitude) << 29) + (u64{896} << 52)));
+    if ((magnitude >> 23) == 0) return __builtin_bit_cast(double, sign);
+    return __builtin_bit_cast(double, sign | ((static_cast<u64>(magnitude) << 29) + (u64{896} << 52)));
 }
 
 // An exact (or already truncated) double as the model's float: truncate, then saturate or flush.
 P3FES_FAST u32 narrow(double d, u8& raised, bool adder = false) {
-    const u64 bits = std::bit_cast<u64>(d);
+    const u64 bits = __builtin_bit_cast(u64, d);
     const u32 sign = static_cast<u32>(bits >> 32) & 0x8000'0000u;
     if ((bits << 1) == 0) return sign;
     const s32 exponent = static_cast<s32>((bits >> 52) & 0x7FF) - 896;
@@ -65,7 +63,7 @@ P3FES_FAST u32 sub(u32 a, u32 b, u8& raised) { return add(a, b ^ ps2f::kSignBit,
 // The products where the multiplier's dropped carry can matter (ps2float.cpp): ps2f::mul, or for a multiplicand whose
 // low 16 bits are zero (1.0, 0.5, a short fraction) the same product with the carry from a table (ps2float.h). Out of
 // line: it is one call on a path that follows a few dozen instructions of tests.
-u32 mul_candidate(u32 a, u32 b, u8& raised);
+P3FES_API u32 mul_candidate(u32 a, u32 b, u8& raised);
 
 P3FES_FAST u32 mul(u32 a, u32 b, u8& raised) {
     if ((b & 0xFFFF) && ((a * b) & 0x7FFFFF) < 0x8000 && (a & 0x7F80'0000) && (b & 0x7F80'0000))

@@ -9,7 +9,9 @@
 // thread's trampoline, which hands the stop to the host side (C++ exceptions never cross stacks, system/fiber.h);
 // there the run's top level turns it into a JSON report and an exit code.
 
+#ifndef P3FES_MODULE
 #include <exception>
+#endif
 
 #include "common/bytes.h"
 #include "cpu/context.h"
@@ -78,6 +80,7 @@ const ExecutionPoint& execution_point();
 // `text` is a short name for the thing involved (a register, kernel call or function), when there is one.
 // `function` is the guest function that was running when it is known, `caller` the address its caller will
 // return to (the link register as of the last write-back) when the reason has one.
+#ifndef P3FES_MODULE
 class GuestStop : public std::exception {
 public:
     GuestStop(StopReason reason, u32 pc, u64 arg0, u64 arg1, std::string_view text);
@@ -98,14 +101,20 @@ public:
 
 [[noreturn]] void stop(StopReason reason, u32 pc, u64 arg0 = 0, u64 arg1 = 0, std::string_view text = {});
 
+#endif
+
+[[noreturn]] P3FES_API void unknown_target(u32 pc, u32 target);
+
 // Cold entry points the helpers in guest.h call.
-[[noreturn]] __attribute__((cold, noinline)) void stop_address_error(u32 pc, u32 address, u32 size, bool store);
-[[noreturn]] __attribute__((cold, noinline)) void stop_integer_overflow(u32 pc, u64 a, u64 b);
-[[noreturn]] __attribute__((cold, noinline)) void stop_trap(u32 pc, u64 a, u64 b);
-[[noreturn]] __attribute__((cold, noinline)) void stop_break(u32 pc, u32 code);
+[[noreturn]] __attribute__((cold, noinline)) P3FES_API void stop_address_error(u32 pc, u32 address, u32 size, bool store);
+[[noreturn]] __attribute__((cold, noinline)) P3FES_API void stop_integer_overflow(u32 pc, u64 a, u64 b);
+[[noreturn]] __attribute__((cold, noinline)) P3FES_API void stop_trap(u32 pc, u64 a, u64 b);
+[[noreturn]] __attribute__((cold, noinline)) P3FES_API void stop_break(u32 pc, u32 code);
 
 // The stop as a JSON object (with a trailing newline). With a context it also lists the registers as of the
 // last point where the stopping function wrote them back.
+#ifndef P3FES_MODULE
 std::string stop_report_json(const GuestStop& stop, const Context* context = nullptr);
+#endif
 
 }  // namespace p3fes::cpu

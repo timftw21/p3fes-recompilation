@@ -1,7 +1,6 @@
 #include "cpu/runtime.h"
 
 #include <algorithm>
-#include <atomic>
 
 #include "recompiler/ps2_tables.h"
 
@@ -22,7 +21,10 @@ Cop0ConditionHandler g_cop0_condition = nullptr;
 
 }  // namespace
 
-std::atomic<bool> g_stop_requested{false};
+[[noreturn]] void full_tick_required(u32 pc) { throw FullTickRequired{pc}; }
+[[noreturn]] void unknown_target(u32 pc, u32 target) { stop(StopReason::UnknownIndirectTarget, pc, target); }
+
+bool g_stop_requested = false;
 CallTraceHandler g_call_trace = nullptr;
 GuestFn g_frame_hook = nullptr;
 StoreHook g_store_hook = nullptr;
@@ -69,12 +71,12 @@ void safe_point(Context& c, u32 pc) {
     }
     // No kernel: only a requested stop matters, and nothing else needs the budget.
     c.budget = kUnlimitedBudget;
-    if (g_stop_requested.load(std::memory_order_relaxed)) stop(StopReason::TimeLimit, pc);
+    if (stop_requested()) stop(StopReason::TimeLimit, pc);
 }
 
-void request_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
+void request_stop() { __atomic_store_n(&g_stop_requested, true, __ATOMIC_RELAXED); }
 
-void clear_stop_request() { g_stop_requested.store(false, std::memory_order_relaxed); }
+void clear_stop_request() { __atomic_store_n(&g_stop_requested, false, __ATOMIC_RELAXED); }
 
 void set_syscall_handler(SyscallHandler handler) { g_syscall_handler = handler; }
 

@@ -49,7 +49,16 @@ Without options it starts the game. F1 opens the settings, F9 captures the next 
 
 } // namespace
 
+// Preserve non-ASCII paths in the installer's --source and --target arguments.
+#ifdef P3FES_PLAYER
+int wmain(int argc, wchar_t** wide) {
+    std::vector<std::string> args;
+    std::vector<const char*> argv;
+    args.reserve(argc);
+    for (int i = 0; i < argc; ++i) argv.push_back(args.emplace_back(p3fes::display(wide[i])).c_str());
+#else
 int main(int argc, char** argv) {
+#endif
     using namespace p3fes;
     connect_output();
     ui::AppOptions options;

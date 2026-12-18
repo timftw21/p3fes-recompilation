@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 
-#include "diagnostics/perf_zones.h"
 #include "recompiler/emit_internal.h"
 
 // Control flow. A guest function becomes one C++ function whose instructions follow in address order, with a
@@ -144,7 +143,7 @@ Reach FunctionEmitter::reach(u32 target, u32 from) {
 
 std::string FunctionEmitter::tail_call(u32 target, u32 from) {
     if (reach(target, from) == Reach::Unknown)
-        return std::format("stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(from), hex32(target));
+        return std::format("unknown_target({}, {});", hex32(from), hex32(target));
     // The callee reads the context: the registers are written back first, and nothing is left to load after.
     callees_.insert(target);
     return std::format("{}[[clang::musttail]] return {}(c);", kWriteBack, function_name(target));
@@ -249,7 +248,7 @@ std::string FunctionEmitter::jump_register_group(u32 pc, const Insn& in, const s
         lines.push_back(std::format("switch ({}) {{", t));
         for (const u32 target_address : targets)
             lines.push_back(std::format("case {}: {}", hex32(target_address), go(target_address, pc, false)));
-        lines.push_back(std::format("default: stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(pc), t));
+        lines.push_back(std::format("default: unknown_target({}, {});", hex32(pc), t));
         lines.push_back("}");
     } else {
         if (primary_) ++state_.report.indirect_dispatches;
@@ -284,7 +283,7 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
             falls = true;
             std::string call =
                 reach(target, pc) == Reach::Unknown
-                    ? std::format("stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(pc), hex32(target))
+                    ? std::format("unknown_target({}, {});", hex32(pc), hex32(target))
                     : std::format("{}{}(c);{}", kWriteBack, function_name(target), kReload);
             // Small steering changes go directly to the matrix setter instead of the turn task.
             if (pc == 0x001e0e30 && target == 0x001ad9e0)
@@ -360,7 +359,7 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
         falls = true;
         const std::string call =
             reach(target, pc) == Reach::Unknown
-                ? std::format("stop(StopReason::UnknownIndirectTarget, {}, {});", hex32(pc), hex32(target))
+                ? std::format("unknown_target({}, {});", hex32(pc), hex32(target))
                 : std::format("{}{}(c);{}", kWriteBack, function_name(target), kReload);
         node_.call_targets.push_back(target);
         callees_.insert(target);
@@ -467,9 +466,7 @@ GeneratedFunction FunctionEmitter::run() {
     // An observed function calls its native first, with the registers it was called with (they are in the context).
     if (primary_ && entry_ == f_.start)
         if (const auto observed = info_.observed.find(f_.start); observed != info_.observed.end())
-            text += std::format("{{ p3fes::perf::ZoneScope zone_(p3fes::perf::Zone::{}); p3fes::system::natives::{}(c); }}\n",
-                                p3fes::perf::kZoneEnumerators[static_cast<size_t>(p3fes::perf::zone_for_native(observed->second->native))],
-                                observed->second->native);
+            text += std::format("p3fes::system::profiled::{}(c);\n", observed->second->native);
     text += assembled.declarations;
     if (!primary_) {
         text += std::format("goto {};\n", label_name(entry_));
@@ -624,9 +621,7 @@ GeneratedFunction emit_thunk(const BindingRow& row, const Function& f, ProgramSt
     state.report.bound_instructions += f.instructions;
     std::string body;
     if (row.kind == "native" || row.kind == "iop") {
-        body = std::format("    p3fes::perf::ZoneScope zone_(p3fes::perf::Zone::{});\n    p3fes::system::natives::{}(c);\n",
-                           p3fes::perf::kZoneEnumerators[static_cast<size_t>(p3fes::perf::zone_for_native(row.native))],
-                           row.native);
+        body = std::format("    p3fes::system::profiled::{}(c);\n", row.native);
         // A partial step can issue draws, but an external effect must wait for the complete tick.
         if (!row.native.starts_with("rw_") && !row.native.starts_with("game_") && row.native != "sky_queue_run")
             body = std::format("    require_full_tick({});\n", hex32(f.start)) + body;

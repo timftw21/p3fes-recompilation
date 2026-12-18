@@ -34,10 +34,10 @@ constexpr unsigned reverse4(unsigned m) {
 // The slow paths, out of line (vu0.cpp). `mul_exact` is the multiplier with the dropped carry for lanes where it
 // matters, `fmac_model` the lane-by-lane model for accumulate operations with an overflow in play; it returns the
 // destination register's new value.
-Lanes mul_exact(__m128i a, __m128i b);
+P3FES_API Lanes mul_exact(__m128i a, __m128i b);
 // ps2f::significand_product (the 48-bit product with the dropped carry) of four pairs of 32-bit values.
-__m256i significand_product4(__m128i a, __m128i b);
-__m128i fmac_model(u8& acc_overflow, Fmac op, bool writes_acc, __m128i old_out, __m128i acc, __m128i s, __m128i t,
+P3FES_API __m256i significand_product4(__m128i a, __m128i b);
+P3FES_API __m128i fmac_model(u8& acc_overflow, Fmac op, bool writes_acc, __m128i old_out, __m128i acc, __m128i s, __m128i t,
                    u8 dest);
 
 P3FES_FAST __m128i load4(const u32* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); }

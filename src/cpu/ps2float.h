@@ -24,7 +24,7 @@ inline u32 flush(u32 v) { return ((v >> 23) & 0xFF) == 0 ? v & kSignBit : v; }
 
 // The 24 by 24 bit multiplier's product of two significands (F-MUL): the plain product, less the carry its
 // radix-four Booth array drops across column 15 when that carry would have changed the result.
-u64 significand_product(u32 a, u32 b);
+P3FES_API u64 significand_product(u32 a, u32 b);
 
 // Whether the dropped carry applies to a multiplicand whose low 16 bits are zero (a power of two, a short fraction:
 // 1.0, 0.5, 129.5), for each value of the multiplier's low 16 bits. Only the low 16 bits of both operands reach column
@@ -35,24 +35,24 @@ struct BoothShortTable {
     u32 words[2048];
     BoothShortTable();
 };
-extern const BoothShortTable kBoothShort;
+extern P3FES_API const BoothShortTable kBoothShort;
 inline bool booth_short_drops(u32 multiplier_low16) {
     return (kBoothShort.words[multiplier_low16 >> 5] >> (multiplier_low16 & 31)) & 1;
 }
 
 // EE arithmetic on raw operands. Each operation ORs its exceptions into `raised`.
-u32 add(u32 a, u32 b, u8& raised);
-u32 sub(u32 a, u32 b, u8& raised);
-u32 mul(u32 a, u32 b, u8& raised);
+P3FES_API u32 add(u32 a, u32 b, u8& raised);
+P3FES_API u32 sub(u32 a, u32 b, u8& raised);
+P3FES_API u32 mul(u32 a, u32 b, u8& raised);
 // A zero divisor gives +/-max (sign from both operands), raising kInvalid for 0/0 and kDivZero otherwise.
-u32 div(u32 a, u32 b, u8& raised);
+P3FES_API u32 div(u32 a, u32 b, u8& raised);
 // sqrt(|x|); the operand sign drives the invalid flag.
-u32 sqrt(u32 x, u8& raised);
+P3FES_API u32 sqrt(u32 x, u8& raised);
 // a / sqrt(|b|); a zero b behaves like div's zero divisor, and kInvalid is raised when b is negative.
-u32 rsqrt(u32 a, u32 b, u8& raised);
+P3FES_API u32 rsqrt(u32 a, u32 b, u8& raised);
 // acc + a * b and acc - a * b with the product truncated to a float first: never fused.
-u32 madd(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false);
-u32 msub(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false);
+P3FES_API u32 madd(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false);
+P3FES_API u32 msub(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false);
 
 // Float to a signed fixed-point integer with `fraction_bits` fraction bits, truncated toward zero and
 // saturated to 0x7FFFFFFF or 0x80000000 (CVT.W.S, VU FTOI0/4/12/15).
@@ -131,18 +131,18 @@ inline u32 cvt_s_w(u32 fs) { return ps2f::from_int(fs); }
 // going to the accumulator. The functions of the same names directly in fpu:: (fpfast.h) are the ones generated
 // code calls.
 namespace exact {
-u32 add_s(u32 fs, u32 ft, u32& status);
-u32 sub_s(u32 fs, u32 ft, u32& status);
-u32 mul_s(u32 fs, u32 ft, u32& status);
-u32 div_s(u32 fs, u32 ft, u32& status);
-u32 sqrt_s(u32 ft, u32& status);
-u32 rsqrt_s(u32 fs, u32 ft, u32& status);
-u32 madd_s(u32 acc, u32 fs, u32 ft, u32& status, bool acc_overflow = false);  // acc + fs * ft
-u32 msub_s(u32 acc, u32 fs, u32 ft, u32& status, bool acc_overflow = false);  // acc - fs * ft
-u32 abs_s(u32 fs, u32& status);
-u32 neg_s(u32 fs, u32& status);
-u32 max_s(u32 fs, u32 ft, u32& status);
-u32 min_s(u32 fs, u32 ft, u32& status);
+P3FES_API u32 add_s(u32 fs, u32 ft, u32& status);
+P3FES_API u32 sub_s(u32 fs, u32 ft, u32& status);
+P3FES_API u32 mul_s(u32 fs, u32 ft, u32& status);
+P3FES_API u32 div_s(u32 fs, u32 ft, u32& status);
+P3FES_API u32 sqrt_s(u32 ft, u32& status);
+P3FES_API u32 rsqrt_s(u32 fs, u32 ft, u32& status);
+P3FES_API u32 madd_s(u32 acc, u32 fs, u32 ft, u32& status, bool acc_overflow = false);  // acc + fs * ft
+P3FES_API u32 msub_s(u32 acc, u32 fs, u32 ft, u32& status, bool acc_overflow = false);  // acc - fs * ft
+P3FES_API u32 abs_s(u32 fs, u32& status);
+P3FES_API u32 neg_s(u32 fs, u32& status);
+P3FES_API u32 max_s(u32 fs, u32 ft, u32& status);
+P3FES_API u32 min_s(u32 fs, u32 ft, u32& status);
 }  // namespace exact
 
 }  // namespace p3fes::cpu::fpu

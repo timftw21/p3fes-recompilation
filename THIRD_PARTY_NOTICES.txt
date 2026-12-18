@@ -45,6 +45,14 @@ Dear ImGui 1.93.0 (core, the SDL3 backend and the Direct3D 11 backend)
             handed to it by src/ui/imgui_shaders.cpp, so nothing is compiled
             at run time.
 
+LLVM 23.1.6 for Windows x64 (offline Setup only)
+  Source:   https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.6
+  Pin:      SHA-256 of clang-cl.exe and lld-link.exe in src/setup/package.cmake
+  Licence:  Apache 2.0 with LLVM exceptions (third_party/llvm/llvm-LICENSE.txt,
+            clang-LICENSE.txt and lld-LICENSE.txt)
+  Used by:  New Moon Setup, to compile and link the player's translated module.
+            The compiler, linker and Clang headers are removed after installation.
+
 Direct3D 11, DXGI and FXC (the Windows SDK's HLSL compiler) come from the Windows SDK and are not redistributed:
   the renderer's HLSL (src/render/shaders/gs.hlsl) and the window's
   (src/ui/shaders/) are compiled by CMake at build time and embedded.
