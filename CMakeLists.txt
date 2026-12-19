@@ -11,6 +11,16 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# All dependencies are ordinary includes. Avoid a separate module scan for
+# every source file, including the generated translation units.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+# Keep a separate PCH per host target because the tool, player and core have
+# different compile definitions. Only cache standard headers common to them.
+set(P3FES_HOST_HEADERS
+    <algorithm> <array> <atomic> <bit> <chrono> <filesystem> <format> <fstream>
+    <functional> <map> <memory> <mutex> <optional> <print> <set> <span>
+    <string> <string_view> <thread> <unordered_map> <vector>)
 
 if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     # clang-cl
@@ -24,7 +34,7 @@ else()
 endif()
 
 # ThinLTO and PGO trained on the benchmark scenarios (DESIGN.txt section 7), for release builds with clang-cl.
-# P3FES_LTO: ThinLTO across every target, three backend jobs a link and a cache in the build folder.
+# P3FES_LTO: ThinLTO for the host, with three backend jobs and a cache in the build folder.
 # P3FES_PGO: AUTO (the default: USE when data/local/pgo/p3fes.profdata exists, else OFF), OFF, GENERATE (an instrumented
 # build that writes .profraw files: the windows-pgo-gen preset, which `Build.cmd pgo` trains on the benchmark) or USE (that
 # merged profile). The profile describes the code it was trained on: after regenerating the guest code or changing the core,
@@ -57,7 +67,14 @@ if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     execute_process(COMMAND ${CMAKE_CXX_COMPILER} /clang:-print-resource-dir
                     OUTPUT_VARIABLE P3FES_CLANG_RESOURCE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
     if(P3FES_LTO)
-        add_compile_options(-flto=thin)
+        # Both executables use the same large guest library. Compile its native
+        # code once at /O2 with the selected profile instead of running the
+        # ThinLTO backend on the same translation again for each executable.
+        add_compile_options($<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,p3fes_guest>>:-flto=thin>)
+        if(CMAKE_GENERATOR MATCHES "Ninja" AND NOT DEFINED CMAKE_JOB_POOL_LINK)
+            set_property(GLOBAL APPEND PROPERTY JOB_POOLS p3fes_link=1)
+            set(CMAKE_JOB_POOL_LINK p3fes_link)
+        endif()
         add_link_options(/opt:lldltojobs=3 /lldltocache:${CMAKE_BINARY_DIR}/lto-cache
                          /lldltocachepolicy:cache_size_bytes=8g:prune_after=168h)
     endif()
@@ -168,6 +185,7 @@ add_library(p3fes_core STATIC
     src/ui/settings.cpp
 )
 target_include_directories(p3fes_core PUBLIC src)
+target_precompile_headers(p3fes_core PRIVATE ${P3FES_HOST_HEADERS})
 set_source_files_properties(src/mods/textures.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/xxhash")
 target_compile_options(p3fes_core PRIVATE ${P3FES_WARNINGS})
 if(WIN32)
@@ -176,7 +194,8 @@ if(WIN32)
         target_compile_definitions(p3fes_core PRIVATE P3FES_EXPORT_RUNTIME=1)
         get_filename_component(compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
         file(TO_CMAKE_PATH "${P3FES_CLANG_RESOURCE_DIR}" resource_dir)
-        set_source_files_properties(src/setup/compiler.cpp PROPERTIES COMPILE_DEFINITIONS
+        # The local toolchain paths are defined only for this source file.
+        set_source_files_properties(src/setup/compiler.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_DEFINITIONS
             "P3FES_COMPILER_BIN=\"${compiler_bin}\";P3FES_COMPILER_INCLUDE=\"${resource_dir}/include\"")
     endif()
 endif()
@@ -264,6 +283,7 @@ add_executable(p3fes-tool
     src/diagnostics/vu1_programs.cpp
 )
 target_link_libraries(p3fes-tool PRIVATE p3fes_core)
+target_precompile_headers(p3fes-tool PRIVATE ${P3FES_HOST_HEADERS})
 target_compile_options(p3fes-tool PRIVATE ${P3FES_WARNINGS})
 if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     # The guest window sits at 16 TiB (src/cpu/layout.h). Without high-entropy ASLR Windows keeps images, heaps
@@ -284,7 +304,8 @@ if(NOT P3FES_PACKAGE AND EXISTS ${P3FES_GENERATED_DIR}/sources.cmake)
     add_library(p3fes_guest STATIC ${P3FES_GUEST_SOURCES})
     target_include_directories(p3fes_guest PUBLIC ${P3FES_GENERATED_DIR})
     target_link_libraries(p3fes_guest PUBLIC p3fes_core)
-    target_precompile_headers(p3fes_guest PRIVATE ${CMAKE_SOURCE_DIR}/src/cpu/guest.h)
+    # Each shard also includes the declarations of all translated functions.
+    target_precompile_headers(p3fes_guest PRIVATE ${CMAKE_SOURCE_DIR}/src/cpu/guest.h ${P3FES_GENERATED_DIR}/functions.h)
     if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
         # Wrapping signed arithmetic, aliasing through the guest window and no fused multiply-add are part of what
         # the generated code means (DESIGN.txt section 2); the float helpers are exact integer code regardless.
@@ -397,6 +418,7 @@ if(WIN32)
         src/ui/presenter.cpp
         src/ui/swapchain.cpp)
     add_dependencies(p3fes p3fes_ui_shaders)
+    target_precompile_headers(p3fes PRIVATE ${P3FES_HOST_HEADERS})
     target_include_directories(p3fes PRIVATE ${P3FES_UI_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/sdl3/include ${CMAKE_SOURCE_DIR}/third_party/stb)
     target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui p3fes_rcheevos winhttp crypt32 shell32
         ${CMAKE_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib)

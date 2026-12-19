@@ -937,3 +937,27 @@ GeForce RTX 5060 Ti, Windows 11, a release build.
   13%, the scalar FPU code 0x004f7560 and 0x004f7470 12%, the matrix code 0x004c2f30 7.5%; `ps2f::div` 3%, the Booth
   array 2%, the mixer 9% headless; tartarus guest 76%). `movie` waits on the FFmpeg worker (61% of the EE thread, about
   0.7 ms a picture at 640 x 448).
+
+## Build time
+
+Measured locally against 644c929 with Clang 23.1.6, three workers and one link at a time.
+
+| Work | Before | After | Time saved |
+| --- | ---: | ---: | ---: |
+| Clean Windows release, including both executables | 372.6 s | 164.8 s | 55.8% |
+| Uncached code mod, including translation and boot through five frames | 111.7 s | 75.5 s | 32.4% |
+
+Both release builds used the same generated sources, CPU checks and PGO profile. Each started in an empty
+build directory with an empty ThinLTO cache. The timer covered toolchain setup, CMake configuration and the
+full Ninja build. Compiling the guest once at `/O2` with PGO lets both executables reuse the native code.
+The host still uses ThinLTO. Combined link time fell from 222.1 s to 32.7 s.
+
+The mod measurement used `run --headless --mods <folder> --frames 5` with a patch that leaves gameplay
+unchanged. Setup uses the same DLL compiler, which now precompiles the CPU headers and function declarations
+and uses Clang `-O1`. This timing excludes copying and verifying the disc. The translator reproduced all 141
+generated files byte for byte. Both builds and their DLLs matched all image and audio fingerprints in the
+`title` and `tartarus` windows.
+
+In three `tartarus` runs per DLL, the median of the frame-time medians was 2.291 ms before and 2.296 ms
+after. The median of the 99th percentiles increased from 2.719 ms to 2.956 ms. These are measurements of
+the 300-frame benchmark window, with frame pacing off.

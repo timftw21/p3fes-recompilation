@@ -61,8 +61,8 @@ struct Job {
         process = info.hProcess;
     }
 
-    bool done() {
-        if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) return false;
+    bool done(DWORD timeout = 0) {
+        if (WaitForSingleObject(process, timeout) == WAIT_TIMEOUT) return false;
         DWORD code = 1;
         GetExitCodeProcess(process, &code);
         CloseHandle(process);
@@ -81,6 +81,11 @@ struct Job {
         }
         return true;
     }
+
+    void wait(const std::atomic<bool>& cancel) {
+        while (!done(25))
+            if (cancel.load()) fail("Installation cancelled.");
+    }
 };
 
 } // namespace
@@ -95,21 +100,30 @@ void compile(const fs::path& root, const fs::path& dir, const std::atomic<bool>&
     if (!GetModuleFileNameW(nullptr, exe, 32768)) fail("Cannot locate the player.");
     const auto lib = fs::path(exe).replace_extension(".lib");
 #endif
+    // The offline DLL has no training profile. Use Clang's shorter optimisation
+    // pipeline here while keeping the same CPU, floating-point and unwind rules.
     const std::wstring flags =
         L"/nologo /c /std:c++latest /X /I\"" + include.native() + L"\" /I\"" + (root / "src").native() +
-        L"\" /I. /DP3FES_MODULE=1 /Zl /GS- /GR- /O2 "
+        L"\" /I. /DP3FES_MODULE=1 /Zl /GS- /GR- /clang:-O1 "
         L"--no-default-config /clang:-ffreestanding /clang:-march=x86-64-v3 /clang:-ffp-contract=off /clang:-fwrapv "
-        L"/clang:-fno-strict-aliasing /clang:-funwind-tables /clang:-fno-caret-diagnostics ";
-    std::vector<fs::path> files{root / "src/setup/module.cpp", "function_table.cpp"};
+        L"/clang:-fno-strict-aliasing /clang:-funwind-tables /clang:-fno-caret-diagnostics "
+        L"/FIcpu/guest.h /FIfunctions.h /Fpguest.pch ";
+    std::vector<fs::path> files{"function_table.cpp"};
     for (unsigned i = 0;; ++i) {
         const fs::path name = std::format("shard_{:04d}.cpp", i);
         if (!fs::is_regular_file(dir / name)) break;
         files.push_back(name);
     }
-    if (files.size() < 3) fail("Translation produced no game functions.");
+    if (files.size() < 2) fail("Translation produced no game functions.");
     std::wstring link = L"/dll /noentry /nodefaultlib /machine:x64 /opt:ref /threads:3 /out:p3fes-guest.dll \"" +
-                        lib.native() + L"\"";
+                        lib.native() + L"\" module.obj";
     Job jobs[3];
+    // Build the module entry and precompile the shared CPU helpers and function
+    // declarations once. The PCH stays in this build's private staging directory.
+    if (cancel.load()) fail("Installation cancelled.");
+    const auto entry = root / "src/setup/module.cpp";
+    jobs[0].start(bin / "clang-cl.exe", dir, flags + L"/Ycfunctions.h \"" + entry.native() + L"\"", dir / "module.log");
+    jobs[0].wait(cancel);
     size_t next = 0, completed = 0;
     while (completed < files.size()) {
         if (cancel.load()) fail("Installation cancelled.");
@@ -120,16 +134,19 @@ void compile(const fs::path& root, const fs::path& dir, const std::atomic<bool>&
             }
             if (job.process || next == files.size()) continue;
             const auto& name = files[next++];
-            job.start(bin / "clang-cl.exe", dir, flags + L"\"" + name.native() + L"\"", dir / name.filename().replace_extension(".log"));
+            job.start(bin / "clang-cl.exe", dir, flags + L"/Yufunctions.h \"" + name.native() + L"\"",
+                      dir / name.filename().replace_extension(".log"));
             link += L" " + name.filename().replace_extension(".obj").native();
         }
-        Sleep(25);
+        // Refill a slot as soon as any compiler exits. Bound the wait for cancellation.
+        HANDLE running[std::size(jobs)];
+        DWORD count = 0;
+        for (const auto& job : jobs)
+            if (job.process) running[count++] = job.process;
+        if (count) WaitForMultipleObjects(count, running, FALSE, 25);
     }
     jobs[0].start(bin / "lld-link.exe", dir, link, dir / "link.log");
-    while (!jobs[0].done()) {
-        if (cancel.load()) fail("Installation cancelled.");
-        Sleep(25);
-    }
+    jobs[0].wait(cancel);
 }
 
 void compile_script(const fs::path& compiler, const fs::path& source, const fs::path& output) {

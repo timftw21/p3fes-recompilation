@@ -111,9 +111,10 @@ P3FES_FAST void update(u32& status, u32 cleared, u8 raised) {
 }
 }  // namespace detail
 
+// Let the optimiser choose where to expand the larger scalar operations.
 // Accumulator overflow is architectural input to the next multiply-add, even when FCR31 is unread.
 template <auto Operation, bool WriteAcc, class... Operands>
-P3FES_FAST u32 acc_op(u8& overflow, u32* status, Operands... operands) {
+inline u32 acc_op(u8& overflow, u32* status, Operands... operands) {
     u8 raised = 0;
     u32 value;
     if constexpr (sizeof...(operands) == 3) value = Operation(operands..., raised, overflow != 0);
@@ -191,15 +192,15 @@ P3FES_FAST u32 min_s(u32 fs, u32 ft, u32& status) {
 
 // The same operations without FCR31's cause and sticky bits, for code that nothing reads them (flags.h): the value
 // is the one above, and the flags the compiler sees are never used.
-P3FES_FAST u32 add_v(u32 fs, u32 ft) {
+inline u32 add_v(u32 fs, u32 ft) {
     u8 raised = 0;
     return fastf::add(fs, ft, raised);
 }
-P3FES_FAST u32 sub_v(u32 fs, u32 ft) {
+inline u32 sub_v(u32 fs, u32 ft) {
     u8 raised = 0;
     return fastf::sub(fs, ft, raised);
 }
-P3FES_FAST u32 mul_v(u32 fs, u32 ft) {
+inline u32 mul_v(u32 fs, u32 ft) {
     u8 raised = 0;
     return fastf::mul(fs, ft, raised);
 }

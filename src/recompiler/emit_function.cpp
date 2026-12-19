@@ -20,11 +20,7 @@ public:
           primary_(entry == f.start), ctx_(ctx), spell_(ctx) {}
 
     GeneratedFunction run();
-    // After run(): the 128-bit registers the function mostly uses as two halves (EmitContext::split).
-    const RegSet& split_choice() const { return split_; }
-    FunctionSummary summary() const {
-        return {writes_, split_, std::vector<u32>(callees_.begin(), callees_.end()), opaque_};
-    }
+    FunctionSummary summary();
 
 private:
     // ---- addresses ----
@@ -68,6 +64,8 @@ private:
         bool opaque = false;
         std::string text;
     };
+    std::vector<Node> statements();
+    bool jump_to_entry() const { return !primary_ || code_.front() != entry_; }
     void edge(u32 target) { node_.edges.push_back(target); }
     // The register locals' declarations, and the statements of the whole body (labels included) with the register
     // tokens turned into names and the write-backs and reloads in place.
@@ -92,7 +90,6 @@ private:
     bool uses_ra0_ = false;
     bool fall_through_noted_ = false;
     const EmitContext& ctx_;
-    RegSet split_;
     std::set<u32> callees_;  // the functions this one calls or tail-calls directly
     bool opaque_ = false;    // it calls through a register or makes a system call
     RegSet writes_;          // every register its text writes
@@ -396,7 +393,7 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
                  "} }"});
 }
 
-GeneratedFunction FunctionEmitter::run() {
+std::vector<FunctionEmitter::Node> FunctionEmitter::statements() {
     for (u32 a = f_.start; a < f_.end; a += 4)
         if (analysis_.is_code(a)) code_.push_back(a);
     if (!f_.continuations.empty()) {
@@ -415,15 +412,13 @@ GeneratedFunction FunctionEmitter::run() {
         }
         std::ranges::sort(code_);
     }
-    const bool jump_to_entry = !primary_ || code_.front() != entry_;
-
     // Which addresses do branches reach? A delay slot reached that way also exists as an ordinary instruction.
     for (const u32 a : code_) {
         const Insn in = insn_at(a);
         if (has_delay_slot(in.op))
             for (const u32 t : internal_targets(a, in)) targets_.insert(t);
     }
-    if (jump_to_entry) targets_.insert(entry_);
+    if (jump_to_entry()) targets_.insert(entry_);
     for (const u32 a : code_)
         if (is_slot(a) && targets_.contains(a)) slot_copies_.insert(a);
     for (const u32 a : code_)
@@ -460,7 +455,27 @@ GeneratedFunction FunctionEmitter::run() {
         writes_ |= node_.fx.writes;
         nodes[i] = std::move(node_);
     }
-    if (jump_to_entry) used_.insert(entry_);
+    return nodes;
+}
+
+// The first pass needs register uses and call edges only. Register reloads
+// cannot be finalised until the summaries of all callees are known.
+FunctionSummary FunctionEmitter::summary() {
+    const auto nodes = statements();
+    RegSet wide, split;
+    std::array<u32, kResCount> halves{}, wholes{};
+    for (const Node& n : nodes) {
+        wide |= n.fx.wide;
+        count_register_uses(n.text, halves, wholes);
+    }
+    for (unsigned res = 0; res < kResFpr; ++res)
+        if (wide.test(res) && halves[res] > wholes[res]) split.set(res);
+    return {writes_, split, std::vector<u32>(callees_.begin(), callees_.end()), opaque_};
+}
+
+GeneratedFunction FunctionEmitter::run() {
+    const auto nodes = statements();
+    if (jump_to_entry()) used_.insert(entry_);
 
     const Assembled assembled = assemble(nodes);
     GeneratedFunction out;
@@ -488,7 +503,7 @@ GeneratedFunction FunctionEmitter::run() {
         if (const auto observed = info_.observed.find(f_.start); observed != info_.observed.end())
             text += std::format("p3fes::system::profiled::{}(c);\n", observed->second->native);
     text += assembled.declarations;
-    if (jump_to_entry) {
+    if (jump_to_entry()) {
         text += std::format("goto {};\n", label_name(entry_));
     }
     text += assembled.body;
@@ -520,11 +535,6 @@ FunctionEmitter::Assembled FunctionEmitter::assemble(const std::vector<Node>& no
         used |= n.fx.reads | n.fx.writes;
         layout.wide |= n.fx.wide;
     }
-    // A register that needs both halves is cheaper as two locals when the code mostly uses one half at a time.
-    std::array<u32, kResCount> halves{}, wholes{};
-    for (const Node& n : nodes) count_register_uses(n.text, halves, wholes);
-    for (unsigned res = 0; res < kResFpr; ++res)
-        if (layout.wide.test(res) && halves[res] > wholes[res]) split_.set(res);
     for (unsigned res = 0; res < kResCount; ++res)
         if (used.test(res)) out.declarations += declare_local(res, layout) + "\n";
     // Which registers may have been written since the function started or since the last write-back, at the start
@@ -547,45 +557,42 @@ FunctionEmitter::Assembled FunctionEmitter::assemble(const std::vector<Node>& no
         }
     }
 
-    // What a node's sync points write back: everything the node or an earlier one may have written.
-    std::vector<RegSet> at_sync(nodes.size());
-    for (size_t i = 0; i < nodes.size(); ++i) at_sync[i] = dirty[i] | nodes[i].fx.writes;
+    // A reload must cover everything this node or a successor can read, write
+    // or write back. Propagate these sets backwards once for the whole graph
+    // instead of walking all reachable nodes separately for each call.
+    std::vector<RegSet> needed(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        dirty[i] |= nodes[i].fx.writes;
+        needed[i] = nodes[i].fx.reads | dirty[i];
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = nodes.size(); i-- > 0;) {
+            const RegSet before = needed[i];
+            for (const u32 target : nodes[i].edges) needed[i] |= needed[index.at(target)];
+            if (needed[i] != before) changed = true;
+        }
+    }
 
     for (size_t i = 0; i < nodes.size(); ++i) {
         if (used_.contains(emitted_[i])) out.body += std::format("{}:;\n", label_name(emitted_[i]));
         std::string writeback, reload;
-        for (unsigned res = 0; res < kResCount; ++res)
-            if (at_sync[i].test(res) && res != kResVf) writeback += writeback_local(res, layout) + " ";
+        if (nodes[i].text.contains(kWriteBack)) {
+            for (unsigned res = 0; res < kResCount; ++res)
+                if (dirty[i].test(res) && res != kResVf) writeback += writeback_local(res, layout) + " ";
+        }
         if (nodes[i].text.contains(kReload)) {
-            // After a call, load again the registers the code that can follow uses or writes back: those some
-            // reachable node reads or writes, and those it may write back because an earlier write left them
-            // dirty. Any other register is not touched again, so its local may stay stale (a write-back of a
-            // register the reload skipped would store the stale value, which is why the second kind is in).
-            RegSet needed = nodes[i].fx.reads | nodes[i].fx.writes | at_sync[i];  // the node's own text goes on too
-            std::vector<bool> seen(nodes.size(), false);
-            std::vector<size_t> pending;
-            const auto visit = [&](size_t node) {
-                if (!seen[node]) {
-                    seen[node] = true;
-                    pending.push_back(node);
-                }
-            };
-            for (const u32 target : nodes[i].edges) visit(index.at(target));
             // Only what the callee can change needs loading again: every other register still holds, in the
             // context, the value the local was just written back with (or never changed).
             RegSet changed;
-            if (nodes[i].opaque) changed.set();
-            for (const u32 target : nodes[i].call_targets) changed |= info_.writes_of_call(target);
-            while (!pending.empty()) {
-                const size_t node = pending.back();
-                pending.pop_back();
-                needed |= nodes[node].fx.reads | nodes[node].fx.writes | at_sync[node];
-                for (const u32 target : nodes[node].edges) visit(index.at(target));
+            if (nodes[i].opaque || nodes[i].call_targets.empty()) {
+                changed.set();
+            } else {
+                for (const u32 target : nodes[i].call_targets) changed |= info_.writes_of_call(target);
             }
-            if (nodes[i].call_targets.empty() && !nodes[i].opaque) changed.set();  // not a call we know
-            needed &= changed;
+            const RegSet reloads = needed[i] & changed;
             for (unsigned res = 0; res < kResCount; ++res)
-                if (needed.test(res)) reload += reload_local(res, layout) + " ";
+                if (reloads.test(res)) reload += reload_local(res, layout) + " ";
         }
         out.body += resolve_tokens(nodes[i].text, layout, writeback, reload);
     }
@@ -595,8 +602,7 @@ FunctionEmitter::Assembled FunctionEmitter::assemble(const std::vector<Node>& no
 }  // namespace
 
 void summarize_functions(ProgramInfo& info) {
-    // A first pass over every function, its text and report discarded, finds out what each does to the
-    // registers and which 128-bit ones it uses by halves.
+    // Find what each function writes and which 128-bit registers it mostly uses by halves.
     for (const auto& [start, f] : info.analysis.functions()) {
         if (const auto bound = info.bound.find(start); bound != info.bound.end()) {
             // A bound function's body is never run: a call to it changes what its row says it writes, or everything
@@ -609,7 +615,6 @@ void summarize_functions(ProgramInfo& info) {
         }
         ProgramState discarded;
         FunctionEmitter first(info, discarded, f, start, info.ctx);
-        first.run();
         info.summaries.emplace(start, first.summary());
     }
     // What a call to a function can change: what it writes and what its callees write, whatever they call.

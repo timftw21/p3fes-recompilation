@@ -20,6 +20,16 @@ New Moon Setup builds the game offline from your own disc image. The installer c
 
 **Early development.** The game starts, plays its opening and has been played into the first days of The Journey. Most of the game has not been tested yet, so expect bugs, missing effects and stops.
 
+## What's new in v0.2.0
+
+Press **F1** to open the larger [Settings window](#game-settings), which now has room for all ten tabs.
+
+- The new **Mods** tab lets you [enable mods](#using-mods), choose their load order and check for conflicts.
+- Sign in to [RetroAchievements](https://retroachievements.org/game/2657) under **Achievements** to earn badges in casual mode. Track progress in Settings and see badge artwork when you unlock an achievement.
+- Under **Enhancements**, enable anisotropic filtering for clearer textures at an angle, or use FXAA and MSAA to smooth jagged edges.
+- **Restart** gets you back into the game faster. An animated indicator shows when the game is restarting and tracks progress if a mod needs compiling.
+- **Clean release builds** took about 55% less time in [local benchmarks](knowledge/README.md#build-time). A first build with an uncached code mod took 32% less time.
+
 ## Screenshots
 
 <p align="center">
@@ -85,6 +95,10 @@ Use Windows 10 or 11 x64 with an AVX2-capable CPU, Direct3D 11 and your own unmo
 3. Select **Play**. Later, open `p3fes.exe` in the installed folder. Press **F1** for Settings.
 
 The installation is portable. To remove it, close the game and delete its folder. Back up `data\user` first to keep your memory cards and settings.
+
+### Updating from v0.1.0
+
+Close the game and back up `data\user` from your old installation. In Setup, select **Change** and choose a different parent folder so the new installation has its own `New Moon` folder. Before launching the new version, copy your backed-up `data\user` folder into the new installation at the same path. Check your saves and settings before removing the old installation.
 
 ### Building the installer
 
