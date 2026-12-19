@@ -415,6 +415,9 @@ public:
     static constexpr u32 kCdvdEvent = 1;
     void signal_event(u32 id);
 
+    // Connect the device when real-time pacing begins, including after a fast restart.
+    void start_live_audio();
+
     // The end of the run: brings the audio to the final virtual time and writes the capture if one was asked for.
     void finish();
 

@@ -135,17 +135,21 @@ Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
         throw;
     }
     g_services = this;
-    if (options.live_audio) {
-        // Play: the audio device's thread renders the mix (system/audio_source.h), starting at the EE's virtual time;
-        // the EE thread only runs the sequencer and posts commands and stream samples.
-        audio->mixer.set_virtual(false);
-        audio->mixer.set_position(audio::Mixer::samples_at(kernel.now()));
-        set_audio_source(
-            [](void* user, float* out, int frames) {
-                static_cast<audio::Mixer*>(user)->pull(out, static_cast<u32>(frames));
-            },
-            &audio->mixer);
-    }
+    if (options.live_audio) start_live_audio();
+}
+
+void Services::start_live_audio() {
+    // Finish the virtual interval before handing the mixer to the audio thread.
+    // Otherwise events posted during boot would play seconds behind the picture.
+    if (!options.live_audio) audio->advance(kernel.now());
+    options.live_audio = true;
+    audio->mixer.set_virtual(false);
+    audio->mixer.set_position(audio::Mixer::samples_at(kernel.now()));
+    set_audio_source(
+        [](void* user, float* out, int frames) {
+            static_cast<audio::Mixer*>(user)->pull(out, static_cast<u32>(frames));
+        },
+        &audio->mixer);
 }
 
 Services::~Services() {

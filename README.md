@@ -131,7 +131,9 @@ To update, close the game, pull the new source and run `.\Install.cmd` again. Yo
 
 ## Game settings
 
-Press **F1** to open settings, or on a controller the **Guide** button or **Back + Start + L1 + R1** together. The game and its sound keep running while settings are open; the game gets the controls back when they close. **Restart** in the settings starts the game again from the beginning. Preferences save automatically to `data\user\settings.json`.
+Press **F1** to open settings, or on a controller the **Guide** button or **Back + Start + L1 + R1** together. The game and its sound keep running while settings are open. The game gets the controls back when they close. Preferences save automatically to `data\user\settings.json`.
+
+Save your progress before choosing **Restart**. New Moon runs the blank part of startup at full speed and shows an animated indicator until the first game frame. If code mods need compiling, the restart screen shows their build progress.
 
 - **Display** lets you choose the window mode, monitor, window size and vertical sync. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
 - **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.

@@ -393,6 +393,7 @@ void App::apply_audio() {
 }
 
 void App::set_overlay_open(bool open) {
+    if (open && overlay_.restarting()) return;
     if (overlay_.is_open() == open) return;
     overlay_.set_open(open);
     if (open) {
@@ -419,7 +420,7 @@ void App::update_cursor() {
 }
 
 void App::update_input() {
-    if (overlay_.is_open() || rebind_control_.load() >= 0) {
+    if (overlay_.is_open() || overlay_.restarting() || rebind_control_.load() >= 0) {
         live_pad_.store_frame({});
         input_.set_rumble({});
         return;
@@ -557,15 +558,26 @@ void App::save_settings_if_changed() {
         overlay_.toast("The settings could not be saved: " + error);
 }
 
-void App::stop_game() {
-    if (!ee_.joinable()) return;
+void App::request_game_stop() {
     cpu::request_stop();
     pacer_.shutdown();
+}
+
+void App::stop_game() {
+    if (!ee_.joinable()) return;
+    request_game_stop();
     ee_.join();
 }
 
 void App::vblank(u64 field) {
-    pacer_.vblank(field);
+    // The game spends several virtual seconds initialising before it submits
+    // a picture. Run those blanks without sleeping on restart. Use the EE's
+    // own output count, so a slow or minimised window never speeds up play.
+    if (fast_boot_ && system::services().frame_rate.outputs) {
+        system::services().start_live_audio();
+        fast_boot_ = false;
+    }
+    if (!fast_boot_) pacer_.vblank(field);
     achievements_.frame(field == 1);
 }
 
@@ -600,7 +612,7 @@ void App::ee_main() {
         program.services.render_widescreen = effective_widescreen(settings.enhancements);
         program.services.live_fps = &fps_millihz_;
         program.services.live_pad = &live_pad_;
-        program.services.live_audio = true;
+        program.services.live_audio = !fast_boot_;
         program.services.persistent_cards = true;
         program.services.card_directory = memcards_directory();
         program.services.host_clock = true;
@@ -649,15 +661,12 @@ void App::ee_main() {
     ee_done_.store(true);
 }
 
-// Restart game (the overlay): the running game stops at its next safe point and its services close (the renderer, the
-// mixer's source, the cards' files), then a new run boots from the executable's entry as at launch, drawing on the
-// window's device. What the console reads at the start (its clock and date notation) comes from the settings again.
+// The previous run has stopped and released the renderer, mixer and cards.
+// Keep the window's device available to the status screen during mod preparation.
 void App::restart_game() {
-    set_overlay_open(false);
-    stop_game();
+    presenter_.compose_standalone();
     {
         std::lock_guard lock(mutex_);
-        overlay_.set_stop_visible(false);
         stop_ = StopInfo{};
     }
     ee_done_.store(false);
@@ -666,11 +675,11 @@ void App::restart_game() {
     live_pad_.store_rumble({});
     live_pad_.mode.store(0x41); // digital until the game selects analog again
     input_.set_rumble({});
-    next_device_ = presenter_.lend_device();
     start_game();
 }
 
 void App::start_game() {
+    const bool restarting = overlay_.restarting();
     std::vector<std::string> selected;
     {
         std::lock_guard lock(mutex_);
@@ -691,13 +700,17 @@ void App::start_game() {
                 return setup::build_mods(paths_, loaded.patches, quit_, progress);
             });
             int last_percent = -2;
-            while (build.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+            while (build.wait_for(std::chrono::milliseconds(restarting ? 16 : 50)) != std::future_status::ready) {
+                bool quit = false;
                 SDL_Event event;
-                while (SDL_PollEvent(&event)) {
-                    if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) request_quit();
-                    else input_.handle_event(event);
-                }
+                while (SDL_PollEvent(&event)) handle_event(event, quit);
+                if (quit) request_quit();
                 const int percent = int(progress.load() * 100);
+                if (restarting) {
+                    overlay_.set_restart(percent < 0 ? Overlay::RestartStage::LoadingMods : Overlay::RestartStage::BuildingMods,
+                                         percent);
+                    presenter_.compose_standalone();
+                }
                 if (percent == last_percent) continue;
                 last_percent = percent;
                 SDL_SetWindowTitle(window_, percent < 0 ? "New Moon | Loading mods" :
@@ -716,6 +729,11 @@ void App::start_game() {
         std::lock_guard lock(mutex_);
         active_mods_ = std::move(loaded);
     }
+    if (restarting) {
+        overlay_.set_restart(Overlay::RestartStage::Starting);
+        next_device_ = presenter_.lend_device();
+    }
+    fast_boot_ = restarting;
     cpu::clear_stop_request();
     ee_running_.store(true);
     ee_ = std::thread([this] { ee_main(); });
@@ -752,6 +770,7 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
         j.key("restart")
             .begin_object()
             .field("at_seconds", restart.at)
+            .field("first_frame_ms", restart.first_frame_ms)
             .field("game_presents_after", presenter_.game_presents() - restart.presents)
             .end_object();
     j.field("game_presents", presenter_.game_presents()).field("frames_composed", presenter_.frames_composed());
@@ -805,11 +824,19 @@ int App::run_game_loop() {
         if (quit_.load()) quit = true;
         if (options_.smoke_restart_at > 0 && restart_check.at < 0 && seconds_since(started) >= options_.smoke_restart_at)
             request_restart(), restart_check.at = seconds_since(started);
-        if (restart_.exchange(false) && !quit) {
-            if (options_.smoke_restart_at > 0) restart_check.presents = presenter_.game_presents();
-            restart_game();
+        if (restart_.exchange(false) && !quit && !overlay_.restarting()) {
+            // Keep pumping events and presenting while the old run drains.
+            overlay_.set_restart(Overlay::RestartStage::Stopping);
+            overlay_.set_stop_visible(false);
+            set_overlay_open(false);
+            cancel_rebind();
+            presenter_.request_redraw();
+            request_game_stop();
             stop_shown = false;
         }
+        if (restart_check.at >= 0 && restart_check.first_frame_ms < 0 && !overlay_.restarting() &&
+            presenter_.game_presents() > restart_check.presents)
+            restart_check.first_frame_ms = (seconds_since(started) - restart_check.at) * 1000;
         if (input_.overlay_shortcut()) set_overlay_open(!overlay_.is_open());
         // The overlay is composed on the render thread. SDL text input belongs to this thread.
         const bool typing = overlay_.wants_text();
@@ -830,13 +857,17 @@ int App::run_game_loop() {
             last_save_check = std::chrono::steady_clock::now();
             save_settings_if_changed();
         }
-        if (!presenter_.renderer_alive()) presenter_.compose_standalone();
-
         if (ee_done_.load() && !stop_shown) {
-            stop_shown = true;
             if (ee_.joinable()) ee_.join();
             presenter_.run_ended();
             presenter_.request_redraw();
+            if (overlay_.restart_stage() == Overlay::RestartStage::Stopping && !quit) {
+                restart_check.presents = presenter_.game_presents();
+                restart_game();
+                continue;
+            }
+            overlay_.set_restart(Overlay::RestartStage::None);
+            stop_shown = true;
             if (stop_.user_quit) {
                 quit = true;
             } else if (!presenter_.has_device() && options_.smoke_seconds <= 0) {
@@ -849,6 +880,7 @@ int App::run_game_loop() {
                 if (overlay_.is_open()) overlay_.set_open(false);
             }
         }
+        if (!presenter_.renderer_alive()) presenter_.compose_standalone();
 
         if (options_.smoke_captures && !smoke_captured && seconds_since(started) >= options_.smoke_captures_at) {
             smoke_captured = true;

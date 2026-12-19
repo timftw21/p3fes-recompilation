@@ -28,6 +28,13 @@ public:
     bool is_open() const { return open_.load(); }
     void set_open(bool open) { open_.store(open); }
     void set_stop_visible(bool visible) { stop_visible_.store(visible); }
+    enum class RestartStage { None, Stopping, LoadingMods, BuildingMods, Starting };
+    void set_restart(RestartStage stage, int percent = 0) {
+        build_percent_.store(percent);
+        restart_stage_.store(stage);
+    }
+    RestartStage restart_stage() const { return restart_stage_.load(); }
+    bool restarting() const { return restart_stage() != RestartStage::None; }
     void select_tab(int index) {
         selected_tab_.store(index);
     } // the next frame shows this tab (0 display ... 9 mods)
@@ -48,6 +55,7 @@ private:
     void draw_settings();
     void title_bar(float height, const char* what);
     void draw_stop();
+    void draw_restart(RestartStage stage);
     void draw_toast();
     void draw_achievement();
     void draw_badge(const std::string& url, bool priority);
@@ -66,6 +74,8 @@ private:
     App& app_;
     ImGuiHost host_;
     std::atomic<bool> open_{false}, stop_visible_{false};
+    std::atomic<RestartStage> restart_stage_{RestartStage::None};
+    std::atomic<int> build_percent_{0};
     std::atomic<int> selected_tab_{-1};
     int current_tab_ = -1; // the tab drawn last, -1 while the settings are closed (render thread)
     std::mutex toast_mutex_;

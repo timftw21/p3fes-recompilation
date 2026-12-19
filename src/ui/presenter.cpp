@@ -159,7 +159,13 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame, bool wait_fo
             if (fit_w >= 1 && gw > fit_w) gh = std::max<u32>(1, static_cast<u32>(static_cast<u64>(gh) * fit_w / gw)), gw = fit_w;
         }
         if (have_size && ensure_game_texture(gw, gh)) {
-            if (renderer->draw_presented(game_rtv_.Get(), gw, gh)) have_game_ = true;
+            if (renderer->draw_presented(game_rtv_.Get(), gw, gh)) {
+                have_game_ = true;
+                // Only the new run can be in Starting. A late frame from the
+                // old renderer or a skipped composition must not end the screen.
+                if (app_.overlay().restart_stage() == Overlay::RestartStage::Starting)
+                    app_.overlay().set_restart(Overlay::RestartStage::None);
+            }
         }
         ID3D11RenderTargetView* rtv = chain_.rtv();
         context_->OMSetRenderTargets(1, &rtv, nullptr);
@@ -318,6 +324,13 @@ void Presenter::renderer_closed() {
 
 void* Presenter::lend_device() {
     std::lock_guard lock(app_.ui_mutex());
+    // A queued frame and timing history belong to the previous run.
+    have_game_ = false;
+    game_pending_.store(false);
+    last_present_ms_ = 0;
+    next_frame_ns_ = next_overlay_ns_ = 0;
+    paced_millihz_ = 0;
+    stats_ = {};
     if (!device_) return nullptr;
     lent_.store(true);
     return device_.Get();
@@ -329,7 +342,8 @@ bool Presenter::compose_standalone() {
     if (lent_.load()) return true; // the next run's renderer has the context
     // The SDL thread's loop comes back every few milliseconds; with the settings or the stop window open it waits for
     // the display, so they are composed once a refresh here too.
-    if (dirty_.exchange(false) || app_.overlay().wants_frames()) compose(nullptr, false, app_.overlay().wants_event());
+    if (dirty_.exchange(false) || app_.overlay().wants_frames())
+        compose(nullptr, false, app_.overlay().wants_event() || app_.overlay().restarting());
     return true;
 }
 

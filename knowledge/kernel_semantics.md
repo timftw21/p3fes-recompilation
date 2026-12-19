@@ -193,9 +193,9 @@ Headless and benchmark runs have no pacer: everything above holds exactly. In pl
   of catch-up blanks. The virtual clock is unchanged (it counts what the guest does and jumps to the next event when
   every thread waits), so the guest cannot tell a slept blank from a busy one. Source: DESIGN.txt section 3 ("Frame
   pacing"); the one-period hitch threshold is **own choice**.
-- **K-FRAME-RATE** The game shows a new frame every second blank (29.97 Hz) because of K-INTC-CHAIN, not the pacer,
-  which only holds the blanks at 59.94 Hz. Headless, 1,500 presents take 3,390 blanks (the boot's first 187 show
-  nothing). RenderWare's own flip limiter (the byte at gp - 0x4390, read by 0x004d47f0) stays 0: only 0x004d6a50 writes
+- **K-FRAME-RATE** K-INTC-CHAIN makes the game show a new frame every second blank (29.97 Hz). The pacer holds
+  the blanks at 59.94 Hz. In `run --headless --frames 5` the first frame arrives at blank 366 (6.10 virtual seconds).
+  RenderWare's own flip limiter (the byte at gp - 0x4390, read by 0x004d47f0) stays 0: only 0x004d6a50 writes
   it, with 0. Higher frame rates belong to the enhancement behind the Original switch (DESIGN.txt section 12).
   **observed**.
 - **K-PAUSE** Nothing pauses the game: it runs on while the settings overlay is open (the owner's choice, 2026-12-10;
@@ -207,15 +207,16 @@ Headless and benchmark runs have no pacer: everything above holds exactly. In pl
   the game's presents and are composed by themselves only when the game has shown nothing for 100 ms (the boot, a load).
   The overlay's memory card jobs hold the cards' lock (S-MC2-PERSISTENT). `FramePacer::shutdown()` stops the pacing at
   the end of the run. Source: DESIGN.txt section 11; own implementation.
-- **K-RESTART** The overlay's Restart (after a confirmation) stops the run as Quit does (a stop request, taken at
-  the next safe point; the services, the renderer, the mixer's source and the cards' files close), then boots a new run
-  in the same process from the executable's entry: a new arena, kernel and services, the pacer `reset()`, port 1 back
-  to digital, and the settings read again (K-CONFIG, the scale and widescreen). The new renderer draws on the window's
-  D3D11 device (`RendererOptions::device`, its immediate context cleared first), so the swap chain, the last picture and
-  the overlay stay; the window composes nothing between the old renderer's close and the new one's first tick
-  (`Presenter::lend_device`). `p3fes --smoke-test 22 --smoke-restart 10`: the second run held 59.94 blanks a second
-  with no hitch and composed 176 presents in its 12 seconds, where a fresh 12-second run composes 172, and showed the
-  same Atlus logo. Source: own implementation.
+- **K-RESTART** Restart requests a stop at the next safe point. The window continues processing events while the
+  services, renderer, mixer and card files close. After the EE thread ends, the window draws the restart indicator
+  and mod progress on its own device. The new renderer takes over the same D3D11 device after mod preparation.
+  Its first successful draw of a new game picture clears the indicator. A failed start returns to the stop window.
+  The new run starts at the executable entry with a fresh arena, kernel, services, digital pad and updated settings.
+  On restart alone, the game runs the blanks before the first picture without waiting on the host. The guest clock,
+  interrupts and achievement checks still run at every blank. Audio advances on the virtual clock. The first blank
+  after the EE submits a visible frame connects the mixer at that sample position and anchors K-PACE. Using the EE
+  output count keeps the schedule independent of window visibility or GPU delays. `--smoke-restart` reports the
+  observed time from request to first new game present in `restart.first_frame_ms` (−1 if none was seen).
 - **K-CONFIG** The system configuration comes from the settings when the game starts: the time zone offset into
   `GetOsdConfigParam`'s word (K-OSD-LAYOUT), language English and screen 4:3 fixed, and the date and time notation into
   bits 12-15 of `Kernel::osd_config2`, whose upper bytes hold version 2 and the language (PS2SDK's `Config2Param`). The

@@ -221,7 +221,7 @@ void Overlay::toast(const std::string& message) {
 
 bool Overlay::wants_frames() const {
     const auto now = SDL_GetTicks();
-    return open_.load() || stop_visible_.load() || now < toast_until_ms_.load() ||
+    return restarting() || open_.load() || stop_visible_.load() || now < toast_until_ms_.load() ||
            now < achievement_until_ms_.load() || app_.achievements().has_notice();
 }
 
@@ -252,6 +252,11 @@ void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11R
     else
         ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     host_.begin_frame();
+    if (const auto stage = restart_stage(); stage != RestartStage::None) {
+        draw_restart(stage);
+        host_.render(target);
+        return;
+    }
     if (stats) draw_stats();
     if (open_.load()) draw_settings();
     typing_ = ImGui::GetIO().WantTextInput;
@@ -404,6 +409,41 @@ void Overlay::draw_stats() {
     ImGui::End();
     ImGui::PopFont();
     ImGui::PopStyleVar(2);
+}
+
+// Use host time for the spinner. The guest clock stops and resets during this screen.
+void Overlay::draw_restart(RestartStage stage) {
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const ImVec2 center(std::floor(size.x * 0.5f), std::floor(size.y * 0.5f - em()));
+    const float radius = std::round(em() * 1.7f);
+    const float thickness = std::max(2.0f, std::round(em() * 0.15f));
+    const ImU32 top = IM_COL32(25, 27, 40, 255), bottom = IM_COL32(13, 14, 20, 255);
+    draw->AddRectFilledMultiColor(ImVec2(0, 0), size, top, top, bottom, bottom);
+    draw->AddCircle(center, radius, IM_COL32(55, 59, 81, 255), 0, thickness);
+    const float angle = float(std::fmod(ImGui::GetTime(), 1.0)) * 2.0f * std::numbers::pi_v<float>;
+    draw->PathArcTo(center, radius, angle, angle + 1.5f);
+    draw->PathStroke(ImGui::GetColorU32(ImGuiCol_CheckMark), thickness);
+
+    const float side = std::round(em() * 2.5f);
+    const float scale = ImGui::GetIO().DisplayFramebufferScale.x;
+    if (auto* icon = host_.icon(static_cast<u32>(std::round(side * scale)))) {
+        const ImVec2 at(std::floor(center.x - side / 2), std::floor(center.y - side / 2));
+        draw->AddImage(reinterpret_cast<ImTextureID>(icon), at, ImVec2(at.x + side, at.y + side));
+    }
+    const auto centered = [&](float y, ImGuiCol color, const char* label) {
+        const float x = std::floor(center.x - ImGui::CalcTextSize(label).x * 0.5f);
+        draw->AddText(ImVec2(x, y), ImGui::GetColorU32(color), label);
+    };
+    const float y = center.y + radius + em() * 0.85f;
+    ImGui::PushFont(heading_font(), ImGui::GetStyle().FontSizeBase * 1.2f);
+    centered(y, ImGuiCol_Text, "Restarting game");
+    ImGui::PopFont();
+    if (stage == RestartStage::LoadingMods)
+        centered(y + em() * 1.6f, ImGuiCol_TextDisabled, "Loading mods");
+    if (stage == RestartStage::BuildingMods)
+        centered(y + em() * 1.6f, ImGuiCol_TextDisabled,
+                 std::format("Building mods | {}%", build_percent_.load()).c_str());
 }
 
 void Overlay::draw_stop() {

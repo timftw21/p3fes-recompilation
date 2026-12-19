@@ -150,6 +150,7 @@ private:
     void update_input();
     void start_game();
     void ee_main();
+    void request_game_stop();
     void stop_game();
     void restart_game();
     int run_game_loop();
@@ -164,6 +165,7 @@ private:
     struct RestartCheck {
         double at = -1;     // host seconds into the test (-1: no restart)
         u64 presents = 0;   // the game's presents before it
+        double first_frame_ms = -1;
     };
     void write_smoke_report(int code, const std::string& screenshot, double rate, double seconds,
                             const OverlayCheck& overlay, const RestartCheck& restart);
@@ -202,6 +204,7 @@ private:
     Presenter presenter_;
 
     std::thread ee_;
+    bool fast_boot_ = false; // EE thread only after launch, until the first picture on restart
     void* next_device_ = nullptr; // the window's device for the next run's renderer (a restart); set before ee_ starts
     std::atomic<bool> ee_running_{false}, ee_done_{false};
     StopInfo stop_;
