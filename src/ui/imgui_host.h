@@ -31,6 +31,7 @@ public:
     // The project icon (ui/app_icon.h) as a texture of `pixels` x `pixels`, made again when the size changes (the
     // display's scale did): drawn at that size it maps texel to pixel. Null when there is none.
     ID3D11ShaderResourceView* icon(u32 pixels);
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> texture(u32 width, u32 height, std::span<const u8> rgba);
 
 private:
     bool ready_ = false;

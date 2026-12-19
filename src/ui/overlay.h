@@ -6,6 +6,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include <d3d11.h>
 
@@ -49,6 +50,7 @@ private:
     void draw_stop();
     void draw_toast();
     void draw_achievement();
+    void draw_badge(const std::string& url, bool priority);
     void draw_stats();
     void tab_display();
     void tab_system();
@@ -70,6 +72,7 @@ private:
     std::atomic<unsigned long long> toast_until_ms_{0};
     std::atomic<unsigned long long> achievement_until_ms_{0};
     Achievements::Notice notice_;
+    std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>> badges_;
     std::atomic<bool> typing_{false};
     char username_[128]{}, password_[512]{};
     bool remember_ = false, show_earned_ = true;

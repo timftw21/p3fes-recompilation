@@ -7,6 +7,7 @@
 #include <format>
 #include <initializer_list>
 #include <iterator>
+#include <numbers>
 
 #include <SDL3/SDL.h>
 
@@ -21,6 +22,7 @@ namespace {
 
 // Layout in units of the current font's height, so it follows the font and the display's scale.
 float em() { return ImGui::GetFontSize(); }
+float badge_size() { return std::round(em() * 3.75f); }
 float label_width() { return 10.0f * em(); }
 
 const ImVec4 kGood(0.47f, 0.82f, 0.55f, 1.0f), kBad(0.95f, 0.50f, 0.42f, 1.0f), kNotice(0.95f, 0.82f, 0.45f, 1.0f);
@@ -225,6 +227,7 @@ bool Overlay::wants_frames() const {
 
 void Overlay::shutdown() {
     SecureZeroMemory(password_, sizeof(password_));
+    badges_.clear();
     host_.shutdown();
 }
 
@@ -258,6 +261,39 @@ void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11R
     host_.render(target);
 }
 
+// Reserve the same space while a badge loads so the text and scroll position stay put.
+void Overlay::draw_badge(const std::string& url, bool priority) {
+    if (url.empty()) return;
+    const float side = badge_size();
+    const ImVec2 size(side, side);
+    if (ImGui::IsRectVisible(size)) {
+        auto& view = badges_[url];
+        if (!view) {
+            if (auto image = app_.achievements().take_badge(url, priority))
+                view = host_.texture(image->width, image->height, image->rgba);
+        }
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 at = ImGui::GetCursorScreenPos(), end(at.x + side, at.y + side);
+        const float radius = std::round(side * 0.08f);
+        if (view) {
+            draw->AddImageRounded(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(view.Get())), at, end,
+                                  ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, radius);
+        } else {
+            draw->AddRectFilled(at, end, ImGui::GetColorU32(ImGuiCol_FrameBg), radius);
+            const ImVec2 center(at.x + side * 0.5f, at.y + side * 0.5f);
+            for (int i = 0; i < 10; ++i) {
+                const float angle = i * (std::numbers::pi_v<float> / 5.0f);
+                const float r = side * (i % 2 ? 0.12f : 0.25f);
+                draw->PathLineTo(ImVec2(center.x + std::sin(angle) * r, center.y - std::cos(angle) * r));
+            }
+            draw->PathStroke(ImGui::GetColorU32(ImGuiCol_TextDisabled), 1.5f, ImDrawFlags_Closed);
+        }
+        draw->AddRect(at, end, ImGui::GetColorU32(ImGuiCol_Border), radius);
+    }
+    ImGui::Dummy(size);
+    ImGui::SameLine(0, 0.75f * em());
+}
+
 void Overlay::draw_achievement() {
     const auto now = SDL_GetTicks();
     if (now >= achievement_until_ms_.load()) {
@@ -266,18 +302,24 @@ void Overlay::draw_achievement() {
     }
     const auto display = ImGui::GetIO().DisplaySize;
     ImGui::SetNextWindowPos(ImVec2(display.x - em(), em()), ImGuiCond_Always, ImVec2(1, 0));
-    ImGui::SetNextWindowSize(ImVec2(std::min(23.0f * em(), display.x * 0.9f), 0));
+    const float width = 23.0f * em() + (notice_.badge_url.empty() ? 0.0f : badge_size() + 0.75f * em());
+    ImGui::SetNextWindowSize(ImVec2(std::min(width, display.x * 0.9f), 0));
     ImGui::SetNextWindowBgAlpha(0.96f);
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
     ImGui::Begin("##achievement", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings);
+    draw_badge(notice_.badge_url, true);
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(0);
     ImGui::TextColored(kNotice, "%s", notice_.heading.c_str());
+    ImGui::PopTextWrapPos();
     ImFont* font = heading_font();
     if (font) ImGui::PushFont(font, 0.0f);
     ImGui::TextWrapped("%s", notice_.title.c_str());
     if (font) ImGui::PopFont();
     muted(notice_.detail);
+    ImGui::EndGroup();
     ImGui::End();
     ImGui::PopStyleColor();
 }
@@ -545,7 +587,7 @@ void Overlay::tab_achievements() {
         muted(status.phase == Phase::SigningIn ? "Signing in..." : "Signing out...");
         return;
     }
-    if (!status.player.empty()) value_row("Account", status.player + "  /  Casual");
+    if (!status.player.empty()) value_row("Account", status.player + "  |  Casual");
     if (status.phase == Phase::Loading) {
         muted("Identifying the disc and loading your achievements...");
         return;
@@ -556,6 +598,7 @@ void Overlay::tab_achievements() {
     }
     if (ImGui::Button(status.phase == Phase::SavedLoginFailed ? "Forget login" : "Sign out")) {
         client.sign_out();
+        badges_.clear();
         username_[0] = '\0';
         remember_ = false;
         achievement_until_ms_ = 0;
@@ -576,10 +619,13 @@ void Overlay::tab_achievements() {
     for (const auto& entry : game.entries) {
         if (entry.earned && !show_earned_) continue;
         ImGui::Separator();
-        ImGui::TextColored(entry.earned ? kGood : entry.unsupported ? kBad : kNotice, "%s  /  %u points",
+        draw_badge(entry.badge_url, false);
+        ImGui::BeginGroup();
+        ImGui::TextColored(entry.earned ? kGood : entry.unsupported ? kBad : kNotice, "%s  |  %u points",
                            entry.earned ? "Earned" : entry.unsupported ? "Unavailable" : "Locked", entry.points);
         ImGui::TextWrapped("%s", entry.title.c_str());
         muted(entry.description);
+        ImGui::EndGroup();
     }
 }
 

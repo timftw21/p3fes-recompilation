@@ -145,7 +145,7 @@ Press **F1** to open settings, or on a controller the **Guide** button or **Back
 - **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves, or delete them.
 - **Game files:** what is installed.
 - **Advanced:** frame pacing details and the capture buttons.
-- Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab shows your progress and points, and unlocks appear in the top right during play.
+- Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab shows locked and earned badges, progress and points. Each unlock shows its full-color badge in the top right during play.
 
 RetroAchievements is optional. [Recompilations support casual mode only](https://docs.retroachievements.org/general/recomps-and-decomps). Hardcore mode and leaderboards are disabled. Signing in shares your game activity with RetroAchievements. If the connection drops, keep the game open and stay signed in until pending unlocks sync.
 
@@ -197,7 +197,7 @@ Libraries and references:
 - Dear ImGui: the settings and the installer.
 - [rcheevos](https://github.com/RetroAchievements/rcheevos) provides RetroAchievements support.
 - FFmpeg (an LGPL build): the game's Sofdec movies.
-- stb_image_write: screenshots and captures.
+- stb_image loads achievement badges and stb_image_write saves screenshots and captures.
 - Direct3D 11 and FXC from the Windows SDK: rendering, with every shader compiled at build time.
 - Unicorn: the reference that the translated CPU code is checked against. Each developer builds it locally; it is never part of the game.
 - PS2SDK and ps2tek: public documentation of the PlayStation 2's kernel calls and hardware registers, used as research references.

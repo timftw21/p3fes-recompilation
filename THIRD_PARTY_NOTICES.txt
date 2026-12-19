@@ -20,12 +20,12 @@ Unicorn 2.1.4 (MIPS only; built locally, not in the repository and not redistrib
             Never linked into or shipped with p3fes or p3fes-tool: each developer builds and loads their own
             copy, so it is never combined with or distributed alongside the project's GPL-3.0 code.
 
-stb_image 2.34 and stb_image_write 1.19 (used: stb_image_write, for PNG screenshots)
+stb_image 2.34 and stb_image_write 1.19
   Pin:      third_party/stb/VERSION.txt (source URL, commit 6b5799bae8a1, sizes, SHA-256)
   Licence:  MIT or public domain, at the user's choice (used under MIT; the notice is at the end of each header)
   Used by:  src/render/png.cpp (p3fes-tool run --screenshots; p3fes's captures
-            and smoke-test screenshot). stb_image is vendored for the texture and icon
-            loading of later steps and not compiled yet.
+            and smoke-test screenshot). src/ui/achievements.cpp uses the PNG decoder
+            in stb_image for RetroAchievements badges.
 
 FFmpeg 8.1.3 (libavformat, libavcodec, libavutil, libswresample; a minimal static LGPL build)
   Pin:      third_party/ffmpeg/VERSION.txt (source URL, size, SHA-256, configure line, library hashes)

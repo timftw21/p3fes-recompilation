@@ -717,7 +717,8 @@ int App::run_game_loop() {
     apply_audio();
     apply_display();
     applied_generation_ = settings_generation_.load();
-    if (options_.smoke_seconds <= 0) achievements_.start(paths_.iso, user_);
+    if (options_.smoke_seconds <= 0)
+        achievements_.start(paths_.iso, user_, paths_.local / "cache" / "retroachievements");
     start_game();
 
     const auto started = std::chrono::steady_clock::now();

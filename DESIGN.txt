@@ -742,6 +742,9 @@ blank on the EE thread, independent of the rendering frame rate. Keep disc
 identification, account storage and HTTP on a worker. Remembering a login
 is optional. Protect only the username and token with Windows data protection.
 The installer, smoke runs and headless tools never connect to RetroAchievements.
+Fetch visible badges on a separate worker, with unlock notifications first.
+Cache the locked and earned artwork separately in data/local/cache/retroachievements.
+An unavailable badge must never delay an unlock or hide the notification text.
 
 Support keyboard, mouse and controller navigation, persistent settings,
 restore-defaults and clear errors. The game runs on while the overlay is

@@ -15,6 +15,7 @@ public:
         std::string title, description;
         u32 points;
         bool earned, unsupported;
+        std::string badge_url;
     };
     struct Game {
         std::string title;
@@ -29,11 +30,16 @@ public:
     };
     struct Notice {
         std::string heading, title, detail;
+        std::string badge_url{};
+    };
+    struct Badge {
+        u32 width, height;
+        std::vector<u8> rgba;
     };
 
     Achievements();
     ~Achievements();
-    void start(const fs::path& iso, const fs::path& user);
+    void start(const fs::path& iso, const fs::path& user, const fs::path& cache);
     void frame(bool first); // EE thread, once per original vertical blank, with RAM mapped
 
     Status status() const;
@@ -42,6 +48,8 @@ public:
     void sign_out();
     bool has_notice() const;
     bool next_notice(Notice& notice);
+    // Request once, then transfer the decoded pixels to the overlay when ready. Never waits for I/O.
+    std::unique_ptr<Badge> take_badge(const std::string& url, bool priority);
 
 private:
     struct Impl;

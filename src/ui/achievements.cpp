@@ -1,13 +1,16 @@
 #include "ui/achievements.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <format>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <unordered_map>
 
 #include <windows.h>
 #include <winhttp.h>
@@ -15,6 +18,13 @@
 
 #include <rc_client.h>
 #include <rc_consoles.h>
+
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_NO_SIMD
+#define STBI_MAX_DIMENSIONS 256
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 
 #include "cpu/layout.h"
 
@@ -69,28 +79,37 @@ bool read_login(const fs::path& path, std::string& username, std::string& token)
 
 using Internet = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 
-// All rc_client API calls are form posts to the same HTTPS endpoint. Never forward credentials
-// to another host, even on a redirect. The caller always completes the request, including on timeout.
-int post(const std::wstring& agent, const std::string& url, std::string& form, std::string& body) {
+// A worker owns its connection. Only API posts can carry credentials. Badge requests are
+// anonymous GETs to the media host, with no redirects or cookies on either connection.
+class Connection {
+public:
+    Connection(const std::wstring& agent, const wchar_t* host)
+        : session_(WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0),
+                   WinHttpCloseHandle) {
+        if (session_ && WinHttpSetTimeouts(session_.get(), 5000, 5000, 10000, 10000))
+            connection_.reset(WinHttpConnect(session_.get(), host, INTERNET_DEFAULT_HTTPS_PORT, 0));
+    }
+    int send(const std::wstring& path, std::string& body, std::string* form = nullptr);
+
+private:
+    Internet session_;
+    Internet connection_{nullptr, WinHttpCloseHandle};
+};
+
+constexpr size_t kMaxBadgeBytes = 256 * 1024;
+
+int Connection::send(const std::wstring& path, std::string& body, std::string* form) {
     constexpr int failed = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
-    constexpr std::string_view host = "https://retroachievements.org";
-    if (!url.starts_with("https://retroachievements.org/") || form.empty())
-        return RC_API_SERVER_RESPONSE_CLIENT_ERROR;
-    const std::wstring path(url.begin() + host.size(), url.end());
-    Internet session(WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0),
-                     WinHttpCloseHandle);
-    if (!session || !WinHttpSetTimeouts(session.get(), 5000, 5000, 10000, 10000)) return failed;
-    Internet connection(WinHttpConnect(session.get(), L"retroachievements.org", INTERNET_DEFAULT_HTTPS_PORT, 0),
-                        WinHttpCloseHandle);
-    if (!connection) return failed;
-    Internet request(WinHttpOpenRequest(connection.get(), L"POST", path.c_str(), nullptr, nullptr, nullptr,
-                                        WINHTTP_FLAG_SECURE), WinHttpCloseHandle);
+    if (!connection_) return failed;
+    Internet request(WinHttpOpenRequest(connection_.get(), form ? L"POST" : L"GET", path.c_str(), nullptr, nullptr,
+                                        nullptr, WINHTTP_FLAG_SECURE), WinHttpCloseHandle);
     DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
     if (!request || !WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)))
         return failed;
-    const DWORD length = static_cast<DWORD>(form.size());
-    if (!WinHttpSendRequest(request.get(), L"Content-Type: application/x-www-form-urlencoded\r\n", -1L,
-                            form.data(), length, length, 0) || !WinHttpReceiveResponse(request.get(), nullptr))
+    const DWORD length = form ? static_cast<DWORD>(form->size()) : 0;
+    const auto* headers = form ? L"Content-Type: application/x-www-form-urlencoded\r\n" : nullptr;
+    if (!WinHttpSendRequest(request.get(), headers, form ? -1L : 0, form ? form->data() : nullptr, length, length, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr))
         return failed;
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
@@ -102,8 +121,78 @@ int post(const std::wstring& agent, const std::string& url, std::string& form, s
         if (!read) return static_cast<int>(status);
         body.append(chunk, read);
         SecureZeroMemory(chunk, read);
-        if (body.size() > 16 * 1024 * 1024) return RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+        if (body.size() > (form ? 16 * 1024 * 1024 : kMaxBadgeBytes)) return RC_API_SERVER_RESPONSE_CLIENT_ERROR;
     }
+}
+
+int post(const std::wstring& agent, const std::string& url, std::string& form, std::string& body) {
+    constexpr std::string_view host = "https://retroachievements.org";
+    if (!url.starts_with("https://retroachievements.org/") || form.empty())
+        return RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+    Connection api(agent, L"retroachievements.org");
+    return api.send(std::wstring(url.begin() + host.size(), url.end()), body, &form);
+}
+
+std::string badge_url(const rc_client_achievement_t& achievement, bool earned) {
+    char url[512]{};
+    const int state = earned ? RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED : RC_CLIENT_ACHIEVEMENT_STATE_ACTIVE;
+    if (rc_client_achievement_get_image_url(&achievement, state, url, sizeof(url)) != RC_OK) return {};
+    return url;
+}
+
+std::unique_ptr<Achievements::Badge> decode_badge(std::span<const u8> png) {
+    if (png.empty() || png.size() > kMaxBadgeBytes) return {};
+    int w, h, channels;
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(png.data(), static_cast<int>(png.size()), &w, &h, &channels, STBI_rgb_alpha),
+        stbi_image_free);
+    if (!pixels || w != h) return {};
+    auto badge = std::make_unique<Achievements::Badge>();
+    badge->width = static_cast<u32>(w);
+    badge->height = static_cast<u32>(h);
+    badge->rgba.assign(pixels.get(), pixels.get() + w * h * 4);
+    return badge;
+}
+
+// Badge names are shared by players. Only use the service's numeric PNG names as local filenames.
+std::unique_ptr<Achievements::Badge> load_badge(const fs::path& cache, const std::string& url,
+                                               const std::wstring& agent, std::optional<Connection>& media) {
+    constexpr std::string_view prefix = "https://media.retroachievements.org/Badge/";
+    if (!url.starts_with(prefix)) return {};
+    const auto name = std::string_view(url).substr(prefix.size());
+    const auto digits = name.find_first_not_of("0123456789");
+    if (digits == 0 || digits > 12 || (name.substr(digits) != ".png" && name.substr(digits) != "_lock.png"))
+        return {};
+    const auto path = cache / name;
+    std::error_code ec;
+    if (fs::exists(path, ec)) {
+        try {
+            InputFile file(path);
+            if (file.size() <= kMaxBadgeBytes) {
+                std::vector<u8> bytes(file.size());
+                file.read(0, bytes);
+                if (auto image = decode_badge(bytes)) return image;
+            }
+        } catch (const std::exception&) {
+            // A missing or unreadable cache entry can be fetched again.
+        }
+    }
+
+    if (!media) media.emplace(agent, L"media.retroachievements.org");
+    std::string body;
+    const int code = media->send(L"/Badge/" + std::wstring(name.begin(), name.end()), body);
+    if (code < 0) media.reset();
+    if (code != 200) return {};
+    const std::span<const u8> bytes(reinterpret_cast<const u8*>(body.data()), body.size());
+    auto image = decode_badge(bytes);
+    if (image) {
+        try {
+            write_file(path, bytes);
+        } catch (const std::exception&) {
+            // Display the downloaded badge even if the cache is read-only.
+        }
+    }
+    return image;
 }
 
 } // namespace
@@ -131,13 +220,27 @@ struct Achievements::Impl {
     bool closing = false;
     std::thread worker;
 
-    Impl(const fs::path& image, const fs::path& user)
-        : iso(display(image)), login_file(user / "retroachievements.dat") {
+    // Loading artwork must never delay a session request or an unlock. Only visible rows
+    // and notifications request badges. The render thread takes each image once for upload.
+    struct BadgeRequest {
+        std::unique_ptr<Badge> image;
+        std::chrono::steady_clock::time_point retry;
+    };
+    const fs::path badge_cache;
+    std::mutex badge_mutex;
+    std::condition_variable_any badge_ready;
+    std::unordered_map<std::string, BadgeRequest> badges;
+    std::deque<std::string> badge_queue;
+    std::jthread badge_worker;
+
+    Impl(const fs::path& image, const fs::path& user, const fs::path& cache)
+        : iso(display(image)), login_file(user / "retroachievements.dat"), badge_cache(cache) {
         create_client();
         char clause[64]{};
         rc_client_get_user_agent_clause(client, clause, sizeof(clause));
         agent.append(clause, clause + std::strlen(clause));
         status.phase = Phase::SigningIn;
+        badge_worker = std::jthread([this](std::stop_token stop) { fetch_badges(stop); });
         worker = std::thread([this] { run(); });
         enqueue([this] { resume(); });
     }
@@ -152,6 +255,7 @@ struct Achievements::Impl {
 
     ~Impl() {
         // The EE has joined. Complete outstanding server calls before freeing their callback data.
+        badge_worker.request_stop();
         {
             std::lock_guard lock(queue);
             closing = true;
@@ -179,6 +283,45 @@ struct Achievements::Impl {
             lock.unlock();
             job();
         }
+    }
+
+    void fetch_badges(std::stop_token stop) {
+        std::optional<Connection> media;
+        for (;;) {
+            std::unique_lock lock(badge_mutex);
+            badge_ready.wait(lock, stop, [this] { return !badge_queue.empty(); });
+            if (stop.stop_requested()) return;
+            auto url = std::move(badge_queue.front());
+            badge_queue.pop_front();
+            lock.unlock();
+            auto image = load_badge(badge_cache, url, agent, media);
+            lock.lock();
+            if (auto it = badges.find(url); it != badges.end()) {
+                it->second.image = std::move(image);
+                it->second.retry = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+            }
+        }
+    }
+
+    std::unique_ptr<Badge> take_badge(const std::string& url, bool priority) {
+        using Clock = std::chrono::steady_clock;
+        std::lock_guard lock(badge_mutex);
+        auto& request = badges[url];
+        if (request.image) {
+            auto result = std::move(request.image);
+            badges.erase(url);
+            return result;
+        }
+        if (request.retry <= Clock::now()) {
+            request.retry = Clock::time_point::max();
+            if (priority) badge_queue.push_front(url);
+            else badge_queue.push_back(url);
+            badge_ready.notify_one();
+        } else if (priority) {
+            const auto it = std::find(badge_queue.begin(), badge_queue.end(), url);
+            if (it != badge_queue.end()) std::rotate(badge_queue.begin(), it, it + 1);
+        }
+        return {};
     }
 
     static Impl& self(rc_client_t* client) { return *static_cast<Impl*>(rc_client_get_userdata(client)); }
@@ -270,6 +413,11 @@ struct Achievements::Impl {
         }
         std::error_code ec;
         fs::remove(login_file, ec);
+        {
+            std::lock_guard lock(badge_mutex);
+            badge_queue.clear();
+            badges.clear();
+        }
         std::lock_guard guard(view);
         notices.clear();
         pending = false;
@@ -337,7 +485,7 @@ struct Achievements::Impl {
                         const auto& a = *bucket.achievements[j];
                         const bool earned = a.state == RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED;
                         game->entries.push_back({a.title, a.description, a.points, earned,
-                                                a.state == RC_CLIENT_ACHIEVEMENT_STATE_DISABLED});
+                                                a.state == RC_CLIENT_ACHIEVEMENT_STATE_DISABLED, badge_url(a, earned)});
                         game->total_points += a.points;
                         if (earned) {
                             ++game->earned;
@@ -354,7 +502,7 @@ struct Achievements::Impl {
                 status.game = game;
             }
             if (initial)
-                notify({"RetroAchievements  /  Casual", game->title,
+                notify({"RetroAchievements  |  Casual", game->title,
                         std::format("{} of {} achievements earned.", game->earned, game->entries.size())});
         });
     }
@@ -364,7 +512,8 @@ struct Achievements::Impl {
         switch (event->type) {
         case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED: {
             const auto& a = *event->achievement;
-            app.notify({std::format("Achievement unlocked  /  {} points", a.points), a.title, a.description});
+            app.notify({std::format("Achievement unlocked  |  {} points", a.points), a.title, a.description,
+                        badge_url(a, true)});
             app.refresh(false);
             break;
         }
@@ -396,8 +545,13 @@ struct Achievements::Impl {
 Achievements::Achievements() = default;
 Achievements::~Achievements() = default;
 
-void Achievements::start(const fs::path& iso, const fs::path& user) {
-    impl_ = std::make_unique<Impl>(iso, user);
+void Achievements::start(const fs::path& iso, const fs::path& user, const fs::path& cache) {
+    impl_ = std::make_unique<Impl>(iso, user, cache);
+}
+
+std::unique_ptr<Achievements::Badge> Achievements::take_badge(const std::string& url, bool priority) {
+    if (!impl_ || url.empty()) return {};
+    return impl_->take_badge(url, priority);
 }
 
 void Achievements::frame(bool first) {
