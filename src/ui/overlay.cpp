@@ -218,20 +218,31 @@ void Overlay::toast(const std::string& message) {
 }
 
 bool Overlay::wants_frames() const {
-    return open_.load() || stop_visible_.load() || SDL_GetTicks() < toast_until_ms_.load();
+    const auto now = SDL_GetTicks();
+    return open_.load() || stop_visible_.load() || now < toast_until_ms_.load() ||
+           now < achievement_until_ms_.load() || app_.achievements().has_notice();
 }
 
-void Overlay::shutdown() { host_.shutdown(); }
+void Overlay::shutdown() {
+    SecureZeroMemory(password_, sizeof(password_));
+    host_.shutdown();
+}
 
 void Overlay::process_event(const SDL_Event& event) { host_.process_event(event); }
 
 void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, u32, u32) {
-    if (!open_.load()) current_tab_ = -1;
+    if (!open_.load() && current_tab_ != -1) {
+        SecureZeroMemory(password_, sizeof(password_));
+        current_tab_ = -1;
+        typing_ = false;
+    }
     // The technical overlay is drawn with each composition but asks for none of its own (wants_frames): it never adds
     // frames to the game's.
     const bool stats = app_.settings().display.stats_overlay;
     if (!wants_frames() && !stats) return;
     if (!host_.ready() && !host_.init(app_.window(), device, context)) return;
+    // App starts and stops SDL text input on the main thread.
+    ImGui::GetPlatformIO().Platform_SetImeDataFn = nullptr;
     // The SDL backend normally shows the cursor every frame, even for stats and notifications.
     if (wants_event())
         ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
@@ -240,9 +251,35 @@ void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11R
     host_.begin_frame();
     if (stats) draw_stats();
     if (open_.load()) draw_settings();
+    typing_ = ImGui::GetIO().WantTextInput;
     if (stop_visible_.load()) draw_stop();
     draw_toast();
+    draw_achievement();
     host_.render(target);
+}
+
+void Overlay::draw_achievement() {
+    const auto now = SDL_GetTicks();
+    if (now >= achievement_until_ms_.load()) {
+        if (!app_.achievements().next_notice(notice_)) return;
+        achievement_until_ms_ = now + 5500;
+    }
+    const auto display = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowPos(ImVec2(display.x - em(), em()), ImGuiCond_Always, ImVec2(1, 0));
+    ImGui::SetNextWindowSize(ImVec2(std::min(23.0f * em(), display.x * 0.9f), 0));
+    ImGui::SetNextWindowBgAlpha(0.96f);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+    ImGui::Begin("##achievement", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextColored(kNotice, "%s", notice_.heading.c_str());
+    ImFont* font = heading_font();
+    if (font) ImGui::PushFont(font, 0.0f);
+    ImGui::TextWrapped("%s", notice_.title.c_str());
+    if (font) ImGui::PopFont();
+    muted(notice_.detail);
+    ImGui::End();
+    ImGui::PopStyleColor();
 }
 
 void Overlay::draw_toast() {
@@ -404,20 +441,24 @@ void Overlay::draw_settings() {
         const char* name;
         int defaults;
         void (Overlay::*body)();
+        ImGuiTabItemFlags flags = 0;
     };
     static constexpr Tab kTabs[] = {
         {"Display", 1, &Overlay::tab_display},   {"System", 2, &Overlay::tab_system},
         {"Enhancements", 3, &Overlay::tab_enhancements}, {"Audio", 4, &Overlay::tab_audio},
         {"Controls", 5, &Overlay::tab_controls}, {"Memory cards", 0, &Overlay::tab_cards},
-        {"Game files", 0, &Overlay::tab_files},  {"Advanced", 0, &Overlay::tab_advanced}};
+        {"Game files", 0, &Overlay::tab_files},  {"Advanced", 0, &Overlay::tab_advanced},
+        {"Achievements", 0, &Overlay::tab_achievements, ImGuiTabItemFlags_Trailing}};
 
     // The tabs' contents scroll in a region of their own above the footer, which stays at the bottom.
     const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2 + 1;
-    if (ImGui::BeginTabBar("sections", ImGuiTabBarFlags_FittingPolicyScroll)) {
+    if (ImGui::BeginTabBar("sections", ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_TabListPopupButton)) {
         const int selected = selected_tab_.exchange(-1);
         for (int i = 0; i < static_cast<int>(std::size(kTabs)); ++i) {
-            if (!ImGui::BeginTabItem(kTabs[i].name, nullptr, selected == i ? ImGuiTabItemFlags_SetSelected : 0)) continue;
+            const auto flags = kTabs[i].flags | (selected == i ? ImGuiTabItemFlags_SetSelected : 0);
+            if (!ImGui::BeginTabItem(kTabs[i].name, nullptr, flags)) continue;
             if (i != current_tab_) {
+                SecureZeroMemory(password_, sizeof(password_));
                 current_tab_ = i;
                 if (i == kCardsTab) app_.request_refresh_lists();
             }
@@ -467,6 +508,79 @@ void Overlay::draw_settings() {
     ImGui::End();
     if (!(before == app_.settings())) app_.settings_changed();
     if (!open) app_.set_overlay_open(false);
+}
+
+void Overlay::tab_achievements() {
+    using Phase = Achievements::Phase;
+    auto& client = app_.achievements();
+    const auto status = client.status();
+    section("RetroAchievements");
+    if (!status.message.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kBad);
+        ImGui::TextWrapped("%s", status.message.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (status.phase == Phase::SignedOut) {
+        muted("Sign in to earn achievements in casual mode. RetroAchievements will receive your game activity.");
+        row("Username");
+        ImGui::InputText("##username", username_, sizeof(username_));
+        row("Password");
+        const bool submit = ImGui::InputText("##password", password_, sizeof(password_),
+            ImGuiInputTextFlags_Password | ImGuiInputTextFlags_NoUndoRedo | ImGuiInputTextFlags_EnterReturnsTrue);
+        row("Remember me");
+        toggle("##remember", &remember_);
+        if (remember_) note("Windows protects the saved login token. Sign out to remove it.");
+        const bool valid = username_[0] && password_[0];
+        ImGui::Indent(label_width());
+        ImGui::BeginDisabled(!valid);
+        if ((primary_button("Sign in") || submit) && valid) {
+            client.sign_in(username_, password_, remember_);
+            SecureZeroMemory(password_, sizeof(password_));
+        }
+        ImGui::EndDisabled();
+        ImGui::Unindent(label_width());
+        return;
+    }
+    if (status.phase == Phase::SigningIn || status.phase == Phase::SigningOut) {
+        muted(status.phase == Phase::SigningIn ? "Signing in..." : "Signing out...");
+        return;
+    }
+    if (!status.player.empty()) value_row("Account", status.player + "  /  Casual");
+    if (status.phase == Phase::Loading) {
+        muted("Identifying the disc and loading your achievements...");
+        return;
+    }
+    if (status.phase == Phase::LoadFailed || status.phase == Phase::SavedLoginFailed) {
+        if (primary_button("Try again")) client.retry();
+        ImGui::SameLine();
+    }
+    if (ImGui::Button(status.phase == Phase::SavedLoginFailed ? "Forget login" : "Sign out")) {
+        client.sign_out();
+        username_[0] = '\0';
+        remember_ = false;
+        achievement_until_ms_ = 0;
+        return;
+    }
+    if (!status.game) return;
+    const auto& game = *status.game;
+    section(game.title.c_str());
+    if (game.entries.empty()) {
+        muted("No achievements are available.");
+        return;
+    }
+    const auto progress = std::format("{} of {} earned     {} of {} points", game.earned, game.entries.size(),
+                                      game.points, game.total_points);
+    ImGui::ProgressBar(static_cast<float>(game.earned) / static_cast<float>(game.entries.size()),
+                       ImVec2(-1, 0), progress.c_str());
+    toggle("##show_earned", &show_earned_, "Show earned achievements");
+    for (const auto& entry : game.entries) {
+        if (entry.earned && !show_earned_) continue;
+        ImGui::Separator();
+        ImGui::TextColored(entry.earned ? kGood : entry.unsupported ? kBad : kNotice, "%s  /  %u points",
+                           entry.earned ? "Earned" : entry.unsupported ? "Unavailable" : "Locked", entry.points);
+        ImGui::TextWrapped("%s", entry.title.c_str());
+        muted(entry.description);
+    }
 }
 
 void Overlay::tab_display() {

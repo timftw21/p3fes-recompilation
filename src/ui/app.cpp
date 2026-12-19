@@ -546,6 +546,15 @@ void App::stop_game() {
     ee_.join();
 }
 
+void App::vblank(u64 field) {
+    pacer_.vblank(field);
+    achievements_.frame(field == 1);
+}
+
+bool App::frame_late(u64 field, u32 step, u32 steps) const {
+    return pacer_.frame_late(field, step, steps);
+}
+
 void App::ee_main() {
     try {
 #if P3FES_HAVE_GUEST || P3FES_PLAYER
@@ -561,7 +570,7 @@ void App::ee_main() {
         program.kernel.timezone_offset_minutes = static_cast<u32>(offset);
         program.kernel.date_format = static_cast<u32>(settings.system.date_format);
         program.kernel.clock_24h = settings.system.clock_24h;
-        program.kernel.vblank_hook = &pacer_;
+        program.kernel.vblank_hook = this;
         program.services.iso = paths_.iso.empty() ? find_iso(paths_.root) : paths_.iso;
         program.services.knowledge = paths_.knowledge;
         program.services.render = true;
@@ -708,6 +717,7 @@ int App::run_game_loop() {
     apply_audio();
     apply_display();
     applied_generation_ = settings_generation_.load();
+    if (options_.smoke_seconds <= 0) achievements_.start(paths_.iso, user_);
     start_game();
 
     const auto started = std::chrono::steady_clock::now();
@@ -735,6 +745,12 @@ int App::run_game_loop() {
             stop_shown = false;
         }
         if (input_.overlay_shortcut()) set_overlay_open(!overlay_.is_open());
+        // The overlay is composed on the render thread. SDL text input belongs to this thread.
+        const bool typing = overlay_.wants_text();
+        if (typing != SDL_TextInputActive(window_)) {
+            if (typing) SDL_StartTextInput(window_);
+            else SDL_StopTextInput(window_);
+        }
         update_cursor();
         update_input();
         process_jobs();

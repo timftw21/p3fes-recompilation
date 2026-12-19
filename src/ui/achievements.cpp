@@ -1,0 +1,474 @@
+#include "ui/achievements.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <format>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+#include <windows.h>
+#include <winhttp.h>
+#include <wincrypt.h>
+
+#include <rc_client.h>
+#include <rc_consoles.h>
+
+#include "cpu/layout.h"
+
+namespace p3fes::ui {
+namespace {
+
+void wipe(std::string& value) {
+    SecureZeroMemory(value.data(), value.size());
+    value.clear();
+}
+
+// Keep only the login token and username, protected by Windows for this user. Never put either
+// into settings, diagnostic reports or the log. The file follows the player's --user directory.
+bool save_login(const fs::path& path, const rc_client_user_t& user) {
+    std::string plain = std::format("{}\n{}", user.username, user.token);
+    DATA_BLOB input{static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(plain.data())}, output{};
+    const bool ok = CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output);
+    wipe(plain);
+    if (!ok) return false;
+    std::unique_ptr<void, decltype(&LocalFree)> data(output.pbData, LocalFree);
+    try {
+        write_file(path, {output.pbData, output.cbData});
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool read_login(const fs::path& path, std::string& username, std::string& token) {
+    DATA_BLOB output{};
+    try {
+        InputFile file(path);
+        if (!file.size() || file.size() > 16384) return false;
+        std::vector<u8> bytes(file.size());
+        file.read(0, bytes);
+        DATA_BLOB input{static_cast<DWORD>(bytes.size()), bytes.data()};
+        if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output))
+            return false;
+    } catch (const std::exception&) {
+        return false;
+    }
+    const std::string_view plain(reinterpret_cast<char*>(output.pbData), output.cbData);
+    const auto split = plain.find('\n');
+    if (split != std::string_view::npos) {
+        username = plain.substr(0, split);
+        token = plain.substr(split + 1);
+    }
+    SecureZeroMemory(output.pbData, output.cbData);
+    LocalFree(output.pbData);
+    return !username.empty() && !token.empty();
+}
+
+using Internet = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+
+// All rc_client API calls are form posts to the same HTTPS endpoint. Never forward credentials
+// to another host, even on a redirect. The caller always completes the request, including on timeout.
+int post(const std::wstring& agent, const std::string& url, std::string& form, std::string& body) {
+    constexpr int failed = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+    constexpr std::string_view host = "https://retroachievements.org";
+    if (!url.starts_with("https://retroachievements.org/") || form.empty())
+        return RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+    const std::wstring path(url.begin() + host.size(), url.end());
+    Internet session(WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0),
+                     WinHttpCloseHandle);
+    if (!session || !WinHttpSetTimeouts(session.get(), 5000, 5000, 10000, 10000)) return failed;
+    Internet connection(WinHttpConnect(session.get(), L"retroachievements.org", INTERNET_DEFAULT_HTTPS_PORT, 0),
+                        WinHttpCloseHandle);
+    if (!connection) return failed;
+    Internet request(WinHttpOpenRequest(connection.get(), L"POST", path.c_str(), nullptr, nullptr, nullptr,
+                                        WINHTTP_FLAG_SECURE), WinHttpCloseHandle);
+    DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    if (!request || !WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)))
+        return failed;
+    const DWORD length = static_cast<DWORD>(form.size());
+    if (!WinHttpSendRequest(request.get(), L"Content-Type: application/x-www-form-urlencoded\r\n", -1L,
+                            form.data(), length, length, 0) || !WinHttpReceiveResponse(request.get(), nullptr))
+        return failed;
+    DWORD status = 0, size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
+                             &status, &size, nullptr)) return failed;
+    char chunk[16384];
+    for (;;) {
+        DWORD read = 0;
+        if (!WinHttpReadData(request.get(), chunk, sizeof(chunk), &read)) return failed;
+        if (!read) return static_cast<int>(status);
+        body.append(chunk, read);
+        SecureZeroMemory(chunk, read);
+        if (body.size() > 16 * 1024 * 1024) return RC_API_SERVER_RESPONSE_CLIENT_ERROR;
+    }
+}
+
+} // namespace
+
+// The worker owns authentication, disc identification and HTTP. Only the original vblank hook
+// advances the runtime and can read memory. Neither the UI nor a network wait holds the runtime lock.
+struct Achievements::Impl {
+    const std::string iso;
+    const fs::path login_file;
+    std::wstring agent = L"NewMoon-P3FES/1.0.0 (Windows) ";
+    rc_client_t* client = nullptr;
+    std::mutex runtime;
+    std::atomic<bool> ticking{false};
+    bool in_frame = false, remember = false, saved_login = false;
+
+    std::mutex view;
+    Status status;
+    std::deque<Notice> notices;
+    std::atomic<bool> pending{false};
+
+    using Job = std::move_only_function<void()>;
+    std::mutex queue;
+    std::condition_variable ready;
+    std::deque<Job> jobs;
+    bool closing = false;
+    std::thread worker;
+
+    Impl(const fs::path& image, const fs::path& user)
+        : iso(display(image)), login_file(user / "retroachievements.dat") {
+        create_client();
+        char clause[64]{};
+        rc_client_get_user_agent_clause(client, clause, sizeof(clause));
+        agent.append(clause, clause + std::strlen(clause));
+        status.phase = Phase::SigningIn;
+        worker = std::thread([this] { run(); });
+        enqueue([this] { resume(); });
+    }
+
+    void create_client() {
+        client = rc_client_create(read, request);
+        rc_client_set_hardcore_enabled(client, 0); // recompilations are casual only
+        rc_client_set_userdata(client, this);
+        rc_client_set_event_handler(client, event);
+        rc_client_set_allow_background_memory_reads(client, 0);
+    }
+
+    ~Impl() {
+        // The EE has joined. Complete outstanding server calls before freeing their callback data.
+        {
+            std::lock_guard lock(queue);
+            closing = true;
+        }
+        ready.notify_one();
+        worker.join();
+        rc_client_destroy(client);
+    }
+
+    void enqueue(Job job) {
+        {
+            std::lock_guard lock(queue);
+            jobs.push_back(std::move(job));
+        }
+        ready.notify_one();
+    }
+
+    void run() {
+        for (;;) {
+            std::unique_lock lock(queue);
+            ready.wait(lock, [this] { return closing || !jobs.empty(); });
+            if (jobs.empty()) return;
+            Job job = std::move(jobs.front());
+            jobs.pop_front();
+            lock.unlock();
+            job();
+        }
+    }
+
+    static Impl& self(rc_client_t* client) { return *static_cast<Impl*>(rc_client_get_userdata(client)); }
+
+    // RetroAchievements maps the PS2 scratchpad immediately after main RAM. Never follow a
+    // game-supplied pointer into another page of the guest window.
+    static u32 read(u32 address, u8* buffer, u32 size, rc_client_t* client) {
+        if (!self(client).in_frame) return 0;
+        if (address < layout::kRamSize) {
+            if (size > layout::kRamSize - address) return 0;
+        } else {
+            const u32 offset = address - layout::kRamSize;
+            if (offset >= layout::kScratchpadSize || size > layout::kScratchpadSize - offset) return 0;
+            address = layout::kScratchpad + offset;
+        }
+        std::memcpy(buffer, layout::host_address(address), size);
+        return size;
+    }
+
+    static void request(const rc_api_request_t* api, rc_client_server_callback_t done, void* context, rc_client_t* c) {
+        auto& app = self(c);
+        app.enqueue([&app, done, context, url = std::string(api->url),
+                     form = std::string(api->post_data ? api->post_data : "")]() mutable {
+            std::string body;
+            const int code = post(app.agent, url, form, body);
+            wipe(form);
+            if (code < 0) body = "Could not reach RetroAchievements.";
+            const rc_api_server_response_t response{body.c_str(), body.size(), code};
+            {
+                std::lock_guard lock(app.runtime);
+                done(&response, context);
+                // With background reads disabled, rc_client queues activation for the next frame.
+                if (rc_client_get_load_game_state(app.client) == RC_CLIENT_LOAD_GAME_STATE_STARTING_SESSION)
+                    app.ticking = true;
+            }
+            wipe(body);
+        });
+    }
+
+    void notify(Notice notice) {
+        std::lock_guard lock(view);
+        notices.push_back(std::move(notice));
+        pending = true;
+    }
+
+    void error(Phase phase, const char* message) {
+        ticking = false;
+        {
+            std::lock_guard lock(view);
+            status.phase = phase;
+            status.message = message;
+        }
+        notify({"RetroAchievements", message, "Open Achievements in settings to try again."});
+    }
+
+    void resume() {
+        std::error_code ec;
+        if (!fs::exists(login_file, ec) && !ec) {
+            std::lock_guard lock(view);
+            status = {};
+            return;
+        }
+        std::string username, token;
+        if (!read_login(login_file, username, token)) {
+            error(Phase::SavedLoginFailed, "Could not read the saved login.");
+            return;
+        }
+        std::lock_guard lock(runtime);
+        remember = saved_login = true;
+        rc_client_begin_login_with_token(client, username.c_str(), token.c_str(), logged_in, this);
+        wipe(token);
+    }
+
+    void finish_sign_out() {
+        {
+            std::lock_guard guard(runtime);
+            // An in-flight award can queue one immediate retry. Finish those callbacks before
+            // disposing of this client. Delayed retries must never follow a different login.
+            {
+                std::lock_guard lock(queue);
+                if (!jobs.empty()) {
+                    jobs.push_back([this] { finish_sign_out(); });
+                    return;
+                }
+            }
+            rc_client_logout(client);
+            rc_client_destroy(client);
+            create_client();
+        }
+        std::error_code ec;
+        fs::remove(login_file, ec);
+        std::lock_guard guard(view);
+        notices.clear();
+        pending = false;
+        status = {};
+        if (ec) {
+            status.phase = Phase::SavedLoginFailed;
+            status.message = "Signed out, but Windows could not delete the saved login.";
+        }
+    }
+
+    static void logged_in(int result, const char*, rc_client_t* c, void* data) {
+        auto& app = *static_cast<Impl*>(data);
+        const auto* user = rc_client_get_user_info(c);
+        if (result != RC_OK || !user) {
+            const bool rejected = result == RC_INVALID_CREDENTIALS || result == RC_EXPIRED_TOKEN ||
+                                  result == RC_ACCESS_DENIED;
+            app.error(app.saved_login ? Phase::SavedLoginFailed : Phase::SignedOut,
+                      !rejected ? "Sign-in failed. Check your connection." :
+                      app.saved_login ? "Saved login expired. Forget it and sign in again." :
+                                        "Sign-in failed. Check your username and password.");
+            return;
+        }
+        if (app.remember && !save_login(app.login_file, *user))
+            app.notify({"RetroAchievements", "Could not save the login.", "You are signed in for this session."});
+        {
+            std::lock_guard lock(app.view);
+            app.status.player = user->display_name;
+        }
+        app.load();
+    }
+
+    void load() {
+        {
+            std::lock_guard lock(view);
+            status.phase = Phase::Loading;
+            status.message.clear();
+        }
+        rc_client_begin_identify_and_load_game(client, RC_CONSOLE_PLAYSTATION_2, iso.c_str(), nullptr, 0,
+                                               loaded, this);
+    }
+
+    static void loaded(int result, const char*, rc_client_t*, void* data) {
+        auto& app = *static_cast<Impl*>(data);
+        if (result != RC_OK) {
+            app.error(Phase::LoadFailed, result == RC_NO_GAME_LOADED || result == RC_NOT_FOUND
+                ? "No achievement set was found for this disc." : "Could not load achievements for this disc.");
+            return;
+        }
+        app.refresh(true);
+    }
+
+    void refresh(bool initial) {
+        enqueue([this, initial] {
+            std::lock_guard lock(runtime);
+            const auto* info = rc_client_get_game_info(client);
+            if (!info) return;
+            auto game = std::make_shared<Game>();
+            game->title = info->title;
+            auto* list = rc_client_create_achievement_list(client, RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE,
+                                                           RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_LOCK_STATE);
+            if (list) {
+                for (u32 i = 0; i < list->num_buckets; ++i) {
+                    const auto& bucket = list->buckets[i];
+                    for (u32 j = 0; j < bucket.num_achievements; ++j) {
+                        const auto& a = *bucket.achievements[j];
+                        const bool earned = a.state == RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED;
+                        game->entries.push_back({a.title, a.description, a.points, earned,
+                                                a.state == RC_CLIENT_ACHIEVEMENT_STATE_DISABLED});
+                        game->total_points += a.points;
+                        if (earned) {
+                            ++game->earned;
+                            game->points += a.points;
+                        }
+                    }
+                }
+                rc_client_destroy_achievement_list(list);
+            }
+            {
+                std::lock_guard guard(view);
+                if (status.phase == Phase::SigningOut) return;
+                status.phase = Phase::Ready;
+                status.game = game;
+            }
+            if (initial)
+                notify({"RetroAchievements  /  Casual", game->title,
+                        std::format("{} of {} achievements earned.", game->earned, game->entries.size())});
+        });
+    }
+
+    static void event(const rc_client_event_t* event, rc_client_t* c) {
+        auto& app = self(c);
+        switch (event->type) {
+        case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED: {
+            const auto& a = *event->achievement;
+            app.notify({std::format("Achievement unlocked  /  {} points", a.points), a.title, a.description});
+            app.refresh(false);
+            break;
+        }
+        case RC_CLIENT_EVENT_GAME_COMPLETED:
+            app.notify({"RetroAchievements", "Game completed", "You earned every achievement."});
+            break;
+        case RC_CLIENT_EVENT_DISCONNECTED:
+            {
+                std::lock_guard guard(app.view);
+                app.status.message = "Some unlocks are waiting to sync. Stay signed in and keep the game open.";
+            }
+            app.notify({"RetroAchievements", "Unlocks pending", "Stay in game while we retry the connection."});
+            break;
+        case RC_CLIENT_EVENT_RECONNECTED:
+            {
+                std::lock_guard guard(app.view);
+                app.status.message.clear();
+            }
+            app.notify({"RetroAchievements", "Connection restored", "Pending unlocks synced."});
+            break;
+        case RC_CLIENT_EVENT_SERVER_ERROR:
+            app.notify({"RetroAchievements", "Sync failed", "Check your progress online."});
+            break;
+        default: break;
+        }
+    }
+};
+
+Achievements::Achievements() = default;
+Achievements::~Achievements() = default;
+
+void Achievements::start(const fs::path& iso, const fs::path& user) {
+    impl_ = std::make_unique<Impl>(iso, user);
+}
+
+void Achievements::frame(bool first) {
+    if (!impl_ || !impl_->ticking) return;
+    std::lock_guard lock(impl_->runtime);
+    if (!impl_->ticking) return;
+    impl_->in_frame = true;
+    if (first) rc_client_reset(impl_->client);
+    rc_client_do_frame(impl_->client);
+    impl_->in_frame = false;
+}
+
+Achievements::Status Achievements::status() const {
+    if (!impl_) return {};
+    std::lock_guard lock(impl_->view);
+    return impl_->status;
+}
+
+void Achievements::sign_in(const char* username, const char* password, bool remember) {
+    if (!impl_) return;
+    std::lock_guard lock(impl_->view);
+    if (impl_->status.phase != Phase::SignedOut) return;
+    impl_->status = {};
+    impl_->status.phase = Phase::SigningIn;
+    impl_->enqueue([&app = *impl_, name = std::string(username), secret = std::string(password), remember]() mutable {
+        std::lock_guard guard(app.runtime);
+        app.saved_login = false;
+        app.remember = remember;
+        rc_client_begin_login_with_password(app.client, name.c_str(), secret.c_str(), Impl::logged_in, &app);
+        wipe(secret);
+    });
+}
+
+void Achievements::retry() {
+    if (!impl_) return;
+    std::lock_guard lock(impl_->view);
+    auto& s = impl_->status;
+    if (s.phase == Phase::SavedLoginFailed) {
+        s = {};
+        s.phase = Phase::SigningIn;
+        impl_->enqueue([&app = *impl_] { app.resume(); });
+    } else if (s.phase == Phase::LoadFailed) {
+        s.phase = Phase::Loading;
+        impl_->enqueue([&app = *impl_] {
+            std::lock_guard guard(app.runtime);
+            app.load();
+        });
+    }
+}
+
+void Achievements::sign_out() {
+    if (!impl_) return;
+    std::lock_guard lock(impl_->view);
+    if (impl_->status.phase != Phase::Ready && impl_->status.phase != Phase::SavedLoginFailed &&
+        impl_->status.phase != Phase::LoadFailed) return;
+    impl_->status = {};
+    impl_->status.phase = Phase::SigningOut;
+    impl_->ticking = false;
+    impl_->enqueue([&app = *impl_] { app.finish_sign_out(); });
+}
+
+bool Achievements::has_notice() const { return impl_ && impl_->pending; }
+
+bool Achievements::next_notice(Notice& notice) {
+    if (!has_notice()) return false;
+    std::lock_guard lock(impl_->view);
+    if (impl_->notices.empty()) return false;
+    notice = std::move(impl_->notices.front());
+    impl_->notices.pop_front();
+    impl_->pending = !impl_->notices.empty();
+    return true;
+}
+
+} // namespace p3fes::ui

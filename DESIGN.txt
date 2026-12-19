@@ -688,6 +688,7 @@ implementations, checked by p3fes-tool selftest.
 
 Dependencies:
 - SDL3 and Dear ImGui;
+- rcheevos 12.5.0 for RetroAchievements, with WinHTTP and Windows data protection.
 - Direct3D 11, DXGI and FXC from the Windows SDK;
 - stb_image and stb_image_write;
 - Unicorn, in p3fes-tool only;
@@ -733,6 +734,15 @@ In game, a settings overlay (F1 or a controller shortcut) provides:
 - memory cards: each slot's saves, import and export (.psu, card images) and
   Persona 3 carry-over import;
 - game-file status.
+- optional RetroAchievements sign-in, progress and unlock notifications.
+
+The player identifies the original disc with rcheevos and loads the existing
+PS2 achievement set in casual mode. Evaluate it once per virtual vertical
+blank on the EE thread, independent of the rendering frame rate. Keep disc
+identification, account storage and HTTP on a worker. Remembering a login
+is optional. Protect only the username and token with Windows data protection.
+The installer, smoke runs and headless tools never connect to RetroAchievements.
+
 Support keyboard, mouse and controller navigation, persistent settings,
 restore-defaults and clear errors. The game runs on while the overlay is
 open; its pad reads neutral until it closes, and its sound plays on. The

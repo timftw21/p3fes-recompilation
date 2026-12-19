@@ -331,8 +331,41 @@ if(WIN32)
     set_source_files_properties(${P3FES_IMGUI_DIR}/backends/imgui_impl_dx11.cpp PROPERTIES COMPILE_DEFINITIONS D3DCompile=p3fes_precompiled_imgui_shader)
     target_link_libraries(p3fes_imgui PUBLIC d3d11 dxgi)
 
+    # rcheevos 12.5.0. The player uses the client, runtime and disc identification only.
+    set(RC_DIR third_party/rcheevos)
+    add_library(p3fes_rcheevos STATIC
+        ${RC_DIR}/src/rc_client.c
+        ${RC_DIR}/src/rc_compat.c
+        ${RC_DIR}/src/rc_util.c
+        ${RC_DIR}/src/rc_version.c
+        ${RC_DIR}/src/rapi/rc_api_common.c
+        ${RC_DIR}/src/rapi/rc_api_info.c
+        ${RC_DIR}/src/rapi/rc_api_runtime.c
+        ${RC_DIR}/src/rapi/rc_api_user.c
+        ${RC_DIR}/src/rcheevos/alloc.c
+        ${RC_DIR}/src/rcheevos/condition.c
+        ${RC_DIR}/src/rcheevos/condset.c
+        ${RC_DIR}/src/rcheevos/consoleinfo.c
+        ${RC_DIR}/src/rcheevos/format.c
+        ${RC_DIR}/src/rcheevos/lboard.c
+        ${RC_DIR}/src/rcheevos/memref.c
+        ${RC_DIR}/src/rcheevos/operand.c
+        ${RC_DIR}/src/rcheevos/richpresence.c
+        ${RC_DIR}/src/rcheevos/runtime.c
+        ${RC_DIR}/src/rcheevos/runtime_progress.c
+        ${RC_DIR}/src/rcheevos/trigger.c
+        ${RC_DIR}/src/rcheevos/value.c
+        ${RC_DIR}/src/rhash/cdreader.c
+        ${RC_DIR}/src/rhash/hash.c
+        ${RC_DIR}/src/rhash/hash_disc.c
+        ${RC_DIR}/src/rhash/md5.c)
+    target_include_directories(p3fes_rcheevos PUBLIC ${RC_DIR}/include)
+    target_compile_definitions(p3fes_rcheevos PUBLIC RC_CLIENT_SUPPORTS_HASH RC_HASH_NO_ROM RC_HASH_NO_ZIP RC_HASH_NO_ENCRYPTED)
+    target_compile_options(p3fes_rcheevos PRIVATE /UWIN32_LEAN_AND_MEAN)
+
     add_executable(p3fes
         src/play.cpp
+        src/ui/achievements.cpp
         src/ui/app.cpp
         src/ui/app_icon.cpp
         src/ui/audio_device.cpp
@@ -345,7 +378,8 @@ if(WIN32)
         src/ui/swapchain.cpp)
     add_dependencies(p3fes p3fes_ui_shaders)
     target_include_directories(p3fes PRIVATE ${P3FES_UI_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/sdl3/include ${CMAKE_SOURCE_DIR}/third_party/stb)
-    target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui ${CMAKE_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib)
+    target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui p3fes_rcheevos winhttp crypt32
+        ${CMAKE_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib)
     target_compile_options(p3fes PRIVATE ${P3FES_WARNINGS})
     if(P3FES_PACKAGE)
         target_compile_definitions(p3fes_core PUBLIC P3FES_PLAYER=1)

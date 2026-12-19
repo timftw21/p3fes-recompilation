@@ -10,6 +10,7 @@
 #include <d3d11.h>
 
 #include "common/bytes.h"
+#include "ui/achievements.h"
 #include "ui/imgui_host.h"
 
 union SDL_Event;
@@ -28,7 +29,7 @@ public:
     void set_stop_visible(bool visible) { stop_visible_.store(visible); }
     void select_tab(int index) {
         selected_tab_.store(index);
-    } // the next frame shows this tab (0 display ... 7 advanced)
+    } // the next frame shows this tab (0 display ... 8 achievements)
     // A short message at the top of the window for a few seconds. Any thread.
     void toast(const std::string& text);
     // Something is on screen that needs frames of its own whenever the game shows none (the boot, a load, a stop).
@@ -38,6 +39,7 @@ public:
     void render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, u32 width,
                 u32 height);
     bool wants_event() const { return is_open() || stop_visible_.load(); }
+    bool wants_text() const { return is_open() && typing_.load(); }
     void process_event(const SDL_Event& event);
     void shutdown();
 
@@ -46,6 +48,7 @@ private:
     void title_bar(float height, const char* what);
     void draw_stop();
     void draw_toast();
+    void draw_achievement();
     void draw_stats();
     void tab_display();
     void tab_system();
@@ -55,6 +58,7 @@ private:
     void tab_cards();
     void tab_files();
     void tab_advanced();
+    void tab_achievements();
 
     App& app_;
     ImGuiHost host_;
@@ -64,6 +68,11 @@ private:
     std::mutex toast_mutex_;
     std::string toast_;
     std::atomic<unsigned long long> toast_until_ms_{0};
+    std::atomic<unsigned long long> achievement_until_ms_{0};
+    Achievements::Notice notice_;
+    std::atomic<bool> typing_{false};
+    char username_[128]{}, password_[512]{};
+    bool remember_ = false, show_earned_ = true;
     std::string confirm_delete_, confirm_name_; // the save Delete asks about: its folder and what the list calls it
     int confirm_slot_ = 0;
 };

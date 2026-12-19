@@ -16,6 +16,7 @@
 #include "system/live_pad.h"
 #include "system/memcard.h"
 #include "system/pacer.h"
+#include "ui/achievements.h"
 #include "ui/audio_device.h"
 #include "ui/capture.h"
 #include "ui/input_device.h"
@@ -72,10 +73,10 @@ struct AppOptions {
     fs::path user_directory;     // --user: data/user (settings, memory cards); default under the project folder
 };
 
-class App {
+class App : private system::VblankHook {
 public:
     explicit App(AppOptions options);
-    ~App();
+    ~App() override;
 
     // The whole run; returns the process exit code.
     int run();
@@ -85,6 +86,7 @@ public:
     Settings& settings() { return settings_; }
     void settings_changed() { settings_generation_.fetch_add(1); }
     Overlay& overlay() { return overlay_; }
+    Achievements& achievements() { return achievements_; }
     Captures& captures() { return captures_; }
     system::FramePacer& pacer() { return pacer_; }
     system::LivePad& live_pad() { return live_pad_; }
@@ -131,6 +133,8 @@ public:
 
 private:
     friend class Installer;
+    void vblank(u64 field) override;
+    bool frame_late(u64 field, u32 step, u32 steps) const override;
     bool create_window();
     void apply_display();
     void update_frame_rate();
@@ -185,6 +189,7 @@ private:
     AudioOutput audio_;
     InputDevice input_;
     Captures captures_;
+    Achievements achievements_;
     Overlay overlay_;
     Presenter presenter_;
 

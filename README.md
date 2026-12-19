@@ -145,8 +145,13 @@ Press **F1** to open settings, or on a controller the **Guide** button or **Back
 - **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves, or delete them.
 - **Game files:** what is installed.
 - **Advanced:** frame pacing details and the capture buttons.
+- Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab shows your progress and points, and unlocks appear in the top right during play.
 
-Everything in the settings is reachable by keyboard, mouse or controller.
+RetroAchievements is optional. [Recompilations support casual mode only](https://docs.retroachievements.org/general/recomps-and-decomps). Hardcore mode and leaderboards are disabled. Signing in shares your game activity with RetroAchievements. If the connection drops, keep the game open and stay signed in until pending unlocks sync.
+
+**Remember me** saves your username and login token in `data\user\retroachievements.dat`, protected by Windows. Your password is never saved. **Sign out** removes the saved login. Report issues specific to New Moon on the [project issue tracker](https://github.com/timftw21/p3fes-recompilation/issues).
+
+Navigate settings by keyboard, mouse or controller. Use the keyboard to enter your login.
 
 ## Controls
 
@@ -190,6 +195,7 @@ Libraries and references:
 
 - SDL3: the window, controllers, audio output and file dialogs.
 - Dear ImGui: the settings and the installer.
+- [rcheevos](https://github.com/RetroAchievements/rcheevos) provides RetroAchievements support.
 - FFmpeg (an LGPL build): the game's Sofdec movies.
 - stb_image_write: screenshots and captures.
 - Direct3D 11 and FXC from the Windows SDK: rendering, with every shader compiled at build time.

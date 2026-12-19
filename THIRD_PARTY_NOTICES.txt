@@ -2,9 +2,15 @@ Third-party software
 
 The project's own code is licensed under the GNU General Public License,
 version 3 or (at your option) any later version (LICENSE). DESIGN.txt section
-9 lists the dependencies later steps add (SDL3, Dear ImGui, stb_image and
-FFmpeg); each is pinned to an exact version and listed here with its licence
-when it arrives.
+9 lists the dependencies. Each is pinned to an exact version and listed here
+with its licence.
+
+rcheevos 12.5.0
+  Pin:      https://github.com/RetroAchievements/rcheevos/tree/v12.5.0
+            commit 1433173220a7eaede6a9ed7a18e94117be1821e0
+  Licence:  MIT (third_party/rcheevos/LICENSE, included in Setup as licenses/rcheevos.txt)
+  Used by:  p3fes only, for RetroAchievements sign-in, disc identification and casual achievements.
+            The client, API, runtime and disc hashing sources are vendored in third_party/rcheevos.
 
 Unicorn 2.1.4 (MIPS only; built locally, not in the repository and not redistributed)
   Pin:      third_party/unicorn/VERSION.txt (source URL, size, SHA-256, tag commit)
