@@ -22,7 +22,8 @@ namespace p3fes::system {
 // The I/O thread
 // ---------------------------------------------------------------------------------------------------------
 
-DiscReader::DiscReader(const fs::path& iso) : file_(iso), thread_([this] { run(); }) {}
+DiscReader::DiscReader(const fs::path& iso, std::shared_ptr<const FileSource> modded)
+    : file_(modded ? std::move(modded) : std::make_shared<InputFile>(iso)), thread_([this] { run(); }) {}
 
 DiscReader::~DiscReader() {
     {
@@ -72,14 +73,14 @@ void DiscReader::run() {
             queue_.pop_front();
         }
         // Positional reads of the sectors the disc has; the rest of a request past the end of the image is an error.
-        const u64 total = file_.size() / kSectorSize;
+        const u64 total = file_->size() / kSectorSize;
         std::vector<u8> data;
         const u64 available = request->lsn >= total ? 0 : std::min<u64>(request->sectors, total - request->lsn);
         u32 error = 0;
         if (available < request->sectors) error = available ? 0x32 : 0x20; // SCECdErEOM or SCECdErIPI
         try {
             data.resize(available * kSectorSize);
-            if (available) file_.read(u64{request->lsn} * kSectorSize, data);
+            if (available) file_->read(u64{request->lsn} * kSectorSize, data);
         } catch (const std::exception&) {
             data.clear(); // a failed host read has no confirmed sector count
             error = 0x30; // SCECdErREAD

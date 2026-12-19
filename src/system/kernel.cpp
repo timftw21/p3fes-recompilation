@@ -8,6 +8,7 @@
 #include "cpu/layout.h"
 #include "cpu/vu0.h"
 #include "diagnostics/perf_zones.h"
+#include "mods/patches.h"
 #include "recompiler/ps2_tables.h"
 #include "system/console_clock.h"
 #include "system/guest_memory.h"
@@ -577,6 +578,7 @@ void Kernel::fire(const Event& e) {
     ++events_run_;
     switch (e.kind) {
     case EventKind::VblankStart: {
+        if (options_.data_patches) options_.data_patches->apply_data(guest_ptr(0), false);
         if (options_.vblank_hook) options_.vblank_hook->vblank(e.a + 1); // play: wait for this blank's host time
         ++vblanks_;
         display_.fields = e.a + 1;

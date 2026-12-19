@@ -467,8 +467,9 @@ void Overlay::draw_settings() {
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.5f));
+    // Leave room for the full tab bar while keeping the window inside the game view.
     ImGui::SetNextWindowSize(
-        ImVec2(std::min(io.DisplaySize.x * 0.94f, 50.0f * em()), std::min(io.DisplaySize.y * 0.9f, 36.0f * em())));
+        ImVec2(std::min(io.DisplaySize.x * 0.96f, 60.0f * em()), std::min(io.DisplaySize.y * 0.94f, 40.0f * em())));
     bool open = true;
     const Settings before = app_.settings();
     // The title bar is half an em taller than a frame each way, for the icon; its contents are drawn by title_bar().
@@ -490,7 +491,8 @@ void Overlay::draw_settings() {
         {"Enhancements", 3, &Overlay::tab_enhancements}, {"Audio", 4, &Overlay::tab_audio},
         {"Controls", 5, &Overlay::tab_controls}, {"Memory cards", 0, &Overlay::tab_cards},
         {"Game files", 0, &Overlay::tab_files},  {"Advanced", 0, &Overlay::tab_advanced},
-        {"Achievements", 0, &Overlay::tab_achievements, ImGuiTabItemFlags_Trailing}};
+        {"Achievements", 0, &Overlay::tab_achievements, ImGuiTabItemFlags_Trailing},
+        {"Mods", 6, &Overlay::tab_mods, ImGuiTabItemFlags_Trailing}};
 
     // The tabs' contents scroll in a region of their own above the footer, which stays at the bottom.
     const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2 + 1;
@@ -550,6 +552,75 @@ void Overlay::draw_settings() {
     ImGui::End();
     if (!(before == app_.settings())) app_.settings_changed();
     if (!open) app_.set_overlay_open(false);
+}
+
+void Overlay::tab_mods() {
+    const auto& packages = app_.packages();
+    const auto& active = app_.active_mods();
+    auto& selected = app_.settings().mods;
+    section("Mod packages");
+    if (ImGui::Button("Open mods folder")) app_.request_mod_folder();
+    ImGui::SameLine();
+    if (ImGui::Button("Refresh")) app_.request_refresh_lists();
+    if (!selected.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Disable all")) selected.clear();
+    }
+    muted("Extract each mod into its own folder, then refresh. Save your game and restart to apply changes.");
+    muted("Only enable mods you trust. The first launch with a new set of code patches can take several minutes.");
+    if (selected != active.packages) ImGui::TextColored(kGood, "Changes pending restart");
+    if (!selected.empty()) {
+        section("Load order");
+        muted("Lower entries take priority when two mods replace the same file.");
+        for (size_t i = 0; i < selected.size(); ++i) {
+            const auto& id = selected[i];
+            const auto pkg = std::ranges::find(packages, id, &mods::Package::folder);
+            ImGui::PushID(id.c_str());
+            bool enabled = true;
+            ImGui::Checkbox("##on", &enabled);
+            auto arrow = [](const char* label, ImGuiDir dir, bool disabled) {
+                ImGui::SameLine();
+                ImGui::BeginDisabled(disabled);
+                const bool pressed = ImGui::ArrowButton(label, dir);
+                ImGui::EndDisabled();
+                return pressed;
+            };
+            const bool up = arrow("up", ImGuiDir_Up, i == 0);
+            const bool down = arrow("down", ImGuiDir_Down, i + 1 == selected.size());
+            ImGui::SameLine();
+            if (pkg == packages.end()) ImGui::TextColored(kBad, "Missing | %s", id.c_str());
+            else ImGui::TextWrapped("%s", pkg->name.c_str());
+            tooltip(id.c_str());
+            ImGui::PopID();
+            if (!enabled) {
+                selected.erase(selected.begin() + i);
+                break;
+            }
+            if (up || down) {
+                std::swap(selected[i], selected[up ? i - 1 : i + 1]);
+                break;
+            }
+        }
+    }
+    if (packages.empty()) muted("No packages found.");
+    bool first = true;
+    for (const auto& pkg : packages) {
+        if (std::ranges::find(selected, pkg.folder) != selected.end()) continue;
+        if (first) section("Available");
+        first = false;
+        ImGui::PushID(pkg.folder.c_str());
+        bool enabled = false;
+        if (ImGui::Checkbox("##on", &enabled)) selected.push_back(pkg.folder);
+        ImGui::SameLine();
+        if (ImGui::Selectable(pkg.name.c_str()) && !enabled) selected.push_back(pkg.folder);
+        tooltip(pkg.folder.c_str());
+        ImGui::PopID();
+    }
+    if (!active.packages.empty() || !active.warnings.empty()) {
+        section("Current session");
+        text(std::format("{} replacements | {} conflicts", active.files.size(), active.conflicts));
+        for (const auto& message : active.warnings) ImGui::TextWrapped("%s", message.c_str());
+    }
 }
 
 void Overlay::tab_achievements() {

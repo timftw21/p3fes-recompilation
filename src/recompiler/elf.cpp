@@ -2,6 +2,22 @@
 
 namespace p3fes {
 
+void EeImage::overlay(u32 va, std::span<const u8> data) {
+    overlaid_ = true;
+    if (va > 0x02000000 || data.size() > 0x02000000 - va) fail("Patch is outside EE RAM");
+    if (!contains(va, u32(data.size()))) {
+        const u32 first = std::min(base_, va & ~0xffffu);
+        const u32 last = std::max(end(), (va + u32(data.size()) + 0xffffu) & ~0xffffu);
+        std::vector<u8> expanded(last - first);
+        std::ranges::copy(image(), expanded.begin() + (base_ - first));
+        bytes_ = std::move(expanded);
+        base_ = first;
+        size_ = last - first;
+        offset_ = 0;
+    }
+    std::ranges::copy(data, bytes_.begin() + offset_ + (va - base_));
+}
+
 EeImage::EeImage(std::vector<u8> elf_bytes) : bytes_(std::move(elf_bytes)) {
     const std::span<const u8> b(bytes_);
     if (b.size() < 52 || std::memcmp(b.data(), "\x7f" "ELF", 4) != 0) fail("the EE executable is not an ELF file");

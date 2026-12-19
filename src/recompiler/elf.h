@@ -35,10 +35,14 @@ public:
     }
     std::span<const u8> image() const { return slice(bytes_, offset_, size_); }
     u32 word(u32 va) const { return load<u32>(image(), va - base_); }
+    // Private translation input only. A mod can place a helper outside the original LOAD segment.
+    void overlay(u32 va, std::span<const u8> data);
+    bool overlaid() const { return overlaid_; }
     // NUL-terminated printable text at va, or empty.
     std::string_view text_at(u32 va, size_t max_length = 512) const;
 
 private:
+    bool overlaid_ = false;
     std::vector<u8> bytes_;
     u32 offset_ = 0, size_ = 0;
     u32 base_ = 0, entry_ = 0, flags_ = 0, gp_ = 0;

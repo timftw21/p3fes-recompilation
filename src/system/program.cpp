@@ -18,6 +18,7 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
                            const ProgramOptions& options) {
     cpu::Arena arena;
     arena.load_image(image);
+    if (options.services.packages) options.services.packages->mount(arena.host(0));
     struct FunctionTableScope {
         size_t size = 0;
         const cpu::FunctionEntry* previous = cpu::function_table(size);
@@ -26,6 +27,10 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
     cpu::set_function_table(table, table_size);
 
     KernelOptions kernel_options = options.kernel;
+    if (const auto* packages = options.services.packages; packages && !packages->patches.writes.empty()) {
+        kernel_options.data_patches = &packages->patches;
+        packages->patches.apply_data(arena.host(0), true);
+    }
     kernel_options.gp = image.gp();
     Kernel kernel(kernel_options);
     kernel.entry_address = image.entry();

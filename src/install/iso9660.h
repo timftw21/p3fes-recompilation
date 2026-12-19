@@ -13,6 +13,7 @@ struct IsoEntry {
     u32 lba = 0;       // relative to the volume's sector 0
     u32 size = 0;
     std::string recorded;  // the record's date and time, "YYYY-MM-DD HH:MM:SS"
+    u64 record_offset = 0; // byte offset of the directory record relative to the volume
 };
 
 struct IsoDirectoryEntry {
@@ -32,7 +33,7 @@ struct IsoVolumeInfo {
 class IsoVolume {
 public:
     // base: byte offset of the volume's sector 0 in the file; limit: bytes the volume may occupy.
-    IsoVolume(const InputFile& file, u64 base, u64 limit, std::string name);
+    IsoVolume(const FileSource& file, u64 base, u64 limit, std::string name);
 
     const std::string& name() const { return name_; }
     u64 base() const { return base_; }
@@ -49,7 +50,7 @@ public:
 private:
     void walk(u32 lba, u32 size, const std::string& prefix, int depth);
 
-    const InputFile& file_;
+    const FileSource& file_;
     u64 base_ = 0, limit_ = 0;
     std::string name_;
     IsoVolumeInfo info_;

@@ -28,6 +28,8 @@
 #include "system/fiber.h"
 #include "system/pacer.h"
 
+namespace p3fes::mods { struct Patches; }
+
 namespace p3fes::system {
 
 inline constexpr u32 kMaxThreads = 256;
@@ -72,6 +74,7 @@ struct KernelOptions {
     // Play: called on the EE thread at each VBLANK start, before the interrupt is raised (system/pacer.h). Null for
     // headless and benchmark runs, whose clock is exactly the virtual one.
     VblankHook* vblank_hook = nullptr;
+    const mods::Patches* data_patches = nullptr;
     // The EE timers whose overflow interrupt is delivered (bit n: timer n; knowledge/kernel_semantics.md K-TIMER-OVF).
     // The game's own timer 0 counts overflows in software (the handler at 0x00196fe0 adds 0x10000 to a 64-bit
     // variable), so only timer 0 is allowed. Zero stops the run (HardwareReached) at any mode that enables one, as

@@ -23,6 +23,7 @@
 #include "install/assets.h"
 #include "install/disc.h"
 #include "install/install.h"
+#include "mods/mods.h"
 #include "recompiler/census.h"
 #include "recompiler/bindings.h"
 #include "recompiler/ee_analysis.h"
@@ -83,6 +84,7 @@ commands:
                                              function number) and the hardware frontier by function, each with its
                                              binding status (knowledge/platform-bindings.tsv); --top is the length
                                              of the merged queue of next stops
+  mods       --dir <folder>                  check unpacked mod packages and list replacements in load order
   run        --headless [--seconds <n>] [--virtual-seconds <n>] [--frames <n>] [--trace-calls]
                                              run the generated code from the entry point on the native kernel and
                                              report how it ended (a named stop), with the threads, interrupt
@@ -99,6 +101,7 @@ commands:
              --card-seed <folder>            the scratch memory card's slot 1 starts with a copy of the save folders
                                              in <folder> (a copy of data/user/memcards/slot1): load a save headless
              --vu-usage                      count VU1 uploads, starts and resumes without executing microprograms
+             --mods <folder>                 enable unpacked packages in alphabetical folder order
              --vu-census                     run every VIF1 transfer through the tool-only VU1 reference machine and
                                              list the microprograms that ran (knowledge/vu1_programs.md, "Checks")
              --vu-check                      ... and compare each vertex they kicked with the vertex shader's model
@@ -622,6 +625,17 @@ int main(int argc, char** argv) {
         } else if (args.command == "boot") {
             if (!args.has("plan")) throw UsageError("boot wants --plan");
             code = boot_command(paths_for(args), args.options, out);
+        } else if (args.command == "mods") {
+            if (!args.has("dir")) throw UsageError("mods requires --dir <folder>");
+            const auto paths = paths_for(args);
+            const auto result = mods::load_packages(paths.iso.empty() ? find_iso(paths.root) : paths.iso, utf8_path(args.get("dir")));
+            JsonWriter analysis;
+            const bool valid = !result.patches.code || !recompile_command(paths, {.patches = &result.patches}, analysis);
+            code = valid && result.warnings.empty() && !result.files.empty() ? 0 : 1;
+            out.begin_object().field("ok", code == 0);
+            mods::report(result, out.key("mods"));
+            if (result.patches.code) out.key("translation").json(analysis.text());
+            out.end_object();
         } else if (args.command == "run") {
             code = run_command(paths_for(args), args.options, out);
         } else if (args.command == "movie") {

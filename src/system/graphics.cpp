@@ -656,6 +656,7 @@ void install_graphics_hooks(Services& s) {
         ro.debug_layer = s.options.render_debug;
         ro.scale = s.options.render_scale;
         ro.filters = s.options.render_filters;
+        if (s.options.packages) ro.replacements = s.options.packages->textures;
         ro.sink = s.options.render_sink;
         ro.device = s.options.render_device;
         ro.screenshot_dir = s.options.screenshot_dir;

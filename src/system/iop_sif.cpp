@@ -114,7 +114,7 @@ u32 IopMemory::block_size(u32 address) const {
 
 Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
     if (!options.iso.empty()) {
-        disc = std::make_unique<DiscReader>(options.iso);
+        disc = std::make_unique<DiscReader>(options.iso, options.packages ? options.packages->disc : nullptr);
         root = std::make_unique<IsoVolume>(disc->file(), 0, disc->file().size(), "disc");
     }
     if (!options.input_script.empty()) {

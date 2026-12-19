@@ -23,6 +23,7 @@
 #include "common/json.h"
 #include "install/iso9660.h"
 #include "media/movie.h"
+#include "mods/mods.h"
 #include "system/graphics.h"
 #include "system/frame_rate.h"
 #include "system/input_script.h"
@@ -34,6 +35,7 @@ namespace p3fes::system {
 
 struct ServiceOptions {
     fs::path iso;            // the verified disc image (read-only)
+    const mods::Result* packages = nullptr; // owned by the caller for the lifetime of the run
     fs::path card_directory; // the scratch memory cards' parent folder, made fresh for the run
     // A folder of saves (one folder each, as data/user/memcards/slot1 holds them) copied into the scratch card's slot 1
     // when the run starts (run --card-seed): a run can load a save without touching the original.
@@ -117,12 +119,12 @@ struct DiscRequest {
 
 class DiscReader {
 public:
-    explicit DiscReader(const fs::path& iso);
+    explicit DiscReader(const fs::path& iso, std::shared_ptr<const FileSource> modded = {});
     ~DiscReader();
     DiscReader(const DiscReader&) = delete;
     DiscReader& operator=(const DiscReader&) = delete;
-    const InputFile& file() const { return file_; }
-    u32 sectors() const { return static_cast<u32>(file_.size() / kSectorSize); }
+    const FileSource& file() const { return *file_; }
+    u32 sectors() const { return static_cast<u32>(file_->size() / kSectorSize); }
     // Queues a read on the I/O thread (positional, read-only) and returns at once.
     std::shared_ptr<DiscRequest> submit(u32 lsn, u32 sectors);
     // Waits until the I/O thread has finished the request (the EE thread waits when it is not done by the
@@ -133,7 +135,7 @@ public:
 
 private:
     void run();
-    InputFile file_;
+    std::shared_ptr<const FileSource> file_;
     std::mutex mutex_;
     std::condition_variable wake_, finished_;
     std::deque<std::shared_ptr<DiscRequest>> queue_;

@@ -3,6 +3,7 @@
 
 #include "common/json.h"
 #include "install/install.h"
+#include "mods/patches.h"
 #include "recompiler/elf.h"
 
 namespace p3fes {
@@ -11,6 +12,8 @@ namespace p3fes {
 EeImage load_executable(const Paths& paths);
 
 struct RecompileOptions {
+    const mods::Patches* patches = nullptr;
+    fs::path output{}; // mod builds have their own workspace
     bool generate = false;  // write data/local/generated as well as report
     bool tests = false;     // write data/local/generated_tests (the CPU checks' functions)
     u32 shard_kib = 32;

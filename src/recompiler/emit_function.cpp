@@ -28,7 +28,10 @@ public:
 
 private:
     // ---- addresses ----
-    bool in_body(u32 a) const { return a >= f_.start && a < f_.end && (a & 3) == 0 && analysis_.is_code(a); }
+    bool in_body(u32 a) const {
+        if (!f_.continuations.empty()) return std::ranges::binary_search(code_, a);
+        return a >= f_.start && a < f_.end && (a & 3) == 0 && analysis_.is_code(a);
+    }
     // A branch or jump to `target` stays in this C++ function. A J to the function's own start is a tail call.
     bool internal_goto(u32 target, bool as_jump) const { return in_body(target) && !(as_jump && target == f_.start); }
     Insn insn_at(u32 a) const { return decode(image_.word(a)); }
@@ -396,6 +399,23 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
 GeneratedFunction FunctionEmitter::run() {
     for (u32 a = f_.start; a < f_.end; a += 4)
         if (analysis_.is_code(a)) code_.push_back(a);
+    if (!f_.continuations.empty()) {
+        // Emit the out-of-line blocks as local labels. A real call into the
+        // same block still gets its own entry and its own return check.
+        std::vector<u32> pending = f_.continuations;
+        std::set<u32> seen{f_.start};
+        while (!pending.empty()) {
+            const u32 start = pending.back();
+            pending.pop_back();
+            if (!seen.insert(start).second) continue;
+            const auto& part = analysis_.functions().at(start);
+            for (u32 a = part.start; a < part.end; a += 4)
+                if (analysis_.is_code(a)) code_.push_back(a);
+            pending.insert(pending.end(), part.continuations.begin(), part.continuations.end());
+        }
+        std::ranges::sort(code_);
+    }
+    const bool jump_to_entry = !primary_ || code_.front() != entry_;
 
     // Which addresses do branches reach? A delay slot reached that way also exists as an ordinary instruction.
     for (const u32 a : code_) {
@@ -403,7 +423,7 @@ GeneratedFunction FunctionEmitter::run() {
         if (has_delay_slot(in.op))
             for (const u32 t : internal_targets(a, in)) targets_.insert(t);
     }
-    if (!primary_) targets_.insert(entry_);
+    if (jump_to_entry) targets_.insert(entry_);
     for (const u32 a : code_)
         if (is_slot(a) && targets_.contains(a)) slot_copies_.insert(a);
     for (const u32 a : code_)
@@ -440,7 +460,7 @@ GeneratedFunction FunctionEmitter::run() {
         writes_ |= node_.fx.writes;
         nodes[i] = std::move(node_);
     }
-    if (!primary_) used_.insert(entry_);
+    if (jump_to_entry) used_.insert(entry_);
 
     const Assembled assembled = assemble(nodes);
     GeneratedFunction out;
@@ -468,7 +488,7 @@ GeneratedFunction FunctionEmitter::run() {
         if (const auto observed = info_.observed.find(f_.start); observed != info_.observed.end())
             text += std::format("p3fes::system::profiled::{}(c);\n", observed->second->native);
     text += assembled.declarations;
-    if (!primary_) {
+    if (jump_to_entry) {
         text += std::format("goto {};\n", label_name(entry_));
     }
     text += assembled.body;

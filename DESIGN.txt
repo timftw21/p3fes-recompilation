@@ -661,6 +661,7 @@ and converts assets. Play.cmd starts the game. README.md explains both.
   src/common/       files, hashing, JSON, ISO 9660 and CVM readers
   src/install/      ISO verification, CVM indexing and asset census
   src/recompiler/   ELF loading, R5900 and VU analysis and C++ generation
+  src/mods/         package discovery, virtual file layouts, table and texture replacements, patch inputs
   src/cpu/          guest context, memory window, call tables, FPU and VU
                     arithmetic
   src/system/       EE kernel, Sony and CRI library bindings, process start
@@ -689,6 +690,7 @@ implementations, checked by p3fes-tool selftest.
 Dependencies:
 - SDL3 and Dear ImGui;
 - rcheevos 12.5.0 for RetroAchievements, with WinHTTP and Windows data protection.
+- xxHash 0.8.3 for compatibility with existing texture replacement filenames.
 - Direct3D 11, DXGI and FXC from the Windows SDK;
 - stb_image and stb_image_write;
 - Unicorn, in p3fes-tool only;
@@ -735,6 +737,13 @@ In game, a settings overlay (F1 or a controller shortcut) provides:
   Persona 3 carry-over import;
 - game-file status.
 - optional RetroAchievements sign-in, progress and unlock notifications.
+- optional unpacked mods, with persisted load order and diagnostics.
+
+Keep the verified disc, extracted executable and default translation unchanged.
+Prepare the selected package set before boot. Translate code patches ahead
+of time into a separate local module. Only data changes may be applied at
+vertical blanks. Headless runs opt in with --mods and smoke runs use the
+original files.
 
 The player identifies the original disc with rcheevos and loads the existing
 PS2 achievement set in casual mode. Evaluate it once per virtual vertical

@@ -170,9 +170,12 @@ std::string_view seed_name(Seed s) {
     return "?";
 }
 
-Analysis::Analysis(const EeImage& image, bool index_image_pointers) : image_(image), code_(image.image().size() / 4, 0) {
+Analysis::Analysis(const EeImage& image, bool index_image_pointers, std::span<const u32> callbacks,
+                   const std::set<u32>& original_entries)
+    : image_(image), code_(image.image().size() / 4, 0) {
     if ((image_.entry() & 3) || !image_.contains(image_.entry(), 4)) fail("invalid EE entry point 0x{:08x}", image_.entry());
     add_seed(image_.entry(), Seed::Entry);
+    for (u32 va : callbacks) add_seed(va, Seed::CodePointer);
     // Explore everything the seeds reach, then look for function starts held in code and data, until no
     // new function appears.
     for (;;) {
@@ -204,7 +207,7 @@ Analysis::Analysis(const EeImage& image, bool index_image_pointers) : image_(ima
         }
         if (jump_tables_.size() == tables_before && pending_.empty()) break;
     }
-    build_functions(index_image_pointers);
+    build_functions(index_image_pointers, original_entries);
     find_flow_refs();
 }
 
@@ -439,6 +442,20 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
     };
     Insn load;
     const u32 load_pc = find_def(jr_pc - 4, jr.rs, load);
+    // Hand-written helpers can tail-call an existing function via a constant
+    // address assembled in a register. Keep the runtime target check.
+    if (load_pc && (load.op == Op::ORI || load.op == Op::ADDIU || load.op == Op::DADDIU)) {
+        Insn upper;
+        if (find_def(load_pc - 4, load.rs, upper) && upper.op == Op::LUI) {
+            const u32 hi = upper.uimm << 16;
+            const u32 target = load.op == Op::ORI ? hi | load.uimm : hi + u32(load.imm);
+            if (image_.contains(target, 4) && !(target & 3)) {
+                add_seed(target, Seed::TailJump);
+                pointer_jumps_.push_back({jr_pc, 0, std::format("constant 0x{:08x}", target)});
+                return;
+            }
+        }
+    }
     if (!load_pc || load.op != Op::LW) {
         unresolved_.push_back({jr_pc, std::format("jr {}: no table load found", gpr_name(jr.rs))});
         return;
@@ -546,6 +563,7 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
         return;
     }
     table.bounded = true;
+    table.slots = count;
     for (u32 i = 0; i < count; ++i) {
         const u32 entry = *base + i * 4;
         if (entry < *base || !image_.contains(entry, 4)) {
@@ -553,8 +571,13 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
             return;
         }
         const u32 target = image_.word(entry);
-        const bool plausible = (target & 3) == 0 && image_.contains(target, 4) && target >= origin &&
-                               target - origin < 0x40000 && decode(image_.word(target)).op != Op::Invalid;
+        // A mod may increase the guard beyond the last populated slot.
+        // Null has no landing and still traps in the emitted switch's default.
+        if (!target && image_.overlaid()) continue;
+        const bool local = target >= origin && target - origin < 0x40000;
+        const bool known = image_.overlaid() && seeds_.contains(target);
+        const bool plausible = (target & 3) == 0 && image_.contains(target, 4) &&
+                               (local || known) && decode(image_.word(target)).op != Op::Invalid;
         if (!plausible) {
             unresolved_.push_back({jr_pc, std::format("table 0x{:08x} entry {} is 0x{:08x}", *base, i, target)});
             return;
@@ -578,6 +601,13 @@ void Analysis::scan_pointers() {
             lo = std::min(lo, va);
             hi = std::max(hi, va + 4);
         }
+    // Helpers installed outside the original text must not turn the entire
+    // intervening data segment into candidates for the pointer heuristics.
+    // Explicit mod callbacks and direct branch targets are seeded separately.
+    if (image_.overlaid()) {
+        lo = std::max(lo, 0x00100000u);
+        hi = std::min(hi, 0x005a2000u);
+    }
     if (lo >= hi) return;
     // Addresses built in code.
     // An address built in code that lies in code the analysis reached but is no function start: a function that follows
@@ -605,7 +635,7 @@ void Analysis::scan_pointers() {
     std::vector<bool> switch_word(code_.size());
     for (const JumpTable& table : jump_tables_) {
         const size_t first = (table.table - image_.base()) / 4;
-        std::fill_n(switch_word.begin() + first, table.targets.size(), true);
+        std::fill_n(switch_word.begin() + first, table.slots, true);
     }
     const auto data_word = [&](size_t i) { return i < code_.size() && !code_[i] && !switch_word[i]; };
     // A word is a candidate code pointer when it is aligned and inside the code range. A run of at least four in a row
@@ -809,7 +839,7 @@ void Analysis::scan_pointers() {
         }
 }
 
-void Analysis::build_functions(bool index_image_pointers) {
+void Analysis::build_functions(bool index_image_pointers, const std::set<u32>& original_entries) {
     code_words_ = 0;
     code_start_ = ~0u;
     code_end_ = 0;
@@ -857,28 +887,32 @@ void Analysis::build_functions(bool index_image_pointers) {
         if (const Function* f = function_containing(pc)) edges[f->start].push_back(target);
     // Function boundaries can be discovered after a branch was followed as local flow.
     // Map such edges (including fall-through and jump-table cases) to their final owners.
-    for (const auto& [start, f] : functions_) {
-        const auto connect = [&](u32 target) {
-            if (target >= start && target < f.end) return;
-            if (const Function* to = function_containing(target); to && is_code(target))
-                edges[start].push_back(to->start);
-        };
+    const auto connect = [&](Function& from, u32 target) {
+        if (target >= from.start && target < from.end) return;
+        if (const Function* to = function_containing(target); to && is_code(target)) {
+            edges[from.start].push_back(to->start);
+            // A patch often jumps out to free space and back into the middle of
+            // the same stack frame. Distance alone would classify both jumps
+            // as tail calls, losing the return address saved by the prologue.
+            if (!original_entries.empty() && to->seed == Seed::TailJump && !original_entries.contains(to->start))
+                from.continuations.push_back(to->start);
+        }
+    };
+    for (auto& [start, f] : functions_) {
         for (u32 pc = start; pc < f.end; pc += 4) {
             if (!(code_[(pc - image_.base()) / 4] & kWalked)) continue;
             const Insn in = decode(image_.word(pc));
-            if (in.op == Op::J) connect(jump_target(in, pc));
-            if (is_conditional_branch(in.op)) connect(branch_target(in, pc));
+            if (in.op == Op::J) connect(f, jump_target(in, pc));
+            if (is_conditional_branch(in.op) && !is_link(in.op)) connect(f, branch_target(in, pc));
             if (in.op == Op::J || in.op == Op::JR || in.op == Op::ERET || in.op == Op::BREAK ||
                 (in.op == Op::JALR && in.rd == 0) ||
                 ((in.op == Op::BEQ || in.op == Op::BEQL) && in.rs == in.rt)) continue;
-            connect(pc + (has_delay_slot(in.op) ? 8 : 4));
+            connect(f, pc + (has_delay_slot(in.op) ? 8 : 4));
         }
     }
     for (const JumpTable& t : jump_tables_)
         if (const Function* from = function_containing(t.jr_pc))
-            for (const u32 target : t.targets)
-                if (const Function* to = function_containing(target); to && to != from)
-                    edges[from->start].push_back(to->start);
+            for (const u32 target : t.targets) connect(functions_.at(from->start), target);
     for (const ConstantRef& c : constants_)
         if (c.kind == RefKind::Address && functions_.contains(c.value))
             if (const Function* f = function_containing(c.pc)) edges[f->start].push_back(c.value);

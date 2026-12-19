@@ -29,6 +29,7 @@
 #include <unordered_map>
 
 #include "common/sha256.h"
+#include "mods/textures.h"
 #include "render/gs.h"
 #include "render/vu1_programs.h"
 #include "render/wide_layout.h"
@@ -135,6 +136,7 @@ struct GpuTexture {
 };
 
 struct TextureRes {
+    std::optional<u64> replacement_hash;
     u32 w = 0, h = 0, psm = 0;
     u32 levels = 1;
     bool indexed = false, palette4 = false;
@@ -267,6 +269,7 @@ struct Renderer::Impl {
     std::unordered_map<Handle, Target> targets;
     std::unordered_map<Handle, TextureRes> textures;
     std::unordered_map<Handle, PaletteRes> palettes;
+    std::unordered_map<const mods::Texture*, ComPtr<ID3D11ShaderResourceView>> replacements;
     std::unordered_multimap<u64, std::shared_ptr<GpuTexture>> cache;
     u64 cache_bytes = 0;
     static constexpr u64 kCacheLimit = 512ull << 20;
@@ -1004,6 +1007,7 @@ struct Renderer::Impl {
     // Makes the GPU texture of a texture resource current (content hash lookup first: an identical texture is shared).
     bool sync_texture(TextureRes& t) {
         if (!t.dirty && t.gpu) return true;
+        t.replacement_hash.reset();
         if (t.gpu && !t.streaming && ++t.changes >= kStreamAfterChanges) t.streaming = true;
         if (t.streaming) return sync_streaming(t);
         if (t.shadow.empty()) t.shadow.assign(size_t(t.w) * t.h * (t.indexed ? 1 : 4), 0);
@@ -1045,6 +1049,41 @@ struct Renderer::Impl {
         ++cur.texture_uploads;
         evict_cache();
         return true;
+    }
+
+    ID3D11ShaderResourceView* replacement_view(TextureRes& t, Handle current_palette, DrawConstants& k) {
+        const auto& pack = options.replacements;
+        if (!pack) return nullptr;
+        const auto format = mods::texture_format(t.psm, t.w, t.h);
+        if (!pack->uses(format)) return nullptr;
+        if (!t.replacement_hash) {
+            const auto& pixels = t.streaming ? t.shadow : t.gpu->pixels;
+            t.replacement_hash = mods::texture_hash(t.psm, t.w, t.h, pixels);
+        }
+        const auto palette = t.indexed ? mods::palette_hash(palettes.at(current_palette).words, k.cluto, t.palette4) : 0;
+        const auto* image = pack->find({format, *t.replacement_hash, palette});
+        if (!image) return nullptr;
+        auto [it, fresh] = replacements.try_emplace(image);
+        if (fresh) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = image->width;
+            td.Height = image->height;
+            td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+            td.Format = static_cast<DXGI_FORMAT>(image->dxgi);
+            td.Usage = D3D11_USAGE_IMMUTABLE;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA data{image->pixels.data(), image->pitch, 0};
+            ComPtr<ID3D11Texture2D> texture;
+            if (SUCCEEDED(dev->CreateTexture2D(&td, &data, &texture)))
+                dev->CreateShaderResourceView(texture.Get(), nullptr, &it->second);
+        }
+        if (!it->second) return nullptr;
+        k.flags |= flag::Replacement;
+        k.tnum = image->width / t.w;
+        k.tsy = image->height / t.h;
+        k.max_level = 0;
+        pack->draws.fetch_add(1, std::memory_order_relaxed);
+        return it->second.Get();
     }
 
     bool sync_palette(PaletteRes& p) {
@@ -1420,6 +1459,7 @@ struct Renderer::Impl {
         ID3D11ShaderResourceView* pal_srv = dummy_srv.Get();
         u32 palette_format = 0;
         const Target* texture_target = nullptr; // a render target read as a texture is sampled at its own scale
+        TextureRes* resource = nullptr;
         if (s.textured && s.texture) {
             if (s.texture_is_target) {
                 Target* tt = use_target(s.texture, 0, 0);
@@ -1444,6 +1484,7 @@ struct Renderer::Impl {
             } else if (const auto it = textures.find(s.texture); it != textures.end()) {
                 TextureRes& t = it->second;
                 if (!sync_texture(t)) return false;
+                resource = &t;
                 ti.width = t.w, ti.height = t.h, ti.format = psm::class_of(t.psm), ti.indexed = t.indexed,
                 ti.palette4 = t.palette4;
                 ti.packed16 = t.psm == psm::Z16 || t.psm == psm::Z16S;
@@ -1462,8 +1503,9 @@ struct Renderer::Impl {
         if (s.textured && s.texture && !texture_info) return false;
         DrawConstants k = make_constants(s, texture_info, palette_format, viewport.w, viewport.h, fbt ? fbt->psm : psm::CT32,
                                                zt ? zt->psm : psm::Z32, zt != nullptr);
+        auto* replacement = resource && options.replacements ? replacement_view(*resource, s.palette, k) : nullptr;
         if (range.mesh && !s.gouraud) k.flags |= flag::FlatMesh;
-        if (range.mesh && texture_info && !texture_target && s.bilinear) k.anisotropy = filters.anisotropy;
+        if (range.mesh && texture_info && !texture_target && s.bilinear && !replacement) k.anisotropy = filters.anisotropy;
         // Once either attachment holds multiple samples, even a single-coverage sprite must test, blend and
         // mask against each one. Pure 2D targets stay on the original path.
         const bool ms = filters.msaa > 1 && (range.mesh || (fbt && fbt->samples.tex) || (zt && zt->samples.tex));
@@ -1496,15 +1538,15 @@ struct Renderer::Impl {
             k.ox = (viewport.px(display_w) - display_w * k.sx) * 0.5f;
             k.oy = (display_h * sc - display_h * k.sy) * 0.5f;
         }
-        if (range.quad && k.sx == sc && k.sy == sc) set_pixel_grid(k, range.quad);
+        if (range.quad && !replacement && k.sx == sc && k.sy == sc) set_pixel_grid(k, range.quad);
         if (edges) k.edges = 1, k.edge_lo = 0.0f, k.edge_hi = float(display_w);
         k.pw = viewport.pw(), k.ph = viewport.ph();
         if (texture_target) k.tnum = texture_target->num(), k.tden = texture_target->den(), k.tsy = texture_target->s;
         ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
-        ID3D11PixelShader* ps = mapped ? ps_main_scaled.Get() : ps_main.Get();
+        ID3D11PixelShader* ps = mapped || replacement ? ps_main_scaled.Get() : ps_main.Get();
         if (ms) {
             // Mesh UVs for ordinary textures do not depend on the destination size.
-            const bool scaled_fetch = mapped && (texture_target || !range.mesh);
+            const bool scaled_fetch = replacement || (mapped && (texture_target || !range.mesh));
             ps = scaled_fetch ? ps_msaa_scaled.Get() : ps_msaa.Get();
         } else if (k.anisotropy > 1) {
             ps = ps_anisotropic.Get();
@@ -1528,6 +1570,7 @@ struct Renderer::Impl {
         ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, filters.msaa > 1 ? 4 : 2, uavs, nullptr);
         ID3D11ShaderResourceView* srvs[2] = {tex_srv, pal_srv};
         ctx->PSSetShaderResources(0, 2, srvs);
+        if (options.replacements) ctx->PSSetShaderResources(3, 1, &replacement);
         if (bound_frame != fbt) ++cur.target_switches;
         bound_frame = fbt;
 

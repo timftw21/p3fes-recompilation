@@ -5,6 +5,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 #include "common/file.h"
 #include "render/filters.h"
@@ -73,6 +74,7 @@ struct Settings {
     EnhancementSettings enhancements;
     AudioSettings audio;
     ControlSettings controls;
+    std::vector<std::string> mods; // enabled package folders, lowest priority first
     bool operator==(const Settings&) const = default;
 };
 

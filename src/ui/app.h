@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "install/install.h"
+#include "mods/mods.h"
 #include "system/live_pad.h"
 #include "system/memcard.h"
 #include "system/pacer.h"
@@ -87,6 +88,9 @@ public:
     void settings_changed() { settings_generation_.fetch_add(1); }
     Overlay& overlay() { return overlay_; }
     Achievements& achievements() { return achievements_; }
+    const std::vector<mods::Package>& packages() const { return packages_; }
+    const mods::Result& active_mods() const { return active_mods_; }
+    void request_mod_folder() { open_mod_folder_.store(true); }
     Captures& captures() { return captures_; }
     system::FramePacer& pacer() { return pacer_; }
     system::LivePad& live_pad() { return live_pad_; }
@@ -119,7 +123,7 @@ public:
     void request_quit() { quit_.store(true); }
     void request_restart() { restart_.store(true); }
     void request_refresh_lists() { refresh_lists_.store(true); }
-    void restore_defaults(int section); // 0 all, 1 display, 2 system, 3 enhancements, 4 audio, 5 controls
+    void restore_defaults(int section); // 0 all, 1 display, 2 system, 3 enhancements, 4 audio, 5 controls, 6 mods
     // Remapping: the next key (or gamepad button) pressed is bound to `control`.
     void begin_rebind(input::Control control, bool keyboard) {
         rebind_control_.store(static_cast<int>(control));
@@ -169,6 +173,10 @@ private:
     fs::path user_;
     std::mutex mutex_;
     Settings settings_, saved_settings_;
+    std::vector<mods::Package> packages_;
+    mods::Result active_mods_;
+    fs::path mod_module_;
+    std::atomic<bool> open_mod_folder_{false};
     std::atomic<u32> settings_generation_{0};
     u32 applied_generation_ = 0;
     DisplaySettings applied_display_;

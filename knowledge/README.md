@@ -90,6 +90,45 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
 - **CVM archives:** CRI ROFS images built 2006-11-01 by ROFSBLD 1.52: a CVMH chunk, a ZONE chunk and, at 0x1800, an
   unencrypted ISO 9660 volume (system "CRI ROFS", volume "SAMPLE_GAME_TITLE"). The main initialisation 0x198010 mounts
   them as `CDV:data.cvm`, `CDV:bgm.cvm` and `CDV:btl.cvm`.
+- **ROFS cached directories (observed).** After the three mount calls at
+  0x0053b2c0, 0x00198010 calls 0x00566b08 three times. The second arguments
+  point to the DATA directory at 0x005e5150 (378,768 bytes), BGM at
+  0x006418e0 (10,832 bytes) and BTL at 0x00644330 (213,392 bytes). The
+  directory counts are 123, 1 and 25. Each directory occupies 32 + 48 × count
+  bytes. The first two words both give count, including the dot entries.
+  Relative to directory + 24 + 48 × index, the byte length is at +0, the
+  volume LBA at +8 and flags at +12 (bit 1 marks a directory). These give
+  the same 7,441, 223 and 4,355 files as the disc. `P3FES_TRACE_CD` confirms
+  that boot reads each CVM's header and volume descriptor but skips the
+  directory sectors. Moving file data therefore needs both the virtual ISO
+  records for native readers and the ROFS records in the new guest image.
+  The two copies are assembled before play. Each relocated ROFS record is
+  checked against the original LBA and length.
+- **Mod formats (observed).** The [FES catalog](https://gamebanana.com/games/8502)
+  includes whole CVM paths, loose members in folders named after their parent
+  archives, and [Aemulus](https://github.com/TekkaGB/AemulusModManager)
+  packages combining files, patch lists and texture overrides. P3FastStart
+  targets a BF in COMUPACK.PAK. Useful Descriptions targets BMDs in DATMSG.PAK.
+  The archive header is a 252-byte name field and a little-endian length,
+  with the next record on a 64-byte boundary. SPR0 holds a count at +20 and
+  a table pointer at +24. Each eight-byte entry points to a TMX0 at +4.
+  Elemental Icons for Skills uses a TBP to edit section 1 of MSG.TBL.
+  FES table sections have a four-byte little-endian length followed by data
+  and padding to a 16-byte boundary. The texture lookup uses the
+  [PCSX2 hash layout](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/Renderers/HW/GSTextureCache.cpp)
+  on the renderer's linear pixels and the logical palette. The filename's
+  former TCC bit does not select different pixels.
+- **Code patches (observed).** The scrollable message patch in
+  [P3P Textboxes](https://gamebanana.com/mods/533764) jumps from 0x003b1494
+  to 0x009d2d30 and from 0x003b16a0 to 0x009d2e00. Both detours belong to
+  the same invocation of 0x003b1360. Treating each distant jump as a new
+  function would compare the return at 0x003b1708 with a nested call's link
+  register. For patched translations the original analysis identifies the
+  existing function starts. Non-linking edges to new jump-only blocks keep
+  those blocks in the caller, with its original return check.
+  [Manual Skill Inheritance](https://gamebanana.com/mods/531295) extends a
+  switch at 0x003ddd3c with a new target at 0x009d2400. Empty slots still
+  stop at the switch's checked default if ever selected.
 - **Executable:** MIPS R5900, EABI64, CodeWarrior MIPS C 2.4.1.01. One LOAD segment maps 0x00100000-0x009ACC80
   (9,096,320 bytes; a second LOAD entry is empty); entry 0x00100008, gp 0x007D2CF0. No symbols, relocations or unwind
   tables; code and data share one section.

@@ -29,6 +29,7 @@
 #define F_FLAT_MESH (1u << 17)
 #define F_PACKED16  (1u << 18)
 #define F_PIXEL_GRID (1u << 19)
+#define F_REPLACEMENT (1u << 20)
 
 cbuffer Draw : register(b0)
 {
@@ -51,6 +52,7 @@ cbuffer Draw : register(b0)
 
 Texture2D<uint> tex : register(t0);
 Texture2D<uint> pal : register(t1);
+Texture2D<float4> replacement : register(t3);
 RasterizerOrderedTexture2D<uint> fb : register(u0);
 RasterizerOrderedTexture2D<uint> zb : register(u1);
 RasterizerOrderedTexture2DArray<uint> ms_fb : register(u2);
@@ -200,6 +202,8 @@ int4 fetch(int x, int y, uint level, bool scaled)
         c.w = ((raw >> 24) & 0x80u) != 0u ? int(g_ta1) : int(g_ta0);
         if (g_aem != 0u && raw == 0u) c.w = 0;
     }
+    [branch] if ((g_flags & F_REPLACEMENT) != 0u)
+        c = int4(round(replacement.Load(int3(x, y, 0)) * 255.0));
     return c;
 }
 
@@ -217,7 +221,8 @@ int4 sample_level(float2 st, uint level, bool scaled)
         // rounding error short of it: a 128th of a texel is added, far below the filter's sixteenths.
         float2 ts = float2(float(g_tnum) / float(g_tden), float(g_tsy));
         float2 bias = float2(ts.x != 1.0 ? 0.125 : 0.0, ts.y != 1.0 ? 0.125 : 0.0);
-        float2 sc = clamp(coord * ts + bias, -32767.0 * ts, 32767.0 * ts) - (linear_filter ? 8.0 * ts : 0.0);
+        float2 half_texel = (g_flags & F_REPLACEMENT) != 0u ? float2(8, 8) : 8.0 * ts;
+        float2 sc = clamp(coord * ts + bias, -32767.0 * ts, 32767.0 * ts) - (linear_filter ? half_texel : 0.0);
         int2 mapped = coord >= 32768.0 ? int2(floor(32767.0 * ts)) : (coord <= -32768.0 ? int2(0, 0) : int2(floor(sc)));
         uv = ts == 1.0 ? uv : mapped;
     }

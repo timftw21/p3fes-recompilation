@@ -5,6 +5,11 @@ version 3 or (at your option) any later version (LICENSE). DESIGN.txt section
 9 lists the dependencies. Each is pinned to an exact version and listed here
 with its licence.
 
+xxHash 0.8.3
+  Pin:      https://github.com/Cyan4973/xxHash/tree/v0.8.3
+  Licence:  BSD-2-Clause (third_party/xxhash/LICENSE, included in Setup as licenses/xxhash.txt)
+  Used by:  p3fes and p3fes-tool to identify textures by the hashes in PCSX2 replacement filenames.
+
 rcheevos 12.5.0
   Pin:      https://github.com/RetroAchievements/rcheevos/tree/v12.5.0
             commit 1433173220a7eaede6a9ed7a18e94117be1821e0
@@ -24,8 +29,8 @@ stb_image 2.34 and stb_image_write 1.19
   Pin:      third_party/stb/VERSION.txt (source URL, commit 6b5799bae8a1, sizes, SHA-256)
   Licence:  MIT or public domain, at the user's choice (used under MIT; the notice is at the end of each header)
   Used by:  src/render/png.cpp (p3fes-tool run --screenshots; p3fes's captures
-            and smoke-test screenshot). src/ui/achievements.cpp uses the PNG decoder
-            in stb_image for RetroAchievements badges.
+            and smoke-test screenshot). src/mods/textures.cpp and src/ui/achievements.cpp
+            share the PNG decoder for texture packs and RetroAchievements badges.
 
 FFmpeg 8.1.3 (libavformat, libavcodec, libavutil, libswresample; a minimal static LGPL build)
   Pin:      third_party/ffmpeg/VERSION.txt (source URL, size, SHA-256, configure line, library hashes)

@@ -13,7 +13,7 @@
 //                            last back buffer to data/local/screenshots/play_smoke.png and a report to
 //                            data/local/reports/p3fes_smoke_test.json, then exit with 0, or 1 if the game stopped
 //   --user <folder>          keep settings and memory cards there instead of data/user
-//   --smoke-overlay <tab>    with --smoke-test: open the settings at tab 0-8 (display ... achievements) for the screenshot
+//   --smoke-overlay <tab>    with --smoke-test: open the settings at tab 0-9 (display ... mods) for the screenshot
 //   --smoke-captures         with --smoke-test of 8 seconds or more: take the F9 and F10 captures at second 1 (the game
 //                            has presented nothing before about second 6: --smoke-captures-at <seconds> takes them later,
 //                            and the test then needs that much plus 6)

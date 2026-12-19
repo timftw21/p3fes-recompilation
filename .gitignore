@@ -8,6 +8,8 @@ AGENTS.md
 # Extracted files, generated code, caches, settings, memory cards and reference screenshots
 /data/local/
 /data/user/
+/mods/
+/tools/AtlusScriptCompiler/
 /screenshots/
 
 # Build output

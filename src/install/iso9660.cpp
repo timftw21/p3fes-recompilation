@@ -26,7 +26,7 @@ std::string short_date(std::span<const u8> d) {
 
 }  // namespace
 
-IsoVolume::IsoVolume(const InputFile& file, u64 base, u64 limit, std::string name)
+IsoVolume::IsoVolume(const FileSource& file, u64 base, u64 limit, std::string name)
     : file_(file), base_(base), limit_(limit), name_(std::move(name)) {
     std::array<u8, kSectorSize> pvd{};
     if (base_ + 17 * kSectorSize > file_.size()) fail("{}: too small for an ISO 9660 volume", name_);
@@ -89,7 +89,8 @@ void IsoVolume::walk(u32 lba, u32 size, const std::string& prefix, int depth) {
         } else {
             if (u64{extent} * kSectorSize + extent_size > limit_)
                 fail("{}: file {}{} lies outside the volume", name_, prefix, name);
-            files_.push_back({prefix + name, extent, extent_size, short_date(rec.subspan(18, 7))});
+            files_.push_back({prefix + name, extent, extent_size, short_date(rec.subspan(18, 7)),
+                              u64{lba} * kSectorSize + i - length});
         }
     }
 }

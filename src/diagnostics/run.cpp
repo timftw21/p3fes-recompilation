@@ -20,6 +20,9 @@
 #include "recompiler/vu.h"
 #include "render/vu1_programs.h"
 #include "install/disc.h"
+#include "mods/mods.h"
+#include "setup/compiler.h"
+#include "setup/module.h"
 #include "system/program.h"
 #include "system/guest_memory.h"
 
@@ -498,6 +501,16 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     if (options.contains("stop-on-timer-overflow")) program.kernel.timer_overflow_interrupts = 0;
 
     program.services.iso = paths.iso.empty() ? find_iso(paths.root) : paths.iso;
+    mods::Result loaded_mods;
+    setup::Module module{guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008};
+    if (const auto it = options.find("mods"); it != options.end()) {
+        loaded_mods = mods::load_packages(program.services.iso, utf8_path(it->second));
+        if (loaded_mods.patches.code) {
+            std::atomic<double> progress{0};
+            module = setup::load_module(setup::build_mods(paths, loaded_mods.patches, false, progress));
+        }
+        program.services.packages = &loaded_mods;
+    }
     program.services.knowledge = paths.knowledge;
     program.services.trace_calls = options.contains("trace-calls");
     if (const auto it = options.find("fps"); it != options.end()) {
@@ -667,11 +680,11 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
         base.services.render = false;
         base.services.fps_millihz = 0;
         base.services.audio_capture.clear();
-        original = system::run_program(image, guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008, base);
+        original = system::run_program(image, module.table, module.count, module.entry, base);
         audit = &timing;
     }
     system::ProgramOutcome outcome =
-        system::run_program(image, guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008, program);
+        system::run_program(image, module.table, module.count, module.entry, program);
     audit = nullptr;
     perf::g_recorder.store(nullptr);
     const system::RunResult& r = outcome.result;
@@ -692,6 +705,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
                                   (r.stop->reason == StopReason::Frames && (program.services.frame_limit || program.services.tick_limit)));
     out.begin_object();
     out.field("ok", clean);
+    if (options.contains("mods")) mods::report(loaded_mods, out.key("mods"));
     out.field("ended", r.stop ? stop_reason_name(r.stop->reason) : "no_stop");
     out.field("entry", "0x00100008").field("host_seconds", outcome.seconds);
     out.field("watchdog_fired", outcome.watchdog_fired);

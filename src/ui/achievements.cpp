@@ -21,9 +21,6 @@
 
 #define STBI_ONLY_PNG
 #define STBI_NO_STDIO
-#define STBI_NO_SIMD
-#define STBI_MAX_DIMENSIONS 256
-#define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
 #include "cpu/layout.h"
@@ -143,6 +140,7 @@ std::string badge_url(const rc_client_achievement_t& achievement, bool earned) {
 std::unique_ptr<Achievements::Badge> decode_badge(std::span<const u8> png) {
     if (png.empty() || png.size() > kMaxBadgeBytes) return {};
     int w, h, channels;
+    if (!stbi_info_from_memory(png.data(), int(png.size()), &w, &h, &channels) || w != h || w > 256) return {};
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
         stbi_load_from_memory(png.data(), static_cast<int>(png.size()), &w, &h, &channels, STBI_rgb_alpha),
         stbi_image_free);

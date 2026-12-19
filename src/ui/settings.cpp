@@ -75,6 +75,9 @@ std::string settings_to_json(const Settings& s) {
     j.key("audio").begin_object();
     j.field("volume", static_cast<double>(s.audio.volume)).field("device", s.audio.device);
     j.end_object();
+    j.key("mods").begin_array();
+    for (const auto& id : s.mods) j.value(id);
+    j.end_array();
     j.key("controls").begin_object();
     j.field("labels", s.controls.playstation_labels ? "playstation" : "positional");
     j.field("rumble", static_cast<double>(s.controls.rumble))
@@ -135,6 +138,11 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
     if (const JsonValue* d = root.find("audio"); d && d->is_object()) {
         s.audio.volume = clamp_to(d->number_or("volume", 0.8), 0.0f, 1.0f);
         s.audio.device = d->string_or("device");
+    }
+    if (const auto* list = root.find("mods"); list && list->is_array()) {
+        for (const auto& id : list->array)
+            if (id.is_string() && !id.string.empty() && std::ranges::find(s.mods, id.string) == s.mods.end())
+                s.mods.push_back(id.string);
     }
     if (const JsonValue* d = root.find("controls"); d && d->is_object()) {
         s.controls.playstation_labels = d->string_or("labels", "playstation") != "positional";

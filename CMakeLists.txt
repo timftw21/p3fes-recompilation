@@ -117,6 +117,14 @@ add_library(p3fes_core STATIC
     src/install/install.cpp
     src/install/iop.cpp
     src/install/iso9660.cpp
+    src/mods/files.cpp
+    src/mods/archive.cpp
+    src/mods/tables.cpp
+    src/mods/patches.cpp
+    src/mods/textures.cpp
+    src/mods/mods.cpp
+    src/setup/compiler.cpp
+    src/setup/player.cpp
     src/recompiler/bindings.cpp
     src/recompiler/census.cpp
     src/recompiler/ee_analysis.cpp
@@ -160,7 +168,18 @@ add_library(p3fes_core STATIC
     src/ui/settings.cpp
 )
 target_include_directories(p3fes_core PUBLIC src)
+set_source_files_properties(src/mods/textures.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/xxhash")
 target_compile_options(p3fes_core PRIVATE ${P3FES_WARNINGS})
+if(WIN32)
+    target_link_libraries(p3fes_core PUBLIC ole32)
+    if(NOT P3FES_PACKAGE)
+        target_compile_definitions(p3fes_core PRIVATE P3FES_EXPORT_RUNTIME=1)
+        get_filename_component(compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        file(TO_CMAKE_PATH "${P3FES_CLANG_RESOURCE_DIR}" resource_dir)
+        set_source_files_properties(src/setup/compiler.cpp PROPERTIES COMPILE_DEFINITIONS
+            "P3FES_COMPILER_BIN=\"${compiler_bin}\";P3FES_COMPILER_INCLUDE=\"${resource_dir}/include\"")
+    endif()
+endif()
 
 # FFmpeg 8.1.3 (LGPL, static, third_party/ffmpeg): the movies' demuxer and decoders (src/media/).
 set(P3FES_FFMPEG ${CMAKE_SOURCE_DIR}/third_party/ffmpeg)
@@ -250,7 +269,8 @@ if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     # The guest window sits at 16 TiB (src/cpu/layout.h). Without high-entropy ASLR Windows keeps images, heaps
     # and stacks in the lowest 8 TiB, so the window's base stays free. Translated functions call each other with
     # native calls, so a run needs a deep stack (reserved, not committed).
-    target_link_options(p3fes-tool PRIVATE /HIGHENTROPYVA:NO /STACK:67108864)
+    set_target_properties(p3fes-tool PROPERTIES ENABLE_EXPORTS ON)
+    target_link_options(p3fes-tool PRIVATE /HIGHENTROPYVA:NO /STACK:67108864 /EXPORT:__chkstk /threads:3)
     # A PDB for the sampling profiler: its symbols name the functions (/DEBUG would otherwise turn dead-code removal off,
     # and identical-code folding would merge generated functions that the profile must tell apart).
     target_link_options(p3fes-tool PRIVATE /DEBUG /OPT:REF /OPT:NOICF)
@@ -378,15 +398,15 @@ if(WIN32)
         src/ui/swapchain.cpp)
     add_dependencies(p3fes p3fes_ui_shaders)
     target_include_directories(p3fes PRIVATE ${P3FES_UI_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/sdl3/include ${CMAKE_SOURCE_DIR}/third_party/stb)
-    target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui p3fes_rcheevos winhttp crypt32
+    target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui p3fes_rcheevos winhttp crypt32 shell32
         ${CMAKE_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib)
     target_compile_options(p3fes PRIVATE ${P3FES_WARNINGS})
+    set_target_properties(p3fes PROPERTIES ENABLE_EXPORTS ON)
     if(P3FES_PACKAGE)
         target_compile_definitions(p3fes_core PUBLIC P3FES_PLAYER=1)
-        set_target_properties(p3fes PROPERTIES ENABLE_EXPORTS ON)
-        target_sources(p3fes PRIVATE src/setup/player.cpp src/setup/install.cpp src/setup/window.cpp)
+        target_sources(p3fes PRIVATE src/setup/install.cpp src/setup/window.cpp)
         # The vendored FFmpeg uses the Universal CRT provided by Windows 10 and 11.
-        target_link_options(p3fes PRIVATE /NODEFAULTLIB:libucrt.lib /EXPORT:__chkstk /PDBALTPATH:%_PDB% /threads:3)
+        target_link_options(p3fes PRIVATE /NODEFAULTLIB:libucrt.lib /PDBALTPATH:%_PDB%)
         target_link_libraries(p3fes PRIVATE shell32 ucrt)
         set_target_properties(p3fes-tool PROPERTIES EXCLUDE_FROM_ALL ON)
     endif()
@@ -400,7 +420,7 @@ if(WIN32)
                 target_link_options(p3fes PRIVATE /ENTRY:mainCRTStartup)
             endif()
         endif()
-        target_link_options(p3fes PRIVATE /HIGHENTROPYVA:NO /STACK:67108864 /DEBUG /OPT:REF /OPT:NOICF)
+        target_link_options(p3fes PRIVATE /HIGHENTROPYVA:NO /STACK:67108864 /DEBUG /OPT:REF /OPT:NOICF /EXPORT:__chkstk /threads:3)
     endif()
     if(TARGET p3fes_guest)
         target_link_libraries(p3fes PRIVATE p3fes_guest)

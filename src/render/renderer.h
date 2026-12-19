@@ -14,6 +14,8 @@
 #include "render/filters.h"
 #include "system/draw_list.h"
 
+namespace p3fes::mods { struct Textures; }
+
 namespace p3fes::render {
 
 class Renderer;
@@ -50,6 +52,7 @@ struct RendererOptions {
     // scale x scale pixels for each of the GS's. 1 is the reference; at most 8.
     u32 scale = 1;
     Filters filters;
+    std::shared_ptr<const mods::Textures> replacements;
 };
 
 struct DeviceInfo {

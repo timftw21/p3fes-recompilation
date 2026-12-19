@@ -85,9 +85,28 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     // The functions native code stands in for (hand-written; extract and census never touch it).
     const Bindings bindings = load_bindings(paths.knowledge / "platform-bindings.tsv");
     emit_options.bindings = &bindings;
-    const EeImage elf = load_executable(paths);
+    EeImage elf = load_executable(paths);
+    std::set<u32> original_entries;
+    if (options.patches) {
+        const ee::Analysis original(elf);
+        for (const auto& [start, f] : original.functions()) original_entries.insert(start);
+    }
+    const auto callbacks = options.patches ? options.patches->prepare(elf) : std::vector<u32>{};
     std::println(stderr, "Analysing the executable");
-    const ee::Analysis analysis(elf);
+    const ee::Analysis analysis(elf, false, callbacks, original_entries);
+    // Classify every patch against the actual translated control flow, including
+    // helper routines placed in unused data. Only genuine data reaches the
+    // per-frame writer. Conditional changes to instructions are unsupported.
+    std::vector<u8> code;
+    if (options.patches) {
+        for (const auto& write : options.patches->writes) {
+            bool instruction = false;
+            for (u32 a = write.address & ~3u; a < write.address + write.bytes.size(); a += 4)
+                instruction |= analysis.is_code(a);
+            if (instruction && write.test.width) fail("Conditional code patch at 0x{:08x}", write.address);
+            code.push_back(instruction ? 1 : 0);
+        }
+    }
     const bool reached_ok = analysis.undecodable().empty() && analysis.unresolved_jumps().empty() &&
                             analysis.bad_targets().empty();
     if (options.tests && reached_ok) {
@@ -112,8 +131,9 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
     ee::WriteStats written;
     const bool ok = reached_ok && r.unsupported.empty() && r.unknown_targets.empty() && r.bindings_not_functions.empty();
     if (options.generate && ok) {
-        std::println(stderr, "Writing data/local/generated ({:.1f} s)", seconds());
-        written = ee::write_program(program, paths.local / "generated", emit_options);
+        std::println(stderr, "Writing translated functions ({:.1f} s)", seconds());
+        written = ee::write_program(program, options.output.empty() ? paths.local / "generated" : options.output, emit_options);
+        if (options.patches) write_file(options.output / "instructions.bin", code);
     }
 
     out.begin_object();
@@ -223,7 +243,8 @@ int recompile_command(const Paths& paths, const RecompileOptions& options, JsonW
 
     if (options.generate && ok) {
         out.key("generated").begin_object();
-        out.field("directory", display(paths.local / "generated")).field("shard_kib", options.shard_kib);
+        out.field("directory", display(options.output.empty() ? paths.local / "generated" : options.output))
+            .field("shard_kib", options.shard_kib);
         out.field("shards", written.shards).field("functions", program.functions.size());
         out.field("guest_instructions", written.guest_instructions).field("source_bytes", written.source_bytes);
         out.field("files_written", written.files_written).field("files_unchanged", written.files_unchanged);

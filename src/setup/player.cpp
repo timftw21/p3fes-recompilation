@@ -18,7 +18,10 @@ static Module open_module(const std::filesystem::path& directory, bool check_onl
         FreeLibrary(dll);
         return {};
     }
-    // Keep the module mapped for the lifetime of the player, including restarts.
+    // The previous run has stopped before the player switches modules.
+    static HMODULE active = nullptr;
+    if (active) FreeLibrary(active);
+    active = dll;
     return module;
 }
 

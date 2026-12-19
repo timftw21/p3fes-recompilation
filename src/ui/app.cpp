@@ -4,10 +4,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <future>
 #include <print>
 #include <utility>
 
 #include <SDL3/SDL.h>
+#include <windows.h>
+#include <shellapi.h>
 
 #include "common/json.h"
 #include "cpu/runtime.h"
@@ -15,6 +18,8 @@
 #include "install/disc.h"
 #include "recompiler/recompile.h"
 #include "render/renderer.h"
+#include "setup/compiler.h"
+#include "setup/module.h"
 #include "system/console_clock.h"
 #include "system/graphics.h"
 #include "system/program.h"
@@ -22,8 +27,6 @@
 
 #if P3FES_HAVE_GUEST
 #include "functions.h"
-#elif P3FES_PLAYER
-#include "setup/module.h"
 #endif
 
 namespace p3fes::ui {
@@ -116,6 +119,12 @@ void App::check_game_files() {
 }
 
 void App::refresh_lists() {
+    std::vector<mods::Package> packages;
+    try {
+        packages = mods::discover(paths_.root / "mods");
+    } catch (const std::exception& e) {
+        overlay_.toast(std::format("Could not read the mods folder | {}", e.what()));
+    }
     std::vector<std::string> monitors, devices;
     int count = 0;
     SDL_DisplayID* displays = SDL_GetDisplays(&count);
@@ -132,6 +141,7 @@ void App::refresh_lists() {
             saves[slot] = memcard::list_saves(memcards_directory() / std::format("slot{}", slot + 1));
     }
     std::lock_guard lock(mutex_);
+    packages_ = std::move(packages);
     monitors_ = std::move(monitors);
     audio_devices_ = std::move(devices);
     saves_ = std::move(saves);
@@ -143,6 +153,13 @@ void App::post_job(CardJob job) {
 }
 
 void App::process_jobs() {
+    if (open_mod_folder_.exchange(false)) {
+        const auto folder = paths_.root / "mods";
+        std::error_code ec;
+        fs::create_directories(folder, ec);
+        if (ec || reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOW)) <= 32)
+            overlay_.toast("Could not open the mods folder.");
+    }
     std::deque<CardJob> jobs;
     {
         std::lock_guard lock(jobs_mutex_);
@@ -284,6 +301,7 @@ void App::restore_defaults(int section) {
     case 3: settings_.enhancements = defaults.enhancements; break;
     case 4: settings_.audio = defaults.audio; break;
     case 5: settings_.controls = defaults.controls; break;
+    case 6: settings_.mods.clear(); break;
     }
     settings_changed();
 }
@@ -572,6 +590,7 @@ void App::ee_main() {
         program.kernel.clock_24h = settings.system.clock_24h;
         program.kernel.vblank_hook = this;
         program.services.iso = paths_.iso.empty() ? find_iso(paths_.root) : paths_.iso;
+        program.services.packages = &active_mods_;
         program.services.knowledge = paths_.knowledge;
         program.services.render = true;
         program.services.render_sink = &presenter_;
@@ -586,13 +605,14 @@ void App::ee_main() {
         program.services.card_directory = memcards_directory();
         program.services.host_clock = true;
         program.services.clock_offset_minutes = offset;
+        setup::Module module{};
+        if (!mod_module_.empty()) module = setup::load_module(mod_module_);
 #if P3FES_PLAYER
-        static const auto module = setup::load_module(paths_.root);
-        system::ProgramOutcome outcome = system::run_program(image, module.table, module.count, module.entry, program);
+        else module = setup::load_module(paths_.root);
 #else
-        system::ProgramOutcome outcome =
-            system::run_program(image, guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008, program);
+        else module = {guest::kFunctionTable, guest::kFunctionTableSize, guest::f_00100008};
 #endif
+        system::ProgramOutcome outcome = system::run_program(image, module.table, module.count, module.entry, program);
         const system::RunResult& r = outcome.result;
         stop_.stopped = true;
         if (r.stop) {
@@ -651,6 +671,51 @@ void App::restart_game() {
 }
 
 void App::start_game() {
+    std::vector<std::string> selected;
+    {
+        std::lock_guard lock(mutex_);
+        if (options_.smoke_seconds <= 0) selected = settings_.mods;
+        active_mods_ = {};
+    }
+    mods::Result loaded;
+    mod_module_.clear();
+    try {
+        if (!selected.empty()) {
+            // Large texture packs and source scripts can take time too. Keep
+            // pumping window events throughout preparation, before the EE starts.
+            std::atomic<double> progress{-1};
+            auto build = std::async(std::launch::async, [&]() -> fs::path {
+                loaded = mods::load_packages(paths_.iso, paths_.root / "mods", &selected);
+                if (!loaded.patches.code || quit_.load()) return {};
+                progress.store(0);
+                return setup::build_mods(paths_, loaded.patches, quit_, progress);
+            });
+            int last_percent = -2;
+            while (build.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+                SDL_Event event;
+                while (SDL_PollEvent(&event)) {
+                    if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) request_quit();
+                    else input_.handle_event(event);
+                }
+                const int percent = int(progress.load() * 100);
+                if (percent == last_percent) continue;
+                last_percent = percent;
+                SDL_SetWindowTitle(window_, percent < 0 ? "New Moon | Loading mods" :
+                                   std::format("New Moon | Building mods {}%", percent).c_str());
+            }
+            SDL_SetWindowTitle(window_, "New Moon");
+            mod_module_ = build.get();
+        }
+    } catch (const std::exception& e) {
+        loaded = {};
+        loaded.warnings.push_back(std::format("Mods disabled for this session | {}", e.what()));
+    }
+    if (quit_.load()) return;
+    if (!loaded.warnings.empty()) overlay_.toast("Some mods could not load. Check Settings | Mods.");
+    {
+        std::lock_guard lock(mutex_);
+        active_mods_ = std::move(loaded);
+    }
     cpu::clear_stop_request();
     ee_running_.store(true);
     ee_ = std::thread([this] { ee_main(); });

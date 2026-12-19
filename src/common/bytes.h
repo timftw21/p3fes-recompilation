@@ -9,7 +9,7 @@
 
 #if defined(P3FES_MODULE)
 #define P3FES_API __declspec(dllimport)
-#elif defined(P3FES_PLAYER)
+#elif defined(P3FES_PLAYER) || defined(P3FES_EXPORT_RUNTIME)
 #define P3FES_API __declspec(dllexport)
 #else
 #define P3FES_API

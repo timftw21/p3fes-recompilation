@@ -28,6 +28,7 @@ struct Function {
     Seed seed = Seed::Call;
     bool from_entry = false;  // reached from the entry point through direct calls, jumps and code pointers
     std::vector<u32> callees;  // direct call targets
+    std::vector<u32> continuations; // non-linking edges to blocks split off by a code patch
 };
 
 enum class RefKind : u8 { Address, Load, Store };
@@ -45,6 +46,7 @@ struct JumpTable {
     u32 jr_pc = 0;
     u32 table = 0;
     bool bounded = false;  // the entry count comes from the switch's bound check
+    u32 slots = 0; // including unused null slots in a mod-expanded table
     std::vector<u32> targets;
 };
 
@@ -72,7 +74,8 @@ struct Undecodable {
 
 class Analysis {
 public:
-    explicit Analysis(const EeImage& image, bool index_image_pointers = false);
+    explicit Analysis(const EeImage& image, bool index_image_pointers = false, std::span<const u32> callbacks = {},
+                      const std::set<u32>& original_entries = {});
 
     const EeImage& image() const { return image_; }
     bool is_code(u32 va) const;
@@ -110,7 +113,7 @@ private:
     void resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector<u32>& successors);
     void add_seed(u32 va, Seed seed);
     void scan_pointers();
-    void build_functions(bool index_image_pointers);
+    void build_functions(bool index_image_pointers, const std::set<u32>& original_entries);
     void find_flow_refs();
 
     const EeImage& image_;
