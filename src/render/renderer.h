@@ -27,6 +27,8 @@ public:
     virtual void after_list(Renderer&, const graphics::DrawList&, bool presented) { (void)presented; }
     // Every few milliseconds while no list is waiting: the overlay and the window's own redraws.
     virtual void idle(Renderer&) {}
+    // How long the thread waits for a list before it calls idle() again; 0 calls it at once (idle() then paces itself).
+    virtual u32 idle_interval_ms() const { return 8; }
     // The renderer is gone (its thread has ended): the device stays alive in the sink's own references.
     virtual void renderer_closed() {}
 };

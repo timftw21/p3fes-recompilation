@@ -550,15 +550,18 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   `audio_source.*`, `live_pad.h`): `p3fes.exe` shares `p3fes_core` and the generated guest library with `p3fes-tool`
   (which links no SDL3). The main thread owns the SDL3 window and events; the EE thread runs the guest
   (`system::run_program`, no watchdog); the render thread draws the lists and, as the renderer's `FrameSink` (calls
-  before and after each list, idle every 8 ms, closed; the presenter is `ui/presenter.cpp`), composes the window: the
-  presentation pass into a 4:3 texture, a pillarbox pass into a DXGI flip-model swap chain (3 buffers, tearing when
+  before and after each list, idle every 8 ms or at once while the settings are open, closed; the presenter is
+  `ui/presenter.cpp`), composes the window: the presentation pass into a 4:3 texture, a pillarbox pass into a DXGI flip-model swap chain (3 buffers, tearing when
   VSync is off), Dear ImGui, Present. After a stop the presenter keeps the last image, so the stop shows over it.
 - **Pacing** (K-PACE, K-PAUSE, K-FRAME-RATE): `p3fes --smoke-test 30` holds 59.94 blanks a host second with no hitch.
   The game runs on under the overlay (2026-12-10): `--smoke-test 20 --smoke-overlay 3` holds 59.94 blanks a second with
   the settings open (`blanks_per_host_second_while_open`) and composes the same presents (412 against 413) and sound as
-  a run without it; the overlay's own compositions (`frames_composed` minus `game_presents`) fall in the boot's first
-  three seconds and the loads, when the game shows nothing. Restart boots a new run in the same process on the
-  window's device (K-RESTART; `--smoke-restart <seconds>`).
+  a run without it. With the settings open the presenter composes once a refresh (2026-12-18): `--smoke-test 15
+  --smoke-overlay 0` on the 144 Hz reference display gives 142 compositions a host second while open
+  (`compositions_per_host_second_while_open`), 261 game presents against 262 without the overlay, and 59.94 blanks a
+  second with no hitch (154 a second with VSync off, held to the refresh by a timer). The swap chain's wait for a slot
+  is bounded by a high-resolution timer: a plain wait follows the 15.6 ms system tick and ended early, skipping frames.
+  Restart boots a new run in the same process on the window's device (K-RESTART; `--smoke-restart <seconds>`).
 - **VSync never holds the game** (2026-12-09): the presenter polls the swap chain's frame latency waitable object
   before each composition; a frame the display is not ready for is skipped (`frames_skipped` in the smoke report) and
   the newest image composed at the next list or idle tick. Before, a slower display would have held the render thread

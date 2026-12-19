@@ -667,6 +667,8 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
             .field("blanks_per_host_second_while_open",
                    overlay.seconds > 0 ? static_cast<double>(overlay.vblanks) / overlay.seconds : 0.0)
             .field("game_presents_while_open", overlay.presents)
+            .field("compositions_per_host_second_while_open",
+                   overlay.seconds > 0 ? static_cast<double>(overlay.composed) / overlay.seconds : 0.0)
             .end_object();
     if (restart.at >= 0)
         j.key("restart")
@@ -774,6 +776,7 @@ int App::run_game_loop() {
             overlay_opened_at = seconds_since(started);
             overlay_check.vblanks = pacer_.vblanks();
             overlay_check.presents = presenter_.game_presents();
+            overlay_check.composed = presenter_.frames_composed();
         }
         if (options_.smoke_seconds > 0 && !smoke_done && seconds_since(started) >= options_.smoke_seconds) {
             smoke_done = true;
@@ -807,6 +810,7 @@ int App::run_game_loop() {
                 overlay_check.seconds = seconds_since(started) - overlay_opened_at;
                 overlay_check.vblanks = pacer_.vblanks() - overlay_check.vblanks;
                 overlay_check.presents = presenter_.game_presents() - overlay_check.presents;
+                overlay_check.composed = presenter_.frames_composed() - overlay_check.composed;
                 set_overlay_open(false);
             }
             quit = true;

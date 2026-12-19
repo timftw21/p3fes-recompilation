@@ -201,8 +201,10 @@ Headless and benchmark runs have no pacer: everything above holds exactly. In pl
 - **K-PAUSE** Nothing pauses the game: it runs on while the settings overlay is open (the owner's choice, 2026-12-10;
   until then the overlay parked the EE thread at the next blank and paused audio). The overlay has the keyboard and
   gamepad, so port 1 reads a neutral frame and rumble stops until it closes; the blanks (59.94 a second), the pictures
-  and the sound go on. The presenter draws the overlay with the game's own presents and composes it by itself only when
-  the game has shown nothing for 100 ms (the boot, a load, a stop), so it never takes a refresh from the game's frames.
+  and the sound go on. While the settings or the stop window are open the presenter composes once a display refresh
+  (2026-12-18; before, the settings moved at the game's 29.97 frames a second), each composition with the game's
+  newest image, and a game frame waits at most one refresh for the display. The technical overlay and messages ride on
+  the game's presents and are composed by themselves only when the game has shown nothing for 100 ms (the boot, a load).
   The overlay's memory card jobs hold the cards' lock (S-MC2-PERSISTENT). `FramePacer::shutdown()` stops the pacing at
   the end of the run. Source: DESIGN.txt section 11; own implementation.
 - **K-RESTART** The overlay's Restart (after a confirmation) stops the run as Quit does (a stop request, taken at

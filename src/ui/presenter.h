@@ -1,10 +1,11 @@
 #pragma once
 // The window's side of the renderer (DESIGN.txt sections 4 and 10): the render thread's frame sink. Each present of
 // the game draws the display buffer at 4:3 (16:9 in widescreen) into a texture of its own, then letterboxes it (in any window
-// size) into the swap chain's back buffer, draws the overlay and presents. The overlay rides on those compositions and
-// adds none while the game presents (the game runs on under it: K-PAUSE); when the game has shown nothing for a while
-// (the boot, a load, a stop) the idle ticks compose it over the last image. After the renderer has gone (the game
-// stopped and its services were torn down) the SDL thread composes from the presenter's own image.
+// size) into the swap chain's back buffer, draws the overlay and presents. While the settings or the stop window are
+// open the idle ticks compose once a refresh, each with the game's newest image (the game runs on under them: K-PAUSE).
+// Otherwise the overlay rides on the game's compositions and adds none while the game presents; when the game has shown
+// nothing for a while (the boot, a load) the idle ticks compose it over the last image. After the renderer has gone (the
+// game stopped and its services were torn down) the SDL thread composes from the presenter's own image.
 // One lock (App::mutex) covers the swap chain, the overlay and the settings.
 
 #include <array>
@@ -46,6 +47,7 @@ public:
     void before_list(render::Renderer& renderer, const graphics::DrawList& list) override;
     void after_list(render::Renderer& renderer, const graphics::DrawList& list, bool presented) override;
     void idle(render::Renderer& renderer) override;
+    u32 idle_interval_ms() const override;
     void renderer_closed() override;
 
     // ---- SDL thread ----
@@ -79,7 +81,8 @@ public:
     std::string error() const;
 
 private:
-    void compose(render::Renderer* renderer, bool new_frame);
+    // `wait_for_display`: with VSync, wait up to one refresh for the display to take the last frame instead of skipping.
+    void compose(render::Renderer* renderer, bool new_frame, bool wait_for_display = false);
     bool ensure_device(render::Renderer& renderer);
     bool make_resources();
     bool ensure_game_texture(u32 w, u32 h);
@@ -98,6 +101,7 @@ private:
     u32 game_w_ = 0, game_h_ = 0;
     bool have_game_ = false;
     std::atomic<bool> alive_{false}, dirty_{true}, capture_wanted_{false}, capture_ready_{false}, lent_{false};
+    std::atomic<bool> game_pending_{false}; // a game frame's composition was skipped; the next one shows it
     std::atomic<u64> composed_{0}, skipped_{0}, game_presents_{0};
     double last_present_ms_ = 0; // render thread: when the game's last present was composed
     std::atomic<double> last_render_ms_{0};
@@ -106,6 +110,7 @@ private:
     mutable std::string error_;
     double list_start_ms_ = 0;
     u64 next_frame_ns_ = 0;
+    u64 next_overlay_ns_ = 0; // render thread: the earliest the overlay's next composition of its own may start
     u32 paced_millihz_ = 0;
     LiveStats stats_;
     void record_stats(render::Renderer& renderer, double render_ms);

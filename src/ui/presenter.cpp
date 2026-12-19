@@ -110,7 +110,7 @@ void Presenter::letterbox(u32 target_w, u32 target_h) {
     context_->PSSetShaderResources(0, 1, &none);
 }
 
-void Presenter::compose(render::Renderer* renderer, bool new_frame) {
+void Presenter::compose(render::Renderer* renderer, bool new_frame, bool wait_for_display) {
     bool vsync = true;
     HRESULT hr = S_OK;
     {
@@ -134,17 +134,19 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame) {
             }
         }
         vsync = app_.vsync();
-        // A zero-time poll just before refresh would drop this whole frame. In enhanced VSync play
-        // let DXGI signal the slot, bounded to one refresh in case the display stalls. This thread
-        // owns the swap chain. Keep the window responsive during the wait.
+        // A zero-time poll just before refresh would drop this whole frame. In enhanced VSync play, and while the
+        // overlay composes at the display's rate, let DXGI signal the slot, bounded to one refresh in case the display
+        // stalls. This thread owns the swap chain. Keep the window responsive during the wait.
         const u32 monitor = app_.monitor_millihz();
-        const u32 wait_ms = new_frame && paced_millihz_ && vsync && monitor ? (999'999 + monitor) / monitor : 0;
+        const bool wait = vsync && (wait_for_display || (new_frame && paced_millihz_ && monitor));
+        const u32 wait_ms = wait ? (monitor ? (999'999 + monitor) / monitor : 17) : 0;
         if (wait_ms) lock.unlock();
         const bool ready = chain_.ready(wait_ms);
         if (wait_ms) lock.lock();
         if (!ready) {
             dirty_.store(true);
             ++skipped_;
+            if (new_frame) game_pending_.store(true); // shown, and counted, by the next composition
             return;
         }
 
@@ -191,7 +193,9 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame) {
         }
     }
     hr = chain_.present(vsync);
-    if (hr == S_OK && new_frame) {
+    // A game frame whose own composition was skipped is first shown by this one (the presentation pass draws the newest
+    // image).
+    if (hr == S_OK && renderer && (game_pending_.exchange(false) || new_frame)) {
         game_presents_.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(app_.ui_mutex());
         record_stats(*renderer, last_render_ms_.load(std::memory_order_relaxed));
@@ -242,7 +246,9 @@ void Presenter::after_list(render::Renderer& renderer, const graphics::DrawList&
     if (presented) {
         dirty_.store(false); // set again when the composition is skipped
         last_present_ms_ = now_ms();
-        compose(&renderer, true);
+        // While the overlay composes at the display's rate its last frame holds the slot: the game's waits for the
+        // next refresh rather than being skipped.
+        compose(&renderer, true, app_.overlay().wants_event());
     }
 }
 
@@ -270,9 +276,14 @@ void Presenter::record_stats(render::Renderer& renderer, double render_ms) {
     if (now - s.video_memory_at_ms > 1000.0) s.video_memory = renderer.video_memory_in_use(), s.video_memory_at_ms = now;
 }
 
-// Between lists: any redraw the window asked for, and the overlay while the game shows nothing. While the game presents
-// (29.97 a second) the overlay is drawn with its frames only: a composition of its own could take the display's next
-// refresh from the game's next frame, which would then wait for an idle tick.
+// While the settings or the stop window take input, idle() composes once a refresh, so they answer at the display's
+// rate; the render thread then calls it without waiting between lists.
+u32 Presenter::idle_interval_ms() const { return app_.overlay().wants_event() ? 0 : 8; }
+
+// Between lists: any redraw the window asked for, and the overlay. While the settings or the stop window are open they
+// are composed at the display's rate, each composition with the game's newest image (a game frame waits at most one
+// refresh: after_list). Otherwise the overlay (the technical overlay, a message) is drawn with the game's own presents,
+// and composed by itself only when the game has shown nothing for a while, so it never takes a refresh from the game.
 void Presenter::idle(render::Renderer& renderer) {
     constexpr double kGameQuietMs = 100; // six blanks: a game slowed to one frame in three or four still carries it
     {
@@ -280,6 +291,19 @@ void Presenter::idle(render::Renderer& renderer) {
         alive_.store(true);
         lent_.store(false);
         if (!ensure_device(renderer)) return;
+    }
+    if (app_.overlay().wants_event()) {
+        // The swap chain's waitable object aligns each composition to a refresh. The floor (half a refresh with VSync, a
+        // whole one without) keeps a window the display does not wait for (VSync off, hidden, minimised) from composing
+        // faster than the display.
+        auto& clock = system::host_pacer_clock();
+        const u32 monitor = app_.monitor_millihz();
+        const u64 period = 1'000'000'000'000ull / (monitor ? monitor : 60'000);
+        if (clock.now_ns() < next_overlay_ns_) clock.sleep_until_ns(next_overlay_ns_);
+        next_overlay_ns_ = clock.now_ns() + (app_.vsync() ? period / 2 : period);
+        dirty_.store(false);
+        compose(&renderer, false, true);
+        return;
     }
     const bool overlay = app_.overlay().wants_frames() && now_ms() - last_present_ms_ > kGameQuietMs;
     if (dirty_.exchange(false) || overlay) compose(&renderer, false);
@@ -302,7 +326,9 @@ bool Presenter::compose_standalone() {
     if (alive_.load()) return true;
     if (!device_) return false;
     if (lent_.load()) return true; // the next run's renderer has the context
-    if (dirty_.exchange(false) || app_.overlay().wants_frames()) compose(nullptr, false);
+    // The SDL thread's loop comes back every few milliseconds; with the settings or the stop window open it waits for
+    // the display, so they are composed once a refresh here too.
+    if (dirty_.exchange(false) || app_.overlay().wants_frames()) compose(nullptr, false, app_.overlay().wants_event());
     return true;
 }
 

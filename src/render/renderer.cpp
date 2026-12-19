@@ -2202,7 +2202,8 @@ struct Renderer::Impl {
                     // With a window the thread also looks after it between lists (the overlay, a resize).
                     while (!stopping && queue.empty()) {
                         const auto ready = [&] { return stopping || !queue.empty(); };
-                        if (wake.wait_for(lock, std::chrono::milliseconds(8), ready)) break;
+                        const u32 interval = options.sink->idle_interval_ms();
+                        if (interval ? wake.wait_for(lock, std::chrono::milliseconds(interval), ready) : ready()) break;
                         lock.unlock();
                         try {
                             std::lock_guard context_lock(context_mutex);

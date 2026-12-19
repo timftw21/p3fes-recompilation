@@ -150,7 +150,7 @@ private:
     // What the smoke test saw while the overlay was open (--smoke-overlay) and after a restart (--smoke-restart).
     struct OverlayCheck {
         double seconds = 0;
-        u64 vblanks = 0, presents = 0;
+        u64 vblanks = 0, presents = 0, composed = 0;
     };
     struct RestartCheck {
         double at = -1;     // host seconds into the test (-1: no restart)

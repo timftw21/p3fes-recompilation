@@ -96,7 +96,22 @@ bool SwapChain::resize(u32 width, u32 height) {
 
 bool SwapChain::ready(u32 timeout_ms) {
     if (!chain_ || !latency_) return chain_ != nullptr;
-    return WaitForSingleObjectEx(latency_, timeout_ms, FALSE) == WAIT_OBJECT_0;
+    if (timeout_ms == 0) return WaitForSingleObjectEx(latency_, 0, FALSE) == WAIT_OBJECT_0;
+    // A wait's own time-out follows the system timer (15.6 ms a tick unless something raised its resolution), so a wait of
+    // one refresh can end before the refresh it waits for. A high-resolution timer of the waiting thread bounds it instead.
+    struct Timer {
+        HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        ~Timer() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    thread_local Timer timer;
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(timeout_ms) * 10'000; // relative, in 100 ns units
+    if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE))
+        return WaitForSingleObjectEx(latency_, timeout_ms, FALSE) == WAIT_OBJECT_0;
+    const HANDLE handles[2] = {latency_, timer.handle}; // both signalled: the first, the slot
+    return WaitForMultipleObjectsEx(2, handles, FALSE, INFINITE, FALSE) == WAIT_OBJECT_0;
 }
 
 HRESULT SwapChain::present(bool vsync) {
