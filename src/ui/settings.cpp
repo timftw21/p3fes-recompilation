@@ -69,7 +69,9 @@ std::string settings_to_json(const Settings& s) {
     j.end_object();
     j.key("enhancements").begin_object().field("original", s.enhancements.original);
     j.field("frame_rate", s.enhancements.frame_rate);
-    j.field("resolution_scale", s.enhancements.resolution_scale).field("widescreen", s.enhancements.widescreen).end_object();
+    j.field("resolution_scale", s.enhancements.resolution_scale).field("widescreen", s.enhancements.widescreen);
+    const auto filters = s.enhancements.filters;
+    j.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa).end_object();
     j.key("audio").begin_object();
     j.field("volume", static_cast<double>(s.audio.volume)).field("device", s.audio.device);
     j.end_object();
@@ -122,6 +124,11 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
         s.enhancements.original = d->bool_or("original", true);
         s.enhancements.resolution_scale = clamp_to(d->number_or("resolution_scale", 1), 1, 8);
         s.enhancements.widescreen = d->bool_or("widescreen", false);
+        auto& filters = s.enhancements.filters;
+        const double af = d->number_or("anisotropy", 1), msaa = d->number_or("msaa", 1);
+        if (std::ranges::contains(render::kAnisotropy, af)) filters.anisotropy = static_cast<u16>(af);
+        if (std::ranges::contains(render::kMsaa, msaa)) filters.msaa = static_cast<u8>(msaa);
+        filters.fxaa = d->bool_or("fxaa", false);
         const double fps = d->number_or("frame_rate", 0);
         if (std::ranges::contains(kFrameRates, fps)) s.enhancements.frame_rate = static_cast<int>(fps);
     }

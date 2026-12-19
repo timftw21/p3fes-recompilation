@@ -7,6 +7,7 @@
 #include <string>
 
 #include "common/file.h"
+#include "render/filters.h"
 #include "ui/input_map.h"
 
 namespace p3fes::ui {
@@ -42,6 +43,7 @@ struct EnhancementSettings {
     int resolution_scale = 1; // the internal resolution scale, 1 to 8 (knowledge/render_rules.md R-SCALE); 1 is the reference
     bool widescreen = false;  // 16:9 (render_rules.md R-WIDE, graphics_bindings.md G-WIDE); 4:3 is the reference
     int frame_rate = 0;
+    render::Filters filters{};
     bool operator==(const EnhancementSettings&) const = default;
 };
 
@@ -49,6 +51,7 @@ struct EnhancementSettings {
 inline int effective_resolution_scale(const EnhancementSettings& e) { return e.original ? 1 : e.resolution_scale; }
 // Whether the game is drawn at 16:9: never while the Original switch is on.
 inline bool effective_widescreen(const EnhancementSettings& e) { return !e.original && e.widescreen; }
+inline render::Filters effective_filters(const EnhancementSettings& e) { return e.original ? render::Filters{} : e.filters; }
 
 struct AudioSettings {
     float volume = 0.8f;

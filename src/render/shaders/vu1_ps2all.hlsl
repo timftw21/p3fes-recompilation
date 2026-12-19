@@ -34,6 +34,7 @@ cbuffer Draw : register(b0)
     uint g_pw, g_ph, g_tnum, g_tden;          // the target as allocated; the texture's across (tnum / tden)
     float g_edge_lo, g_edge_hi; uint g_edges; float g_oy; // same layout as gs.hlsl
     float2 g_grid_xy, g_grid_st, g_grid_dx, g_grid_dy;
+    uint g_anisotropy, g_samples;
 };
 
 cbuffer Mesh : register(b1)

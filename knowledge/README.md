@@ -76,7 +76,8 @@ school lobby with no stop. In order of work:
 10. **Enhancements** (step 7). Done 2026-12-10: internal resolution, 1x to 8x (`render_rules.md` R-SCALE), and
     widescreen 16:9 (`graphics_bindings.md` G-WIDE, `render_rules.md` R-WIDE; HUD elements anchored to the picture's edges by
     element; open: menus and battles unchecked, ultrawide). Higher frame rates and timing audits are described in
-    [frame_rate.md](frame_rate.md). The Proton decision remains open.
+    [frame_rate.md](frame_rate.md). [R-FILTERS](render_rules.md) covers anisotropic filtering, MSAA and FXAA.
+    The Proton decision remains open.
 
 ## The disc and the executable
 
@@ -575,11 +576,11 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   positions.
 - **Settings** (`ui/settings.*`, `data/user/settings.json`, `run --selftest play`): display (mode, monitor,
   VSync, window size), system (time zone, date format, 12 or 24 hours), enhancements (the Original switch, the
-  internal resolution, R-SCALE, which the renderer takes at its next list, and widescreen, G-WIDE, which the game takes
-  at its next present), audio
+  frame rate, internal resolution, filters and widescreen), audio
   (volume, device), controls (labels, rumble, dead zone, 24 bindings). A missing file is the defaults; values are
   clamped; unknown keys are ignored; saving writes a temporary file and renames it; a change is applied by the main loop
-  and saved a second later.
+  and saved a second later. The renderer takes scale and filters at the next draw list (R-SCALE, R-FILTERS).
+  The game takes widescreen at its next present (G-WIDE).
 - **System configuration** (K-CONFIG, K-OSD-LAYOUT): the executable asks the console for neither the clock nor the date
   notation (no `sceCdReadClock`, S-CDVD-API; no syscall 110 or 111). The time zone reaches `GetOsdConfigParam`
   (language English and 4:3 fixed) and card entries carry host local time in play, 2007-01-01 headless. The date format,
@@ -790,6 +791,13 @@ the reference runs with no timing differences across 72 audited tasks.
 
 The tools for DESIGN.txt section 7 and what they measured on the reference machine: Ryzen 5 5600X (TSC 3.69 GHz),
 GeForce RTX 5060 Ti, Windows 11, a release build.
+
+- **Anisotropic filtering and anti-aliasing** (R-FILTERS). In the Tartarus walk, presents 4230–4529, the
+  median GPU time at 1x was 1.61 ms in Original both before and after the change. All three image hashes
+  and the audio hash matched. With `--anisotropy 16 --msaa 4 --fxaa`, the median was 3.82 ms, p99 4.70 ms.
+  A second run through `bench --scenario tartarus --no-profile` with the same options matched those
+  enhanced hashes and reached 244 presents/s, below the 360 target. At 2x widescreen with 8x MSAA,
+  16x anisotropy and FXAA the median was 10.69 ms, p99 12.00 ms. No draws were skipped.
 
 - **The capture** (`src/diagnostics/perf_*`; schema `p3fes-perf` version 1): `run --headless --perf-capture
   <first>[:<count>]` records one sample per present from the present before `first`: wall time, the EE thread's time by

@@ -131,6 +131,7 @@ void Captures::after_list(render::Renderer& renderer, bool presented, double ren
     if (adapter_.empty()) adapter_ = renderer.device().adapter;
     scale_.store(renderer.scale(), std::memory_order_relaxed);
     widescreen_.store(renderer.widescreen(), std::memory_order_relaxed);
+    filters_.store(renderer.filters(), std::memory_order_relaxed);
 }
 
 void Captures::write_frame(std::unique_ptr<graphics::DrawList> list, std::vector<u8> rgba, u32 width, u32 height,
@@ -199,6 +200,7 @@ std::string Captures::poll() {
         data.machine.adapter = adapter_;
         data.machine.resolution_scale = scale_.load(std::memory_order_relaxed);
         data.machine.widescreen = widescreen_.load(std::memory_order_relaxed);
+        data.machine.filters = filters_.load(std::memory_order_relaxed);
         data.host_seconds = perf_seconds_;
         data.first_present = n ? samples_[0].present : 0;
         data.pacer_hitches_total = pacer_.hitches();

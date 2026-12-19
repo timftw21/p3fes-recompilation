@@ -61,7 +61,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - The Answer starts and plays its opening scenes.
 - 3D with lighting, fog, skinned characters, RenderWare's material effects (light maps, environment maps and UV transforms) and the protagonist's shadow, checked against footage from real hardware.
 - The game uses ambient and directional lights. RenderWare also supports [point lights and spotlights](knowledge/vu1_programs.md#light-usage-in-slus-21621), which this version of the game leaves unused.
-- The original 29.97 fps at 4:3 by default, with optional higher frame rates, widescreen and internal resolution scaling. Extra frames run the game's movement, animation and drawing code without interpolation. The same setting covers held items, menu transitions and the field HUD.
+- The original 29.97 fps at 4:3 by default, with optional higher frame rates, widescreen, internal resolution scaling, anisotropic filtering, MSAA and FXAA. Extra frames run the game's movement, animation and drawing code without interpolation. The same setting covers held items, menu transitions and the field HUD.
 - Sound: one native 48 kHz mixer with a synthesizer for the game's sound kit, ADX music and voices, and the game's Sofdec movies.
 - Keyboard and controller input with rebinding and rumble. A controller's round stick gate is mapped onto the DualShock 2's square one, so diagonals run as they do on the console.
 - Memory cards as folders, with `.psu` saves and whole 8 MB `.ps2` card images (the PCSX2 format) imported and exported. Card images have not yet been checked against ones made by PCSX2 or a console.
@@ -135,7 +135,11 @@ Press **F1** to open settings, or on a controller the **Guide** button or **Back
 
 - **Display** lets you choose the window mode, monitor, window size and vertical sync. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
 - **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.
-- Under **Enhancements**, turn off **Original** to change internal resolution, widescreen or the frame rate. Pick a fixed rate or **Match monitor** to follow the display the window is on. F3 shows the measured rate. Movies keep their recorded speed.
+- Under **Enhancements**, turn off **Original** to change resolution, widescreen, frame rate, texture filtering or anti-aliasing. Turning **Original** back on keeps your choices for later.
+  - For frame rate, pick a fixed rate or **Match monitor** to follow the display the window is on. F3 shows the measured rate. Movies keep their recorded speed.
+  - **Anisotropic filtering** (2x to 16x) keeps floors, walls and other textures clearer at an angle.
+  - **MSAA** (4x or 8x) smooths the edges of 3D models. Higher settings use more graphics memory, especially at high resolutions.
+  - **FXAA** smooths the final picture and can soften text. You can use it alone or with MSAA.
 - **Audio:** volume and the output device.
 - **Controls:** rebind keys and controller buttons, show PlayStation labels or positions, rumble strength and the stick dead zone.
 - **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves, or delete them.

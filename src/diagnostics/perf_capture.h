@@ -16,6 +16,7 @@
 #include "common/json.h"
 #include "common/json_read.h"
 #include "diagnostics/perf_zones.h"
+#include "render/filters.h"
 
 namespace p3fes::perf {
 
@@ -103,6 +104,7 @@ struct Machine {
     bool warp = false, rov = false;
     u32 resolution_scale = 1; // the renderer's internal resolution scale (R-SCALE)
     bool widescreen = false;  // the renderer drew 16:9 (R-WIDE)
+    render::Filters filters;
     u32 logical_cores = 0;
     double tsc_ghz = 0;
 };

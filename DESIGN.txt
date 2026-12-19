@@ -762,6 +762,10 @@ verified addresses in knowledge/. Game code is never patched at runtime.
   as a texture is sampled at its own resolution with the GS's half-texel
   rules, so screen passes neither blur nor drift. A smaller window shows the
   image averaged down. knowledge/render_rules.md (R-SCALE) has the rules.
+- Anisotropic filtering (2x, 4x, 8x or 16x) for bilinear mesh textures,
+  multisample anti-aliasing (4x or 8x MSAA) for mesh edges and fast
+  approximate anti-aliasing (FXAA) on the displayed image. Each works
+  independently. See knowledge/render_rules.md (R-FILTERS).
 - Further enhancements join this section under the same rules.
 
 Implementation order

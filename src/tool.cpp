@@ -111,6 +111,9 @@ commands:
                                              screenshots and fingerprints are of the scaled image)
              --widescreen                    16:9 (an enhancement, G-WIDE and R-WIDE): the display cameras widened,
                                              2D kept in the 4:3 area, screenshots and fingerprints at 16:9
+             --anisotropy <n>                anisotropic texture filtering on meshes (1 off, 2, 4, 8 or 16)
+             --msaa <n>                      multisample 3D edges (1 off, 4 or 8 samples)
+             --fxaa                          smooth edges in the final picture, including captures
              --fps <hz> [--fps-from <tick>]  run higher-rate movement and drawing after this original game tick
              --ticks <n>                     end after n original ticks at any rate (input scripts also count ticks)
              --frame-audit <first tick>      list active tasks and recurring time steps, measure additional motion
@@ -154,6 +157,7 @@ commands:
                                              functions) and a changed fingerprint is a failed check (exit 1)
   bench      [--scenario <name>] [--quick] [--repeat <n>] [--warp] [--no-profile] [--baseline <bench.json>]
              [--out <file>] [--profile-hz <n>] [--scale <n>] [--widescreen]
+             [--anisotropy <n>] [--msaa <n>] [--fxaa]
                                              run the scenarios of knowledge/bench_scenarios.tsv headless, each run in a
                                              process of its own (virtual clock, no pacing, a real GPU unless --warp): per
                                              scenario the median, 99th percentile, mean and maximum of the wall, EE,

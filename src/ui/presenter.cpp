@@ -215,6 +215,7 @@ bool Presenter::take_capture(std::vector<u8>& rgba, u32& width, u32& height) {
 void Presenter::before_list(render::Renderer& renderer, const graphics::DrawList& list) {
     list_start_ms_ = now_ms();
     renderer.set_scale(app_.render_scale()); // taken by this list when the player changed it
+    renderer.set_filters(app_.render_filters());
     if (!list.offscreen_tick) app_.captures().before_list(list);
 }
 

@@ -560,6 +560,26 @@ void Overlay::tab_enhancements() {
     row("Widescreen", wide_tip);
     toggle("##widescreen", &e.widescreen);
     tooltip(wide_tip);
+
+    const auto level = [](const char* label, const char* id, auto& value, const auto& levels, const char* tip) {
+        std::vector<std::string> names;
+        int selected = 0;
+        for (int n : levels) {
+            if (n == value) selected = static_cast<int>(names.size());
+            names.push_back(n == 1 ? "Off" : std::format("{}x", n));
+        }
+        row(label, tip);
+        if (combo(id, selected, names, tip)) value = levels[selected];
+    };
+    level("Anisotropic filtering", "##anisotropy", e.filters.anisotropy, render::kAnisotropy,
+          "Keeps textures sharp when viewed at an angle, especially on floors and walls.");
+    section("Anti-aliasing");
+    level("MSAA", "##msaa", e.filters.msaa, render::kMsaa,
+          "Smooths the edges of 3D models. Higher levels use more graphics memory, especially at high resolutions.");
+    const char* fxaa_tip = "Smooths edges across the finished picture. Can soften text and fine details.";
+    row("FXAA", fxaa_tip);
+    toggle("##fxaa", &e.filters.fxaa);
+    tooltip(fxaa_tip);
     ImGui::EndDisabled();
 }
 

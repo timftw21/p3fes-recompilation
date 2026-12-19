@@ -63,8 +63,9 @@ struct DrawConstants {
     float oy = 0; // vertical offset for a centred, uniformly scaled image
     // Nearest-filtered rectangular art. Top left in GS pixels, its ST, and the change in ST per pixel.
     float grid_xy[2] = {}, grid_st[2] = {}, grid_dx[2] = {}, grid_dy[2] = {};
+    u32 anisotropy = 1, samples = 1, padding[2] = {};
 };
-static_assert(sizeof(DrawConstants) == 224);
+static_assert(sizeof(DrawConstants) == 240);
 
 // What the renderer knows about the texture and palette a draw samples.
 struct TextureInfo {

@@ -46,12 +46,15 @@ cbuffer Draw : register(b0)
     uint g_pw, g_ph, g_tnum, g_tden;          // the target as allocated; the texture's across (tnum / tden)
     float g_edge_lo, g_edge_hi; uint g_edges; float g_oy; // R-WIDE: edge extension and vertical offset
     float2 g_grid_xy, g_grid_st, g_grid_dx, g_grid_dy;
+    uint g_anisotropy, g_samples;
 };
 
 Texture2D<uint> tex : register(t0);
 Texture2D<uint> pal : register(t1);
 RasterizerOrderedTexture2D<uint> fb : register(u0);
 RasterizerOrderedTexture2D<uint> zb : register(u1);
+RasterizerOrderedTexture2DArray<uint> ms_fb : register(u2);
+RasterizerOrderedTexture2DArray<uint> ms_zb : register(u3);
 
 struct VSIn
 {
@@ -229,18 +232,53 @@ int4 sample_level(float2 st, uint level, bool scaled)
     return colour;
 }
 
-int4 sample_texture(float2 st, float q, bool scaled)
+int4 sample_mips(float2 st, uint level, int fraction, bool scaled)
 {
-    uint level = 0;
-    int fraction = 0;
-    if (g_max_level != 0 && g_mip_filter != 0) {
-        float lod = clamp(g_lod_bias - g_lod_scale * log2(max(abs(q), 1.0e-30)), 0.0, float(g_max_level));
-        level = uint(g_mip_filter == 1 ? lod + 0.5 : lod);
-        if (g_mip_filter == 2) fraction = int(frac(lod) * 16.0);
-    }
     int4 colour = sample_level(st, level, scaled);
     if (fraction != 0) colour = (colour * (16 - fraction) + sample_level(st, level + 1, scaled) * fraction) >> 4;
     return colour;
+}
+
+int4 sample_texture(float2 st, float q, bool scaled, bool enhanced)
+{
+    // The integer textures (including palette indices) require the GS fetch and alpha rules at every tap.
+    // Find the major axis of the pixel footprint in texels from the eigenvectors of J * transpose(J),
+    // where J maps one screen pixel to texture space. The area divided by its length gives the minor axis.
+    uint taps = 1;
+    float2 stride = 0;
+    float width = 1.0;
+    [branch] if (enhanced && g_anisotropy > 1) {
+        float2 size = float2(g_texw, g_texh);
+        float2 dx = ddx_fine(st) * size, dy = ddy_fine(st) * size;
+        float2 diagonal = dx * dx + dy * dy;
+        float cross_term = dx.x * dx.y + dy.x * dy.y;
+        float delta = diagonal.x - diagonal.y;
+        float spread = length(float2(delta, 2.0 * cross_term));
+        float major = sqrt(0.5 * (diagonal.x + diagonal.y + spread));
+        float minor = abs(dx.x * dy.y - dx.y * dy.x) / max(major, 1.0);
+        width = max(max(minor, 1.0), major / float(g_anisotropy));
+        if (major > width && spread > 0.0) {
+            float2 axis = delta >= 0 ? float2(spread + delta, 2.0 * cross_term)
+                                     : float2(2.0 * cross_term, spread - delta);
+            taps = min(uint(ceil(major / width)), g_anisotropy);
+            stride = normalize(axis) * (major / float(taps)) / size;
+        }
+    }
+    uint level = 0;
+    int fraction = 0;
+    if (g_max_level != 0 && g_mip_filter != 0) {
+        float lod = enhanced && g_anisotropy > 1 ? log2(width) : g_lod_bias - g_lod_scale * log2(max(abs(q), 1.0e-30));
+        lod = clamp(lod, 0.0, float(g_max_level));
+        level = uint(g_mip_filter == 1 ? lod + 0.5 : lod);
+        if (g_mip_filter == 2) fraction = int(frac(lod) * 16.0);
+    }
+    if (!enhanced) return sample_mips(st, level, fraction, scaled);
+    uint4 sum = 0;
+    for (uint tap = 0; tap < taps; ++tap) {
+        float2 uv = st + (float(tap) - 0.5 * float(taps - 1)) * stride;
+        sum += uint4(sample_mips(uv, level, fraction, scaled));
+    }
+    return int4((sum + taps / 2) / taps);
 }
 
 int3 limit3(int3 v)
@@ -248,7 +286,7 @@ int3 limit3(int3 v)
     return ((g_flags & F_CLAMP) != 0u) ? clamp(v, 0, 255) : (v & 255);
 }
 
-void pixel(PSIn i, bool scaled)
+int4 shade_pixel(PSIn i, bool scaled, bool enhanced)
 {
     uint2 p = uint2(i.pos.xy);
     float4 shade = ((g_flags & F_FLAT_MESH) != 0u) ? i.flat_col : i.col;
@@ -277,7 +315,7 @@ void pixel(PSIn i, bool scaled)
         float inv_q = q != 0.0 ? asfloat(asuint(rcp(q)) & 0xffffff00u) : 0.0;
         float2 st = stq.xy * inv_q;
         float texture_q = i.zflat.y == -1.0 ? rcp(i.mesh_uvz.z) : q;
-        int4 ct = sample_texture(mesh ? i.mesh_uvz.xy : st, texture_q, scaled);
+        int4 ct = sample_texture(mesh ? i.mesh_uvz.xy : st, texture_q, scaled, enhanced);
         bool tcc = (g_flags & F_TCC) != 0u;
         if (g_tfx == 0u) {         // MODULATE
             c.xyz = min((ct.xyz * cf.xyz) >> 7, 255);
@@ -301,26 +339,38 @@ void pixel(PSIn i, bool scaled)
         c.xyz = (f * c.xyz + (256 - f) * fogcol) >> 8;
     }
 
-    uint old_fb = fb[p];
+    return c;
+}
+
+// Alpha is shaded once. Reject transparent pixels before accessing any ordered views.
+static const uint WRITE_RGB = 1, WRITE_ALPHA = 2, WRITE_Z = 4;
+uint alpha_test(int a)
+{
+    if ((g_flags & F_ATEST) == 0u || compare(g_amethod, a, int(g_aref))) return WRITE_RGB | WRITE_ALPHA | WRITE_Z;
+    if (g_afail == 1u) return WRITE_RGB | WRITE_ALPHA;
+    if (g_afail == 2u) return WRITE_Z;
+    if (g_afail == 3u) return g_fbfmt == 0u ? WRITE_RGB : WRITE_RGB | WRITE_ALPHA;
+    return 0;
+}
+
+// Coverage, depth, destination alpha, blending and masks apply separately to each covered sample.
+void write_sample(uint2 p, float zf, int4 c, uint writes, bool scaled, bool ms, uint index)
+{
+    uint3 location = uint3(p, index);
+    bool write_rgb = (writes & WRITE_RGB) != 0;
+    bool write_a = (writes & WRITE_ALPHA) != 0;
+    bool write_z = (writes & WRITE_Z) != 0;
+    uint mask = g_fbmask | ((!write_a || g_fbfmt == 1u) ? 0xff000000u : 0u);
+    uint old_fb = 0, old_z = 0;
+    [branch] if (!ms || mask || (g_flags & (F_DATE | F_BLEND)))
+        old_fb = ms ? ms_fb[location] : fb[p];
     bool has_z = (g_flags & F_HASZ) != 0u;
-    uint old_z = has_z ? zb[p] : 0u;
-    float zf = (i.zflat.y > 0.0) ? i.zflat.x : i.zqf.x;
-    if (i.zflat.y == -1.0) zf = i.zflat.x / i.mesh_uvz.z + i.zflat.z;
-    if (i.zflat.y < 0.0) zf = clamp(zf, 0.0, 65535.0);
+    [branch] if (has_z && (!ms || g_zbits == 24u || ((g_flags & F_ZTEST) && g_zmethod >= 2u)))
+        old_z = ms ? ms_zb[location] : zb[p];
     uint z = (g_flags & F_EXACT_Z) != 0u ? g_constant_depth :
              zf >= 4294967296.0 ? 0xffffffffu : uint(round(max(zf, 0.0)));
     uint zmask = g_zbits == 32u ? ~0u : ((1u << g_zbits) - 1u);
     z = min(z, zmask);
-
-    bool write_rgb = true, write_a = true, write_z = true;
-
-    // Alpha test and what a failure still writes (AFAIL: KEEP 0, FB_ONLY 1, ZB_ONLY 2, RGB_ONLY 3).
-    if ((g_flags & F_ATEST) != 0u && !compare(g_amethod, c.w, int(g_aref))) {
-        if (g_afail == 0u) return;
-        write_rgb = (g_afail == 1u) || (g_afail == 3u);
-        write_a = g_afail == 1u || (g_afail == 3u && g_fbfmt != 0u);
-        write_z = (g_afail == 2u);
-    }
 
     // Destination alpha test.
     if ((g_flags & F_DATE) != 0u && g_fbfmt != 1u) {
@@ -367,17 +417,76 @@ void pixel(PSIn i, bool scaled)
     }
 
     uint new_fb = pack(int4(c.xyz, c.w));
-    if (!write_a || g_fbfmt == 1u) new_fb = (new_fb & 0x00FFFFFFu) | (old_fb & 0xFF000000u);
-    new_fb = (new_fb & ~g_fbmask) | (old_fb & g_fbmask);
-    if (write_rgb || write_a) fb[p] = new_fb;
+    new_fb = (new_fb & ~mask) | (old_fb & mask);
+    if (write_rgb || write_a) {
+        if (ms) ms_fb[location] = new_fb;
+        else fb[p] = new_fb;
+    }
     if (has_z && write_z && (g_flags & F_ZWRITE) != 0u) {
-        zb[p] = (z & zmask) | (g_zbits == 24u ? old_z & ~zmask : 0u);
+        uint new_z = (z & zmask) | (g_zbits == 24u ? old_z & ~zmask : 0u);
+        if (ms) ms_zb[location] = new_z;
+        else zb[p] = new_z;
     }
 }
 
-// The pixel shader at 1x, and the permutation the renderer binds above 1x (R-SCALE).
-void PSMain(PSIn i) { pixel(i, false); }
-void PSMainScaled(PSIn i) { pixel(i, true); }
+float depth(float3 zflat, float z, float camera_z)
+{
+    float zf = zflat.y > 0.0 ? zflat.x : z;
+    if (zflat.y == -1.0) zf = zflat.x / camera_z + zflat.z;
+    return zflat.y < 0.0 ? clamp(zf, 0.0, 65535.0) : zf;
+}
+
+void pixel(PSIn i, bool scaled, bool anisotropic)
+{
+    // Anisotropic draws only sample ordinary mesh textures, even at a higher internal resolution.
+    int4 c = shade_pixel(i, scaled && !anisotropic, anisotropic);
+    uint writes = alpha_test(c.a);
+    if (writes) write_sample(uint2(i.pos.xy), depth(i.zflat, i.zqf.x, i.mesh_uvz.z), c, writes, scaled, false, 0);
+}
+
+void PSMain(PSIn i) { pixel(i, false, false); }
+void PSMainScaled(PSIn i) { pixel(i, true, false); }
+void PSAnisotropic(PSIn i) { pixel(i, true, true); }
+
+// ForcedSampleCount gives mesh coverage even with only UAVs bound. Shade once per pixel. Sprites and clears
+// keep their original rasterization and touch every sample of their pixels, including at tile boundaries.
+void multisample(PSIn i, uint coverage, bool scaled_fetch)
+{
+    bool mesh = i.zflat.y < 0.0;
+    int4 c = shade_pixel(i, scaled_fetch, !scaled_fetch);
+    uint writes = alpha_test(c.a);
+    if (!writes) return;
+    uint mask = mesh ? coverage : (1u << g_samples) - 1u;
+    [unroll] for (uint index = 0; index < 8; ++index) {
+        if (!(mask & (1u << index))) continue;
+        float z = i.zqf.x, camera_z = i.mesh_uvz.z;
+        [branch] if (mesh) {
+            z = EvaluateAttributeAtSample(i.zqf.x, index);
+            camera_z = EvaluateAttributeAtSample(i.mesh_uvz.z, index);
+        }
+        write_sample(uint2(i.pos.xy), depth(i.zflat, z, camera_z), c, writes, true, true, index);
+    }
+}
+
+void PSMSAA(PSIn i, uint coverage : SV_Coverage) { multisample(i, coverage, false); }
+void PSMSAAScaled(PSIn i, uint coverage : SV_Coverage) { multisample(i, coverage, true); }
+
+Texture2DArray<uint> colour_samples : register(t2);
+RWTexture2D<uint> result : register(u4);
+
+// Resolve colour only. The high byte is also used as an index and a bit mask, so keep the first sample's
+// byte intact, just as for depth. The samples themselves stay live for subsequent draws.
+[numthreads(8, 8, 1)]
+void CSResolve(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h, count;
+    colour_samples.GetDimensions(w, h, count);
+    if (id.x >= w || id.y >= h) return;
+    uint4 sum = uint4(unpack(colour_samples[id]));
+    uint alpha = sum.w;
+    for (uint n = 1; n < count; ++n) sum += uint4(unpack(colour_samples[uint3(id.xy, n)]));
+    result[id.xy] = pack(int4((sum.rgb + count / 2) / count, alpha));
+}
 
 // ---- the presentation pass: a display buffer to an RGBA8 image, stretched to the output size ----
 
@@ -409,6 +518,35 @@ float4 PresentBilinear(float2 sp)
     int2 i = int2(fl);
     return lerp(lerp(PresentFetch(i.x, i.y), PresentFetch(i.x + 1, i.y), w.x),
                 lerp(PresentFetch(i.x, i.y + 1), PresentFetch(i.x + 1, i.y + 1), w.x), w.y);
+}
+
+float luma(float3 rgb) { return dot(rgb, float3(0.299, 0.587, 0.114)); }
+
+// FXAA at the internal resolution, before the display stretch. PresentFetch clamps every tap to the
+// visible rectangle, including for a display area offset inside a larger buffer.
+[numthreads(8, 8, 1)]
+void CSFXAA(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= p_source.zw)) return;
+    int2 p = int2(p_source.xy + id.xy);
+    float3 centre = PresentFetch(p.x, p.y).rgb;
+    float nw = luma(PresentFetch(p.x - 1, p.y - 1).rgb);
+    float ne = luma(PresentFetch(p.x + 1, p.y - 1).rgb);
+    float sw = luma(PresentFetch(p.x - 1, p.y + 1).rgb);
+    float se = luma(PresentFetch(p.x + 1, p.y + 1).rgb);
+    float low = min(luma(centre), min(min(nw, ne), min(sw, se)));
+    float high = max(luma(centre), max(max(nw, ne), max(sw, se)));
+    [branch] if (high - low >= max(1.0 / 24.0, high / 8.0)) {
+        // Follow the edge tangent. Keep the shorter span when the longer filter crosses another edge.
+        float2 tangent = float2((sw + se) - (nw + ne), (nw + sw) - (ne + se));
+        float reduce = max((nw + ne + sw + se) / 32.0, 1.0 / 128.0);
+        float2 span = clamp(tangent / (min(abs(tangent.x), abs(tangent.y)) + reduce), -8.0, 8.0);
+        float3 inner = 0.5 * (PresentBilinear(p - span / 6.0).rgb + PresentBilinear(p + span / 6.0).rgb);
+        float3 outer = 0.5 * (PresentBilinear(p - span / 2.0).rgb + PresentBilinear(p + span / 2.0).rgb);
+        float3 wide = 0.5 * (inner + outer);
+        centre = luma(wide) < low || luma(wide) > high ? inner : wide;
+    }
+    result[p] = pack(int4(round(centre * 255.0), 255));
 }
 
 float4 PSPresent(float4 pos : SV_Position) : SV_Target0

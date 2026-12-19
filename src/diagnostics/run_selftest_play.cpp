@@ -745,6 +745,7 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.enhancements.original = false;
         s.enhancements.resolution_scale = 3;
         s.enhancements.widescreen = true;
+        s.enhancements.filters = {16, 4, true};
         s.controls.bindings.controls[static_cast<size_t>(input::Control::Cross)].key = input::sdl::kSpace;
         const std::string json = ui::settings_to_json(s);
         ui::Settings back;
@@ -773,13 +774,18 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
                     !fs::exists(file.string() + ".tmp"),
                 error);
         fs::remove_all(file.parent_path(), ec);
+        auto original = s.enhancements;
+        original.original = true;
         t.check("the Original switch turns the resolution scale off and keeps its value",
                 ui::effective_resolution_scale(s.enhancements) == 3 &&
-                    ui::effective_resolution_scale({.original = true, .resolution_scale = 3}) == 1 &&
+                    ui::effective_resolution_scale(original) == 1 &&
                     ui::effective_resolution_scale(ui::EnhancementSettings{}) == 1);
         t.check("the Original switch turns widescreen off and keeps its value",
-                ui::effective_widescreen(s.enhancements) && !ui::effective_widescreen({.original = true, .widescreen = true}) &&
+                ui::effective_widescreen(s.enhancements) && !ui::effective_widescreen(original) &&
                     !ui::effective_widescreen(ui::EnhancementSettings{}));
+        t.check("Original disables filtering and anti-aliasing without losing the settings",
+                ui::effective_filters(original) == render::Filters{} &&
+                    ui::effective_filters(s.enhancements) == original.filters);
         t.check("the time zone is the host's unless the settings say so",
                 ui::time_zone_minutes(s.system) == -300 &&
                     ui::time_zone_minutes(ui::SystemSettings{}) == ui::host_time_zone_minutes());

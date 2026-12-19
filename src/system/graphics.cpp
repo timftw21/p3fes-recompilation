@@ -655,6 +655,7 @@ void install_graphics_hooks(Services& s) {
         ro.force_warp = s.options.render_warp;
         ro.debug_layer = s.options.render_debug;
         ro.scale = s.options.render_scale;
+        ro.filters = s.options.render_filters;
         ro.sink = s.options.render_sink;
         ro.device = s.options.render_device;
         ro.screenshot_dir = s.options.screenshot_dir;
@@ -2041,6 +2042,8 @@ void write_renderer_report(JsonWriter& out, const GraphicsState& g) {
         .field("warp", d.warp)
         .field("rasterizer_ordered_views", d.rov);
     out.field("feature_level", std::format("0x{:x}", d.feature_level)).field("video_memory_bytes", d.video_memory);
+    const auto filters = r.filters();
+    out.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa);
     if (const std::string e = r.last_error(); !e.empty()) out.field("error", e);
     const auto stats = r.frame_stats();
     const auto write = [&](const render::FrameStats& f) {

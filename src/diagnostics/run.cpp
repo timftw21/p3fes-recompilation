@@ -536,6 +536,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     }
     // Widescreen 16:9 (an enhancement, knowledge/graphics_bindings.md G-WIDE and render_rules.md R-WIDE).
     program.services.render_widescreen = options.contains("widescreen");
+    program.services.render_filters = parse_filters(options);
     program.services.stop_on_opaque = options.contains("stop-on-opaque");
     program.services.screenshot_dir = paths.local / "screenshots";
     if (const auto it = options.find("screenshots"); it != options.end()) {
@@ -827,6 +828,21 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
 #endif
 
 }  // namespace
+
+render::Filters parse_filters(const std::map<std::string, std::string>& options) {
+    const auto level = [&](const char* key, const auto& levels) {
+        const auto it = options.find(key);
+        if (it == options.end()) return 1;
+        std::string choices;
+        for (int n : levels) {
+            if (it->second == std::to_string(n)) return n;
+            choices += std::format(" {}", n);
+        }
+        fail("--{} expects one of{}, got '{}'", key, choices, it->second);
+    };
+    return {static_cast<u16>(level("anisotropy", render::kAnisotropy)),
+            static_cast<u8>(level("msaa", render::kMsaa)), options.contains("fxaa")};
+}
 
 int run_command(const Paths& paths, const std::map<std::string, std::string>& options, JsonWriter& out) {
     if (const auto it = options.find("selftest"); it != options.end()) {

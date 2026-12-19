@@ -1943,6 +1943,56 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         expect(dok, "a list without widescreen goes back to 4:3");
     }
 
+    // R-FILTERS: a mesh with a horizontal edge 1/8 pixel below the centre and a sloping edge.
+    {
+        graphics::MeshTransform t;
+        t.raster_w = t.raster_h = 1, t.projection = 2, t.far_plane = 2, t.z_shift = 16;
+        t.colour_unit[0] = 240;
+        Vertex tri[3] = {{2, 2.125f, 1}, {14, 2.125f, 1}, {2, 14, 1}};
+        // Sample inside the first texel's central 1/16 bin so interpolation cannot round across its edge.
+        for (auto& v : tri) v.r = v.a = 128, v.u = v.x + (0.5f + 1.0f / 32) / 4;
+        std::vector<u32> pixels;
+        for (u8 samples : {4, 8}) {
+            g_renderer->set_filters({.msaa = samples});
+            Scene sc(16, 16);
+            auto st = sc.base();
+            st.depth_mask = false, st.depth_test = true;
+            sc.set(st);
+            sc.list.draw_mesh(tri, 3, t);
+            sc.sprite(0, 0, 16, 16, 0, 0, 240, 128, 8); // behind: only uncovered samples pass
+            const bool ok = run_scene(sc, pixels);
+            const u32 edge = ok ? at(pixels, 16, 4, 2) : 0;
+            const int red = samples == 4 ? 120 : 90; // 2 of 4 or 3 of 8 samples
+            expect(ok && edge == word(red, 0, 240 - red, 128) && at(pixels, 16, 4, 4) == word(240, 0, 0, 128),
+                   std::format("{}x MSAA tests depth per sample and resolves mesh edges", samples), hex8(edge));
+        }
+        g_renderer->set_filters({.fxaa = true});
+        Scene sc(16, 16);
+        sc.set(sc.base());
+        sc.list.draw_mesh(tri, 3, t);
+        std::vector<u8> image;
+        std::vector<u32> after;
+        expect(run_scene(sc, pixels) && g_renderer->present_image(1, 0, 0, 16, 16, 16, 16, image) &&
+                   image[4 * (4 * 16 + 4)] == 240 && std::ranges::any_of(image, [](u8 c) { return c > 0 && c < 240; }) &&
+                   g_renderer->read_target(1, 0, 0, 16, 16, after) && pixels == after,
+               "FXAA smooths a diagonal only in the displayed image");
+        // Four texels per pixel along U, constant V. A single tap hits only the first stripe.
+        const u32 stripes[] = {240, 0, 240, 0};
+        for (u16 taps : {1, 4}) {
+            g_renderer->set_filters({.anisotropy = taps});
+            Scene stripe(16, 16);
+            stripe.texture(3, 4, 1, psm::CT32, stripes, sizeof stripes);
+            auto st = stripe.base();
+            st.textured = st.bilinear = true, st.texture = 3, st.function = 1;
+            stripe.set(st);
+            stripe.list.draw_mesh(tri, 3, t);
+            const u32 colour = run_scene(stripe, pixels) ? at(pixels, 16, 4, 4) : ~0u;
+            expect(colour == (taps == 1 ? 240u : 120u),
+                   std::format("{}x anisotropy samples a narrow texture footprint", taps), hex8(colour));
+        }
+        g_renderer->set_filters({});
+    }
+
     // ---- the threaded renderer gives the same pixels and the statistics count what was drawn ----
     {
         render::RendererOptions threaded_options;

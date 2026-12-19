@@ -312,6 +312,7 @@ void App::apply_display() {
         std::lock_guard lock(mutex_);
         d = settings_.display;
         render_scale_.store(static_cast<u32>(effective_resolution_scale(settings_.enhancements)));
+        render_filters_.store(effective_filters(settings_.enhancements));
         system::request_widescreen(effective_widescreen(settings_.enhancements)); // the game takes it at its next present
     }
     vsync_.store(d.vsync);
@@ -567,6 +568,7 @@ void App::ee_main() {
         program.services.render_sink = &presenter_;
         program.services.render_device = next_device_;
         program.services.render_scale = static_cast<u32>(effective_resolution_scale(settings.enhancements));
+        program.services.render_filters = effective_filters(settings.enhancements);
         program.services.render_widescreen = effective_widescreen(settings.enhancements);
         program.services.live_fps = &fps_millihz_;
         program.services.live_pad = &live_pad_;
@@ -654,6 +656,8 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
         .field("requested_seconds", options_.smoke_seconds)
         .field("host_seconds", seconds);
     j.field("resolution_scale", render_scale_.load()).field("widescreen", system::widescreen_requested());
+    const auto filters = render_filters();
+    j.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa);
     j.field("monitor_hz", monitor_millihz_.load() / 1000.0).field("frame_rate_hz", fps_millihz_.load() / 1000.0);
     j.key("pacing").begin_object();
     j.field("vblanks", pacer_.vblanks()).field("vblanks_per_host_second", rate).field("target", 59.94);

@@ -35,6 +35,11 @@
 
 #include "gs_ps_main.h"
 #include "gs_ps_main_scaled.h"
+#include "gs_ps_anisotropic.h"
+#include "gs_ps_msaa.h"
+#include "gs_ps_msaa_scaled.h"
+#include "gs_cs_resolve.h"
+#include "gs_cs_fxaa.h"
 #include "gs_ps_present.h"
 #include "gs_vs_full.h"
 #include "gs_vs_main.h"
@@ -95,10 +100,16 @@ u64 hash_bytes(const void* data, size_t size, u64 seed = 0xCBF29CE484222325ull) 
 // The pixel format a depth buffer's ZBUF.PSM nibble names (0 Z32, 1 Z24, 2 Z16, 0xA Z16S), as a full PSM code.
 u32 depth_psm(u32 raw) { return raw < 0x30 ? 0x30 + raw : raw; }
 
+struct Surface {
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+};
+
 // A render target. Its sizes are the GS's; the texture holds s pixels down for each (the internal resolution scale,
 // R-SCALE: 1 is the reference) and s across, or 4 s / 3 in widescreen (R-WIDE: the anamorphic 16:9 picture). GS column
 // x is the texture's columns px(x) up to px(x + 1): those whose sample point (X / (num / den)) is in it.
-struct Target {
+struct Target : Surface {
     u32 want_w = 0, want_h = 0; // what the create command said (0: size by use)
     u32 w = 0, h = 0;           // the allocated size, in the GS's pixels
     u32 s = 1;                  // the scale the texture was made at
@@ -111,9 +122,8 @@ struct Target {
     u32 pw() const { return px(w); } // the texture's size
     u32 ph() const { return h * s; }
     bool depth = false;
-    ComPtr<ID3D11Texture2D> tex;
-    ComPtr<ID3D11ShaderResourceView> srv;
-    ComPtr<ID3D11UnorderedAccessView> uav;
+    Surface samples; // allocated on first mesh draw, one array slice per MSAA sample
+    bool needs_resolve = false;
 };
 
 struct GpuTexture {
@@ -221,6 +231,8 @@ struct Renderer::Impl {
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh[std::size(mesh_code)];
     ComPtr<ID3D11PixelShader> ps_main, ps_main_scaled, ps_present; // ps_main_scaled: above 1x (R-SCALE)
+    ComPtr<ID3D11PixelShader> ps_anisotropic, ps_msaa, ps_msaa_scaled;
+    ComPtr<ID3D11ComputeShader> cs_resolve, cs_fxaa;
     ID3D11PixelShader* bound_ps = nullptr;
     ComPtr<ID3D11InputLayout> layout, layout_skin; // the second adds the bones of a skinned DrawMesh (stream 1)
     ComPtr<ID3D11Buffer> cb_draw, cb_present, cb_mesh, cb_fill, cb_lights, vertex_buffer;
@@ -243,7 +255,8 @@ struct Renderer::Impl {
     u32 bones_bound_count = 0;
     std::array<float, 4 + 768 * 4> bone_constants{};
     ComPtr<ID3D11RasterizerState> rasterizer;
-    std::array<ComPtr<ID3D11RasterizerState>, 3> mesh_rasterizers; // indexed by graphics::MeshCull
+    // The same three culling modes for each coverage pattern, indexed by kMsaa and graphics::MeshCull.
+    std::array<std::array<ComPtr<ID3D11RasterizerState1>, 3>, kMsaa.size()> mesh_rasterizers;
     ComPtr<ID3D11DepthStencilState> no_depth;
     ComPtr<ID3D11BlendState> no_blend;
     ComPtr<ID3D11Texture2D> null_z;
@@ -266,6 +279,13 @@ struct Renderer::Impl {
     u32 scale = 1;
     bool wide = false;
     std::atomic<u32> requested_scale{1};
+    std::atomic<Filters> requested_filters{};
+    Filters filters;
+    size_t sample_pattern = 0;
+    Surface fxaa;
+    u32 fxaa_w = 0, fxaa_h = 0;
+    ID3D11Texture2D* filtered_source = nullptr;
+    std::array<u32, 4> filtered_rect{};
     // Widescreen's 4:3 area (R-WIDE): the render targets a present showed, and the last display area's size.
     std::set<Handle> displays;
     u32 display_w = 640, display_h = 448;
@@ -445,6 +465,14 @@ struct Renderer::Impl {
         if (!check(dev->CreatePixelShader(g_ps_present, sizeof(g_ps_present), nullptr, &ps_present),
                    "CreatePixelShader(present)"))
             return false;
+        if (!check(dev->CreatePixelShader(g_ps_anisotropic, sizeof(g_ps_anisotropic), nullptr, &ps_anisotropic),
+                   "CreatePixelShader(anisotropic)") ||
+            !check(dev->CreatePixelShader(g_ps_msaa, sizeof(g_ps_msaa), nullptr, &ps_msaa), "CreatePixelShader(MSAA)") ||
+            !check(dev->CreatePixelShader(g_ps_msaa_scaled, sizeof(g_ps_msaa_scaled), nullptr, &ps_msaa_scaled),
+                   "CreatePixelShader(MSAA scaled)") ||
+            !check(dev->CreateComputeShader(g_cs_resolve, sizeof(g_cs_resolve), nullptr, &cs_resolve), "CreateComputeShader(resolve)") ||
+            !check(dev->CreateComputeShader(g_cs_fxaa, sizeof(g_cs_fxaa), nullptr, &cs_fxaa), "CreateComputeShader(FXAA)"))
+            return false;
         const D3D11_INPUT_ELEMENT_DESC elements[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -480,12 +508,21 @@ struct Renderer::Impl {
         rd.ScissorEnable = TRUE;
         rd.DepthClipEnable = FALSE;
         if (!check(dev->CreateRasterizerState(&rd, &rasterizer), "CreateRasterizerState")) return false;
-        rd.DepthClipEnable = TRUE; // a DrawMesh's clip-space z is 0 at the near plane and w at the far plane (vu1_ps2all.hlsl)
-        rd.FrontCounterClockwise = TRUE; // RenderWare front faces are counterclockwise on the render target.
+        ComPtr<ID3D11Device1> dev1;
+        if (!check(dev.As(&dev1), "QueryInterface(ID3D11Device1)")) return false;
+        D3D11_RASTERIZER_DESC1 mesh{};
+        mesh.FillMode = D3D11_FILL_SOLID;
+        mesh.ScissorEnable = mesh.DepthClipEnable = TRUE;
+        mesh.FrontCounterClockwise = TRUE; // RenderWare front faces are counterclockwise on the render target.
         constexpr std::array cull_modes{D3D11_CULL_NONE, D3D11_CULL_BACK, D3D11_CULL_FRONT};
-        for (size_t i = 0; i < cull_modes.size(); ++i) {
-            rd.CullMode = cull_modes[i];
-            if (!check(dev->CreateRasterizerState(&rd, &mesh_rasterizers[i]), "CreateRasterizerState(mesh)")) return false;
+        for (size_t pattern = 0; pattern < kMsaa.size(); ++pattern) {
+            // UAV-only drawing: the rasterizer supplies SV_Coverage, with no hardware depth or colour attachment.
+            mesh.ForcedSampleCount = pattern ? kMsaa[pattern] : 0;
+            for (size_t i = 0; i < cull_modes.size(); ++i) {
+                mesh.CullMode = cull_modes[i];
+                if (!check(dev1->CreateRasterizerState1(&mesh, &mesh_rasterizers[pattern][i]),
+                           "CreateRasterizerState1(mesh)")) return false;
+            }
         }
         D3D11_DEPTH_STENCIL_DESC dd{};
         if (!check(dev->CreateDepthStencilState(&dd, &no_depth), "CreateDepthStencilState")) return false;
@@ -581,8 +618,25 @@ struct Renderer::Impl {
                 mesh.program = header;
                 if (!draw(state, range)) return false;
             }
+            // Prepare the optional shaders before a live switch can put them on the frame's critical path.
+            GsState textured = state;
+            textured.textured = textured.bilinear = true;
+            textured.texture = 1;
+            auto& dummy = textures[textured.texture];
+            dummy.w = dummy.h = 1;
+            dummy.gpu = std::make_shared<GpuTexture>();
+            dummy.gpu->srv = dummy_srv;
+            dummy.dirty = false;
+            apply_filters({.anisotropy = 4});
+            if (!draw(textured, range)) return false;
+            apply_filters({.anisotropy = 4, .msaa = 4, .fxaa = true});
+            if (!draw(textured, range)) return false;
+            range.mesh = nullptr;
+            if (!draw(state, range)) return false;
             if (!draw_present(t, 0, 0, 8, 8, rtv.Get(), 8, 8)) return false;
+            textures.erase(textured.texture);
             targets.erase(state.frame);
+            apply_filters({});
             bound_frame = nullptr;
         }
         bones_bound = nullptr;
@@ -728,40 +782,96 @@ struct Renderer::Impl {
     // Resources
     // ---------------------------------------------------------------------------------------------------------
 
-    // Makes the target's texture at least w x h of the GS's pixels, at the renderer's scale and widescreen, keeping what
-    // it held.
-    bool allocate_target(Target& t, u32 w, u32 h) {
-        if (w > 8192 || h > 8192) return false;
-        w = std::max(w, 1u), h = std::max(h, 1u);
-        if (t.tex && t.w >= w && t.h >= h) return true;
-        w = std::max(w, t.w), h = std::max(h, t.h);
-        Target sized = t;
-        sized.w = w, sized.h = h;
-        if (sized.pw() > kMaxTextureSize || sized.ph() > kMaxTextureSize) return false;
+    bool make_surface(Surface& surface, u32 w, u32 h, u32 slices = 1) {
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = sized.pw(), td.Height = sized.ph();
-        td.MipLevels = td.ArraySize = 1;
+        td.Width = w, td.Height = h;
+        td.MipLevels = 1, td.ArraySize = slices;
         td.Format = DXGI_FORMAT_R32_UINT;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-        ComPtr<ID3D11Texture2D> tex;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex))) return false;
-        ComPtr<ID3D11ShaderResourceView> srv;
-        ComPtr<ID3D11UnorderedAccessView> uav;
-        if (FAILED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv)) ||
-            FAILED(dev->CreateUnorderedAccessView(tex.Get(), nullptr, &uav)))
+        Surface fresh;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &fresh.tex)) ||
+            FAILED(dev->CreateShaderResourceView(fresh.tex.Get(), nullptr, &fresh.srv)) ||
+            FAILED(dev->CreateUnorderedAccessView(fresh.tex.Get(), nullptr, &fresh.uav)))
             return false;
+        surface = std::move(fresh);
+        return true;
+    }
+
+    // Makes the target at least w x h of the GS's pixels, preserving each sample when it grows.
+    bool allocate_target(Target& t, u32 w, u32 h) {
+        if (w > 8192 || h > 8192) return false;
+        w = std::max(w, 1u), h = std::max(h, 1u);
+        if (t.tex && t.w >= w && t.h >= h) return true;
+        Target sized = t;
+        sized.w = std::max(w, t.w), sized.h = std::max(h, t.h);
+        if (sized.pw() > kMaxTextureSize || sized.ph() > kMaxTextureSize) return false;
         const UINT zero[4] = {};
-        ctx->ClearUnorderedAccessViewUint(uav.Get(), zero);
-        if (t.tex) {
-            const D3D11_BOX box{0, 0, 0, t.pw(), t.ph(), 1};
-            ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
+        const D3D11_BOX box{0, 0, 0, t.pw(), t.ph(), 1};
+        if (!make_surface(sized, sized.pw(), sized.ph())) return false;
+        ctx->ClearUnorderedAccessViewUint(sized.uav.Get(), zero);
+        if (t.samples.tex) {
+            if (!make_surface(sized.samples, sized.pw(), sized.ph(), filters.msaa)) return false;
+            ctx->ClearUnorderedAccessViewUint(sized.samples.uav.Get(), zero);
+            for (u32 n = 0; n < filters.msaa; ++n)
+                ctx->CopySubresourceRegion(sized.samples.tex.Get(), n, 0, 0, 0, t.samples.tex.Get(), n, &box);
+            sized.needs_resolve = true;
+        } else if (t.tex) {
+            ctx->CopySubresourceRegion(sized.tex.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
         }
-        t.tex = tex, t.srv = srv, t.uav = uav;
-        t.w = w, t.h = h, t.s = sized.s, t.wide = sized.wide;
+        t = std::move(sized);
         ++cur.targets_made;
         return true;
+    }
+
+    // Only targets involved in multisampled drawing need the extra storage. Broadcast the previous contents
+    // once so a mesh can be drawn over a background or a partially populated depth buffer.
+    void ensure_samples(Target& t) {
+        if (t.samples.tex) return;
+        if (!make_surface(t.samples, t.pw(), t.ph(), filters.msaa))
+            throw std::runtime_error("MSAA buffer allocation failed. Lower MSAA or the internal resolution.");
+        for (u32 n = 0; n < filters.msaa; ++n)
+            ctx->CopySubresourceRegion(t.samples.tex.Get(), n, 0, 0, 0, t.tex.Get(), 0, nullptr);
+    }
+
+    void dispatch(ID3D11ComputeShader* shader, UINT slot, ID3D11ShaderResourceView* input,
+                  ID3D11UnorderedAccessView* output, u32 w, u32 h) {
+        unbind_uavs();
+        ID3D11ShaderResourceView* none[2] = {};
+        ctx->PSSetShaderResources(0, 2, none);
+        ctx->CSSetShader(shader, nullptr, 0);
+        ctx->CSSetShaderResources(slot, 1, &input);
+        ctx->CSSetUnorderedAccessViews(4, 1, &output, nullptr);
+        ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        ID3D11UnorderedAccessView* no_output = nullptr;
+        ctx->CSSetUnorderedAccessViews(4, 1, &no_output, nullptr);
+        ctx->CSSetShaderResources(slot, 1, none);
+    }
+
+    // Reading a target as a texture, as display pixels or on the CPU needs a single word per pixel.
+    // Keep the array for later draws, including draws which read their own destination.
+    void resolve(Target& t) {
+        if (!t.needs_resolve) return;
+        if (t.depth)
+            ctx->CopySubresourceRegion(t.tex.Get(), 0, 0, 0, 0, t.samples.tex.Get(), 0, nullptr);
+        else
+            dispatch(cs_resolve.Get(), 2, t.samples.srv.Get(), t.uav.Get(), t.pw(), t.ph());
+        t.needs_resolve = false;
+    }
+
+    void apply_filters(Filters next) {
+        filtered_source = nullptr;
+        if (next == filters) return;
+        if (next.msaa != filters.msaa) {
+            for (auto& [handle, target] : targets) {
+                resolve(target);
+                target.samples = {};
+            }
+            sample_pattern = std::ranges::find(kMsaa, next.msaa) - kMsaa.begin();
+        }
+        if (!next.fxaa) fxaa = {};
+        filters = next;
     }
 
     Target* use_target(Handle h, u32 min_w, u32 min_h) {
@@ -1109,19 +1219,26 @@ struct Renderer::Impl {
                         std::memcpy(scaled.data() + (size_t(y) * pw + x) * 4, words.data() + (size_t(y / s) * c.c + column[x]) * 4, 4);
             }
             std::vector<u8>& out = mapped ? scaled : words;
-            if (const u32 mask = upload_mask(c.reserved); mask != ~0u) {
-                std::vector<u32> old;
-                if (!read_physical(*t, x0, c.b * s, pw, ph, old)) throw std::runtime_error("partial-word target upload failed");
-                // Each scaled pixel can have a different colour or alpha to preserve.
-                for (size_t k = 0; k < old.size(); ++k) {
-                    u32 word;
-                    std::memcpy(&word, out.data() + k * 4, 4);
-                    word |= old[k] & ~mask;
-                    std::memcpy(out.data() + k * 4, &word, 4);
-                }
-            }
             const D3D11_BOX box{x0, c.b * s, 0, x0 + pw, (c.b + c.d) * s, 1};
-            ctx->UpdateSubresource(t->tex.Get(), 0, &box, out.data(), pw * 4, 0);
+            const u32 mask = upload_mask(c.reserved);
+            const bool ms = t->samples.tex != nullptr;
+            ID3D11Texture2D* dest = ms ? t->samples.tex.Get() : t->tex.Get();
+            std::vector<u32> old;
+            for (u32 n = 0; n < (ms ? filters.msaa : 1u); ++n) {
+                if (mask != ~0u) {
+                    if (!read_surface(dest, n, box, old)) throw std::runtime_error("partial-word target upload failed");
+                    // Each pixel and sample can have a different colour or alpha to preserve.
+                    for (size_t k = 0; k < old.size(); ++k) {
+                        u32 word;
+                        std::memcpy(&word, out.data() + k * 4, 4);
+                        word = (word & mask) | (old[k] & ~mask);
+                        std::memcpy(out.data() + k * 4, &word, 4);
+                    }
+                }
+                ctx->UpdateSubresource(dest, n, &box, out.data(), pw * 4, 0);
+            }
+            t->needs_resolve = ms;
+            if (t->tex.Get() == filtered_source) filtered_source = nullptr;
         } else {
             throw std::runtime_error("unknown upload destination kind");
         }
@@ -1307,6 +1424,7 @@ struct Renderer::Impl {
             if (s.texture_is_target) {
                 Target* tt = use_target(s.texture, 0, 0);
                 if (tt) {
+                    resolve(*tt);
                     ti.width = s.target_texture_size[0] ? s.target_texture_size[0] : tt->w;
                     ti.height = s.target_texture_size[1] ? s.target_texture_size[1] : tt->h;
                     const u32 view = s.target_texture_psm.value_or(tt->psm);
@@ -1318,7 +1436,7 @@ struct Renderer::Impl {
                     texture_info = &ti;
                     tex_srv = tt->srv.Get();
                     texture_target = tt;
-                    if (tt == fbt || tt == zt) {
+                    if ((tt == fbt || tt == zt) && !tt->samples.tex) {
                         if (!copy_to_scratch(*tt)) return false;
                         tex_srv = scratch_srv.Get();
                     }
@@ -1345,6 +1463,15 @@ struct Renderer::Impl {
         DrawConstants k = make_constants(s, texture_info, palette_format, viewport.w, viewport.h, fbt ? fbt->psm : psm::CT32,
                                                zt ? zt->psm : psm::Z32, zt != nullptr);
         if (range.mesh && !s.gouraud) k.flags |= flag::FlatMesh;
+        if (range.mesh && texture_info && !texture_target && s.bilinear) k.anisotropy = filters.anisotropy;
+        // Once either attachment holds multiple samples, even a single-coverage sprite must test, blend and
+        // mask against each one. Pure 2D targets stay on the original path.
+        const bool ms = filters.msaa > 1 && (range.mesh || (fbt && fbt->samples.tex) || (zt && zt->samples.tex));
+        if (ms) {
+            k.samples = filters.msaa;
+            if (fbt) ensure_samples(*fbt);
+            if (zt) ensure_samples(*zt);
+        }
         // The enhancements' mapping (R-SCALE, R-WIDE); every target is at the renderer's scale and widescreen (apply_scale).
         // In widescreen a 2D element in a display buffer (anchor_elements) that is not a screen effect keeps the GS's
         // proportions, s pixels across for each GS pixel, flush with the picture's left edge, in the middle or flush with
@@ -1374,7 +1501,15 @@ struct Renderer::Impl {
         k.pw = viewport.pw(), k.ph = viewport.ph();
         if (texture_target) k.tnum = texture_target->num(), k.tden = texture_target->den(), k.tsy = texture_target->s;
         ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
-        if (ID3D11PixelShader* ps = mapped ? ps_main_scaled.Get() : ps_main.Get(); ps != bound_ps) {
+        ID3D11PixelShader* ps = mapped ? ps_main_scaled.Get() : ps_main.Get();
+        if (ms) {
+            // Mesh UVs for ordinary textures do not depend on the destination size.
+            const bool scaled_fetch = mapped && (texture_target || !range.mesh);
+            ps = scaled_fetch ? ps_msaa_scaled.Get() : ps_msaa.Get();
+        } else if (k.anisotropy > 1) {
+            ps = ps_anisotropic.Get();
+        }
+        if (ps != bound_ps) {
             ctx->PSSetShader(ps, nullptr, 0);
             bound_ps = ps;
         }
@@ -1382,8 +1517,15 @@ struct Renderer::Impl {
 
         ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
         ctx->PSSetShaderResources(0, 2, none);
-        ID3D11UnorderedAccessView* uavs[2] = {fbt ? fbt->uav.Get() : nullptr, zt ? zt->uav.Get() : null_z_uav.Get()};
-        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 2, uavs, nullptr);
+        ID3D11UnorderedAccessView* uavs[4] = {};
+        if (ms) {
+            uavs[2] = fbt ? fbt->samples.uav.Get() : nullptr;
+            uavs[3] = zt ? zt->samples.uav.Get() : nullptr;
+        } else {
+            uavs[0] = fbt ? fbt->uav.Get() : nullptr;
+            uavs[1] = zt ? zt->uav.Get() : null_z_uav.Get();
+        }
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, filters.msaa > 1 ? 4 : 2, uavs, nullptr);
         ID3D11ShaderResourceView* srvs[2] = {tex_srv, pal_srv};
         ctx->PSSetShaderResources(0, 2, srvs);
         if (bound_frame != fbt) ++cur.target_switches;
@@ -1396,6 +1538,11 @@ struct Renderer::Impl {
         const s32 x1 = s.scissor[1] < 0 ? s32(viewport.w) : s32(std::min(min_w, viewport.w));
         const s32 y1 = s.scissor[3] < 0 ? s32(viewport.h) : s32(std::min(min_h, viewport.h));
         if (x1 <= x0 || y1 <= y0) return true;
+        if (fbt) {
+            fbt->needs_resolve = ms;
+            if (fbt->tex.Get() == filtered_source) filtered_source = nullptr;
+        }
+        if (zt && !s.depth_mask) zt->needs_resolve = ms;
         const auto column = [&](s32 x) {
             if (edges && x <= 0) return 0;
             if (edges && x >= s32(display_w)) return s32(viewport.pw());
@@ -1431,7 +1578,7 @@ struct Renderer::Impl {
                 ctx->VSSetConstantBuffers(3, 1, &brush_cb);
             }
             ctx->VSSetShader(shader, nullptr, 0);
-            ctx->RSSetState(mesh_rasterizers.at(static_cast<size_t>(s.mesh_cull)).Get());
+            ctx->RSSetState(mesh_rasterizers[sample_pattern].at(static_cast<size_t>(s.mesh_cull)).Get());
             ID3D11Buffer* mesh_cb = cb_mesh.Get();
             ctx->VSSetConstantBuffers(1, 1, &mesh_cb);
             ctx->Draw(range.count, range.first);
@@ -1646,10 +1793,15 @@ struct Renderer::Impl {
     // The words of a rectangle of the target's texture (in its own pixels: scale x scale for each of the GS's).
     bool read_physical(Target& t, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
         if (!w || !h || x >= t.pw() || y >= t.ph() || w > t.pw() - x || h > t.ph() - y) return false;
+        resolve(t);
+        return read_surface(t.tex.Get(), 0, {x, y, 0, x + w, y + h, 1}, words);
+    }
+
+    bool read_surface(ID3D11Texture2D* tex, u32 slice, const D3D11_BOX& box, std::vector<u32>& words) {
+        const u32 w = box.right - box.left, h = box.bottom - box.top;
         if (!ensure_staging(w, h, DXGI_FORMAT_R32_UINT)) return false;
         words.resize(size_t(w) * h);
-        const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
-        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, t.tex.Get(), 0, &box);
+        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex, slice, &box);
         D3D11_MAPPED_SUBRESOURCE m{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
         for (u32 r = 0; r < h; ++r)
@@ -1673,17 +1825,39 @@ struct Renderer::Impl {
         return true;
     }
 
+    struct PresentConstants {
+        std::array<u32, 4> source;
+        float output[4];
+    };
+
+    // The window, screenshots and fingerprints all use the same filtered display area. Keep FXAA out of
+    // the game's own render targets so feedback effects never read the post-processed picture.
+    ID3D11ShaderResourceView* display_source(Target& t, u32 x, u32 y, u32 w, u32 h, u32 out_w, u32 out_h) {
+        resolve(t);
+        const PresentConstants pc{{t.px(x), y * t.s, t.px(x + w) - t.px(x), h * t.s},
+                                  {float(out_w), float(out_h), float(t.pw()), float(t.ph())}};
+        ctx->UpdateSubresource(cb_present.Get(), 0, nullptr, &pc, 0, 0);
+        if (!filters.fxaa) return t.srv.Get();
+        if (filtered_source != t.tex.Get() || filtered_rect != pc.source) {
+            if (!fxaa.tex || fxaa_w != t.pw() || fxaa_h != t.ph()) {
+                if (!make_surface(fxaa, t.pw(), t.ph())) throw std::runtime_error("FXAA buffer allocation failed");
+                fxaa_w = t.pw(), fxaa_h = t.ph();
+            }
+            ID3D11Buffer* cb = cb_present.Get();
+            ctx->CSSetConstantBuffers(1, 1, &cb);
+            dispatch(cs_fxaa.Get(), 0, t.srv.Get(), fxaa.uav.Get(), pc.source[2], pc.source[3]);
+            filtered_source = t.tex.Get();
+            filtered_rect = pc.source;
+        }
+        return fxaa.srv.Get();
+    }
+
     // Draws the display area (x, y, w, h, in the GS's pixels) of a target, stretched to out_w x out_h, into a render
     // target view (the presentation pass). A scaled target's area is the scaled pixels. Render thread only.
     bool draw_present(Target& t, u32 x, u32 y, u32 w, u32 h, ID3D11RenderTargetView* rtv, u32 out_w, u32 out_h) {
         if (!rtv) return false;
         bind_common();
-        const u32 s = t.s;
-        struct PresentConstants {
-            u32 source[4];
-            float output[4];
-        } pc{{t.px(x), y * s, t.px(x + w) - t.px(x), h * s}, {float(out_w), float(out_h), float(t.pw()), float(t.ph())}};
-        ctx->UpdateSubresource(cb_present.Get(), 0, nullptr, &pc, 0, 0);
+        ID3D11ShaderResourceView* srv = display_source(t, x, y, w, h, out_w, out_h);
         ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr);
         ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
         ctx->PSSetShaderResources(0, 2, none);
@@ -1699,7 +1873,6 @@ struct Renderer::Impl {
         ctx->PSSetShader(ps_present.Get(), nullptr, 0);
         ID3D11Buffer* cbp = cb_present.Get();
         ctx->PSSetConstantBuffers(1, 1, &cbp);
-        ID3D11ShaderResourceView* srv = t.srv.Get();
         ctx->PSSetShaderResources(0, 1, &srv);
         ctx->Draw(3, 0);
         ctx->PSSetShaderResources(0, 2, none);
@@ -1865,6 +2038,7 @@ struct Renderer::Impl {
         const auto cpu_started = std::chrono::steady_clock::now();
         cur = FrameStats{};
         cur.commands = list.commands.size();
+        apply_filters(requested_filters.load(std::memory_order_relaxed));
         apply_scale(list);
 
         // Pass 1: the expanded triangle list of every draw and clear, in command order. The meshes drawn by reference have
@@ -2098,6 +2272,9 @@ struct Renderer::Impl {
                         if (!p.w) p.w = t->w - p.x;
                         if (!p.h) p.h = t->h - p.y;
                         p.valid = p.w && p.h;
+                        // Include the resolve and FXAA in the frame's GPU time even in headless runs.
+                        if (p.valid && filters.fxaa) display_source(*t, p.x, p.y, p.w, p.h, 0, 0);
+                        else resolve(*t);
                     }
                 }
                 presented = p;
@@ -2247,6 +2424,7 @@ Renderer::~Renderer() = default;
 std::unique_ptr<Renderer> Renderer::create(const RendererOptions& options, std::string& error) {
     std::unique_ptr<Renderer> r(new Renderer());
     r->impl_->options = options;
+    r->set_filters(options.filters);
     r->impl_->requested_scale.store(std::clamp(options.scale, 1u, Impl::kMaxScale));
     for (const u64 f : options.screenshot_frames) r->impl_->shot_frames.insert(f);
     for (const u64 f : options.hash_frames) r->impl_->hash_frames.insert(f);
@@ -2259,6 +2437,17 @@ std::unique_ptr<Renderer> Renderer::create(const RendererOptions& options, std::
 const DeviceInfo& Renderer::device() const { return impl_->info; }
 
 void Renderer::set_scale(u32 scale) { impl_->requested_scale.store(std::clamp(scale, 1u, Impl::kMaxScale)); }
+
+void Renderer::set_filters(Filters filters) {
+    if (!std::ranges::contains(kMsaa, filters.msaa)) filters.msaa = 1;
+    if (!std::ranges::contains(kAnisotropy, filters.anisotropy)) filters.anisotropy = 1;
+    impl_->requested_filters.store(filters, std::memory_order_relaxed);
+}
+
+Filters Renderer::filters() const {
+    std::lock_guard context_lock(impl_->context_mutex);
+    return impl_->filters;
+}
 
 u32 Renderer::scale() const {
     std::lock_guard context_lock(impl_->context_mutex);

@@ -13,6 +13,7 @@
 #include "common/json_read.h"
 #include "diagnostics/perf_capture.h"
 #include "diagnostics/perf_zones.h"
+#include "diagnostics/run.h"
 
 namespace p3fes {
 
@@ -358,7 +359,7 @@ struct RunOutcome {
 };
 
 RunOutcome run_scenario_once(const Paths& paths, const Scenario& s, const std::string& perf_name, bool profile, bool warp,
-                             const std::string& hz, u32 scale, bool widescreen) {
+                             const std::string& hz, u32 scale, bool widescreen, render::Filters filters) {
     RunOutcome r;
     r.file = paths.local / "reports" / std::format("perf_{}.json", perf_name);
     std::error_code ec;
@@ -391,6 +392,9 @@ RunOutcome run_scenario_once(const Paths& paths, const Scenario& s, const std::s
         args.push_back(std::format("{}", scale));
     }
     if (widescreen) args.push_back("--widescreen");
+    if (filters.anisotropy > 1) args.insert(args.end(), {"--anisotropy", std::to_string(filters.anisotropy)});
+    if (filters.msaa > 1) args.insert(args.end(), {"--msaa", std::to_string(filters.msaa)});
+    if (filters.fxaa) args.push_back("--fxaa");
     const ChildResult c = run_child(args, paths.local / "bench" / "logs" / (perf_name + ".log"), s.seconds + 180);
     r.host_seconds = c.seconds;
     if (!c.error.empty()) {
@@ -452,7 +456,7 @@ void write_fingerprint(JsonWriter& j, const std::vector<const JsonValue*>& runs,
 
 // One scenario's block of the report. Returns whether its runs all completed and agreed.
 bool write_scenario(JsonWriter& j, const Paths& paths, const Scenario& s, size_t repeat, bool profile, bool warp,
-                    const std::string& hz, u32 scale, bool widescreen, JsonValue& first_run_data) {
+                    const std::string& hz, u32 scale, bool widescreen, render::Filters filters, JsonValue& first_run_data) {
     std::println(stderr, "bench: scenario {} (presents {}..{}, {} run{}{})", s.name, s.first, s.first + s.count - 1, repeat,
                  repeat == 1 ? "" : "s", profile ? " and a profiled run" : "");
     j.begin_object();
@@ -462,14 +466,14 @@ bool write_scenario(JsonWriter& j, const Paths& paths, const Scenario& s, size_t
     bool ok = true;
     std::string error;
     for (size_t k = 1; k <= repeat; ++k) {
-        runs.push_back(run_scenario_once(paths, s, std::format("bench_{}_{}", s.name, k), false, warp, hz, scale, widescreen));
+        runs.push_back(run_scenario_once(paths, s, std::format("bench_{}_{}", s.name, k), false, warp, hz, scale, widescreen, filters));
         std::println(stderr, "bench:   run {} {} ({:.1f} s)", k, runs.back().ok ? "done" : runs.back().error, runs.back().host_seconds);
         if (!runs.back().ok && error.empty()) error = runs.back().error;
         ok &= runs.back().ok;
     }
     RunOutcome profiled;
     if (profile && ok) {
-        profiled = run_scenario_once(paths, s, std::format("bench_{}_profile", s.name), true, warp, hz, scale, widescreen);
+        profiled = run_scenario_once(paths, s, std::format("bench_{}_profile", s.name), true, warp, hz, scale, widescreen, filters);
         std::println(stderr, "bench:   profiled run {} ({:.1f} s)", profiled.ok ? "done" : profiled.error, profiled.host_seconds);
         if (!profiled.ok) {
             ok = false;
@@ -671,8 +675,12 @@ int bench_command(const Paths& paths, const std::map<std::string, std::string>& 
     }
     // Widescreen (R-WIDE) likewise.
     const bool widescreen = options.contains("widescreen");
+    const auto filters = parse_filters(options);
     if (const auto base = options.find("baseline"); base != options.end()) {
         const JsonValue baseline = load_json(utf8_path(base->second));
+        if (baseline.number_or("anisotropy", 1) != filters.anisotropy || baseline.number_or("msaa", 1) != filters.msaa ||
+            baseline.bool_or("fxaa", false) != filters.fxaa)
+            fail("bench --baseline {} used different anisotropic filtering or anti-aliasing settings", base->second);
         const u32 base_scale = static_cast<u32>(baseline.number_or("scale", 1));
         if (base_scale != scale)
             fail("bench --baseline {} was run at scale {}, this run is at scale {}: the fingerprints cannot agree",
@@ -688,7 +696,7 @@ int bench_command(const Paths& paths, const std::map<std::string, std::string>& 
     JsonValue machine_source;
     for (const Scenario& s : chosen) {
         JsonValue data;
-        ok &= write_scenario(scenarios, paths, s, repeat, profile, warp, hz, scale, widescreen, data);
+        ok &= write_scenario(scenarios, paths, s, repeat, profile, warp, hz, scale, widescreen, filters, data);
         if (machine_source.is_null() && !data.is_null()) machine_source = std::move(data);
     }
     scenarios.end_array();
@@ -711,6 +719,7 @@ int bench_command(const Paths& paths, const std::map<std::string, std::string>& 
     out.field("ok", ok).field("timestamp", timestamp());
     out.field("quick", options.contains("quick")).field("repeat", repeat).field("profiled", profile);
     out.field("scale", scale).field("widescreen", widescreen);
+    out.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa);
     out.field("budget_ms", perf::round4(perf::kBudgetMs));
     out.key("machine");
     if (const JsonValue* m = machine_source.find("machine")) write_value(out, *m);

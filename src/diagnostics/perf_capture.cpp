@@ -242,6 +242,8 @@ std::string capture_json(const CaptureData& d) {
     j.key("machine").begin_object();
     j.field("adapter", d.machine.adapter).field("warp", d.machine.warp).field("rasterizer_ordered_views", d.machine.rov);
     j.field("resolution_scale", d.machine.resolution_scale).field("widescreen", d.machine.widescreen);
+    const auto filters = d.machine.filters;
+    j.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa);
     j.field("cpu", d.machine.cpu).field("logical_cores", d.machine.logical_cores);
     j.field("tsc_ghz", round4(d.machine.tsc_ghz));
     j.end_object();

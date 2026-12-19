@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/file.h"
+#include "render/filters.h"
 #include "system/draw_list.h"
 
 namespace p3fes::render {
@@ -48,6 +49,7 @@ struct RendererOptions {
     // The internal resolution scale (an enhancement, knowledge/render_rules.md R-SCALE): every render target holds
     // scale x scale pixels for each of the GS's. 1 is the reference; at most 8.
     u32 scale = 1;
+    Filters filters;
 };
 
 struct DeviceInfo {
@@ -94,6 +96,9 @@ public:
     // D3D11's 16,384-pixel limit).
     void set_scale(u32 scale);
     u32 scale() const;
+    // Like scale, taken at the start of the next list. The getter reports the last list's settings.
+    void set_filters(Filters filters);
+    Filters filters() const;
     // Whether the last list was drawn in widescreen (R-WIDE): each list says so itself (graphics::DrawList::widescreen).
     bool widescreen() const;
 

@@ -5,8 +5,11 @@
 
 #include "common/json.h"
 #include "install/install.h"
+#include "render/filters.h"
 
 namespace p3fes {
+
+render::Filters parse_filters(const std::map<std::string, std::string>& options);
 
 // Options: --headless, --seconds N (host time), --virtual-seconds N, --selftest fault|threads|all. Returns the exit
 // code: 0 for a clean exit or a passed self-test, 1 for a named stop or a failed check.
