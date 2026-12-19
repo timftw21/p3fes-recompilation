@@ -205,7 +205,7 @@ Headless and benchmark runs have no pacer: everything above holds exactly. In pl
   the game has shown nothing for 100 ms (the boot, a load, a stop), so it never takes a refresh from the game's frames.
   The overlay's memory card jobs hold the cards' lock (S-MC2-PERSISTENT). `FramePacer::shutdown()` stops the pacing at
   the end of the run. Source: DESIGN.txt section 11; own implementation.
-- **K-RESTART** The overlay's Restart game (after a confirmation) stops the run as Quit does (a stop request, taken at
+- **K-RESTART** The overlay's Restart (after a confirmation) stops the run as Quit does (a stop request, taken at
   the next safe point; the services, the renderer, the mixer's source and the cards' files close), then boots a new run
   in the same process from the executable's entry: a new arena, kernel and services, the pacer `reset()`, port 1 back
   to digital, and the settings read again (K-CONFIG, the scale and widescreen). The new renderer draws on the window's

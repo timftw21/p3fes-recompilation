@@ -60,10 +60,11 @@ private:
     ImGuiHost host_;
     std::atomic<bool> open_{false}, stop_visible_{false};
     std::atomic<int> selected_tab_{-1};
+    int current_tab_ = -1; // the tab drawn last, -1 while the settings are closed (render thread)
     std::mutex toast_mutex_;
     std::string toast_;
     std::atomic<unsigned long long> toast_until_ms_{0};
-    std::string confirm_delete_;
+    std::string confirm_delete_, confirm_name_; // the save Delete asks about: its folder and what the list calls it
     int confirm_slot_ = 0;
 };
 

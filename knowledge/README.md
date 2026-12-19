@@ -557,7 +557,7 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   The game runs on under the overlay (2026-12-10): `--smoke-test 20 --smoke-overlay 3` holds 59.94 blanks a second with
   the settings open (`blanks_per_host_second_while_open`) and composes the same presents (412 against 413) and sound as
   a run without it; the overlay's own compositions (`frames_composed` minus `game_presents`) fall in the boot's first
-  three seconds and the loads, when the game shows nothing. Restart game boots a new run in the same process on the
+  three seconds and the loads, when the game shows nothing. Restart boots a new run in the same process on the
   window's device (K-RESTART; `--smoke-restart <seconds>`).
 - **VSync never holds the game** (2026-12-09): the presenter polls the swap chain's frame latency waitable object
   before each composition; a frame the display is not ready for is skipped (`frames_skipped` in the smoke report) and
