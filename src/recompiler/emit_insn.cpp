@@ -668,7 +668,7 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             return done(s.put_gpr(rt, std::format("addu({}, {})", RS(), imm64)));
         case Op::DADDI: return done(s.put_gpr(rt, std::format("dadd({}, {}, {})", RS(), imm64, P), true));
         case Op::DADDIU: return done(s.put_gpr(rt, std::format("{} + {}", RS(), imm64)));
-        case Op::SLTI:
+        case Op::SLTI: {
             // Stay in each slide's draw path through the last partial step.
             if (pc == 0x001243a4 || pc == 0x00124478 || pc == 0x001247b8 ||
                 pc == 0x001248d4 || pc == 0x001249f0 || pc == 0x00125790 ||
@@ -677,7 +677,15 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
                 return done(s.put_gpr(rt, std::format(
                     "static_cast<u64>(static_cast<s64>({}) < {} + (g_frame_fraction > 0 && g_frame_fraction < 1))",
                     RS(), in.imm)));
-            return done(s.put_gpr(rt, std::format("static_cast<u64>(static_cast<s64>({}) < {})", RS(), in.imm)));
+            // Press Any Button, the campaign menu and campaign selection share the title idle counter.
+            // Count original 30000/1001 Hz updates, rounding up to the first tick at or after 45 seconds.
+            // Leave any replacement comparison supplied by a code mod intact.
+            constexpr s32 title_idle_ticks = (45 * 30'000 + 1'000) / 1'001;
+            const bool title_idle = (pc == 0x00265318 || pc == 0x002653e0 || pc == 0x00265838) &&
+                                    rs == 2 && rt == 1 && in.imm == 450;
+            return done(s.put_gpr(rt, std::format("static_cast<u64>(static_cast<s64>({}) < {})", RS(),
+                                                 title_idle ? title_idle_ticks : in.imm)));
+        }
         case Op::SLTIU: return done(s.put_gpr(rt, std::format("static_cast<u64>({} < {})", RS(), imm64)));
         case Op::ANDI: {
             auto result = std::format("{} & {}", RS(), hex64(in.uimm));

@@ -468,6 +468,14 @@ Bound at the library functions the game calls (`iop_services.md`; rows in `platf
   at the same frame whatever the press length; a press before about frame 620 lands in the logos and restarts them. The
   pad reader 0x00103110 reads the 4-byte digital frame (8 bytes in modes 0x73 and 0x79), buttons from bytes 2 and 3,
   active low. The name entry ignores start until a first-name letter exists (its "End" is enabled then).
+- **Title menu timeout.** The title task at 0x00265030 compares its idle counter at offset 0x4524 with 450
+  at 0x00265318 (Press Any Button), 0x00265838 (campaign selection) and 0x002653e0 (The Journey and
+  The Answer menus). The translator changes those comparisons to 1,349 original updates, the first whole
+  tick at or after 45 seconds at 30,000/1,001 Hz. The game's input resets and transition into the opening
+  sequence are unchanged. In headless runs, `--frame-audit` showed 1,348 consecutive repeats after the first
+  increment at each site. Moving the selection started a fresh countdown. On all four paths the opening
+  movie replay moved 899 ticks later, with the first playback unchanged. The Journey also passed
+  `--fps 60 --check-timing` through the transition.
 - **The scripts** (local, `data/local/input/`; menus take one press per `press ... for 1 frames`):
   - `new_game.txt` reaches NEW GAME by present 1,700.
   - `journey_text.txt`: The Journey's NEW GAME, the new-features text, Load Data (circle), "Continue the game without

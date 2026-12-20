@@ -66,7 +66,7 @@ This section describes the project's policy. It is not legal advice, and you are
 
 ### What works
 
-- Startup, the logos, the opening and title movies with their sound, the campaign select, the title menu, Config, Load Data, NEW GAME and the name entry.
+- Startup, the logos, the opening and title movies with their sound, the campaign select, the title menu, Config, Load Data, NEW GAME and the name entry. The opening sequence replays after 45 seconds of inactivity on the title and campaign menus.
 - The Journey from its opening through the first days in April: the dialogue with the speakers' portraits, the dormitory, the walk to school, the school, the Dark Hour and the first battle tutorial in Tartarus.
 - The Answer starts and plays its opening scenes.
 - 3D with lighting, fog, skinned characters, RenderWare's material effects (light maps, environment maps and UV transforms) and the protagonist's shadow, checked against footage from real hardware.
