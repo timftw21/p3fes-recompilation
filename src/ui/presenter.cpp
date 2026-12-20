@@ -1,6 +1,7 @@
 #include "ui/presenter.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -202,6 +203,13 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame, bool wait_fo
     // A game frame whose own composition was skipped is first shown by this one (the presentation pass draws the newest
     // image).
     if (hr == S_OK && renderer && (game_pending_.exchange(false) || new_frame)) {
+        if (first_frame_ms_ < 0 && have_game_) {
+            // Include process startup, SDL and device creation. FILETIME counts 100 ns intervals.
+            FILETIME now, created, exited, kernel, user;
+            GetSystemTimePreciseAsFileTime(&now);
+            if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+                first_frame_ms_ = static_cast<double>(std::bit_cast<s64>(now) - std::bit_cast<s64>(created)) / 10'000;
+        }
         game_presents_.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(app_.ui_mutex());
         record_stats(*renderer, last_render_ms_.load(std::memory_order_relaxed));

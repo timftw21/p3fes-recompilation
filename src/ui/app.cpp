@@ -570,14 +570,13 @@ void App::stop_game() {
 }
 
 void App::vblank(u64 field) {
-    // The game spends several virtual seconds initialising before it submits
-    // a picture. Run those blanks without sleeping on restart. Use the EE's
-    // own output count, so a slow or minimised window never speeds up play.
-    if (fast_boot_ && system::services().frame_rate.outputs) {
-        system::services().start_live_audio();
-        fast_boot_ = false;
+    // Run the blank part of every boot on the virtual clock. Start live audio and
+    // pacing together once the EE submits a picture, even if the window is minimised.
+    auto& run = system::services();
+    if (run.frame_rate.outputs) {
+        if (!run.options.live_audio) run.start_live_audio();
+        pacer_.vblank(field);
     }
-    if (!fast_boot_) pacer_.vblank(field);
     achievements_.frame(field == 1);
 }
 
@@ -612,7 +611,6 @@ void App::ee_main() {
         program.services.render_widescreen = effective_widescreen(settings.enhancements);
         program.services.live_fps = &fps_millihz_;
         program.services.live_pad = &live_pad_;
-        program.services.live_audio = !fast_boot_;
         program.services.persistent_cards = true;
         program.services.card_directory = memcards_directory();
         program.services.host_clock = true;
@@ -733,7 +731,6 @@ void App::start_game() {
         overlay_.set_restart(Overlay::RestartStage::Starting);
         next_device_ = presenter_.lend_device();
     }
-    fast_boot_ = restarting;
     cpu::clear_stop_request();
     ee_running_.store(true);
     ee_ = std::thread([this] { ee_main(); });
@@ -746,12 +743,14 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
     j.field("ok", code == 0)
         .field("exit_code", code)
         .field("requested_seconds", options_.smoke_seconds)
+        .field("first_frame_ms", presenter_.first_frame_ms())
         .field("host_seconds", seconds);
     j.field("resolution_scale", render_scale_.load()).field("widescreen", system::widescreen_requested());
     const auto filters = render_filters();
     j.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa);
     j.field("monitor_hz", monitor_millihz_.load() / 1000.0).field("frame_rate_hz", fps_millihz_.load() / 1000.0);
     j.key("pacing").begin_object();
+    j.field("first_field", pacer_.span().first_field);
     j.field("vblanks", pacer_.vblanks()).field("vblanks_per_host_second", rate).field("target", 59.94);
     j.field("hitches", pacer_.hitches()).field("max_late_ms", pacer_.max_late_ms());
     j.end_object();
@@ -923,8 +922,7 @@ int App::run_game_loop() {
                     std::println(stderr, "the screenshot could not be written: {}", error);
             }
             if (options_.smoke_overlay_tab >= 0 && overlay_.is_open()) {
-                // The game ran on under the overlay: its blanks at 59.94 a second and its pictures (after the boot's
-                // first seconds, which show nothing).
+                // The game continues running at its normal cadence under the overlay.
                 overlay_check.seconds = seconds_since(started) - overlay_opened_at;
                 overlay_check.vblanks = pacer_.vblanks() - overlay_check.vblanks;
                 overlay_check.presents = presenter_.game_presents() - overlay_check.presents;

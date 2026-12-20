@@ -186,8 +186,12 @@ Headless and benchmark runs have no pacer: everything above holds exactly. In pl
 `KernelOptions::vblank_hook` at each VBLANK start, before the interrupt is raised, and `FramePacer`
 (`src/system/pacer.cpp`) decides when the host lets it happen.
 
-- **K-PACE** Blank n is due at `anchor + (n - anchor_field) * 1001/60000` s of host time; the first blank sets the
-  anchor. The EE thread sleeps until then on a high-resolution waitable timer, spinning the last 0.3 ms. A blank late
+- **K-PACE** On launch and restart, the game runs the blanks before its first picture without waiting on the host.
+  The guest clock, interrupts and achievement checks still run at every blank. Audio advances on the virtual clock.
+  The first blank after the EE submits a visible frame connects the mixer at that sample position and sets the pacing
+  anchor. Using the EE output count keeps the schedule independent of window visibility or GPU delays.
+  Blank n is then due at `anchor + (n - anchor_field) * 1001/60000` s of host time.
+  The EE thread sleeps until then on a high-resolution waitable timer, spinning the last 0.3 ms. A blank late
   by less than one period is delivered at once (the lateness is recovered as the guest goes on); one late by a period
   or more is a hitch: delivered at once, counted, and the schedule restarts from now, so the guest never gets a burst
   of catch-up blanks. The virtual clock is unchanged (it counts what the guest does and jumps to the next event when
@@ -212,11 +216,8 @@ Headless and benchmark runs have no pacer: everything above holds exactly. In pl
   and mod progress on its own device. The new renderer takes over the same D3D11 device after mod preparation.
   Its first successful draw of a new game picture clears the indicator. A failed start returns to the stop window.
   The new run starts at the executable entry with a fresh arena, kernel, services, digital pad and updated settings.
-  On restart alone, the game runs the blanks before the first picture without waiting on the host. The guest clock,
-  interrupts and achievement checks still run at every blank. Audio advances on the virtual clock. The first blank
-  after the EE submits a visible frame connects the mixer at that sample position and anchors K-PACE. Using the EE
-  output count keeps the schedule independent of window visibility or GPU delays. `--smoke-restart` reports the
-  observed time from request to first new game present in `restart.first_frame_ms` (−1 if none was seen).
+  `--smoke-restart` reports the observed time from request to first new game present in `restart.first_frame_ms`
+  (−1 if none was seen).
 - **K-CONFIG** The system configuration comes from the settings when the game starts: the time zone offset into
   `GetOsdConfigParam`'s word (K-OSD-LAYOUT), language English and screen 4:3 fixed, and the date and time notation into
   bits 12-15 of `Kernel::osd_config2`, whose upper bytes hold version 2 and the language (PS2SDK's `Config2Param`). The

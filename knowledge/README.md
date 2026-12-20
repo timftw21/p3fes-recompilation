@@ -1014,3 +1014,21 @@ build, with frame pacing off. Run-to-run variation matters, especially for the 9
 The tool self-test, `run --selftest all` and CPU checks (`--model`, `--unicorn`, `--unicorn-functions`)
 passed. Reconfiguring with unchanged inputs left Ninja with no work to do. Without a local profile,
 the title and Tartarus runs also matched the previous image and audio fingerprints.
+
+## Game boot time
+
+`p3fes --smoke-test 8 --user <scratch folder>` reports `first_frame_ms` from Windows process creation
+to the first successful swap-chain present containing a game picture (−1 if none). This includes window,
+device and game initialization. Overlay-only compositions do not count. Smoke runs use a muted window
+and skip mod loading and online achievement sign-in.
+
+Three separate launches of the Windows release per version, using the same timer and settings, gave the
+following results. The baseline was 42a1725 with only the timing instrumentation added.
+
+| Launch | First game picture in ms | Median in ms | First paced blank |
+| --- | --- | ---: | ---: |
+| Before | 6436, 6399, 6415 | 6415 | 1 |
+| With [K-PACE](kernel_semantics.md) applied after the first picture | 1247, 1191, 1168 | 1191 | 367 |
+
+Median boot time fell by 81.4%. All six runs measured 59.94 paced blanks per second and mixed live
+audio. A separate restart two seconds into play took 907 ms to present the first new picture.

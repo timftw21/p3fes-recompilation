@@ -73,6 +73,8 @@ public:
     u64 frames_composed() const { return composed_.load(); }
     // The game's presents composed so far (frames_composed also counts the overlay's own).
     u64 game_presents() const { return game_presents_.load(); }
+    // Process creation to the first game picture, read after the render thread has stopped.
+    double first_frame_ms() const { return first_frame_ms_; }
     // Compositions skipped because the display had not yet taken the previous frame.
     u64 frames_skipped() const { return skipped_.load(); }
     double last_render_ms() const { return last_render_ms_.load(); }
@@ -103,6 +105,7 @@ private:
     std::atomic<bool> alive_{false}, dirty_{true}, capture_wanted_{false}, capture_ready_{false}, lent_{false};
     std::atomic<bool> game_pending_{false}; // a game frame's composition was skipped; the next one shows it
     std::atomic<u64> composed_{0}, skipped_{0}, game_presents_{0};
+    double first_frame_ms_ = -1;
     double last_present_ms_ = 0; // render thread: when the game's last present was composed
     std::atomic<double> last_render_ms_{0};
     std::vector<u8> capture_rgba_;

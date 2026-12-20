@@ -151,7 +151,9 @@ For full optimization, set `P3FES_FAST_RELEASE` to `OFF` in the `windows-release
 
 Press **F1** to open settings, or on a controller the **Guide** button or **Back + Start + L1 + R1** together. The game and its sound keep running while settings are open. The game gets the controls back when they close. Preferences save automatically to `data\user\settings.json`.
 
-Save your progress before choosing **Restart**. New Moon runs the blank part of startup at full speed and shows an animated indicator until the first game frame. If code mods need compiling, the restart screen shows their build progress.
+New Moon runs the blank part of startup at full speed on both launch and restart. Normal timing begins with the first game picture.
+
+Save your progress before choosing **Restart**. An animated indicator stays on screen until the first new game frame. If code mods need compiling, the restart screen shows their build progress.
 
 - **Display** lets you choose the window mode, monitor, window size and vertical sync. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
 - **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.

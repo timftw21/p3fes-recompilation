@@ -204,7 +204,6 @@ private:
     Presenter presenter_;
 
     std::thread ee_;
-    bool fast_boot_ = false; // EE thread only after launch, until the first picture on restart
     void* next_device_ = nullptr; // the window's device for the next run's renderer (a restart); set before ee_ starts
     std::atomic<bool> ee_running_{false}, ee_done_{false};
     StopInfo stop_;
