@@ -143,6 +143,10 @@ The first build is the longest step. Your original disc image is never modified.
 
 To update, close the game, pull the new source and run `.\Install.cmd` again. Your memory cards and settings in `data\user\` are kept. If the build fails after an update, delete `data\local\generated\sources.cmake` and run `.\Install.cmd` again.
 
+Windows release builds compile every game function ahead of time and spend most of the optimization time on frequently used functions. The build uses your local benchmark profile if available, or a list of addresses measured during the reference benchmarks. This shortens clean builds at the cost of larger executables and some runtime performance. See [build measurements](knowledge/README.md#build-time).
+
+For full optimization, set `P3FES_FAST_RELEASE` to `OFF` in the `windows-release` CMake cache. Set it back to `ON` to restore the default. This option only affects builds from source. New Moon Setup and code mods keep their own compiler settings.
+
 ## Game settings
 
 Press **F1** to open settings, or on a controller the **Guide** button or **Back + Start + L1 + R1** together. The game and its sound keep running while settings are open. The game gets the controls back when they close. Preferences save automatically to `data\user\settings.json`.

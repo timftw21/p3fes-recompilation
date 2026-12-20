@@ -91,13 +91,13 @@ P3FES_FAST Lanes add(__m128i a, __m128i b) {
     const __m128i magnitude = _mm_set1_epi32(0x7FFF'FFFF), fraction = _mm_set1_epi32(0x7F'FFFF),
                   hidden = _mm_set1_epi32(0x80'0000), sign_bit = _mm_set1_epi32(INT32_MIN);
     const __m128i ma = _mm_and_si128(a, magnitude), mb = _mm_and_si128(b, magnitude);
-    const __m128i big = _mm_max_epu32(ma, mb), small = _mm_min_epu32(ma, mb);
-    const __m128i big_exponent = _mm_srli_epi32(big, 23), shift = _mm_sub_epi32(big_exponent, _mm_srli_epi32(small, 23));
+    const __m128i big = _mm_max_epu32(ma, mb), low = _mm_min_epu32(ma, mb);
+    const __m128i big_exponent = _mm_srli_epi32(big, 23), shift = _mm_sub_epi32(big_exponent, _mm_srli_epi32(low, 23));
     const auto significand = [&](__m128i m) {
         return _mm_and_si128(_mm_or_si128(_mm_and_si128(m, fraction), hidden), _mm_cmpgt_epi32(m, fraction));
     };
     const __m128i larger = _mm_slli_epi32(significand(big), 1);
-    const __m128i smaller = _mm_srlv_epi32(_mm_slli_epi32(significand(small), 1), shift);
+    const __m128i smaller = _mm_srlv_epi32(_mm_slli_epi32(significand(low), 1), shift);
     const __m128i opposite = _mm_srai_epi32(_mm_xor_si128(a, b), 31);
     const __m128i sum = _mm_add_epi32(larger, _mm_sub_epi32(_mm_xor_si128(smaller, opposite), opposite));
     const __m128i nothing = _mm_cmpeq_epi32(sum, _mm_setzero_si128());

@@ -961,3 +961,56 @@ generated files byte for byte. Both builds and their DLLs matched all image and 
 In three `tartarus` runs per DLL, the median of the frame-time medians was 2.291 ms before and 2.296 ms
 after. The median of the 99th percentiles increased from 2.719 ms to 2.956 ms. These are measurements of
 the 300-frame benchmark window, with frame pacing off.
+
+### Fast Windows release builds
+
+The default Windows release now uses CMake unity groups to share header parsing and optimizes across
+each group. ThinLTO covers the CPU helpers. The player, shared core and frequently used guest functions
+use Clang `-O1`. The diagnostic checks compile separately at `-O0`. The tool's command handlers, translator
+and benchmark runner retain optimization.
+
+The translator puts a selection guard around each complete guest function. With the profile header,
+two complementary builds of the same address-ordered sources contribute to a single native library.
+The second group uses `-O0` without LLVM's mandatory inlining pass, so rarely used functions call the
+CPU helpers directly. A check of the library's symbol index found 990 optimized and 12,082 other guest
+functions, one definition per entry. Setup, code mods and profile collection use the whole translation
+in one pass. A checkout with older generated sources gets the split after the next
+`p3fes-tool recompile --stage all` and rebuild.
+
+A function qualifies if any entry or block counter reaches 10,000 in one training run. Counting loops
+includes expensive functions with few calls. `Build.cmd pgo` trains on all five benchmark scenes.
+Without a local profile the build uses [the measured counts](guest_hot.tsv) from the same scenarios
+on the supported US build. This table records only function addresses and maximum counts. To reproduce
+it, run `llvm-profdata show --counts --function=@guest@@ --value-cutoff=10000 data/local/pgo/p3fes.profdata`
+after training and take the maximum of the entry and block counts for each guest address.
+
+The clean timings below include Visual Studio environment setup, CMake configuration, shader compilation,
+the generated CPU checks, all game functions and both executables. Each run started in a new empty build
+directory with an empty ThinLTO cache, using Clang 23.1.6 and three Ninja jobs. As above, disc extraction,
+translation and profile training are separate. Regeneration took 4.74 s and left all 141 files unchanged.
+
+| Windows release | Clean build |
+| --- | ---: |
+| 0.2.0 with local profile | 164.8 s |
+| Fast release with local profile, two runs | 55.93 s and 55.80 s |
+| Fast release without local profile | 58.52 s |
+
+The game executable grew from 34.0 to 64.6 MiB. Code outside the training scenarios can run slower,
+and the unoptimized guest functions have no source line tables. Configure with `-DP3FES_FAST_RELEASE=OFF`
+to apply full optimization across the guest and ThinLTO across the host.
+
+All five headless scenarios matched the previous release's three image fingerprints and audio fingerprint
+per scene. The table gives the median and 99th percentile per frame in milliseconds from one run of each
+build, with frame pacing off. Run-to-run variation matters, especially for the 99th percentile.
+
+| Scene | Previous median | Fast median | Previous p99 | Fast p99 |
+| --- | ---: | ---: | ---: | ---: |
+| `title` | 1.202 | 1.252 | 1.821 | 1.472 |
+| `movie` | 1.181 | 1.109 | 2.379 | 2.506 |
+| `station` | 1.589 | 1.572 | 2.412 | 1.806 |
+| `lobby` | 2.601 | 2.757 | 2.974 | 3.128 |
+| `tartarus` | 2.233 | 2.303 | 2.884 | 2.621 |
+
+The tool self-test, `run --selftest all` and CPU checks (`--model`, `--unicorn`, `--unicorn-functions`)
+passed. Reconfiguring with unchanged inputs left Ninja with no work to do. Without a local profile,
+the title and Tartarus runs also matched the previous image and audio fingerprints.

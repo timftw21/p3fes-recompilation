@@ -34,7 +34,7 @@ else()
 endif()
 
 # ThinLTO and PGO trained on the benchmark scenarios (DESIGN.txt section 7), for release builds with clang-cl.
-# P3FES_LTO: ThinLTO for the host, with three backend jobs and a cache in the build folder.
+# P3FES_LTO: ThinLTO for the host (CPU helpers in fast releases), with three backend jobs and a local cache.
 # P3FES_PGO: AUTO (the default: USE when data/local/pgo/p3fes.profdata exists, else OFF), OFF, GENERATE (an instrumented
 # build that writes .profraw files: the windows-pgo-gen preset, which `Build.cmd pgo` trains on the benchmark) or USE (that
 # merged profile). The profile describes the code it was trained on: after regenerating the guest code or changing the core,
@@ -57,6 +57,11 @@ if(P3FES_PGO_MODE STREQUAL "AUTO")
         set(P3FES_PGO_MODE OFF)
     endif()
 endif()
+option(P3FES_FAST_RELEASE "Batch host sources and focus optimization on frequently executed guest functions" ON)
+if(NOT WIN32 OR NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR P3FES_PACKAGE
+   OR NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" OR P3FES_PGO_MODE STREQUAL "GENERATE")
+    set(P3FES_FAST_RELEASE OFF)
+endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     set(P3FES_LTO_DEFAULT ON)
 else()
@@ -67,10 +72,14 @@ if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     execute_process(COMMAND ${CMAKE_CXX_COMPILER} /clang:-print-resource-dir
                     OUTPUT_VARIABLE P3FES_CLANG_RESOURCE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
     if(P3FES_LTO)
-        # Both executables use the same large guest library. Compile its native
-        # code once at /O2 with the selected profile instead of running the
-        # ThinLTO backend on the same translation again for each executable.
-        add_compile_options($<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,p3fes_guest>>:-flto=thin>)
+        if(P3FES_FAST_RELEASE)
+            # Unity groups already optimize calls within a subsystem. Use ThinLTO
+            # for the CPU helpers that cross those boundaries in the game loop.
+            set_property(SOURCE src/cpu/runtime.cpp src/cpu/ps2float.cpp src/cpu/vu0.cpp
+                         APPEND PROPERTY COMPILE_OPTIONS -flto=thin)
+        else()
+            add_compile_options($<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,p3fes_guest>>:-flto=thin>)
+        endif()
         if(CMAKE_GENERATOR MATCHES "Ninja" AND NOT DEFINED CMAKE_JOB_POOL_LINK)
             set_property(GLOBAL APPEND PROPERTY JOB_POOLS p3fes_link=1)
             set(CMAKE_JOB_POOL_LINK p3fes_link)
@@ -108,85 +117,109 @@ if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     message(STATUS "p3fes: ThinLTO ${P3FES_LTO}, PGO ${P3FES_PGO_MODE}")
 endif()
 
+# Group related files explicitly. Each group shares the cost of parsing its headers,
+# while files with conflicting local names or special compile flags stay separate.
+function(p3fes_sources target group)
+    target_sources(${target} PRIVATE ${ARGN})
+    set_source_files_properties(${ARGN} PROPERTIES UNITY_GROUP ${group})
+endfunction()
+
 # Shared core: everything both executables use.
-add_library(p3fes_core STATIC
+add_library(p3fes_core STATIC)
+p3fes_sources(p3fes_core audio
     src/audio/mixer.cpp
     src/audio/sound_kit.cpp
     src/audio/spu.cpp
+    src/media/movie.cpp
+    src/system/movie.cpp
+    src/system/sound.cpp
+    src/system/audio_source.cpp
+)
+p3fes_sources(p3fes_core common
+    src/setup/compiler.cpp
+    src/cpu/ps2float.cpp
+    src/cpu/vu0.cpp
+    src/cpu/selftest.cpp
+    src/cpu/runtime.cpp
+    src/cpu/stop.cpp
     src/common/bytes.cpp
     src/common/cpu.cpp
-    src/common/file.cpp
     src/common/json.cpp
     src/common/json_read.cpp
     src/common/sha256.cpp
+    src/common/file.cpp
     src/cpu/arena.cpp
     src/cpu/fault.cpp
-    src/cpu/ps2float.cpp
-    src/cpu/runtime.cpp
-    src/cpu/selftest.cpp
-    src/cpu/stop.cpp
-    src/cpu/vu0.cpp
-    src/diagnostics/perf_capture.cpp
-    src/diagnostics/perf_recorder.cpp
-    src/diagnostics/perf_sampler.cpp
+)
+p3fes_sources(p3fes_core install
     src/install/assets.cpp
     src/install/disc.cpp
     src/install/install.cpp
     src/install/iop.cpp
     src/install/iso9660.cpp
+    src/setup/player.cpp
+    src/diagnostics/perf_capture.cpp
+    src/diagnostics/perf_sampler.cpp
+)
+p3fes_sources(p3fes_core mods
+    src/mods/textures.cpp
     src/mods/files.cpp
     src/mods/archive.cpp
     src/mods/tables.cpp
     src/mods/patches.cpp
-    src/mods/textures.cpp
     src/mods/mods.cpp
-    src/setup/compiler.cpp
-    src/setup/player.cpp
+    src/ui/input_map.cpp
+    src/ui/settings.cpp
+)
+p3fes_sources(p3fes_core recomp
     src/recompiler/bindings.cpp
     src/recompiler/census.cpp
     src/recompiler/ee_analysis.cpp
     src/recompiler/elf.cpp
+    src/recompiler/ps2_tables.cpp
+    src/recompiler/r5900.cpp
+    src/recompiler/recompile.cpp
+    src/recompiler/vu.cpp
+)
+p3fes_sources(p3fes_core emit
     src/recompiler/emit_function.cpp
     src/recompiler/emit_insn.cpp
     src/recompiler/emit_program.cpp
     src/recompiler/emit_state.cpp
     src/recompiler/emit_tests.cpp
     src/recompiler/flags.cpp
-    src/recompiler/ps2_tables.cpp
-    src/recompiler/r5900.cpp
-    src/recompiler/recompile.cpp
-    src/recompiler/vu.cpp
+)
+p3fes_sources(p3fes_core render
     src/render/png.cpp
-    src/media/movie.cpp
     src/render/renderer.cpp
-    src/system/fiber.cpp
-    src/system/frame_rate.cpp
     src/system/graphics.cpp
     src/system/rw_pipelines.cpp
+    src/system/frame_rate.cpp
+)
+p3fes_sources(p3fes_core kernel
+    src/system/kernel.cpp
+    src/system/kernel_calls.cpp
+    src/system/fiber.cpp
+    src/system/pacer.cpp
+    src/system/program.cpp
+    src/system/timers.cpp
+    src/system/console_clock.cpp
+    src/system/input_script.cpp
+    src/system/natives.cpp
+    src/system/pad.cpp
+    src/diagnostics/perf_recorder.cpp
+)
+p3fes_sources(p3fes_core iop
     src/system/cdvd.cpp
     src/system/cri.cpp
     src/system/iop_sif.cpp
-    src/system/input_script.cpp
-    src/system/kernel.cpp
-    src/system/kernel_calls.cpp
-    src/system/audio_source.cpp
-    src/system/console_clock.cpp
     src/system/mc2.cpp
-    src/system/movie.cpp
     src/system/memcard.cpp
     src/system/memcard_image.cpp
-    src/system/pacer.cpp
-    src/system/natives.cpp
-    src/system/pad.cpp
-    src/system/program.cpp
-    src/system/sound.cpp
-    src/system/timers.cpp
-    src/ui/input_map.cpp
-    src/ui/settings.cpp
 )
 target_include_directories(p3fes_core PUBLIC src)
 target_precompile_headers(p3fes_core PRIVATE ${P3FES_HOST_HEADERS})
-set_source_files_properties(src/mods/textures.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/xxhash")
+target_include_directories(p3fes_core PRIVATE "${CMAKE_SOURCE_DIR}/third_party/xxhash")
 target_compile_options(p3fes_core PRIVATE ${P3FES_WARNINGS})
 if(WIN32)
     target_link_libraries(p3fes_core PUBLIC ole32)
@@ -194,9 +227,8 @@ if(WIN32)
         target_compile_definitions(p3fes_core PRIVATE P3FES_EXPORT_RUNTIME=1)
         get_filename_component(compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
         file(TO_CMAKE_PATH "${P3FES_CLANG_RESOURCE_DIR}" resource_dir)
-        # The local toolchain paths are defined only for this source file.
-        set_source_files_properties(src/setup/compiler.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_DEFINITIONS
-            "P3FES_COMPILER_BIN=\"${compiler_bin}\";P3FES_COMPILER_INCLUDE=\"${resource_dir}/include\"")
+        target_compile_definitions(p3fes_core PRIVATE
+            P3FES_COMPILER_BIN="${compiler_bin}" P3FES_COMPILER_INCLUDE="${resource_dir}/include")
     endif()
 endif()
 
@@ -259,31 +291,50 @@ if(WIN32)
     target_link_libraries(p3fes_core PUBLIC d3d11 dxgi)
 endif()
 
+# Schedule the player's large UI compilation alongside the diagnostic batches.
+if(WIN32)
+    add_executable(p3fes)
+endif()
 add_executable(p3fes-tool
     src/tool.cpp
-    src/diagnostics/boot_plan.cpp
     src/diagnostics/movie_command.cpp
     src/diagnostics/perf_command.cpp
+    src/diagnostics/run.cpp
+)
+# The reference implementations and self-tests run only on request. Keep their
+# compiler options separate from the translator and the benchmark runner.
+add_library(p3fes_checks STATIC EXCLUDE_FROM_ALL src/diagnostics/run_selftest_render.cpp)
+p3fes_sources(p3fes_checks check
+    src/diagnostics/boot_plan.cpp
     src/diagnostics/cpu_bench.cpp
     src/diagnostics/cpu_command.cpp
     src/diagnostics/cpu_model.cpp
     src/diagnostics/cpu_r5900_reference.cpp
-    src/diagnostics/cpu_unicorn.cpp
     src/diagnostics/mmi_reference.cpp
-    src/diagnostics/run.cpp
-    src/diagnostics/run_selftest.cpp
-    src/diagnostics/run_selftest_audio.cpp
-    src/diagnostics/run_selftest_graphics.cpp
-    src/diagnostics/run_selftest_play.cpp
-    src/diagnostics/run_selftest_render.cpp
-    src/diagnostics/run_selftest_services.cpp
+)
+p3fes_sources(p3fes_checks unicorn
+    src/diagnostics/cpu_unicorn.cpp
     src/diagnostics/unicorn_oracle.cpp
+    src/diagnostics/run_selftest_services.cpp
+)
+p3fes_sources(p3fes_checks vu
     src/diagnostics/vu1_compare.cpp
     src/diagnostics/vu1_machine.cpp
     src/diagnostics/vu1_programs.cpp
+    src/diagnostics/run_selftest_graphics.cpp
 )
-target_link_libraries(p3fes-tool PRIVATE p3fes_core)
-target_precompile_headers(p3fes-tool PRIVATE ${P3FES_HOST_HEADERS})
+p3fes_sources(p3fes_checks play
+    src/diagnostics/run_selftest_play.cpp
+    src/diagnostics/run_selftest_audio.cpp
+    src/diagnostics/run_selftest.cpp
+)
+target_link_libraries(p3fes_checks PUBLIC p3fes_core)
+target_precompile_headers(p3fes_checks PRIVATE ${P3FES_HOST_HEADERS})
+target_compile_options(p3fes_checks PRIVATE ${P3FES_WARNINGS})
+target_link_libraries(p3fes-tool PRIVATE p3fes_core p3fes_checks)
+if(NOT P3FES_FAST_RELEASE)
+    target_precompile_headers(p3fes-tool PRIVATE ${P3FES_HOST_HEADERS})
+endif()
 target_compile_options(p3fes-tool PRIVATE ${P3FES_WARNINGS})
 if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     # The guest window sits at 16 TiB (src/cpu/layout.h). Without high-entropy ASLR Windows keeps images, heaps
@@ -301,21 +352,9 @@ endif()
 set(P3FES_GENERATED_DIR ${CMAKE_SOURCE_DIR}/data/local/generated)
 if(NOT P3FES_PACKAGE AND EXISTS ${P3FES_GENERATED_DIR}/sources.cmake)
     include(${P3FES_GENERATED_DIR}/sources.cmake)  # P3FES_GUEST_SOURCES
-    add_library(p3fes_guest STATIC ${P3FES_GUEST_SOURCES})
-    target_include_directories(p3fes_guest PUBLIC ${P3FES_GENERATED_DIR})
-    target_link_libraries(p3fes_guest PUBLIC p3fes_core)
-    # Each shard also includes the declarations of all translated functions.
-    target_precompile_headers(p3fes_guest PRIVATE ${CMAKE_SOURCE_DIR}/src/cpu/guest.h ${P3FES_GENERATED_DIR}/functions.h)
-    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        # Wrapping signed arithmetic, aliasing through the guest window and no fused multiply-add are part of what
-        # the generated code means (DESIGN.txt section 2); the float helpers are exact integer code regardless.
-        target_compile_options(p3fes_guest PRIVATE ${P3FES_WARNINGS} /O2 /clang:-fwrapv /clang:-fno-strict-aliasing
-                               /clang:-ffp-contract=off)
-    else()
-        target_compile_options(p3fes_guest PRIVATE ${P3FES_WARNINGS} -O2 -fwrapv -fno-strict-aliasing -ffp-contract=off)
-    endif()
-    target_link_libraries(p3fes-tool PRIVATE p3fes_guest)
-    target_compile_definitions(p3fes-tool PRIVATE P3FES_HAVE_GUEST=1)
+    include(src/recompiler/guest.cmake)
+    target_link_libraries(p3fes_checks PUBLIC p3fes_guest)
+    target_compile_definitions(p3fes_checks PUBLIC P3FES_HAVE_GUEST=1)
 endif()
 
 # The generated CPU check functions (`p3fes-tool recompile --stage tests`): one function per instruction form in
@@ -333,8 +372,8 @@ if(NOT P3FES_PACKAGE AND EXISTS ${P3FES_TESTS_DIR}/sources.cmake)
     else()
         target_compile_options(p3fes_tests PRIVATE ${P3FES_WARNINGS} -O2 -fwrapv -fno-strict-aliasing -ffp-contract=off)
     endif()
-    target_link_libraries(p3fes-tool PRIVATE p3fes_tests)
-    target_compile_definitions(p3fes-tool PRIVATE P3FES_HAVE_TESTS=1)
+    target_link_libraries(p3fes_checks PUBLIC p3fes_tests)
+    target_compile_definitions(p3fes_checks PUBLIC P3FES_HAVE_TESTS=1)
 endif()
 
 # ---- p3fes: the game (src/play.cpp, src/ui/): SDL3 window, input, audio, Dear ImGui settings, the installer ----
@@ -404,7 +443,7 @@ if(WIN32)
     target_compile_definitions(p3fes_rcheevos PUBLIC RC_CLIENT_SUPPORTS_HASH RC_HASH_NO_ROM RC_HASH_NO_ZIP RC_HASH_NO_ENCRYPTED)
     target_compile_options(p3fes_rcheevos PRIVATE /UWIN32_LEAN_AND_MEAN)
 
-    add_executable(p3fes
+    target_sources(p3fes PRIVATE
         src/play.cpp
         src/ui/achievements.cpp
         src/ui/app.cpp
@@ -418,7 +457,22 @@ if(WIN32)
         src/ui/presenter.cpp
         src/ui/swapchain.cpp)
     add_dependencies(p3fes p3fes_ui_shaders)
-    target_precompile_headers(p3fes PRIVATE ${P3FES_HOST_HEADERS})
+    if(P3FES_FAST_RELEASE)
+        set_target_properties(p3fes_core p3fes_checks PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
+        set_target_properties(p3fes p3fes-tool PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
+        set_target_properties(p3fes_imgui PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 3)
+        set_target_properties(p3fes_rcheevos PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 5)
+        foreach(target p3fes_core p3fes p3fes-tool p3fes_rcheevos p3fes_imgui)
+            target_compile_options(${target} PRIVATE /clang:-O1)
+        endforeach()
+        # Keep line tables and profile feedback in the player and shared core.
+        target_compile_options(p3fes_checks PRIVATE /clang:-O0)
+        foreach(target p3fes-tool p3fes_checks p3fes_rcheevos p3fes_imgui)
+            target_compile_options(${target} PRIVATE /clang:-g0 /clang:-fno-profile-instr-use)
+        endforeach()
+    else()
+        target_precompile_headers(p3fes PRIVATE ${P3FES_HOST_HEADERS})
+    endif()
     target_include_directories(p3fes PRIVATE ${P3FES_UI_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/sdl3/include ${CMAKE_SOURCE_DIR}/third_party/stb)
     target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui p3fes_rcheevos winhttp crypt32 shell32
         ${CMAKE_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib)
