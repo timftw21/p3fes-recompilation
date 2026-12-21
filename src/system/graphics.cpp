@@ -1293,6 +1293,32 @@ graphics::GsState rw_mesh_state(GraphicsState& g) {
 }
 
 namespace {
+// Title and battle controls keep their Im2D vertices between draws. Sample
+// the same control's attributes before the driver quantizes its colour.
+// A different atlas location or projection means the record was repurposed.
+void sample_control_vertex(u32 p, graphics::Vertex& v) {
+    const u32 task = rd32(kGp - 0x4c68);
+    if (!task) return;
+    const u32 function = rd32(task + 0x34);
+    if (function != 0x001fdac0 && function != 0x00265e30) return;
+    for (u32 offset : {8u, 0x10u, 0x14u, 0x18u})
+        if (FrameRate::previous_word(p + offset) != rd32(p + offset)) return;
+
+    const auto sample = [p](float& value, u32 offset) {
+        const float start = std::bit_cast<float>(FrameRate::previous_word(p + offset));
+        value = start + (value - start) * cpu::g_frame_fraction;
+    };
+    // Title positions already use the fractional scroll and slide clocks.
+    if (function == 0x001fdac0) {
+        sample(v.x, 0);
+        sample(v.y, 4);
+    }
+    sample(v.r, 0x20);
+    sample(v.g, 0x24);
+    sample(v.b, 0x28);
+    sample(v.a, 0x2c);
+}
+
 // One RwIm2DVertex of the PS2 driver (0x40 bytes) as a draw-list vertex.
 graphics::Vertex im2d_vertex(u32 p) {
     // The driver's two colour vectors (0x004ec1d8) and the VU's MUL and FTOI0.
@@ -1305,15 +1331,25 @@ graphics::Vertex im2d_vertex(u32 p) {
     o.w = std::bit_cast<float>(q);
     o.u = std::bit_cast<float>(cpu::fpu::mul_v(rd32(p + 0x10), q));
     o.v = std::bit_cast<float>(cpu::fpu::mul_v(rd32(p + 0x14), q));
-    o.r = std::trunc(guest_read<float>(p + 0x20) * rgb_scale);
-    o.g = std::trunc(guest_read<float>(p + 0x24) * rgb_scale);
-    o.b = std::trunc(guest_read<float>(p + 0x28) * rgb_scale);
-    o.a = std::trunc(guest_read<float>(p + 0x2C) * kAlphaScale);
+    o.r = guest_read<float>(p + 0x20);
+    o.g = guest_read<float>(p + 0x24);
+    o.b = guest_read<float>(p + 0x28);
+    o.a = guest_read<float>(p + 0x2c);
+    if (cpu::g_frame_fraction && cpu::g_frame_fraction < 1.f) sample_control_vertex(p, o);
+    o.r = std::trunc(o.r * rgb_scale);
+    o.g = std::trunc(o.g * rgb_scale);
+    o.b = std::trunc(o.b * rgb_scale);
+    o.a = std::trunc(o.a * kAlphaScale);
     return o;
 }
-void im2d_draw(GraphicsState& g, graphics::Prim prim, const std::vector<graphics::Vertex>& v) {
+void im2d_draw(GraphicsState& g, graphics::Prim prim, const std::vector<graphics::Vertex>& v, bool scene_sample = false) {
     if (v.empty() || v.size() > 0xFFFF) return;
-    g.list.set_state(rw_draw_state(g));
+    auto state = rw_draw_state(g);
+    if (scene_sample && state.texture_is_target && state.frame) {
+        state.texture = state.frame;
+        state.scene_sample = true;
+    }
+    g.list.set_state(state);
     g.list.draw(prim, v.data(), static_cast<u16>(v.size()));
     ++g.im2d_draws;
 }
@@ -1394,7 +1430,9 @@ void rw_im2d_render_triangle(Context& c) {
     const u32 ra = static_cast<u32>(c.gpr[31].lo);
     if (ra >= 0x0024'3278 && ra < 0x0024'3A18) {
         const u32 ring = static_cast<u32>(c.gpr[16].lo) + 0x10;
-        const float x = (guest_read<float>(ring) + guest_read<float>(ring + 0x80)) * 0.5f;
+        // Widescreen anchoring follows the sampled reticle, including during a turn.
+        const float x = cpu::g_frame_fraction ? (im2d_vertex(ring).x + im2d_vertex(ring + 0x80).x) * 0.5f
+                                             : (guest_read<float>(ring) + guest_read<float>(ring + 0x80)) * 0.5f;
         draw.b = u32(graphics::DrawSpace::Projected);
         draw.c = std::bit_cast<u32>(x);
     }
@@ -1412,7 +1450,10 @@ void rw_im2d_render_indexed(Context& c) {
         if (index >= vertex_count) return;
         v[i] = im2d_vertex(vertices + 0x40 * index);
     }
-    im2d_draw(gfx(), kIm2dPrims[type], v);
+    // The Dark Hour distortion normally samples the other display page. That picture
+    // only changes on a flip, so all the moving masks need the current scene on extra draws.
+    const bool distortion = cpu::g_frame_fraction && c.gpr[31].lo == 0x00348ef0;
+    im2d_draw(gfx(), kIm2dPrims[type], v, distortion);
 }
 
 // The first pass of an Atlus screen effect writes its texture's alpha into the frame buffer.

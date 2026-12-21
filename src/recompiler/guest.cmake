@@ -1,19 +1,20 @@
-# Prefer local training. A fresh checkout can use the addresses observed in
-# the reference benchmark without needing its input scripts, saves or profile.
+# The reference runs include particle-heavy battles that local training may
+# never enter. Keep their hot loops optimized alongside locally measured ones.
 function(p3fes_guest_profile output)
+    set(reference "${CMAKE_SOURCE_DIR}/knowledge/guest_hot.tsv")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${reference}")
+    file(STRINGS "${reference}" hot REGEX "^0x")
+    list(TRANSFORM hot REPLACE "^0x([0-9a-f]+).*" "f_\\1")
     if(P3FES_PGO_MODE STREQUAL "USE")
         # The maximum counter includes loops inside rarely called functions.
         find_program(P3FES_PROFDATA llvm-profdata HINTS "${compiler_bin}" REQUIRED)
         execute_process(
             COMMAND "${P3FES_PROFDATA}" show --function=@guest@@ --value-cutoff=10000 "${P3FES_PGO_PROFILE}"
             OUTPUT_VARIABLE counters COMMAND_ERROR_IS_FATAL ANY)
-        string(REGEX MATCHALL "f_[0-9a-f]+@guest@@" hot "${counters}")
-        list(TRANSFORM hot REPLACE "@guest@@" "")
-    else()
-        set(reference "${CMAKE_SOURCE_DIR}/knowledge/guest_hot.tsv")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${reference}")
-        file(STRINGS "${reference}" hot REGEX "^0x")
-        list(TRANSFORM hot REPLACE "^0x([0-9a-f]+).*" "f_\\1")
+        string(REGEX MATCHALL "f_[0-9a-f]+@guest@@" trained "${counters}")
+        list(TRANSFORM trained REPLACE "@guest@@" "")
+        list(APPEND hot ${trained})
+        list(REMOVE_DUPLICATES hot)
     endif()
     if(NOT hot)
         message(WARNING "No frequently executed guest functions in the profile. Optimizing the entire guest.")

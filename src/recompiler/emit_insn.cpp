@@ -417,10 +417,22 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case 0x001ad494: case 0x001ad4a0: case 0x001ad4ac: // collision movement, XYZ per solver iteration
         case 0x001119bc: case 0x001119d0: // RenderWare Maestro animation step
         case 0x001e144c: // character's angular step
-        case 0x003134f4: // clip time
+        case 0x003131a4: // first step after resetting a looping clip
+        case 0x003134f4: // regular clip time
         case 0x0031362c: case 0x003136b0: // transition clock
         case 0x00314d74: case 0x00314d98: case 0x00314e44: // secondary animation
+        case 0x003b9720: // scene travel distance, including the arrival test
+        case 0x003b979c: case 0x003b97bc: case 0x003b97d4:
             return s.put_scalar(kResFpr + r, std::format("frame_step({})", value));
+        case 0x003b99c8: case 0x003b9a20: case 0x003b9a78: // timed scene movement
+        case 0x003b9b14: // eased movement
+        case 0x003b9e28: case 0x003b9e78: case 0x003b9ec8: // turn
+        case 0x003b9f5c: // eased turn
+        case 0x003b9c04: { // path distance, before the spline and its tangent are evaluated
+            const auto step = pc == 0x003b9c04 ? std::format("peek<u32>(ea({}, 0x58))", s.gpr(16)) : "0x3f800000u";
+            return s.put_scalar(kResFpr + r, std::format(
+                "g_frame_fraction && {} ? frame_phase({}, {}) : ({})", s.gpr(19), value, step, value));
+        }
         case 0x0011fc08: case 0x00120dd0: // Maestro cross-fades
         case 0x00126028: // status icons
         case 0x0013ae7c: case 0x0013aeb8: case 0x0013aef4: case 0x0013af40: // Social Link layers
@@ -428,6 +440,21 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case 0x0041ecf8: case 0x0041efdc: case 0x0041f0ac: case 0x0041f1a4: case 0x0041f274: // save selector
         case 0x0011d20c: case 0x0011d8e8: case 0x0011de50: case 0x0011e1e4: // scrolling menu strip
             return s.put_scalar(kResFpr + r, std::format("frame_phase({})", value));
+        // Battle results layout (0x236390). The integer age at +0x2668 still
+        // selects each staggered interval. Add elapsed time after its delay has
+        // been subtracted, before computing the slide, opacity and text position.
+        case 0x002364c4: case 0x00236534: case 0x002366d4: case 0x00236758:
+        case 0x0023690c: case 0x00236990: case 0x00236c74: case 0x00236cf8:
+        case 0x00236eac: case 0x00236f18: case 0x00237234: case 0x0023726c:
+        case 0x00237424: case 0x002374f0: case 0x00237a08: case 0x00237aa8:
+        case 0x00237c70: case 0x00237cc8: case 0x00238178: case 0x00238268:
+        case 0x00238538: case 0x002387e8:
+            return s.put_scalar(kResFpr + r, std::format(
+                "g_frame_fraction ? as<u32>(as<float>({0}) + g_frame_fraction) : ({0})", value));
+        // The All-Out Attack's radial reveal advances 36 pixels per tick.
+        // Sample the common radius before projecting both ends of each sector.
+        case 0x00118ff0: case 0x00119010: case 0x00119030: case 0x00119050:
+            return s.put_scalar(kResFpr + r, std::format("frame_phase({}, as<u32>(36.f))", value));
         case 0x0011fa54: // Maestro countdown
             return s.put_scalar(kResFpr + r, std::format(
                 "g_frame_fraction ? as<u32>(as<float>({0}) + (1.f - g_frame_fraction)) : ({0})", value));
@@ -438,7 +465,7 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case 0x001270f8: case 0x0012718c: case 0x001272b0: // scrolling vertical strip
         case 0x00136924: case 0x00136988: // Social Links
         case 0x0013bd14: case 0x0013bd78: case 0x0015d940: case 0x0015d9b4: // Item and Skill strips
-        case 0x0011d16c: case 0x0011d848: // remaining distance on menu entry and exit
+        case 0x0011d16c: // remaining distance on menu entry
             return s.put_scalar(kResFpr + r, std::format("frame_phase({}, 0xbf800000u)", value));
         // Staggered slides of the character and Persona cards. A negative distance
         // measures pixels remaining. Use the original tick register before truncation.
@@ -468,11 +495,18 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             return s.put_scalar(kResFpr + r, std::format(
                 "g_frame_fraction && peek<u32>(ea({0}, 8)) != peek<u32>(ea({0}, 16)) ? frame_phase({1}) : ({1})",
                 s.gpr(16), value));
+        case 0x0011d848: // MAIN slides by elapsed time, the complement of the artwork's fade.
+            return s.put_scalar(kResFpr + r, std::format(
+                "g_frame_fraction ? as<u32>(22.f - camp_remaining) : ({})", value));
         case 0x001d60dc: // camera return, before the sine curve
         case 0x00271280: case 0x00271298: case 0x002714a4: // title background behind save selection
         case 0x00268b94: // opening particles
         case 0x0026a6ec: case 0x0026a740: case 0x0026a7bc: case 0x0026a8cc:
         case 0x0026aae4: case 0x0026ae18: case 0x0026ae90: case 0x0026c1bc: // title layer clocks
+        case 0x0026b5f8: case 0x0026b67c: case 0x0026bdd0: case 0x0026be54: // staggered title option slides
+        case 0x0026f1f0: case 0x0026f4c4: case 0x0026fe88: case 0x0026ff68:
+        case 0x00270108: case 0x002709c8: // logo and the layers behind the campaign menu
+        case 0x00270be8: case 0x00270c44: case 0x00270efc: // timed overlays
             return s.put_scalar(kResFpr + r, std::format("frame_phase({})", value));
         case 0x003494f8: case 0x00349524: // EPL sine and cosine, phase step at +8(s3)
             return s.put_scalar(kResFpr + r, std::format("frame_phase({}, g_frame_fraction ? peek<u32>(ea({}, 8)) : 0)", value, s.gpr(19)));
@@ -506,6 +540,13 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         return memory_access(
             s, in, pc, mem_ref, true, result.hardware,
             [&](const std::string& a) {
+                // The message cursor's vertical bounce and the save window's
+                // opacity both retain the previous value in the destination.
+                if (pc == 0x003a7e58 || pc == 0x003df838 || pc == 0x003dfa4c)
+                    return std::format(
+                        "if (g_frame_fraction) {{ const float y = peek<s16>({0}); "
+                        "sh({0}, static_cast<s64>(y + (static_cast<s16>({1}) - y) * g_frame_fraction), {2}); "
+                        "}} else sh({0}, {1}, {2});", a, RT(), P);
                 return std::format("{}({}, {}, {});", helper, a, RT(), P);
             },
             in.op != Op::SW ? std::function<std::string(const std::string&)>() : [&](const std::string& a) {
@@ -546,6 +587,10 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         // ---- integer ----
         case Op::SLL:
             if (in.word == 0) return done("");
+            // The message panel divides 100 * age by six, rounding down to pixels.
+            if (pc == 0x003a9198)
+                return done(s.put_gpr(rd, std::format(
+                    "sll({}, {}) - (g_frame_fraction ? static_cast<u64>(100.f * (1.f - g_frame_fraction)) : 0)", RT(), sa)));
             return done(s.put_gpr(rd, std::format("sll({}, {})", RT(), sa)));
         case Op::SRL: return done(s.put_gpr(rd, std::format("srl({}, {})", RT(), sa)));
         case Op::SRA: return done(s.put_gpr(rd, std::format("sra({}, {})", RT(), sa)));
@@ -611,7 +656,9 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case Op::SUBU: {
             auto result = std::format("subu({}, {})", RS(), RT());
             switch (pc) {
+            case 0x003a91c8: case 0x003a924c: case 0x003a9334: // message windows
             case 0x00107794: // full-screen fade
+            case 0x0011cffc: // MAIN entry
             case 0x0041ea14: case 0x0041ea84: // save window
             case 0x00122250: case 0x0012232c: case 0x001223b0: case 0x001224a8: case 0x001225d0:
             case 0x00122af4: case 0x00122bf0: case 0x00122d1c: case 0x00122da0: case 0x00122ebc: case 0x00122f28:
@@ -626,6 +673,15 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             if (pc == 0x0018b7d8 || pc == 0x0018b7e0 || pc == 0x0018ba68 || pc == 0x0018ba70)
                 result = std::format("g_frame_fraction ? p3fes::system::motion::panel_units({0}, {1}) : {0}",
                                      result, pc == 0x0018b7d8 || pc == 0x0018ba68);
+            // The character art and MAIN share this 255 * remaining numerator.
+            if (pc == 0x0011d704)
+                result = std::format("g_frame_fraction ? static_cast<u64>(255.f * camp_remaining) : ({})", result);
+            if (pc == 0x003a9324)
+                result = std::format("g_frame_fraction ? ({0}) + static_cast<u64>(25.f * (1.f - g_frame_fraction)) : ({0})", result);
+            // The cursor keeps age five while waiting for input. Fade only during entry.
+            if (pc == 0x003a83b0)
+                result = std::format("g_frame_fraction && !peek<u16>(ea({0}, 0x1d6)) "
+                                     "? p3fes::system::motion::fade_product({1}, false) : ({1})", s.gpr(4), result);
             return done(s.put_gpr(rd, result));
         }
         case Op::AND: return done(s.put_gpr(rd, std::format("{} & {}", RS(), RT())));
@@ -638,6 +694,14 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             if (pc == 0x001e1460)
                 return done(s.put_gpr(rd, std::format(
                     "static_cast<u64>((g_frame_fraction > 0 && g_frame_fraction < 1) || static_cast<s64>({}) < static_cast<s64>({}))", RS(), RT())));
+            // Title and save window clocks can run past the end of a slide or fade.
+            // Keep only the final partial tick in its curve.
+            if (pc == 0x0026b5e0 || pc == 0x0026b664 || pc == 0x0026bdb8 ||
+                pc == 0x0026be3c || pc == 0x00270bd4 || pc == 0x00270c2c ||
+                pc == 0x003df844 || pc == 0x003dfa58)
+                return done(s.put_gpr(rd, std::format(
+                    "static_cast<u64>(static_cast<s64>({}) < static_cast<s64>({}) + (g_frame_fraction > 0 && g_frame_fraction < 1))",
+                    RS(), RT())));
             if (rs == rt && ctx.promoted) return done(s.put_gpr(rd, "0ull"));  // nothing is below itself
             return done(s.put_gpr(
                 rd, std::format("static_cast<u64>(static_cast<s64>({}) < static_cast<s64>({}))", RS(), RT())));
@@ -665,15 +729,19 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
         case Op::ADDI: return done(s.put_gpr(rt, std::format("add({}, {}, {})", RS(), imm64, P), true));
         case Op::ADDIU:
             if (rs == 0) return done(s.put_gpr(rt, sign_extended(in.imm)));
+            if (pc == 0x003a6ff0 || pc == 0x003a7030) // message background opacity
+                return done(s.put_gpr(rt, std::format(
+                    "addu({}, g_frame_fraction ? static_cast<s64>({}.f * g_frame_fraction) : {})", RS(), in.imm, imm64)));
             return done(s.put_gpr(rt, std::format("addu({}, {})", RS(), imm64)));
         case Op::DADDI: return done(s.put_gpr(rt, std::format("dadd({}, {}, {})", RS(), imm64, P), true));
         case Op::DADDIU: return done(s.put_gpr(rt, std::format("{} + {}", RS(), imm64)));
         case Op::SLTI: {
             // Stay in each slide's draw path through the last partial step.
-            if (pc == 0x001243a4 || pc == 0x00124478 || pc == 0x001247b8 ||
+            if (pc == 0x0011cfe0 || pc == 0x001243a4 || pc == 0x00124478 || pc == 0x001247b8 ||
                 pc == 0x001248d4 || pc == 0x001249f0 || pc == 0x00125790 ||
                 pc == 0x00125850 || pc == 0x00125958 || pc == 0x00125ac0 ||
-                pc == 0x00126008 || pc == 0x0041ea34 || pc == 0x0041ea9c)
+                pc == 0x00126008 || pc == 0x0041ea34 || pc == 0x0041ea9c || pc == 0x004212d0 ||
+                pc == 0x003a7e60 || pc == 0x003a91e8 || pc == 0x003a92e8 || pc == 0x003a9360)
                 return done(s.put_gpr(rt, std::format(
                     "static_cast<u64>(static_cast<s64>({}) < {} + (g_frame_fraction > 0 && g_frame_fraction < 1))",
                     RS(), in.imm)));

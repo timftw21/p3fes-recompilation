@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 
 #include "common/json.h"
@@ -16,12 +17,23 @@ public:
     void install(const Services& s);
     void remove();
     void report(JsonWriter& out) const;
+    // Aligned word as it was at the beginning of the active display step.
+    static u32 previous_word(u32 address);
     static void write_lock(u32 raster, u32 mode);
     static u32 write_unlock(u32 raster);
     u32 millihz = 0;
     u64 outputs = 0;
     bool show_tick = true; // original cadence or no separate display step was possible
     u32 sample_page = UINT32_MAX; // display camera's draw page during this tick
+    // The game submits these clocks after the portrait draw, for the following tick.
+    struct Portrait {
+        u64 tick = 0;
+        u16 flags = 0, age = 0;
+        bool entering = false;
+
+        void sample(u32 slot, float fraction) const;
+    };
+    std::array<Portrait, 3> portraits{};
 
 private:
     static void begin(cpu::Context& c);

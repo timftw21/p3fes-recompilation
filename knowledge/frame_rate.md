@@ -146,7 +146,9 @@ whole sequence.
   command. This happens after the branch at 0x001e0e20 so the player can keep moving.
 - **Model animation** advances during drawing. 0x00317730 calls 0x00313490, which multiplies the
   time step by clip speed at 0x003134f4. 0x0031372c passes it to RenderWare 0x004b7240, or
-  0x00313788 advances the local time. The transition clocks use the reciprocals at 0x0031362c and
+  0x00313788 advances the local time. A loop restart bypasses that multiply. It seeds the
+  new time at 0x003131a4 and seeks to it through 0x003131b8. Scale that first step too,
+  or all samples on the restart tick show a full step. The transition clocks use the reciprocals at 0x0031362c and
   0x003136b0. The call to RenderWare at 0x003135dc evaluates the pose before that increment.
   Use the elapsed fraction divided by the duration at +0x18 to advance the phase argument for
   that call. The stored clock still advances once. Otherwise the pose can hold through every
@@ -169,10 +171,77 @@ whole sequence.
   0x0034fd30 and 0x0034fd70. The 2D pass 0x00321e20 consumes the queue through 0x00321360.
   The phase at +4 advances by the effect's increment at +8 after drawing (0x003495b8).
   The sine and cosine at 0x003494f8 and 0x00349524 read the phase for the elapsed step.
+- **Dark Hour distortion** uses the indexed draw at 0x00348ee8 after the alpha mask
+  (G-EFFECT-MASK). The source page only changes at the guest flip. On display steps the
+  renderer copies the current scene once, resolving MSAA if needed. Every overlapping
+  mask samples the same RGB. The copy expires with the draw list or another scratch use.
+- **Interaction icons** use the tail of the field event at 0x001cd48c. It projects the
+  player position plus 200 units of height through 0x001dd530. For an active prompt run
+  that tail just before 0x001dcb60, after the view matrix has been synchronized. Running
+  the projection at the field event's original priority combines a moving player with
+  the previous camera. Keep proximity tests and interaction commands on the full tick.
+- **Scene movement** uses the transform part of 0x003b9610 within SceneManager Task
+  (0x003bccb0). Scale the travel distance at +0x58 for both the arrival test and the
+  normalized XYZ step. Timed moves and turns use the ages at +0x5c and +0x84 before
+  their linear or eased curves. A path uses the distance at +0x5c and step at +0x58
+  before 0x003bc220 evaluates position and tangent. Stop after 0x003ba054, before
+  animation commands, effect queues and audio. The event script runs on the full tick.
+- **Dialogue** runs the window and advance indicator parts of 0x003a8440 on display
+  steps. Skip the input and command calls at 0x003a8474 and 0x003a8480. The panel
+  clocks drive slide distance, background opacity and fades. The cursor has a five-step
+  bounce table. The glyph update at 0x003b14cc can trigger the next letter based on the
+  current letter's opacity. Keep that test intact and apply the fraction to the change
+  in opacity only when passing it to the glyph draw at 0x003b150c.
+- **Portraits** draw at priority 5276, before their bank at 6320. The opacity setters
+  at 0x003cfce4 and 0x003cfdbc still have the age at +0x10 before the bank clears it.
+  Save that clock for the following draw of the corresponding slot. Sample all five
+  steps of the fade and the 32-pixel entry slide, respecting the side and fixed-position
+  flags. Asset loads, portrait changes and expressions stay on their authored ticks.
 - **Opening and title** use 0x00265dc0 to update and 0x00265e30 to draw. The particle age
   at 0x00268b94 and the layer clocks in 0x0026a2c0 (offsets 0x910, 0x914, 0x918, 0xae0,
   0xae4, 0xae8 and 0xaf0) advance before the drawing math converts them to floating point.
-  Only that evaluation uses the fractional age. The counters still wrap on their original ticks.
+  The campaign logo and overlays use the clocks in 0x0026eed0. Each title option
+  starts its ten-tick slide at a different offset from +0x91c. Sample both position
+  and opacity through the last fraction. The counters wrap on their original ticks.
+- **Battle motion** starts in task 0x0027cc30 at priority 10. Its display path calls
+  the unit loop at 0x00286540 and the camera at 0x002a46e0. The unit loop advances
+  the path at 0x00280da0, updates the lighting and applies the root transform. Turn
+  scripts, action transitions and commands stay on the full tick. Sample position
+  at unit +4 and orientation at +0x1c before the game builds the matrix. The camera
+  controller writes position at +0xbc, orientation at +0xc8 and field of view at
+  +0xd8 in the battle state at gp − 0x4904. Sample after the camera callback and
+  before 0x002a4790 converts the orientation to a view matrix. Keep the first frame
+  of a new shot discrete. The starting values come from the display journal. Choose
+  the short arc and normalize the sampled quaternion for both bodies and camera.
+  The All-Out Attack also moves the party in battle_draw_3d (0x0027ccf0).
+  Its call to 0x0027f650 can write the next position after the current model
+  has been placed. It sets flag 0x04 at unit +0x98, cleared at 0x002872cc.
+  When a visible unit (0x02) already has that flag at the start of the tick,
+  sample from its model's translation at +0x30, removing the offset at unit
+  +0x10 that 0x00286958 adds back. This keeps the camera and the characters
+  on the same clock. The projected shadows in 0x003151d0 turn toward the
+  light. Scale their rotation blend at 0x00315498 after the angle limit,
+  before the quaternion interpolation.
+  The circular reveal at 0x00118e94 uses 24 sectors.
+  Its inner radius grows by 36 pixels per tick. Sample that radius before
+  evaluating the four coordinates at 0x00118ff0 through 0x00119050.
+- **Battle panels** update at 0x001fd890 before the draw at 0x001fdac0. The panel
+  code retains each control's Im2D vertices. The title has the same arrangement for
+  highlight fades. Use the journal to sample each retained vertex's colour and the
+  battle panel's screen position before quantization. Changing UV, depth or reciprocal
+  depth invalidates the sample. Title positions already use their own curves. The
+  widescreen targeting anchor follows the sampled reticle.
+- **Battle results** use a separate controller (0x001ef7f0). The panel at
+  gp − 0x49e0 uses flags 0x01 and 0x02 for an active transition. The update
+  at 0x00235010 advances the age at +0x2668 over ten ticks. On display
+  steps call only the layout at 0x00236390, before 0x001f0900 draws.
+  Add the elapsed fraction when each interval's age becomes a float. The
+  staggered slides, fades, text and diagonal wipe use the same time. Input,
+  rewards and the change of state stay on committed ticks.
+- **Battle effects** use the native particle bridge's cluster data. The PS2 instancer
+  0x004861b0 runs on committed ticks. Display steps can return its success value
+  directly because the renderer never consumes its second copy of the vertices.
+  The [mesh cache](graphics_bindings.md) retires individual entries as effects change.
 - **Calendar** uses a 0 to 40 counter at gp - 0x4cfc. The increment at 0x00183a2c precedes
   the fold at 20 and the conversion to alpha at 0x00183a94. The partial draw evaluates the
   same triangle at the elapsed time, including the zero at rollover. On menu entry and exit,
@@ -199,9 +268,18 @@ whole sequence.
   fade at 0x0011ea20 before its first draw in states 12, 14 and 38, phase 2. Keep the
   outgoing layer until the last fractional draw. A discrete change of artwork still
   follows its authored timeline.
+  MAIN enters using the remaining distance at 0x0011d16c. State 10 requests
+  a normal exit. By the time the exit draws, the controller is in state 7.
+  The calls at 0x0011b5d4 and 0x0011b610 have already subtracted one and four
+  respectively from the countdown at +4. At entry to 0x0011d6d0, use the return
+  address to recover the step. Add back its unelapsed fraction and clamp at zero
+  on the last draw. Use this same countdown for the artwork opacity at 0x0011d704
+  and subtract it from 22 for the MAIN slide at 0x0011d848.
 - **Save selection and fades** use the visual tail of 0x0041e830 at 0x0041e9ec, after
   the card state machine. The window clock at +0x2e in 0x003df4a0 drives the opening
-  and closing curves. The file selector uses the periodic clocks in 0x0041eca0.
+  and closing curves. Each opacity store at 0x003df838 and 0x003dfa4c still has
+  the outgoing alpha. Sample through the last partial tick before the window
+  resets or disappears. The file selector uses the periodic clocks in 0x0041eca0.
   Behind it, 0x00271230 reads the two counters at +0x2c and +0x30. The full-screen
   fade at 0x00107794 needs the direction from before the tick because the final
   increment can change the state at gp - 0x4df4.
@@ -219,6 +297,30 @@ Readbacks, file operations, waits and resource creation still defer to a full ti
 
 The scripted runs below are reproducible windows. Times depend on the host. A 30-tick Tartarus
 audit with a warm-up from boot took about eight seconds for a single pass and sixteen for both.
+
+**Walking, prompts and dialogue.** For the walking loop, keep the first eight lines of
+`tartarus_walk.txt` and set `4300 stick left 192 192`. At 120 fps the first pose of tick 4342
+used to jump ahead and hold for the next three samples. The 32-tick cycle repeated the
+same fault at 4374, 4406 and 4438. All four restarts now advance through the step.
+For the interaction prompt use the same prefix followed by
+
+```text
+4300 stick left 150 0
+4311 stick left 128 128
+4330 stick left 62 255
+4400 stick left 128 128
+```
+
+With `--fps 144 --fps-from 4298`, the second prompt moved 0.10 to 0.12 pixels per
+display sample across ticks 4369–4371. Updating the position before camera sync
+instead produced a 7-pixel reversal at the tick boundary.
+
+In `answer_text.txt`, use `--fps 144 --fps-from 5667`. The portrait entering on ticks
+5754–5758 advanced 1.332 pixels per sample across 24 draws. The message panel on
+ticks 5759–5763 moved 3 or 4 pixels per sample. For character travel, use
+`--fps 120 --fps-from 6965`. Between 6976 and 7075 the moving actor advanced
+1.4984 to 1.4986 world units on each of 395 successive steps. Check the model root
+at +0x30 because the bone hash also changes while standing still.
 
 To reach Thebel 2F with the scratch card above, use the first eight lines of
 `tartarus_walk.txt` through the press at 2650. Follow this path around the base of the
@@ -239,6 +341,13 @@ Hold the right stick fully right from 6630 to 6650. Use `--fps 144 --fps-from 65
 attachment hashes within each tick. Before the fix, all 494 such comparisons were identical.
 Afterward, all 494 changed. The tile layer went from 52 to 491 changes across the 624
 display samples, including the stops. The map symbols and tiles had no held ticks.
+
+Check the player position and camera angle separately from the pose. A misplaced
+battle results condition in `continuous` blocked the field updates while all 624
+frames still rendered. On ticks 6631–6649 the camera held for 73 of 91 intervals
+and jumped 4° on the others. With the condition confined to 0x001ef7f0, the camera
+turns 0.83249° to 0.83251° per frame. The `rotate pc` task records a new player
+position on every interval of the straight run at ticks 6603–6629.
 
 **Minimap regression check, 2026-12-11.** Use the same 144 fps route with the renderer enabled.
 Check the straight corridor at output frames 6775, 6810 and 7030. The long wall should stay in one
@@ -303,5 +412,89 @@ shadow. The full-tick comparison in `--check-timing` still covers the original d
 
 The ground geometry in `renderTex for shadow` can hold while the shadow texture changes.
 Use the shadow camera's bone matrices to check the pose. Some camera changes, portrait swaps
-and menu transitions remain discrete. Script logic, controls, AI and events still run at the game rate. Checks cover the
-paths exercised, and leave battle effects, other maps and later story events open for further audits.
+and menu transitions remain discrete. Script logic, controls, AI and events still run at the game rate. Checks cover
+the paths exercised. Other encounters, maps and later story events remain open for further audits.
+
+### Thebel battles and All-Out Attack
+
+Use the 4/20 card and the staircase inputs above through tick 6453. For the left stick
+use these X,Y values in order. Presses last two ticks, with both endpoints included in
+the ranges below.
+
+| Tick | Left stick |
+| --- | --- |
+| 6600 | 128,0 |
+| 6635 | 0,128 |
+| 6667 | 128,0 |
+| 7000 | 128,128 |
+| 8420 | 128,0 |
+| 8667 | 255,128 |
+| 8750 | 128,128 |
+| 9040 | 255,128 |
+| 9090 | 128,128 |
+
+Press Cross at 6724, every 30 ticks from 6780 to 6930, at 6965 and every 30 ticks
+from 7180 to 8380. Continue every 30 ticks from 8520 to 8640, at 8718, every 30 ticks
+from 8860 to 9010, at 9073 and every 30 ticks from 9230 onward. Also press Down at
+9994 to select Agi and Right at 10265 to target the other Shadow. Accept the All-Out
+Attack. The clouds and impact text overlap from tick 10550.
+
+Use `--ticks 10645 --fps 120 --fps-from 10520 --perf-capture 10521:500 --no-fingerprint`
+for the attack. Keep the frame audit off for performance captures. With the renderer enabled,
+compare the same output interval and draw counts. For a separate check use
+`--no-render --ticks 10700 --fps 120 --fps-from 9070 --frame-audit 9071 --check-timing`.
+The title script uses Start at 400 and 700, Cross at 1000, Down at 1180, Up at 1210,
+Cross at 1260, Down at 1380 and Up at 1410. Use three ticks per press through tick 1000
+and two ticks per press thereafter.
+
+**Headless measurements, 2026-12-20.** On the first battle's opening path the actor
+at unit +4 and the camera at battle state +0xbc both advanced between ticks. At 90 fps
+the command panel moved from X = 631 to 586 over tick 7649. Its three samples were
+630.66, 615.67 and 600.69. The title draw changed on 2,862 consecutive intervals at
+120 fps. Comparing individual layers also showed the moving logo, option slides and
+selection fades progressing within ticks.
+
+For the inventory exit, press Triangle at 4300 and Circle at 4400, or follow the
+Item route above through 4485 and press Circle at 4545. Start 144 fps four ticks
+before the final press. Each 22-tick exit had 105 display samples. Both MAIN tiles
+advanced 1.892 pixels per frame and the character layers faded from 127 to 1
+without brightening. Previously MAIN moved backward 21 times and the artwork
+brightened 22 times per exit. In the direct exit's 640 × 480 output, the largest
+mean absolute change per color channel between consecutive frames in the portrait
+region (430 ≤ x < 580, 35 ≤ y < 390) fell from 68.71 to 1.49 on a 0–255 scale.
+The direct exit at 60 fps and the Item exit at 120 fps also had no reversals.
+
+For the run and the results panel keep pressing Cross every 30 ticks as above
+through tick 10837. Use 144 fps starting at tick 10542. Between ticks 10554
+and 10569 all three characters advanced on every one of the 71 intervals.
+Their root positions changed by 5.549 to 5.551 units per frame and the reveal
+radius by 7.493 pixels. The results slide in at 10775 and out at 10820. In each
+ten-tick slide the panel changed on all 47 intervals between the 48 display
+samples, up from nine. In the rendered frames the largest mean absolute change
+per color channel dropped from 31.66 to 8.31 on entry and 28.58 to 9.01 on exit.
+The last part of each slide can be offscreen or fully transparent. The original
+draw and audio hashes matched the earlier build. Two ticks used the full game
+pass during battle cleanup (10669 and 10695), after the charge and before
+the results slide.
+
+The 120 fps audit from tick 9071 through 10700 produced 6,411 changes to the character
+layer in 6,413 frames. The stage changed 2,600 times over 712 moving ticks and the battle
+panel 1,354 times over 355 moving ticks. The audit reported no missing layers for those
+three tasks. The full-tick comparison passed. Fifteen ticks fell back to the committed
+pass, most recently at raster destruction in battle_draw_3d. The inventory exit at
+144 fps in widescreen and The Answer menus at 60 fps also passed the timing check.
+
+The following figures cover ticks 10550–10610 inclusive, 244 output frames in the
+120 fps capture at 1×. The earlier build selected 990 functions for optimization.
+The new reference includes the battle workload, the particle bridge avoids duplicate
+instancing on display steps and the mesh cache no longer clears en masse.
+
+| Wall time per output | Earlier | Updated |
+| --- | ---: | ---: |
+| Mean | 9.55 ms | 5.63 ms |
+| 95th percentile | 16.66 ms | 9.47 ms |
+| Maximum | 28.84 ms | 11.24 ms |
+
+Mean draw counts were 544.6 and 544.9. Mean GPU times were 2.29 and 2.25 ms. Both
+captures issued every scheduled sample during the attack. These are unpaced timings,
+including the work of committed ticks. They do not guarantee a fixed live refresh rate.

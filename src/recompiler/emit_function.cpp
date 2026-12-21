@@ -296,6 +296,19 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
                 call = std::format("{}if (g_frame_fraction) c.fpr[12] = p3fes::system::motion::transition_phase("
                                    "c.fpr[12], static_cast<u32>({})); {}(c);{}",
                                    kWriteBack, spell_.gpr(18), function_name(target), kReload);
+            if (pc == 0x003cfce4 || pc == 0x003cfdbc)
+                call = std::format("if (g_frame_hook && !g_frame_fraction) "
+                                   "p3fes::system::motion::portrait_clock(static_cast<u32>({})); ", spell_.gpr(17)) + call;
+            // Keep the original glyph update and its tests for starting the next letter.
+            // Only the opacity byte passed to the draw sees the elapsed part of that change.
+            if (pc == 0x003b14cc)
+                call = std::format("if (g_frame_fraction) glyph_alpha = peek<u8>(ea({}, 0x10)); ",
+                                   spell_.gpr(5)) + call;
+            if (pc == 0x003b150c)
+                call = std::format("{}if (g_frame_fraction && !{}) {{ auto& colour = c.gpr[10].lo; "
+                                   "const float change = static_cast<float>(colour & 255) - glyph_alpha; "
+                                   "colour = (colour & ~255ull) | static_cast<u32>(glyph_alpha + change * g_frame_fraction); "
+                                   "}} {}(c);{}", kWriteBack, spell_.gpr(21), function_name(target), kReload);
             node_.clears = true;
             node_.call_targets.push_back(target);
             callees_.insert(target);
@@ -353,6 +366,15 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
         cond.expr = "g_frame_fraction || (" + cond.expr + ")";
     // Keep the outgoing layer alive through the last fraction of a menu cross-fade.
     if (pc == 0x0011f9b4 || pc == 0x0011fb90 || pc == 0x00120d44)
+        cond.expr = "(g_frame_fraction > 0 && g_frame_fraction < 1) || (" + cond.expr + ")";
+    if (pc == 0x0011b5c0 || pc == 0x0011b5fc) // The outgoing artwork is still visible for part of the last tick.
+        cond.expr = "!(g_frame_fraction > 0 && g_frame_fraction < 1) && (" + cond.expr + ")";
+    // CalcMsgMng may finish a panel, release it or start a script on the last tick.
+    // Display steps only need the panel's visual clock.
+    if (pc == 0x003a6eb0 || pc == 0x003a6f88 || pc == 0x003a709c || pc == 0x003a70d0)
+        cond.expr = "g_frame_fraction || (" + cond.expr + ")";
+    // Evaluate the last segment of a move or turn before snapping to its endpoint.
+    if (pc == 0x003b9b94 || pc == 0x003b9ff0)
         cond.expr = "(g_frame_fraction > 0 && g_frame_fraction < 1) || (" + cond.expr + ")";
     const bool likely = is_likely(in.op);
     if (is_link(in.op)) {
@@ -442,6 +464,34 @@ std::vector<FunctionEmitter::Node> FunctionEmitter::statements() {
             text = branch_group(a, in, falls);
             if (falls) text += flow_to(a + 8, a, i);
         }
+        // Keep gameplay on committed ticks. Record the display paths as ordinary
+        // control-flow edges so register promotion accounts for the skipped code.
+        u32 visual_target = 0;
+        switch (a) {
+        case 0x001c8654: visual_target = 0x001cd48c; break; // project the active prompt, skip field events
+        case 0x0027cc4c: visual_target = 0x0027cc8c; break; // battle unit paths
+        case 0x0027cc94: visual_target = 0x0027cca4; break; // camera
+        case 0x0027ccac: case 0x0027ccd0: visual_target = 0x0027ccd8; break;
+        case 0x0028658c: visual_target = 0x002865fc; break; // skip action transitions
+        case 0x00286618: visual_target = 0x00286838; break; // model transform
+        case 0x0028699c: case 0x002872d0: visual_target = 0x002873bc; break; // next unit
+        case 0x003a7044: visual_target = 0x003a7064; break; // clamp opacity to zero, leave release to the full tick
+        case 0x003a8470: visual_target = 0x003a8488; break; // panel to cursor, skip input and message commands
+        case 0x003ba05c: visual_target = 0x003baa3c; break; // finish after transforms, before cues and effects
+        }
+        if (visual_target)
+            text = "if (g_frame_fraction) { " + go(visual_target, a, false) + " }\n" + text;
+        // The projected character shadow eases toward the light. Scale its
+        // blend only after the game has chosen the angular limit for this tick.
+        if (a == 0x00315498) {
+            const auto blend = spell_.scalar(kResFpr + 20);
+            text = spell_.put_scalar(kResFpr + 20, "frame_step(" + blend + ")") + "\n" + text;
+        }
+        if (a == 0x0028658c || a == 0x002a4790) {
+            const bool camera = a == 0x002a4790;
+            text = std::format("if (g_frame_fraction) p3fes::system::motion::battle_pose(static_cast<u32>({}), {});\n",
+                               camera ? "0" : spell_.gpr(20), camera) + text;
+        }
         if (!text.empty() && text.back() != '\n') text += '\n';
         // The diagnostic build looks for an interrupt at the start of every basic block: the first statement,
         // every branch target and every statement after a branch or call.
@@ -492,12 +542,32 @@ GeneratedFunction FunctionEmitter::run() {
                                    : std::format("poll(c, {});\n", hex32(entry_));
     // The start of the active task list, before its first update (knowledge/frame_rate.md).
     if (entry_ == 0x00194100) text += "if (g_frame_hook) g_frame_hook(c);\n";
+    // A display step runs just the results layout. Skip the controller's reward,
+    // input and timer updates, then report that the task is still active.
+    if (entry_ == 0x001ef7f0)
+        text += std::format("if (g_frame_fraction) {{ {}(c); c.gpr[2].lo = 0; return; }}\n",
+                            function_name(0x00236390));
+    // The two camp exit paths subtract one (0x11b5b8) or four (0x11b5f4)
+    // before calling the same draw routine. Sample the countdown once, while
+    // the return address still identifies the caller. A fast step can pass zero.
+    if (entry_ == 0x0011d6d0)
+        text += "float camp_remaining = 0.f;\n"
+                "if (g_frame_fraction) {\n"
+                "    const float step = c.gpr[31].lo == 0x0011b618 ? 4.f : 1.f;\n"
+                "    camp_remaining = peek<s32>(ea(c.gpr[4].lo, 4)) + step * (1.f - g_frame_fraction);\n"
+                "    if (camp_remaining < 0.f) camp_remaining = 0.f;\n"
+                "}\n";
+    if (entry_ == 0x003b1360) text += "u32 glyph_alpha = 0;\n";
     if (entry_ == 0x0018b700)
         text += "if (g_frame_fraction) p3fes::system::motion::panel_clock(static_cast<u32>(c.gpr[4].lo));\n";
     // Footsteps, menu sound cues and the sprite file queue run once per committed tick.
     // 2D Draw Begin pumps the queue at 0x00198abc before the separate sprite draw.
     if (entry_ == 0x001da020 || entry_ == 0x0010a4e0 || entry_ == 0x001120c0)
         text += "if (g_frame_fraction) return;\n";
+    // The native particle bridge consumes the source clusters directly. The
+    // PS2 instancer would build a second set of vertices no display pass reads.
+    if (entry_ == 0x004861b0)
+        text += "if (g_frame_fraction) { c.gpr[2].lo = 1; return; }\n";
     // An observed function calls its native first, with the registers it was called with (they are in the context).
     if (primary_ && entry_ == f_.start)
         if (const auto observed = info_.observed.find(f_.start); observed != info_.observed.end())

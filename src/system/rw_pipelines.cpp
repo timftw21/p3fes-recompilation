@@ -471,6 +471,12 @@ void ps2all_record(Context& c) {
         auto built = std::make_shared<GraphicsState::Ps2AllMesh>();
         std::vector<graphics::Vertex>& out = built->vertices;
         std::vector<float>& out_normals = built->normals;
+        const u32 capacity = strip ? (index_count - 2) * 3 : index_count;
+        out.reserve(capacity);
+        built->source.reserve(capacity);
+        if (skinned_geometry) built->skin.reserve(capacity);
+        if (textured2) built->uv2.reserve(2 * capacity);
+        if (has_normals) out_normals.reserve(3 * capacity);
         const auto emit = [&](u32 index) {
             out.push_back(vertex(index));
             built->source.push_back(static_cast<u16>(std::min(index, vertex_count - 1)));
@@ -507,7 +513,14 @@ void ps2all_record(Context& c) {
         } else {
             for (u32 i = 0; i + 3 <= index_count; i += 3) emit(index_at(i)), emit(index_at(i + 1)), emit(index_at(i + 2));
         }
-        if (g.ps2all_cache.size() > 20000) g.ps2all_cache.clear(); // a bound, not a policy
+        // Animated geometry can produce hundreds of new hashes per frame.
+        // Retire one entry per insertion instead of freeing the entire cache
+        // on the EE thread. Queued lists retain their own mesh references.
+        if (g.ps2all_order.size() == 20'000) {
+            g.ps2all_cache.erase(g.ps2all_order.front());
+            g.ps2all_order.pop_front();
+        }
+        g.ps2all_order.push_back(key);
         cached = g.ps2all_cache.emplace(key, std::move(built)).first->second;
         ++g.ps2all_cache_misses;
     }

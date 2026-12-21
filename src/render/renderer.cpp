@@ -305,6 +305,7 @@ struct Renderer::Impl {
     // The scratch copy of a target sampled as a texture while it is also the frame being drawn.
     ComPtr<ID3D11Texture2D> scratch_tex;
     ComPtr<ID3D11ShaderResourceView> scratch_srv;
+    Handle scene_copy = 0;
     u32 scratch_w = 0, scratch_h = 0;
 
     // The render thread.
@@ -1464,7 +1465,8 @@ struct Renderer::Impl {
             if (s.texture_is_target) {
                 Target* tt = use_target(s.texture, 0, 0);
                 if (tt) {
-                    resolve(*tt);
+                    const bool reuse_scene = s.scene_sample && scene_copy == s.texture;
+                    if (!reuse_scene) resolve(*tt);
                     ti.width = s.target_texture_size[0] ? s.target_texture_size[0] : tt->w;
                     ti.height = s.target_texture_size[1] ? s.target_texture_size[1] : tt->h;
                     const u32 view = s.target_texture_psm.value_or(tt->psm);
@@ -1476,8 +1478,13 @@ struct Renderer::Impl {
                     texture_info = &ti;
                     tex_srv = tt->srv.Get();
                     texture_target = tt;
-                    if ((tt == fbt || tt == zt) && !tt->samples.tex) {
-                        if (!copy_to_scratch(*tt)) return false;
+                    if (s.scene_sample || ((tt == fbt || tt == zt) && !tt->samples.tex)) {
+                        // Overlapping distortion masks must all see the same undistorted RGB.
+                        // Keep one resolved copy even when MSAA has a separate colour surface.
+                        if (!reuse_scene) {
+                            if (!copy_to_scratch(*tt)) return false;
+                            scene_copy = s.scene_sample ? s.texture : 0;
+                        }
                         tex_srv = scratch_srv.Get();
                     }
                 }
@@ -2210,6 +2217,7 @@ struct Renderer::Impl {
         bound_frame = nullptr;
 
         // Pass 2: the commands.
+        scene_copy = 0;
         if (!list.offscreen_tick) start_timing(timing);
         u32 state_index = ~0u;
         for (size_t i = 0; i < list.commands.size(); ++i) {

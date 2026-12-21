@@ -6,6 +6,7 @@
 // GIF and no microprogram here: a transfer of GS packets is a record of where it went and who sent it.
 
 #include <array>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -184,6 +185,7 @@ struct GraphicsState {
     // renderer keeps its vertices on the GPU.
     using Ps2AllMesh = graphics::CachedMesh;
     std::unordered_map<u64, std::shared_ptr<const Ps2AllMesh>> ps2all_cache;
+    std::deque<u64> ps2all_order;
     // Skinning (V-PS2ALL-SKIN): the atomic whose bone matrices RenderWare's skin set-up 0x0046b510 last put in the matrix
     // cache (observed), a serial of those set-ups, and where the last set's matrices went in the draw list's bone pool (the
     // list's generation tells whether they are still there). The bone buffer is reused.

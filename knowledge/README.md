@@ -987,10 +987,16 @@ in one pass. A checkout with older generated sources gets the split after the ne
 
 A function qualifies if any entry or block counter reaches 10,000 in one training run. Counting loops
 includes expensive functions with few calls. `Build.cmd pgo` trains on all five benchmark scenes.
-Without a local profile the build uses [the measured counts](guest_hot.tsv) from the same scenarios
-on the supported US build. This table records only function addresses and maximum counts. To reproduce
-it, run `llvm-profdata show --counts --function=@guest@@ --value-cutoff=10000 data/local/pgo/p3fes.profdata`
-after training and take the maximum of the entry and block counts for each guest address.
+The release optimizer combines the local list with [the reference counts](guest_hot.tsv). The
+reference includes those five scenarios and 213 additional functions measured on the
+[Thebel route through an All-Out Attack](frame_rate.md#thebel-battles-and-all-out-attack).
+The five scenarios stop before combat, so using only local counts left the effects loops unoptimized.
+The combined reference selects 1,203 functions. The clean timings below predate that addition.
+
+To reproduce the list, use `llvm-profdata show --counts --function=@guest@@ --value-cutoff=10000`
+on the training profile and take the maximum of each function's entry and block counts. Run the
+instrumented tool separately with the Thebel inputs through frame 10700 at the original rate,
+merge that run's raw profile separately, then add qualifying addresses absent from the first list.
 
 The clean timings below include Visual Studio environment setup, CMake configuration, shader compilation,
 the generated CPU checks, all game functions and both executables. Each run started in a new empty build

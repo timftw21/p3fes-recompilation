@@ -149,6 +149,7 @@ struct GsState {
     u8 fog_colour[3] = {};
     Handle texture = 0, palette = 0; // a texture handle, or a render target handle when texture_is_target
     bool texture_is_target = false;  // the texture is a render target read as a texture (a frame or depth buffer)
+    bool scene_sample = false;      // share the scene before the first distortion pass in this display step
     // A render target read as a texture: the texture's size (TEX0's TW and TH, a camera texture raster's own size, read
     // from the target's top left corner); 0: the target's whole size.
     u16 target_texture_size[2] = {0, 0};

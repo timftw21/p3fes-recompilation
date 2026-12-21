@@ -553,6 +553,10 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   colour, Im3D, fills) still copy. A DrawCached draw equals the DrawMesh
   `DrawList::resolve_cached` makes of it (`run --selftest render` compares
   them). The key is not stable between builds and nothing stores it.
+  At 20,000 entries the recorder retires the oldest insertion on each miss. Animated
+  meshes during an All-Out Attack filled the old cache twice in 20 ticks at 120 fps.
+  Freeing every mesh at once stalled the EE thread and evicted the static stage with
+  the animated effects. Queued lists keep their own references until rendering finishes.
 - **G-RW-IM3D** The pipeline whose callback set is {0x004a26d0, 0x004a2780,
   0x004a2790, 0x004a2ba0} (the tables at 0x006b5060 and 0x006b50f0) is
   RenderWare's immediate mode 3D. Its object set-up 0x004a2560 takes the

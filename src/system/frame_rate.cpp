@@ -1,6 +1,7 @@
 #include "system/frame_rate.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 #include "cpu/guest.h"
@@ -31,23 +32,33 @@ bool continuous(u32 task, u32 function) {
     switch (function) {
     case 0x00111610: // Maestro states 0..3 load and prepare the artwork. Only state 4 draws it.
         return rd32(rd32(task + 0x3c)) == 4;
+    case 0x001ef7f0: { // results layout only while a slide is active (0x235010)
+        const u32 panel = rd32(0x007d2cf0 - 0x49e0);
+        return panel && (rd32(panel) & 3) == 3 && rd32(panel + 0x2668) < 10;
+    }
     case 0x0041e830: // run the visual tail only (emit_function.cpp), once the window exists
         return rd32(rd32(task + 0x3c) + 0x3ac) != 0;
+
     case 0x001a8db0: // queue EPL before its render passes
     case 0x001ad2f0: // collision solver
     case 0x001d5220: // camera follows the integrated position
     case 0x001d5f90: // camera return
     case 0x001e05b0: // pad task sets up the character's heading and motion clip
     case 0x001e13f0: // rotate the character
+    case 0x001fd890: // battle panel
     case 0x00265dc0: // opening and title animation
+    case 0x0027cc30: // battle paths and camera, without the turn and command scripts
+    case 0x003a8440: // message panel and cursor only
+    case 0x003bccb0: // scene transforms only
     case 0x00421330: // save window animation
         return true;
+
     case 0x0010a5a0: // AFS
     case 0x0010a860: // Sofdec
     case 0x00119aa0: case 0x0011b0b0: // menu sprite and portrait loaders
     case 0x00188690: case 0x001923b0: case 0x001927b0: // startup and file loading
-    case 0x003a8440: // message update
     case 0x003c89a0: // message assist
+    case 0x003cfe50: // portrait bank loads and commands
         return false;
     default: {
         const u32 priority = rd32(task + 0x20);
@@ -101,7 +112,7 @@ struct FrameRate::Journal {
     static constexpr u32 count = (layout::kRamSize + layout::kScratchpadSize + layout::kVu0MicroSize +
                                    layout::kVu0DataSize) / block;
     std::unique_ptr<u8[]> saved = std::make_unique_for_overwrite<u8[]>(count * block);
-    std::array<bool, count> dirty{};
+    std::array<u32, count> saved_block{};
     std::array<u32, count> touched;
     u32 used = 0;
 
@@ -118,9 +129,9 @@ struct FrameRate::Journal {
     }
     void save(u32 address) {
         const u32 i = index(address);
-        if (i == count || dirty[i]) return;
+        if (i == count || saved_block[i]) return;
         address &= ~(block - 1);
-        dirty[i] = true;
+        saved_block[i] = used + 1;
         touched[used] = address;
         std::memcpy(saved.get() + used++ * block, guest_ptr(address), block);
     }
@@ -128,15 +139,76 @@ struct FrameRate::Journal {
         while (used) {
             const u32 address = touched[--used];
             std::memcpy(guest_ptr(address), saved.get() + used * block, block);
-            dirty[index(address)] = false;
+            saved_block[index(address)] = 0;
         }
     }
     static inline Journal* active = nullptr;
     static void store(u32 address, u32 bytes, u32, u32) {
+        // Most guest stores hit a block saved earlier in this same display pass.
+        if (address < layout::kRamSize && bytes <= block - address % block && active->saved_block[address / block])
+            return;
         const u64 end = u64{address} + bytes;
         for (u64 a = address & ~(block - 1); a < end; a += block) active->save(static_cast<u32>(a));
     }
 };
+
+// The journal holds the starting values even when a controller has written a
+// component several times while evaluating the current keyframe.
+u32 FrameRate::previous_word(u32 address) {
+    const auto& j = *Journal::active;
+    const u32 i = Journal::index(address);
+    if (i == Journal::count || (address & 3)) return rd32(address);
+    const u32 slot = j.saved_block[i];
+    if (!slot) return rd32(address);
+    u32 value;
+    std::memcpy(&value, j.saved.get() + (slot - 1) * Journal::block + address % Journal::block, sizeof(value));
+    return value;
+}
+
+void motion::battle_pose(u32 unit, bool camera) {
+    const float phase = cpu::g_frame_fraction;
+    if (phase == 1.f) return;
+    if (camera) {
+        unit = rd32(0x007d2cf0 - 0x4904);
+        if (rd32(unit + 0xf8) <= 1) return; // first frame of a new shot
+    }
+    const u32 pos = unit + (camera ? 0xbc : 4), rot = unit + (camera ? 0xc8 : 0x1c);
+    const auto previous = [](u32 a) { return cpu::as<float>(FrameRate::previous_word(a)); };
+    // The battle effects pass can move a unit after its model was placed
+    // (0x27f650). Flag 0x04 remains set until the next transform at 0x286838.
+    // Start from the model's translation, removing the offset added at 0x286958.
+    const bool pending = !camera && (FrameRate::previous_word(unit + 0x98) & 6) == 6;
+    const u32 model = pending ? rd32(unit + 0x9f4) : 0;
+    const auto sample = [&](u32 a, float start) {
+        const float end = guest_read<float>(a);
+        if (start != end) guest_write(a, start + (end - start) * phase);
+    };
+    for (u32 i = 0; i < 12; i += 4) {
+        const float start = model ? previous(model + 0x30 + i) - previous(unit + 0x10 + i) : previous(pos + i);
+        sample(pos + i, start);
+    }
+    if (camera) sample(unit + 0xd8, previous(unit + 0xd8));
+    // Quaternions q and -q describe the same rotation. Take the short arc,
+    // then restore unit length before the game's quaternion-to-matrix code.
+    float dot = 0;
+    bool changed = false;
+    for (u32 i = 0; i < 16; i += 4) {
+        const float a = previous(rot + i), b = guest_read<float>(rot + i);
+        dot += a * b;
+        changed |= a != b;
+    }
+    if (!changed) return;
+    float q[4], norm = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 a = rot + 4 * i;
+        q[i] = previous(a) * (1.f - phase) + guest_read<float>(a) * (dot < 0 ? -phase : phase);
+        norm += q[i] * q[i];
+    }
+    if (norm > 0) {
+        const float scale = 1.f / std::sqrt(norm);
+        for (u32 i = 0; i < 4; ++i) guest_write(rot + 4 * i, q[i] * scale);
+    }
+}
 
 u32 motion::camera_turn(u32 degrees) {
     const u32 applied = cpu::frame_step(degrees);
@@ -172,6 +244,27 @@ u32 motion::transition_phase(u32 phase, u32 clip) {
     const u32 step = cpu::fastf::div(one, std::bit_cast<u32>(static_cast<float>(duration)), flags);
     const u32 advanced = cpu::fastf::add(phase, cpu::frame_step(step), flags);
     return std::bit_cast<float>(advanced) > 1.f ? one : advanced;
+}
+
+// The bank resets age to zero on the last step and may immediately accept another
+// command. Save the age used by its opacity setter, including that last step.
+void motion::portrait_clock(u32 bank) {
+    auto& rate = services().frame_rate;
+    const u16 slot = guest_read<u16>(bank + 8);
+    if (slot >= rate.portraits.size()) return;
+    rate.portraits[slot] = {graphics_state().presents + 1, guest_read<u16>(bank), guest_read<u16>(bank + 0x10),
+                           guest_read<u16>(bank + 2) == 2};
+}
+
+void FrameRate::Portrait::sample(u32 slot, float fraction) const {
+    // 0x003cfb50 slides 32 pixels over five ticks on entry and fades in both
+    // directions. Bit 5 suppresses the slide and bit 8 selects the left side.
+    if (!age || age > 5) return;
+    const u32 sprite = 0x007e2680 + slot * 0x670;
+    const float progress = (age - 1.f + fraction) / 5.f;
+    guest_write<u8>(sprite + 0x523, static_cast<u8>(255.f * (entering ? progress : 1.f - progress)));
+    if (entering && !(flags & 0x20))
+        guest_write<float>(sprite + 0xc, flags & 0x100 ? -158.f + 32.f * progress : 288.f - 32.f * progress);
 }
 
 bool motion::shadow_pose(u32 model) {
@@ -355,7 +448,7 @@ bool FrameRate::draw_step(const cpu::Context& start, float fraction) {
         };
         // Some visual updates run *after* the layer that consumes them. On a display
         // step, evaluate the active clock once before its first draw.
-        u32 date_update = 0, fade_update = 0;
+        u32 date_update = 0, fade_update = 0, field_event = 0;
         const auto update_before_draw = [&](u32 task, u32 function, u32 priority) -> u32 {
             for (u32 next = rd32(task + 0x40); next && rd32(next + 0x20) <= priority; next = rd32(next + 0x40)) {
                 if (rd32(next + 0x34) != function) continue;
@@ -377,12 +470,20 @@ bool FrameRate::draw_step(const cpu::Context& start, float fraction) {
                 present_step(g);
                 return true;
             }
-            if (task == date_update || task == fade_update || !continuous(task, target)) {
+            // The field event normally projects the player before RenderWare has
+            // synchronized the view. Use the same camera as the model on display steps.
+            if (target == 0x001c8620) field_event = task;
+            if (task == date_update || task == fade_update || task == field_event || !continuous(task, target)) {
                 task = rd32(task + 0x40);
                 continue;
             }
             if (target == 0x00183410 && !date_update) date_update = update_before_draw(task, 0x001832c0, 7381);
             if (target == 0x00111610 && !fade_update) fade_update = update_before_draw(task, 0x0011ea20, 6335);
+            if (target == 0x001dcb60 && field_event && rd32(rd32(task + 0x3c))) dispatch(field_event);
+            if (target == 0x001993a0) {
+                for (u32 slot = 0; slot < portraits.size(); ++slot)
+                    if (portraits[slot].tick == g.presents) portraits[slot].sample(slot, fraction);
+            }
             u32 previous = rd32(task + 0x44);
             dispatch(task);
             if (c.gpr[2].lo) {
