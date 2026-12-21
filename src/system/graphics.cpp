@@ -1395,10 +1395,14 @@ void rw_im2d_render_primitive(Context& c) {
         const u32 room = rd32(rd32(menu + 0x24) + 0x0C);
         if (rd32(room) & 2) draw.b = u32(graphics::DrawSpace::Controls);
         else if (rd32(room + 8) == 9) draw.b = u32(graphics::DrawSpace::Centered);
+    } else if (function == 0x0041'EB50 && g.rw_state.textured) {
+        // Keep the file selector's heading and numbers with the rows even when their
+        // boxes stop touching during animation. Leave the screen fill and bands alone.
+        draw.b = u32(graphics::DrawSpace::Centered);
     } else if (function == 0x003E'0870) draw.b = u32(graphics::DrawSpace::Controls);
-    else if (function == 0x0040'12C0) {
-        // Each sprite travels along a separate background ribbon. Map its centre with the
-        // ribbon and keep the lettering at the original size throughout the animation.
+    else if (function == 0x001D'CB60 || function == 0x0040'12C0) {
+        // Both layers of a field icon share the projected centre above the character.
+        // Shop lettering follows its ribbon the same way. Keep the sprite size fixed.
         draw.b = u32(graphics::DrawSpace::Projected);
         draw.c = std::bit_cast<u32>((v[0].x + v[3].x) * 0.5f);
     }

@@ -465,6 +465,12 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
     centre. All pieces of the marker and its gauge use that centre, including
     when the camera moves. The loop advances at 0x00243a18. The name banner
     after it uses the ordinary HUD layout. Observed on Thebel 2F.
+  - Field icons (task 0x001dcb60) use the camera projection at 0x001dd530
+    for both the player prompt (0x001cd4f0) and markers attached to character
+    models (0x001dcc60). The strips drawn at 0x001dd36c and 0x001dd3b0 share
+    a centre even as the second changes size. Map the midpoint of opposite
+    corners 0 and 3 across the full display and keep offsets from that point
+    in game pixels.
   - The movie manager 0x0010a860 issues a four-vertex strip through the
     primitive slot (return address 0x0010b75c). Identifying it at the draw
     also covers repeated pictures and aspect changes between uploads (M-DRAW).
@@ -479,6 +485,12 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
     on one element, as with the minimap and its markers, so task boundaries
     alone do not separate them. The calendar transition runs in 0x00184f00, distinct from
     the date in the corner of the HUD (0x00183410).
+  - The file selector task 0x0041eb50 draws the vertical LOAD DATA heading,
+    the file numbers and the rows as a single menu. During a load, the heading
+    strips at x = 18 and 48 and the numbers at x = 86 can switch between left
+    and centre as the list and confirmation window animate. Keep the task's
+    textured strips centred together. Its untextured fill and bands still
+    extend to the display edges.
   - The Velvet Room task 0x003d0400 gets the menu at gp − 0x466c and calls
     0x003c5460 to follow its +0x24 pointer and then +0x0c to the room state.
     The switch at 0x003d2244 reads state +8. The card menu enters phase 9 at
