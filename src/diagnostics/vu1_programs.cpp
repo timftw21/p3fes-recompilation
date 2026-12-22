@@ -235,6 +235,131 @@ bool check_brush(const Code& code, u32 count, render::vu1::Path path, JsonWriter
     return true;
 }
 
+// PS2fill expands a batch in place, from its last vertex down to the first at TOP. The loop tests the output address in the pair
+// after it is lowered, where a branch still sees the old one: a machine that shows it the new one leaves the first vertex.
+bool check_fill_batch(const Code& code, u32 count, JsonWriter& out) {
+    u32 start = count, stop = count;
+    for (u32 i = 0; i < count && stop == count; ++i) {
+        const auto p = vu::decode(u32(code[i]), u32(code[i] >> 32));
+        if (start == count && p.lower == vu::Lower::LQ && (p.lower_word & 0xffff) == 975) start = i;
+        if (start < i && p.lower == vu::Lower::JR) stop = i;
+    }
+    out.field("batch_entry", start);
+    if (stop >= count || stop - start > 160) return false;
+    constexpr u32 top = 512, vertices = 3;
+    Fixture m(code);
+    auto& r = m.registers();
+    r.vi[2] = top, r.vi[3] = vertices, r.vi[4] = top + 2*(vertices-1), r.vi[5] = top + 3*(vertices-1);
+    const graphics::FillBrush brush{{2, 0.5f, 0.125f, 0.25f},
+        {{40, 64, 32, 32}, {32, 16, 16, 0}, {80, 96, 64, 48}, {16, 32, 32, 0}},
+        {{0, 0}, {1, 0}, {0, 1}, {1, 0}}};
+    m.put(975, 2, 0.5f, 10, 8);
+    m.put(984, 2, 0.5f, 0.125f, 0.25f);
+    for (u32 i = 0; i < 4; ++i) {
+        const float* c = brush.colour[i];
+        m.put(976+i, c[0], c[1], c[2], c[3]);
+        m.put(980+i, brush.uv[i][0], brush.uv[i][1], 0, 0);
+    }
+    for (u32 i = 0; i < vertices; ++i) {
+        m.put(top + 2*i, 4.0f + 2*i, 3 + 0.5f*i, 0, 0);
+        m.put(top + 2*i + 1, 0, 1, 4, 0);
+    }
+    m.run_program(start, stop);
+    if (m.next_pc() != stop || !m.last_problem().empty()) return false;
+    for (u32 i = 0; i < vertices; ++i) {
+        const auto v = render::vu1::ps2fill_vertex(brush, {4.0f + 2*i, 2.5f + 0.5f*i, 10}, render::vu1::Path::Fill);
+        const float expected[] = {v.x, v.y, v.z, 0, v.u, v.v, 0, 0, v.r, v.g, v.b, v.a};
+        for (u32 k : {0u,1u,2u,4u,5u,8u,9u,10u,11u}) {
+            const float got = m.get(top + 3*i + k/4, k%4);
+            if (!(std::abs(got - expected[k]) < 0.001f)) {
+                out.field("batch_error", std::format("vertex {} component {} model {} VU {}", i, k, expected[k], got));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The perspective quad tanks start a corner's division before they multiply the last one's texture coordinates by Q: only a
+// machine that stalls no longer than VU1 gives each corner its own 1 / w.
+bool check_quad_st(const Code& code, u32 count, JsonWriter& out) {
+    const auto decode = [&](u32 i) { return vu::decode(u32(code[i]), u32(code[i] >> 32)); };
+    u32 start = 0, stop = 0, divisions = 0;
+    while (start < count && !(decode(start).lower == vu::Lower::LQ && (decode(start).lower_word & 0x01ff'07ff) == 0x01cc'0001))
+        ++start; // lq.xyz vf12, 1(vi): the first corner's position
+    for (u32 i = start, scaled = 0; i < count && i < start + 40 && !stop; ++i) {
+        divisions += decode(i).lower == vu::Lower::DIV;
+        if (decode(i).upper == vu::Upper::MULq && ++scaled == 2) stop = i;
+    }
+    if (!stop || divisions != 2) return true; // the parallel programs divide nothing
+    out.field("quad_entry", start);
+    Fixture m(code);
+    auto& r = m.registers();
+    const auto set = [&](u32 reg, float x, float y, float z, float w) {
+        const float v[] = {x, y, z, w};
+        std::memcpy(r.vf[reg], v, sizeof(v));
+    };
+    // The matrix rows, in the registers vf12's fields are multiplied by: x and y as they are, w is z.
+    for (u32 i = start; i < stop; ++i) {
+        const auto p = decode(i);
+        const u32 row = (p.upper_word >> 11) & 31;
+        if (p.lower == vu::Lower::DIV && ((p.lower_word >> 11) & 31)) // a dividend of one from the constants
+            r.vf[(p.lower_word >> 11) & 31][(p.lower_word >> 21) & 3] = std::bit_cast<u32>(1.0f);
+        if (((p.upper_word >> 16) & 31) != 12) continue;
+        if (p.upper == vu::Upper::MADDAbc && p.upper_bc == 0) set(row, 1, 0, 0, 0);
+        if (p.upper == vu::Upper::MADDAbc && p.upper_bc == 1) set(row, 0, 1, 0, 0);
+        if (p.upper == vu::Upper::MADDbc && p.upper_bc == 2) set(row, 0, 0, 1, 1);
+    }
+    r.vi[(decode(start).lower_word >> 11) & 15] = 100;
+    m.put(101, 1, 1, 2, 0), m.put(104, 1, 1, 8, 0);
+    m.put(102, 0.5f, 0.25f, 0, 0), m.put(105, 0.5f, 0.25f, 0, 0);
+    m.run_program(start, stop + 1);
+    const u32* st = r.vf[(decode(stop).upper_word >> 6) & 31];
+    const float s = std::bit_cast<float>(st[0]), t = std::bit_cast<float>(st[1]), q = std::bit_cast<float>(st[2]);
+    if (m.next_pc() == stop + 1 && m.last_problem().empty() && s == 0.25f && t == 0.125f && q == 0.5f) return true;
+    out.field("quad_error", std::format("the first corner's STQ is {} {} {}, not 0.25 0.125 0.5", s, t, q));
+    return false;
+}
+
+// The programs with face tests find a triangle's side in the MAC flags of an OPMSUB, read by an FMAND four pairs later: the
+// first cycle they can be seen, and the last before the next operation's.
+bool check_face_flags(const Code& code, u32 count, JsonWriter& out) {
+    const auto decode = [&](u32 i) { return vu::decode(u32(code[i]), u32(code[i] >> 32)); };
+    u32 sites = 0;
+    u64 random = 0x9e37'79b9'7f4a'7c15ull;
+    const auto next = [&] { return random ^= random << 13, random ^= random >> 7, random ^= random << 17, u32(random >> 32); };
+    for (u32 i = 0; i + 4 < count; ++i) {
+        const auto cross = decode(i), test = decode(i + 4);
+        if (cross.upper != vu::Upper::OPMSUB || test.lower != vu::Lower::FMAND) continue;
+        // Straight code up to here, for the stalls the pairs before it cause.
+        u32 start = i;
+        while (start && i - start < 16 && !vu::lower_is_branch(decode(start - 1).lower) &&
+               !(start > 1 && vu::lower_is_branch(decode(start - 2).lower)))
+            --start;
+        ++sites;
+        const u32 reg = (cross.upper_word >> 6) & 31, it = (test.lower_word >> 16) & 15, is = (test.lower_word >> 11) & 15;
+        for (u32 n = 0; n < 8; ++n) {
+            Fixture before(code);
+            auto& r = before.registers();
+            for (u32 v = 1; v < 32; ++v)
+                for (u32& lane : r.vf[v]) lane = std::bit_cast<u32>((float(next() % 2000) + 0.5f) / 100 - 10);
+            r.vu_q = std::bit_cast<u32>(0.5f);
+            for (u32 v = 1; v < 16; ++v) r.vi[v] = u16(64 * v);
+            r.vi[is] = 0x20; // the sign of z
+            Fixture after = before;
+            before.run_program(start, i + 1);
+            after.run_program(start, i + 5);
+            const u32 want = (before.registers().vf[reg][2] >> 31) * 0x20;
+            if (after.next_pc() == i + 5 && after.registers().vi[it] == want) continue;
+            out.field("face_error", std::format("pair {}: the test read {:#x}, the cross product's sign is {:#x}", i + 4,
+                                                u32(after.registers().vi[it]), want));
+            return false;
+        }
+    }
+    out.field("face_flag_sites", sites);
+    return true;
+}
+
 // Both line and triangle Im2D batches have an XY offset and a colour scale.
 // Check the STQ and integer conversion common to the fogged and plain variants.
 bool check_im2d(const Code& code, u32 count, JsonWriter& out) {
@@ -387,7 +512,8 @@ void describe(render::vu1::Program program, JsonWriter& out) {
     out.end_array();
     const char* checks = "identity";
     if (program.ps2all()) checks = program.effect() ? "identity, lights, material" : "identity, lights";
-    if (program.brush()) checks = "identity, brush";
+    if (program.ps2all() && program.face_tests) checks = program.effect() ? "identity, lights, material, face flags" : "identity, lights, face flags";
+    if (program.brush()) checks = path == Path::Fill ? "identity, brush, batch" : "identity, brush";
     if (path == Path::Im2D) checks = "identity, Im2D";
     if (path == Path::Particle || path == Path::Sprite || path == Path::RotatedSprite) checks = "identity, particle";
     out.field("checks", checks);
@@ -495,6 +621,7 @@ bool inspect_vu_programs(const ee::Analysis& a, const fs::path& knowledge, JsonW
             ++checked;
             out.field("lighting_entry", loop);
             if (!loop || !check_lights(code, loop, out)) ok = false;
+            if (path.face_tests && !check_face_flags(code, count, out)) ok = false;
         }
         using render::vu1::Path;
         if (path.path == Path::UV || path.path == Path::DualUV) {
@@ -513,6 +640,7 @@ bool inspect_vu_programs(const ee::Analysis& a, const fs::path& knowledge, JsonW
         if (path.brush()) {
             ++brushes;
             if (!check_brush(code, count, path.path, out)) ok = false;
+            if (path.path == Path::Fill && !check_fill_batch(code, count, out)) ok = false;
         }
         if (path.path == Path::Im2D) {
             ++im2d;
@@ -521,6 +649,7 @@ bool inspect_vu_programs(const ee::Analysis& a, const fs::path& knowledge, JsonW
         if (path.path == Path::Particle || path.path == Path::Sprite || path.path == Path::RotatedSprite) {
             ++particles;
             if (!check_particle(code, count, path, out)) ok = false;
+            if (path.path == Path::Particle && !check_quad_st(code, count, out)) ok = false;
         }
         failures += !ok;
         out.field("ok", ok).end_object();

@@ -9,6 +9,12 @@
 
 namespace p3fes::ui {
 
+static bool same_volume(const fs::path& a, const fs::path& b) {
+    wchar_t first[MAX_PATH + 1], second[MAX_PATH + 1];
+    return GetVolumePathNameW(a.c_str(), first, MAX_PATH + 1) && GetVolumePathNameW(b.c_str(), second, MAX_PATH + 1) &&
+           CompareStringOrdinal(first, -1, second, -1, TRUE) == CSTR_EQUAL;
+}
+
 void Installer::worker(fs::path source) {
     size_t step = 0;
     const auto advance = [&](double progress) {
@@ -29,10 +35,11 @@ void Installer::worker(fs::path source) {
             fail("This location already exists. Choose another folder. Your existing files will be left alone.");
         const auto parent = destination_.parent_path();
         fs::create_directories(parent);
-        if (fs::space(parent).available < supported::kIsoSize + (256ull << 20))
-            fail("Please choose a drive with at least 5 GB free.");
-        if (fs::space(root).available < (1ull << 30))
-            fail("Setup needs 1 GB of temporary space on the Windows drive.");
+        constexpr u64 kGame = supported::kIsoSize + (256ull << 20), kTemporary = 1ull << 30;
+        if (same_volume(parent, root) && fs::space(parent).available < kGame + kTemporary)
+            fail("Setup needs 6 GB free on this drive: 5 GB for the game and 1 GB of temporary space.");
+        if (fs::space(parent).available < kGame) fail("Please choose a drive with at least 5 GB free.");
+        if (fs::space(root).available < kTemporary) fail("Setup needs 1 GB of temporary space on the Windows drive.");
         setup::Staging stage(parent);
         setup::Staging workspace(root);
         options_.target_folder = stage.path / supported::kGameFolder;

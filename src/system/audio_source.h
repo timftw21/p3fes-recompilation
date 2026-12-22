@@ -23,6 +23,11 @@ void set_audio_source(AudioPullFn pull, void* user);
 // buffer's worth of silence at most).
 void pull_audio(float* interleaved, int frames);
 
+// The EE thread, once a blank, with how many frames the mix is behind: once no device has pulled for half a second
+// (none is open, or it stopped), this mixes what nobody hears until one pulls again. So commands never pile up, and a
+// device opened later finds the sound where the game is.
+void pull_unheard(u64 behind);
+
 // True when a source is connected.
 bool audio_source_connected();
 

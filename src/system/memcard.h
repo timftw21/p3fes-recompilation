@@ -26,6 +26,7 @@ u64 used_clusters(const fs::path& card);
 u64 free_clusters(const fs::path& card);
 u64 directory_clusters(const fs::path& directory, unsigned extra_entries = 0);
 bool linked_entry(const fs::path& path);
+// Replaces a file's contents in one step, its data on the disk first; the file keeps its creation time.
 void replace_contents(const fs::path& card, const fs::path& target, std::span<const u8> data);
 struct EntryTimes { system::DateTime created, modified; };
 EntryTimes entry_times(const fs::path& path, int offset_minutes = 0);
@@ -40,6 +41,10 @@ public:
     fs::path path;
     bool keep = false;
 };
+// Puts back the saves a program that ended in the middle of a replacement had moved out of the cards in `cards` (the
+// folder that holds slot1 and slot2), and removes its staging folders. Never replaces a save the card has, and leaves
+// the folders of a program that is still running alone (M-RECOVER). Does not throw for a folder it cannot handle.
+void recover_saves(const fs::path& cards);
 
 // A save as the overlay lists it.
 struct SaveInfo {
@@ -59,6 +64,7 @@ std::string icon_sys_title(std::span<const u8> icon_sys);
 std::string shift_jis_to_utf8(std::span<const u8> text);
 
 // ---- .psu ----
+// The times are the card's own: Japan time (M-PSU-TIME).
 struct PsuFile {
     std::string name;
     std::vector<u8> data;

@@ -41,6 +41,9 @@ static_assert(SDL_SCANCODE_A == input::sdl::kA && SDL_SCANCODE_W == input::sdl::
               SDL_SCANCODE_F == input::sdl::kF && SDL_SCANCODE_R == input::sdl::kR &&
               SDL_SCANCODE_D == input::sdl::kD && SDL_SCANCODE_S == input::sdl::kS &&
               SDL_SCANCODE_SPACE == input::sdl::kSpace);
+static_assert(SDL_SCANCODE_ESCAPE == input::sdl::kEscape && SDL_SCANCODE_F1 == input::sdl::kF1 &&
+              SDL_SCANCODE_F3 == input::sdl::kF3 && SDL_SCANCODE_F9 == input::sdl::kF9 &&
+              SDL_SCANCODE_F10 == input::sdl::kF10 && SDL_SCANCODE_F11 == input::sdl::kF11);
 
 void InputDevice::init() { open_first(); }
 

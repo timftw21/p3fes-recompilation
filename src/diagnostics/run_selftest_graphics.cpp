@@ -28,6 +28,10 @@
 using namespace p3fes::cpu;
 using namespace p3fes::system;
 
+namespace p3fes::system::natives {
+graphics::GsState rw_draw_state(GraphicsState& g); // system/graphics.cpp
+}
+
 namespace p3fes {
 
 namespace {
@@ -374,13 +378,15 @@ void renderware(Context& c) {
     };
     set_state(1, texture);
     set_state(3, 3), set_state(4, 1);
+    wr64(0x007D'2CF0 - 0x4298, 1); // the CLAMP_1 image the driver's setter leaves for these two (G-RW-CLAMP)
     set_state(8, 0), set_state(6, 1);
     set_state(10, 5), set_state(11, 6); // source alpha over inverse source alpha
     set_state(9, 2);
     set_state(0x40, 1); // a state the table does not map
     const graphics::GsState& s = g.rw_state;
     g_trace.values[0] = s.texture;
-    g_trace.values[1] = s.wrap_s * 10 + s.wrap_t;
+    const graphics::GsState drawn = natives::rw_draw_state(g);
+    g_trace.values[1] = drawn.wrap_s * 10 + drawn.wrap_t;
     g_trace.values[2] = s.depth_mask ? 1 : 0;
     g_trace.values[3] = s.blend ? 1 : 0;
     g_trace.values[4] = s.blend_a * 1000 + s.blend_b * 100 + s.blend_c * 10 + s.blend_d;
@@ -553,6 +559,57 @@ void ps2all(Context& c) {
         g_trace.values[9] = l.position[2] == -2 && l.position[3] == 0.25f && l.axis[2] == 1 &&
                             l.axis[3] == -0.5f && l.colour[0] == 0.5f;
     }
+    // An unevenly scaled atomic: the programs take the light through the LTM's inverse and scale it by the reciprocal length of
+    // the inverse's at row (V-PS2ALL-LIGHT-SCALE), and the light's direction is used as it is.
+    const u32 world = kA + 0x1000, sun = kA + 0x1100, sun_frame = kA + 0x1200, normals = kA + 0x1300;
+    for (u32 i = 0; i < 3; ++i) wf(frame + 0x50 + 20*i, i == 0 ? 2.0f : i == 1 ? 4.0f : 0.5f);
+    wr32(0x0096'0074, world), wr32(world + 0x3C, sun + 0x34), wr32(sun + 0x34, world + 0x3C);
+    wr32(sun, 0x00010103), wr32(sun + 4, sun_frame), wf(sun + 0x18, 1), wf(sun_frame + 0x74, -2);
+    // Normals as the instancer stores them: the low byte of the integer part of n * 127, however large n is.
+    wr32(target + 0x18, normals);
+    wf(normals, 1.0f), wf(normals + 4, -0.5f), wr32(normals + 8, 0x4242'FF35); // 48.749 * 127 = 6191 = 0x182f
+    wr32(normals + 12, 0x53AE'0000), wr32(normals + 16, 0xEEEF'0000);          // too large for an integer: -1 and 0
+    natives::rw_probe_4a0e00(c);
+    {
+        const auto& t = g.list.meshes.back();
+        const float* n = &g.list.normals[size_t{g.list.commands.back().c} * 3];
+        // The strip's last vertex stays last (2), so an odd triangle starts with 1 and 0.
+        const float* n1 = n, * n0 = n + 3;
+        g_trace.values[10] = t.normal_matrix[0] == 0.25f && t.normal_matrix[5] == 0.125f && t.normal_matrix[10] == 1.0f &&
+                             t.light_direction[0][1] == -2.0f && t.light_colour[0][0] == 0.5f && t.ambient[3] == 1.0f;
+        g_trace.values[11] = n0[0] == 127 / 128.0f && n0[1] == -63 / 128.0f && n0[2] == 47 / 128.0f && n1[0] == -1 / 128.0f &&
+                             n1[1] == 0;
+    }
+    // Neither lit nor prelit: the instancer's black with alpha 1.
+    wr32(geometry + 8, 0x43);
+    natives::rw_probe_4a0e00(c);
+    g_trace.values[12] = g.list.meshes.back().lit == 0 && g.list.vertices.back().r == 0 && g.list.vertices.back().a == 128;
+    // A material with the dual effect on a geometry with one coordinate set (V-PS2ALL-MATFX): a second draw of the same
+    // coordinates with the effect's texture and its slot's ALPHA and TEST.
+    constexpr u32 kGpValue = 0x007D'2CF0;
+    const u32 uv = kA + 0x1400, base = kA + 0x1500, dual = kA + 0x1600, fx = kA + 0x1700, rasters = kA + 0x1800;
+    for (u32 i = 0; i < 2; ++i) {
+        const u32 r = rasters + 0x100*i;
+        wr32(r, r), wr32(r + 0x0C, 4), wr32(r + 0x10, 4), wr32(r + 0x14, 32), wr8(r + 0x20, 4), wr8(r + 0x23, 5);
+        wr32(i ? dual : base, r);
+    }
+    for (u32 i = 0; i < 4; ++i) wf(uv + 8*i, 0.25f * i), wf(uv + 8*i + 4, 1);
+    wr32(kGpValue - 0x4248, 0x40), wr32(kGpValue - 0x45B8, 0x40), wr32(material + 0x40, fx), wr32(material, base);
+    wr32(fx, dual), wr32(fx + 0x80, 4), wr64(fx + 0x28, 0x44), wr64(fx + 0x30, 0x0100'0000), wr64(fx + 0x38, 0x0D);
+    wr32(kA + 0xf44, 0x6ef130), wr32(geometry + 8, 0x4F), wr32(geometry + 0x34, uv);
+    const size_t meshes = g.list.meshes.size(), vertices = g.list.vertices.size(), passes = g.ps2all_dual_passes;
+    natives::rw_probe_4a0e00(c);
+    if (g.list.meshes.size() == meshes + 2 && g.list.vertices.size() == vertices + 12) {
+        const auto& s = g.list.states.back();
+        bool same = true;
+        for (size_t i = vertices; i < vertices + 6; ++i)
+            same = same && g.list.vertices[i].u == g.list.vertices[i + 6].u && g.list.vertices[i].v == g.list.vertices[i + 6].v;
+        g_trace.values[13] = same && g.list.vertices.back().u == 0.75f && g.ps2all_dual_passes == passes + 1 && s.blend &&
+                             s.blend_a == 0 && s.blend_b == 1 && s.blend_c == 0 && s.blend_d == 1 && s.alpha_test &&
+                             s.alpha_method == 6 && s.texture == g.rasters.at(rasters + 0x100).handle &&
+                             g.list.states[g.list.states.size() - 2].texture == g.rasters.at(rasters).handle;
+    }
+    g_trace.values[14] = std::bit_cast<u32>(g.list.meshes.back().colour_unit[0]);
     finish(c);
 }
 // ---- step 5: RenderWare's Im3D bridge records the stash's vertices as a DrawMesh (G-RW-IM3D) ----
@@ -796,6 +853,106 @@ void draw2d(Context& c) {
     finish(c);
 }
 
+// What the driver decides for itself, whatever the game asked for: the texture addressing (its CLAMP_1 image), a
+// camera's dithering, a page it gives to another format, and the order, format and storage of rasters and palettes.
+void driver_state(Context& c) {
+    GraphicsState& g = gfx();
+    constexpr u32 kGpValue = 0x007D'2CF0, kClamp = kGpValue - 0x4298, kExt = 0x40;
+    const u32 verts = kC, camera = kA, raster = kA + 0x100, texture = kA + 0x200, palette = kA + 0x1000;
+    wr32(kGpValue - 0x4248, kExt);
+    const auto set_state = [&](u32 state, u32 value) {
+        args(c, state, value);
+        natives::rw_render_state_set(c);
+    };
+    for (u32 i = 0; i < 4; ++i)
+        write_vertex(verts + 0x40 * i, static_cast<float>(i & 1), static_cast<float>(i >> 1), 0, 0, 255, 255, 255, 255);
+    const auto draw = [&]() -> const graphics::GsState& {
+        args(c, 4, verts, 4);
+        natives::rw_im2d_render_primitive(c);
+        return g.list.current_state();
+    };
+    const auto clamp = [&] { // CLAMP_1 of a draw made now
+        const graphics::GsState& s = draw();
+        return u64{s.wrap_s} | u64{s.wrap_t} << 2 | u64{s.region[0]} << 4 | u64{s.region[1]} << 14 |
+               u64{s.region[2]} << 24 | u64{s.region[3]} << 34;
+    };
+    // The image is what counts: a bridge changes it with no render state call, and the setter leaves it for border (4).
+    set_state(2, 3), wr64(kClamp, 5);
+    g_trace.counters[4] = clamp();
+    wr64(kClamp, 0);
+    g_trace.counters[5] = clamp();
+    wr64(kClamp, 5), set_state(2, 4);
+    g_trace.counters[6] = clamp();
+    // A screen effect's own CLAMP_1 (0x00348ec4) holds until it is restored or an accepted state sends the image again.
+    args(c, 0x6FC'009F'C00A);
+    natives::game_set_texture_clamp(c);
+    g_trace.counters[7] = clamp();
+    natives::game_restore_texture_clamp(c);
+    g_trace.counters[8] = clamp();
+    args(c, 0);
+    natives::game_set_texture_clamp(c);
+    set_state(2, 4);
+    g_trace.counters[9] = clamp();
+    set_state(2, 3);
+    g_trace.counters[10] = clamp();
+    set_state(14, 1); // FOGENABLE
+    draw();
+    g_trace.values[7] = static_cast<u32>(g.list.vertices.back().fog);
+
+    // A camera on a 16-bit raster dithers with the driver's matrix, one on a 32-bit raster does not; a page that comes
+    // back with another format is a new target under the same handle, and one that does not stays.
+    wr32(camera + 0x60, raster);
+    wr32(raster, raster), wr8(raster + 0x20, 5), wr32(raster + 0x0C, 512), wr32(raster + 0x10, 256);
+    const auto begin = [&](u32 psm, u32 depth) {
+        wr32(raster + kExt + 8, 100u << 5 | 8u << 14 | psm << 20), wr32(raster + 0x14, depth);
+        args(c, 0, camera);
+        natives::rw_camera_begin_update(c);
+        return g.camera.frame;
+    };
+    const auto made = [&] {
+        u32 n = 0;
+        for (const graphics::Command& cmd : g.list.commands)
+            n += cmd.op == graphics::Cmd::CreateTarget && cmd.handle == g.camera.frame;
+        return n;
+    };
+    const graphics::Handle first = begin(0, 32);
+    g_trace.values[8] = draw().dither;
+    begin(0, 32);
+    g_trace.counters[0] = made();
+    const graphics::Handle second = begin(0xA, 16);
+    g_trace.counters[1] = made();
+    for (const graphics::Command& cmd : g.list.commands)
+        if (cmd.op == graphics::Cmd::CreateTarget && cmd.handle == second) g_trace.counters[2] = cmd.c;
+    const graphics::GsState& dithered = draw();
+    g_trace.values[9] = first == second && dithered.dither && dithered.dimx == 0x6071'2435'7160'3524;
+
+    // A 256-entry palette is in CSM1 order at its unlock too.
+    wr32(texture + 0x0C, 32), wr32(texture + 0x10, 32), wr32(texture + 0x14, 8), wr32(texture + 0x08, palette);
+    args(c, 0, texture, 0x2504); // PAL8 | 8888 | texture
+    natives::rw_raster_create(c);
+    args(c, 0, texture);
+    natives::rw_raster_unlock_palette(c);
+    g_trace.values[10] = g.list.commands.back().c == 256 && g.list.commands.back().reserved == graphics::kCsm1;
+    // Without a format the raster's depth decides.
+    for (const u32 depth : {32u, 24u, 16u, 8u, 4u}) {
+        wr32(texture + 0x14, depth);
+        args(c, 0, texture, 4);
+        natives::rw_raster_create(c);
+        g_trace.counters[3] = g_trace.counters[3] << 8 | g.rasters.at(texture).psm;
+    }
+    // A PSMCT24 level is stored at least 8 texels wide.
+    wr32(texture + 0x0C, 4), wr32(texture + 0x10, 4), wr32(texture + 0x14, 24), wr32(texture + 0x04, kB);
+    wr8(texture + kExt + 0x36, 1);
+    args(c, 0, texture, 0x604); // 888 | texture
+    natives::rw_raster_create(c);
+    args(c, kD, texture, 1);
+    natives::rw_raster_lock(c);
+    args(c, 0, texture);
+    natives::rw_raster_unlock(c);
+    g_trace.values[11] = g.list.commands.back().op == graphics::Cmd::Upload ? g.list.commands.back().c : 0;
+    finish(c);
+}
+
 // Sofdec's player natives against a real movie of the disc: create, start, status, the frame clock and the frame object.
 void sofdec(Context& c) {
     Services& s = *running_services();
@@ -871,7 +1028,7 @@ Outcome run_scenario(const Paths& paths, GuestFn main, u64 frame_limit = 0, std:
     Kernel kernel(options);
     ServiceOptions so;
     so.iso = g_iso;
-    so.card_directory = paths.local / "scratch_card_selftest";
+    so.card_directory = scratch_card_directory(paths.local); // one per process, so an interrupted run blocks nothing
     so.knowledge = paths.knowledge;
     so.frame_limit = frame_limit;
     so.input_script = std::move(script);
@@ -1201,6 +1358,29 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
         }
         {
             g_trace = Trace{};
+            Outcome o = run_scenario(paths, driver_state);
+            const Trace t = g_trace;
+            expect(o.exited(), "the driver state scenario ends cleanly", o.describe());
+            expect(t.counters[4] == 5 && t.counters[5] == 0 && t.counters[6] == 5,
+                   "a draw's texture addressing is the driver's CLAMP_1 image; border changes nothing (G-RW-CLAMP)",
+                   std::format("{:#x} {:#x} {:#x}", t.counters[4], t.counters[5], t.counters[6]));
+            expect(t.counters[7] == 0x6FC'009F'C00A && t.counters[8] == 5 && t.counters[9] == 0 && t.counters[10] == 5,
+                   "a screen effect's own CLAMP_1 holds until it is restored or a wrap or clamp address mode is set",
+                   std::format("{:#x} {:#x} {:#x} {:#x}", t.counters[7], t.counters[8], t.counters[9], t.counters[10]));
+            expect(t.values[7] == 255, "an Im2D vertex carries no fog (G-IM2D-FOG)", std::format("{}", t.values[7]));
+            expect(t.values[8] == 0 && t.values[9] == 1,
+                   "a camera on a 16-bit raster dithers with the driver's matrix, on 32 bits it does not (G-RW-DITHER)");
+            expect(t.counters[0] == 1 && t.counters[1] == 2 && t.counters[2] == 0xA,
+                   "a page that comes back as a camera texture of another format is made again under its handle",
+                   std::format("{} {} {:#x}", t.counters[0], t.counters[1], t.counters[2]));
+            expect(t.values[10] == 1, "a 256-entry palette is uploaded in CSM1 order at its unlock (G-RW-PAL-CSM1)");
+            expect(t.counters[3] == 0x00'01'02'13'14, "a texture raster without a format gets it from its depth",
+                   std::format("{:#x}", t.counters[3]));
+            expect(t.values[11] == 8, "a PSMCT24 level is at least 8 texels wide", std::format("{}", t.values[11]));
+            flush();
+        }
+        {
+            g_trace = Trace{};
             Outcome o = run_scenario(paths, sofdec);
             const Trace t = g_trace;
             expect(o.exited(), "the Sofdec player scenario ends cleanly", o.describe());
@@ -1238,7 +1418,7 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
                    "the mesh's transform is the frame's LTM times the camera's view matrix, with the camera's projection "
                    "constants and raster size and the material colour as a factor");
             expect(std::abs(std::bit_cast<float>(t.values[5]) - 128.0f * 128.0f / 255.0f) < 1e-3f &&
-                       std::bit_cast<float>(t.values[6]) == -5.0f,
+                       std::bit_cast<float>(t.values[6]) == 5.0f,
                    "the vertices are the model-space positions with the prelit colour in the GS's units (255 is 0x80)");
             expect(t.counters[5] == 1 && t.counters[6] == 1 && t.counters[7] == 1 && t.counters[8] == 2,
                    "a mesh drawn again is decoded once (cache hit), and one whose vertex moved is decoded again",
@@ -1248,6 +1428,14 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
             expect(t.counters[3] == 1 && t.counters[4] == 3,
                    "a native geometry (no vertex arrays) is counted and not drawn (three meshes were drawn before it)");
             expect(t.values[9] == 1, "the selected program receives a shared sector lamp once in scaled object space");
+            expect(t.values[10] == 1, "an unevenly scaled atomic takes its lights through the inverse of its LTM, scaled by the "
+                                      "reciprocal length of the inverse's at row");
+            expect(t.values[11] == 1, "a normal is the low byte of the integer part of n * 127, as the PS2 instancer stores it");
+            expect(t.values[12] == 1, "a mesh that is neither lit nor prelit is black with alpha 1");
+            expect(t.values[13] == 1, "MatFX's dual pass draws a geometry with one coordinate set again with the same coordinates and "
+                                      "the second texture");
+            expect(std::abs(std::bit_cast<float>(t.values[14]) - 128.1f) < 1e-4f, "a textured mesh's colour of 1.0 is 128.1",
+                   std::format("{}", std::bit_cast<float>(t.values[14])));
             flush();
         }
         {

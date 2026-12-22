@@ -213,7 +213,7 @@ HardwareReached naming it.
   setter 0x004d6b90 (50,612 packets, recorded as state), the register setter
   0x004d7f60 (5,898), the helpers 0x004ec100 (3,696) and 0x004f1020 (3,101),
   the camera begin update (3,170) and clear (1,270), the flip queue 0x004d5270
-  (316), 0x004d6250 (62) and 0x004dfdd0 (1, the raster unlock's upload). The
+  (316), 0x004d6250 (62) and 0x004dfdd0 (1, the start-up render states). The
   driver's own functions (0x004d4000 to 0x004e3000) are accounted, bound by
   meaning. The helpers' packets, once or twice per camera begin update, are
   inferred to be camera set-up (matrices) from that rate and the black frames;
@@ -252,8 +252,9 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   a1. The routine copies a1 at
   0x004db370 (create) and 0x004dd2f4 (destroy); lock, unlock and palette
   unlock read the raster through a1 at 0x004de0dc, 0x004decf0 and 0x004defdc.
-  UNVERIFIED: the pixel format mapping of the less common formats (G-RW-FORMAT
-  in the code).
+  Flags without a format leave it to the raster's depth (0x004d95f4: 32 is
+  8888, 24 is 888, 16 is 1555, 8 and 4 are palettes). UNVERIFIED: the pixel
+  format mapping of the less common formats (G-RW-FORMAT in the code).
 - **G-RW-PAL-FLAGS** rwRASTERFORMATPAL8 is 0x2000 and PAL4 is 0x4000
   (RenderWare 3's header). Indexed pixels are linear unless the extension says
   they are in the GS's order (`render_rules.md` R-REINTERPRET-T4 and -T8).
@@ -276,12 +277,14 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   0xFF survive and can give blend factors above one (halving them dimmed every
   blended indexed texture). The texture raster state selects the palette with
   the texture.
-- **G-RW-PAL-CSM1** A 256-entry palette of a raster whose pixels are in the
-  GS's order is in the GS's order too: CSM1, entries 8 to 15 and 16 to 23
-  swapped in every group of 32. Read at the residency upload, it is sent with
-  `kCsm1` and the renderer un-swizzles it. Evidence: the dormitory's and the
-  school's 256 x 256 textures are clean only with the swap. Palettes uploaded
-  at a palette unlock, and the portraits (G-RW-ADOPT), are linear.
+- **G-RW-PAL-CSM1** A 256-entry palette in guest memory is always in the GS's
+  order: CSM1, entries 8 to 15 and 16 to 23 swapped in every group of 32. It
+  is sent with `kCsm1`, at a palette unlock and at the residency upload alike,
+  and the renderer un-swizzles it. The driver's own writer stores that order
+  (0x004eb42c: `(i & 0xe7) | table[(i >> 3) & 3]`, the table at 0x007bcf60),
+  the Atlus TMX loader 0x0010e880 copies the file's palette as it is, the lock
+  0x004def10 and unlock 0x004defd0 change nothing, and both upload paths send
+  16 x 16 entries under a TEX0 whose CSM bit is 0. **observed**.
 - **G-RW-RESIDENT** `0x004efa00` (raster, GS address), the driver's upload of
   a raster to GS memory, is native; its callers, the residency functions
   0x004f1780 and 0x004f02e0, stay translated (their page cache is guest
@@ -304,16 +307,20 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   a type 4 raster that is its own parent, with a size the GS holds and a depth
   its format agrees with; it then uploads like any other (a palette made at
   its first upload goes to the current state when it is the texture). The
-  report counts `adopted_rasters` (20 by 4/7) and lists
-  `unknown_texture_rasters` (sets, setter, first header words).
+  report counts `adopted_rasters` and lists `unknown_texture_rasters` (sets,
+  setter, first header words). None is adopted in The Journey to present
+  42,500, The Answer to 18,000 or Tartarus to 4,500: every raster those runs
+  draw came through RasterCreate.
 - **G-RW-MIP** The level-count query `0x004df0e0` checks the raster's mipmap
   flag and returns one plus MXL from extension byte +0x16. The texture state
   helper `0x004f1e40` combines that byte, the K and L fields at +0x14 and the
   RwTexture filter mode; mode 6 blends neighbouring texels and levels. The
   raster lock at `0x004de38c` selects the storage layout from extension flag
   bit 0. Its native level walk at `0x004deb60` uses the minimum storage
-  rectangle from `0x004db200`, rounds the byte count to 16 and skips 0x50
-  bytes before the next level's texels. The classroom's 64 x 64 PSMT4
+  rectangle from `0x004db200` (2 texels wide for PSMCT32, 4 for PSMCT16, 8 for
+  PSMCT24 and linear indexes; 16 x 4 for PSMT8 and 32 x 4 for PSMT4 in the
+  GS's order), rounds the byte count to 16 and skips 0x50 bytes before the
+  next level's texels. The classroom's 64 x 64 PSMT4
   reflection has levels of 64, 32, 16 and 8 pixels square; the two smallest
   occupy 32-pixel-wide storage, and all share the material palette.
 - **G-RW-TEX0** The texture setter at `0x004f1250` takes TEX0 from words +8
@@ -329,11 +336,11 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
 ## Render states and the driver's register images
 
 - **G-RW-STATE** `RwDevice.fpRenderStateSet` (0x004d6b90) keeps RenderWare's
-  states as the GS state a draw would use: texture raster, addressing (clamp,
-  else repeat), depth test, depth write, texture filter (the table at
-  0x007bccc0 and the PS2All helper 0x0049ca50 select bilinear within a level
-  for modes 2, 4 and 6), fog enable and colour. The blend and alpha test come
-  from the driver's images (G-RW-BLEND); the recalled pairs (source alpha
+  states as the GS state a draw would use: texture raster, depth test, depth
+  write, texture filter (the table at 0x007bccc0 and the PS2All helper
+  0x0049ca50 select bilinear within a level for modes 2, 4 and 6), fog enable
+  and colour. The blend, the alpha test and the addressing come from the
+  driver's images (G-RW-BLEND, G-RW-CLAMP); the recalled pairs (source alpha
   over, additive by alpha, additive) are only the fallback before those
   images hold a value. Other states are counted (`unmapped_render_states`).
   UNVERIFIED: the numbers are RenderWare 3's, recalled.
@@ -365,6 +372,18 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   match `data/local/references/user-2026-12-07/4-title-reference.jpg`. The
   PS2All bridges set ABE, ATE and CLAMP themselves (`vu1_programs.md`
   V-PS2ALL-BLEND).
+- **G-RW-CLAMP** A RenderWare draw's texture addressing is the driver's
+  CLAMP_1 image at gp - 0x4298, read when the draw is recorded
+  (`rw_draw_state`). The setter (TEXTUREADDRESS 2, U 3 and V 4: 0x004d6df8,
+  0x004d6e88, 0x004d6f30) takes only wrap (1) and clamp (3); for mirror (2) and
+  border (4) it returns 0 and changes nothing. 18 calls ask for border, among
+  them the sprite helper 0x001127d0 and the portraits 0x001058a0, so those
+  sprites use what the last accepted call or the last 3D draw left: the PS2All
+  and MatFX bridges put their material's addressing in the image (0x004a0eac
+  to 0x004a0ef8). The one exception is a screen effect's own CLAMP_1
+  (0x003295c0, G-EFFECT-MASK), sent past the image: it holds
+  (`GsState::clamp_override` in `rw_state`) until 0x00329630 restores the image
+  or an accepted address state sends it. **observed**.
 - **G-RW-DEPTH** The setter at 0x004d7000–0x004d70f0 selects GEQUAL
   or ALWAYS in TEST_1 and controls depth writes separately through bit 32
   of ZBUF_1 at gp - 0x42c0. Draws take the alpha, destination alpha and
@@ -396,7 +415,8 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   `destination RGB - source RGB * destination alpha / 128`. Where the caller
   limits screen sampling, 0x003295c0 sets CLAMP_1 from its argument and
   0x00329630 restores the driver's image (gp - 0x4298); at 0x00348ec4 the
-  region is x = 0..639, y = 0..447. All four are natives.
+  region is x = 0..639, y = 0..447, at 0x0034f5b0 the argument is 0 (repeat).
+  All four are natives (the addressing: G-RW-CLAMP).
 
 ## The camera
 
@@ -414,6 +434,20 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   flip counter at gp - 0x4278, ZBUF_1 the word at gp - 0x42c0 (0x004d8dd8 and
   0x004d940c read exactly this). Source: the game's code. UNVERIFIED beyond
   what those functions read.
+- **G-RW-DITHER** CameraBeginUpdate sends DTHE 1 when the camera's raster has
+  fewer than 24 bits, else 0 (0x004d8794 to 0x004d87c4). DIMX is
+  0x6071243571603524, sent once by the driver's start-up render states
+  0x004dfdd0; only register 1 of 0x004d7f60 could change it, and no call uses
+  it. The one 16-bit camera raster is the screen dissolve's: the task
+  0x00351a10 (started by 0x00351bb0 with a length of 8 or 12 frames, from 16
+  calls in 0x002a4c70 to 0x002e8820) copies the shown picture to 512 x 256
+  PSMCT16S and fades that copy out over the new picture. **observed** (the
+  packets of a dissolve started by hand carry FRAME_1 0x0a0801d8 and DTHE 1).
+- **G-RW-PAGE** The driver hands GS pages out again. When a camera texture
+  brings another pixel format to a page a target already stands for,
+  `target_at` sends CreateTarget again for the same handle: the old picture is
+  gone. **own choice**; not reached in the runs so far (the field shadow is at
+  page 504, the dissolve at 472).
 - **G-RW-CAMTEX** A camera texture raster (type 5) read as a texture is the
   render target of its GS page (the target a camera drawing into it writes),
   not the handle RasterCreate gave it, and its texture is the raster's own
@@ -522,6 +556,16 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   same alpha factor. The Im2D VU program multiplies the vertex colour by that
   vector and truncates each component, so white contributes 128 to texture
   modulation and 255 to an untextured draw.
+- **G-IM2D-FOG** An Im2D vertex is recorded with F 255, no fog. The programs
+  used without FOGENABLE (0x005cd820, 0x005cd980) send exactly that. With it,
+  bit 0 of gp - 0x41fc selects 0x005cd3b0 and 0x005cd5b0, which turn the
+  vertex's camera z (+0x0c) into an index and read F from a table in VU1
+  memory. The driver builds such tables (linear at 0x00965610, two
+  exponential ones before it: 0x004e01b0), but nothing in the executable sends
+  one, and the programs multiply by a scale they never load (vf5.z). Their F
+  is therefore whatever VU1 holds. No Im2D draw has FOGENABLE set in The
+  Journey to present 42,500, The Answer to 18,000 or Tartarus to 4,500.
+  **observed** (the programs); F 255 for a fogged draw is **own choice**.
 
 ## 3D drawing (PS2All, Im3D)
 
@@ -582,7 +626,7 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   0x004a2bb0 reads a vertex (RxObjSpace3DVertex, 36 bytes) as the position at
   +0, the colour bytes R, G, B, A at +0xc and u, v at +0x1c and +0x20; the
   normal (+0x10) is not sent. The bridge 0x004a2790 scales the material colour
-  like the stock bridge (128 / 255 / 255 with PRIM's TME, else 1 / 255) and
+  like the stock bridge (128.1 / 255 / 255 with PRIM's TME, else 1 / 255) and
   turns ABE on when the material alpha is not 255 or the texture has alpha
   (gp - 0x423c, gp - 0x4238): with the fixed material's 0xfe, Im3D always
   blends. `im3d_record` (observed at 0x004a2790) records the triangles as one

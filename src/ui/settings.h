@@ -85,9 +85,11 @@ std::string settings_to_json(const Settings& settings);
 // defaults).
 bool settings_from_json(std::string_view text, Settings& settings, std::string& error);
 
-// data/user/settings.json: a missing file is not an error. Saving writes a temporary file and renames it.
+// data/user/settings.json: a missing file is not an error. Saving writes a temporary file and renames it. A file that
+// could not be read is set aside as settings.json.bad before the first save, so what it held is not lost.
 bool load_settings(const fs::path& path, Settings& settings, std::string& error);
 bool save_settings(const fs::path& path, const Settings& settings, std::string& error);
+bool set_aside_settings(const fs::path& path, std::string& error);
 
 // The time zone offset, minutes east of UTC, the settings give (the host's when asked for).
 int time_zone_minutes(const SystemSettings& system);

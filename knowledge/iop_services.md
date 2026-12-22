@@ -159,7 +159,8 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
 - **S-MC2-CARD** Headless, slot 1 is an empty formatted card (or a copy of `run --card-seed`'s saves) in a fresh
   folder under `data/local/scratch_card/` (one per process), removed at the end of the run; slot 2 holds no card.
   The run creates this folder exclusively and refuses a destination inside the seed.
-  `/DIR/FILE` maps to `<folder>/DIR/FILE`; `Write` stages a temporary file and renames it, so a write is atomic. Entries
+  `/DIR/FILE` maps to `<folder>/DIR/FILE`; `Write` stages a temporary file, flushes it to the disk and renames it, so a
+  write is atomic (`memory_cards.md` M-WRITE). Entries
   carry the fixed time 2007-01-01 00:00:00 (the game never reads it) so that runs are identical. Play's cards are
   S-MC2-PERSISTENT. Source: DESIGN.txt section 3; own choice.
 
@@ -180,9 +181,9 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
   0x14a010, 0x163010, 0x17c010, 0x195010. Source: observed.
 - **S-KIT-OBJECTS** SKHSYNTH banks (eight, created from a HD, a BD or both) and entries (eight tracks), SKSESQ sequence
   data (sixteen) and players, with the kit's ids (the lowest free index for -1) and error codes: -101 no free slot,
-  -102 bad parameter, -201 object not loaded, -202 in use, -310 unknown command. Starting a sequence returns a handle
-  from a counter that wraps at 32; stopping needs it to be active. Source: iop code (SKHSYNTH 0x0820, SKSESQ 0x0770 and
-  0x0cfc). UNVERIFIED: the checks the code reading did not decode.
+  -102 bad parameter, -201 object not loaded, -202 in use, -302 and -304 from a stop (A-KIT-STOP), -310 unknown command,
+  -402 a player on data without sound-effect sequences. Creating a bank from a BD alone answers 0, not its id. Each
+  player has 32 sequence handles (A-KIT-START). Source: iop code (SKHSYNTH 0x0820, SKSESQ 0x0770 and 0x0cfc).
 - **S-KIT-PLAYS** (step 5) A started sequence plays: `src/audio/sound_kit.cpp` parses and sequences the banks, tones
   and sequences and the mixer's voices render them, so the status query answers from the sequencer and a voice ends
   when its sample or release does. Formats and rules: `audio_rules.md` (F- and A-KIT rules).
@@ -199,7 +200,7 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
   next tick) and (c) consumption and commands: while playing, each channel consumes `sfreq` samples a second of virtual
   time, then flush, sample rate, volume, pan and the play switch are applied. `GetNumData` and `GetNumRoom` change only
   here, so the playback position ADXT computes advances at exactly the sample rate. Source: observed (0x00560f78,
-  0x00558dd0, 0x0054c100, 0x0054c370). UNVERIFIED: the IOP's start latency and the pan law.
+  0x00558dd0, 0x0054c100, 0x0054c370). UNVERIFIED: the IOP's start latency.
 - **S-RNA-MIX** (step 5; replaces S-RNA-MUTE) The samples a channel transfers are pushed to the mixer as they reach the
   IOP ring, and the mixer plays them from the play switch on (`audio_rules.md` A-RNA-PCM); the rings and the
   consumption counter are as above. The elapsed interval uses the previous channel count and queued samples.
@@ -267,13 +268,18 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
     diagonal walked); the meaning of V and of the run speed's curve; and that the DualShock 4 diagonals that walked were
     short of the circle (the owner has not measured the pad's range).
 - **S-PAD-RUMBLE-LIVE** `scePadSetActDirect` also publishes the motors: the byte whose alignment is 0 is the small
-  motor (on or off), the one whose alignment is 1 the large motor (0-255). The SDL thread scales them by the player's
-  strength and sends them to the gamepad (`SDL_RumbleGamepad`, large to the low-frequency motor). Source: ps2sdk (the
-  alignment values, recalled); the mapping to SDL's motors is **own choice**. UNVERIFIED.
+  motor (bit 0: on or off), the one whose alignment is 1 the large motor (0-255). The game gives both one intensity
+  (0x00103bb4-0x00103bc8): 0xFF runs both, 0x96 (0x00150bb0, 0x0015bf38, 0x002d7cc8) the large one alone. The SDL
+  thread scales them by the player's strength and sends them to the gamepad (`SDL_RumbleGamepad`, large to the
+  low-frequency motor); they stop when the settings open or the run ends. Source: ps2sdk (the alignment values,
+  recalled); [psx-spx](https://psx-spx.consoledev.net/controllersandmemorycards/) (command 4Dh maps the small motor to
+  bit 0 of its byte); the mapping to SDL's motors is **own choice**. UNVERIFIED.
 - **S-MC2-PERSISTENT** In play (`ServiceOptions::persistent_cards`) both slots are formatted cards in
-  `data/user/memcards/slot1` and `slot2`, kept between runs; the accounting is `memcard::free_clusters` (the rules of
-  S-MC2-ACCOUNTING). When the overlay imports or deletes a save, the next command sees "media changed" once
+  `data/user/memcards/slot1` and `slot2`, kept between runs; opening them first recovers a replacement that was cut
+  short (`memory_cards.md` M-RECOVER). The accounting is `memcard::free_clusters` (the rules of S-MC2-ACCOUNTING).
+  When the overlay imports or deletes a save, the next command sees "media changed" once
   (`memory_cards.md` M-CHANGED). The game runs while the overlay is open (K-PAUSE), so a job and a command never touch
   a card at once: the overlay's jobs and save list hold `LivePad::cards`, and a `sceMc2CheckAsync` poll that finds it
-  held answers "still running" and carries the command out at a later poll (the EE thread never waits for it).
+  held answers "still running" and carries the command out at a later poll (the EE thread never waits for it while the
+  game runs).
   Headless runs keep S-MC2-CARD exactly.

@@ -191,15 +191,10 @@ struct Movie {
 
 constexpr std::string_view kFrameRates[] = {"?", "23.976", "24", "25", "29.97", "30", "50", "59.94", "60"};
 
-Movie probe_movie(const IsoVolume& v, const IsoEntry& e) {
-    Movie m;
-    m.path = e.path;
-    m.size = e.size;
-    const std::vector<u8> head = v.read_head(e, 1u << 20);
-    const std::span<const u8> h(head);
-    std::set<u8> audio_streams;
-    std::optional<Adx> adx;
-    // Follow the program-stream packet lengths. Compressed audio can contain any start-code byte pattern.
+// Calls packet(stream id, payload) for the audio and video packets of a program stream that starts with a pack.
+// Follow the packet lengths. Compressed audio can contain any start-code byte pattern.
+template <class F>
+void each_packet(std::span<const u8> h, F&& visit) {
     for (size_t p = 0; p + 14 <= h.size();) {
         if (h[p] || h[p + 1] || h[p + 2] != 1) break;
         const u8 code = h[p + 3];
@@ -223,13 +218,23 @@ Movie probe_movie(const IsoVolume& v, const IsoEntry& e) {
             const u8 marker = packet[data] >> 4;
             data += marker == 3 ? 10u : marker == 2 ? 5u : 1u;
         }
-        if (data >= packet.size()) continue;
+        if (data < packet.size()) visit(code, packet.subspan(data));
+    }
+}
+
+Movie probe_movie(const IsoVolume& v, const IsoEntry& e) {
+    Movie m;
+    m.path = e.path;
+    m.size = e.size;
+    std::set<u8> audio_streams;
+    std::optional<Adx> adx;
+    each_packet(v.read_head(e, 1u << 20), [&](u8 code, std::span<const u8> packet) {
         if (code < 0xE0) {
             audio_streams.insert(code);
-            if (!adx) adx = parse_adx(packet, data);
-            continue;
+            if (!adx) adx = parse_adx(packet, 0);
+            return;
         }
-        for (size_t i = data; i + 8 <= packet.size() && m.width == 0; ++i) {
+        for (size_t i = 0; i + 8 <= packet.size() && m.width == 0; ++i) {
             if (packet[i] || packet[i + 1] || packet[i + 2] != 1 || packet[i + 3] != 0xB3) continue;
             m.width = static_cast<u16>(packet[i + 4] << 4 | packet[i + 5] >> 4);
             m.height = static_cast<u16>((packet[i + 5] & 15) << 8 | packet[i + 6]);
@@ -242,16 +247,19 @@ Movie probe_movie(const IsoVolume& v, const IsoEntry& e) {
                     break;
                 }
         }
-    }
+    });
     if (adx)
         m.audio = std::format("{} stream(s), ADX v{} {} ch {} Hz", audio_streams.size(), adx->version, adx->channels,
                               adx->rate);
     else
         m.audio = std::format("{} stream(s)", audio_streams.size());
-    // The last GOP's time code, near the end.
-    const u32 tail = std::min<u32>(e.size, 4u << 20);
-    std::vector<u8> end(tail);
-    v.read(e, e.size - tail, end);
+    // The last GOP's time code, near the end. Every sector of a Sofdec file starts a pack.
+    const u32 at = e.size > (4u << 20) ? (e.size - (4u << 20)) / kSectorSize * kSectorSize : 0;
+    std::vector<u8> tail(e.size - at), end;
+    v.read(e, at, tail);
+    each_packet(tail, [&](u8 code, std::span<const u8> packet) {
+        if (code >= 0xE0) end.insert(end.end(), packet.begin(), packet.end());
+    });
     for (size_t i = end.size() >= 8 ? end.size() - 7 : 0; i-- > 0;) {
         if (end[i] == 0 && end[i + 1] == 0 && end[i + 2] == 1 && end[i + 3] == 0xb8) {
             const u8 b0 = end[i + 4], b1 = end[i + 5], b2 = end[i + 6], b3 = end[i + 7];

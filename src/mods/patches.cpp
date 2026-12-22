@@ -12,7 +12,7 @@ namespace p3fes::mods {
 namespace {
 
 // Bounds of reached instructions in the verified SLUS-21621 build, rounded up
-// to the next page. Writes below this boundary are never run as frame cheats.
+// to the next page. Translation decides which writes below this boundary are code.
 constexpr u32 kData = 0x005a2000;
 constexpr u32 kImageEnd = 0x009acc80;
 
@@ -43,16 +43,22 @@ std::array<std::string_view, 5> fields(std::string_view line, size_t n) {
     return result;
 }
 
+// Every aligned word that a write fills.
+template <class F>
+void each_word(const Write& write, F&& visit) {
+    for (u32 at = (write.address + 3) & ~3u; at + 4 <= write.address + write.bytes.size(); at += 4) visit(at);
+}
+
 } // namespace
 
-void Patches::add(const fs::path& file) {
+u32 Patches::add(const fs::path& file) {
     if (fs::file_size(file) > 4 * 1024 * 1024) fail("Patch is too large");
     const auto data = read_file(file);
     std::istringstream input(std::string(reinterpret_cast<const char*>(data.data()), data.size()));
     std::vector<Write> parsed;
     Condition test;
-    u32 remaining = 0;
-    bool needs_code = false;
+    u32 remaining = 0, groups = 0;
+    bool needs_code = false, labelled = false;
     size_t n = 0;
     for (std::string line; std::getline(input, line);) {
         ++n;
@@ -60,12 +66,20 @@ void Patches::add(const fs::path& file) {
         if (const auto comment = line.find("//"); comment != line.npos) line.resize(comment);
         std::erase_if(line, [](char c) { return c == ' ' || c == '\t' || c == '\r'; });
         line = lower(line);
+        // PCSX2 starts each labelled group afresh and ignores a condition's unused lines.
+        if (line.size() > 2 && line.front() == '[' && line.back() == ']') {
+            labelled = true;
+            remaining = 0;
+            continue;
+        }
         if (!line.starts_with("patch=")) continue;
         const auto [place, cpu, target, kind, value] = fields(std::string_view(line).substr(6), n);
         if (value.empty() && !remaining) continue; // empty placeholders in published PNACH files
         if (cpu != "ee" || (place != "0" && place != "1" && place != "2")) fail("Unsupported patch on line {}", n);
+        if (std::exchange(labelled, false)) ++groups;
         u64 location = parse(target, n);
         std::vector<u8> bytes;
+        const bool conditional = remaining && kind == "extended"; // the only lines a condition covers
         if (kind == "bytes") {
             auto raw = parse_hex(value);
             if (!raw || raw->empty()) fail("Invalid byte string on line {}", n);
@@ -88,6 +102,7 @@ void Patches::add(const fs::path& file) {
                     test.width = type ? 1 : 2;
                     test.value = bits & (type ? 255 : 65535);
                     test.address = address(op == 13 ? location : number & 0xfffffff, test.width);
+                    test.block = ++blocks;
                     continue;
                 }
                 if (op <= 2) width = 1u << op;
@@ -97,15 +112,48 @@ void Patches::add(const fs::path& file) {
             std::memcpy(bytes.data(), &number, width);
         }
         const u32 at = address(location, bytes.size());
-        if (at < kData && remaining) fail("Conditional instruction patch on line {}", n);
-        if (at < kData || (at >= kImageEnd && at < 0x00b00000 && !remaining)) needs_code = true;
-        parsed.push_back({at, std::move(bytes), place != "0", remaining ? test : Condition{}});
-        if (remaining) --remaining;
+        if (at < kData && conditional) fail("Conditional instruction patch on line {}", n);
+        if (at < kData || (at >= kImageEnd && at < 0x00b00000 && !conditional)) needs_code = true;
+        parsed.push_back({at, std::move(bytes), place != "0", conditional ? test : Condition{}});
+        if (conditional) --remaining;
     }
-    if (remaining || parsed.empty()) fail("Missing patch data");
+    if (parsed.empty()) fail("Missing patch data");
     writes.insert(writes.end(), std::make_move_iterator(parsed.begin()), std::make_move_iterator(parsed.end()));
     count = writes.size();
     code |= needs_code;
+    return groups;
+}
+
+void Patches::split() {
+    std::vector<Write> words;
+    for (auto& write : writes) {
+        if ((write.address & 3) + write.bytes.size() <= 4) {
+            words.push_back(std::move(write));
+            continue;
+        }
+        const std::span<const u8> bytes(write.bytes);
+        for (size_t at = 0; at < bytes.size();) {
+            const u32 address = write.address + u32(at);
+            const auto part = bytes.subspan(at, std::min<size_t>(4 - (address & 3), bytes.size() - at));
+            words.push_back({address, {part.begin(), part.end()}, write.repeat, write.test});
+            at += part.size();
+        }
+    }
+    writes = std::move(words);
+}
+
+void Patches::drop_code(std::span<const u8> instructions) {
+    if (instructions.size() != writes.size()) fail("Invalid code mod cache");
+    std::vector<Write> data;
+    for (size_t i = 0; i < writes.size(); ++i) {
+        auto& write = writes[i];
+        if (instructions[i]) continue;
+        if (!data.empty() && data.back().address + data.back().bytes.size() == write.address &&
+            data.back().repeat == write.repeat && data.back().test.block == write.test.block)
+            data.back().bytes.insert(data.back().bytes.end(), write.bytes.begin(), write.bytes.end());
+        else data.push_back(std::move(write));
+    }
+    writes = std::move(data);
 }
 
 std::string Patches::id() const {
@@ -123,16 +171,17 @@ std::vector<u32> Patches::prepare(EeImage& image) const {
     std::set<u32> supplied;
     std::set<u32> slots;
     for (const auto& write : writes) {
-        const auto at = write.address;
-        if (at < kData || !image.contains(at, 4) || (at & 3)) continue;
-        const auto old = image.word(at);
-        // Replacing an existing string pointer does not create a function.
-        if (!old || (old >= 0x100000 && old < kData && !(old & 3))) slots.insert(at);
+        each_word(write, [&](u32 at) {
+            if (at < kData || !image.contains(at, 4)) return;
+            const auto old = image.word(at);
+            // Replacing an existing string pointer does not create a function.
+            if (!old || (old >= 0x100000 && old < kData && !(old & 3))) slots.insert(at);
+        });
     }
     for (const auto& write : writes) {
         if (write.test.width || write.address >= 0x00b00000) continue;
         image.overlay(write.address, write.bytes);
-        if (write.bytes.size() == 4 && !(write.address & 3)) supplied.insert(write.address);
+        each_word(write, [&](u32 at) { supplied.insert(at); });
     }
     // A new script command can fill an empty callback slot, far outside the
     // original executable's range of function pointers. Both the pointer
@@ -164,8 +213,16 @@ bool Condition::matches(const u8* ram) const {
 }
 
 void Patches::apply_data(u8* ram, bool boot) const {
+    u32 block = 0;
+    bool run = false;
     for (const auto& write : writes) {
-        if (write.address < kData || (!boot && !write.repeat) || !write.test.matches(ram)) continue;
+        if (!boot && !write.repeat) continue;
+        if (write.test.width) {
+            // Tested once, before the first line: a block may change the value it depends on.
+            if (write.test.block != block) run = write.test.matches(ram);
+            block = write.test.block;
+            if (!run) continue;
+        }
         std::memcpy(ram + write.address, write.bytes.data(), write.bytes.size());
     }
 }

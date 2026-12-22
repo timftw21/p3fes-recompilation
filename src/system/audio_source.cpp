@@ -18,6 +18,7 @@ struct Source {
 std::atomic_flag g_busy;
 Source g_source;
 std::atomic<bool> g_connected{false};
+std::atomic<u32> g_device_pulls{0};
 
 } // namespace
 
@@ -28,8 +29,7 @@ void set_audio_source(AudioPullFn pull, void* user) {
     g_busy.clear(std::memory_order_release);
 }
 
-void pull_audio(float* interleaved, int frames) {
-    if (frames <= 0) return;
+static void mix(float* interleaved, int frames) {
     if (!g_busy.test_and_set(std::memory_order_acquire)) {
         const Source source = g_source;
         if (source.pull) {
@@ -44,6 +44,23 @@ void pull_audio(float* interleaved, int frames) {
         g_busy.clear(std::memory_order_release);
     }
     std::memset(interleaved, 0, sizeof(float) * kAudioChannels * static_cast<size_t>(frames));
+}
+
+void pull_audio(float* interleaved, int frames) {
+    if (frames <= 0) return;
+    g_device_pulls.fetch_add(1, std::memory_order_relaxed);
+    mix(interleaved, frames);
+}
+
+void pull_unheard(u64 behind) {
+    constexpr int kFrames = 1024;
+    static float buffer[kFrames * kAudioChannels];
+    static u32 seen = 0;
+    static bool alone = false;
+    const u32 pulls = g_device_pulls.load(std::memory_order_relaxed);
+    alone = pulls == seen && (alone || behind > kAudioSampleRate / 2);
+    seen = pulls;
+    if (alone && behind >= kFrames) mix(buffer, kFrames); // more than a blank's 801 frames, so it keeps up
 }
 
 bool audio_source_connected() { return g_connected.load(std::memory_order_relaxed); }

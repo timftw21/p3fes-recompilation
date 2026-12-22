@@ -98,12 +98,19 @@ struct Engines {
     Oracle& pick(bool needs_r2) { return needs_r2 ? r2 : r4000; }
 };
 
-std::string state_diff(const Context& c, const MipsState& o) {
-    for (unsigned r = 1; r < 32; ++r)
+// The translated state against the oracle's 64-bit registers, and the upper halves (the oracle has none), HI1 and LO1 against
+// what the run started with: the shared instructions leave them alone (F-INT-UPPER).
+std::string state_diff(const Context& c, const Context& start, const MipsState& o) {
+    for (unsigned r = 1; r < 32; ++r) {
         if (c.gpr[r].lo != o.gpr[r])
             return std::format("${}: translated {} oracle {}", ee::gpr_name(r), h64(c.gpr[r].lo), h64(o.gpr[r]));
+        if (c.gpr[r].hi != start.gpr[r].hi)
+            return std::format("${} (upper half): translated {} before {}", ee::gpr_name(r), h64(c.gpr[r].hi), h64(start.gpr[r].hi));
+    }
     if (c.hi.lo != o.hi) return std::format("HI: translated {} oracle {}", h64(c.hi.lo), h64(o.hi));
     if (c.lo.lo != o.lo) return std::format("LO: translated {} oracle {}", h64(c.lo.lo), h64(o.lo));
+    if (c.hi.hi != start.hi.hi) return std::format("HI1: translated {} before {}", h64(c.hi.hi), h64(start.hi.hi));
+    if (c.lo.hi != start.lo.hi) return std::format("LO1: translated {} before {}", h64(c.lo.hi), h64(start.lo.hi));
     return {};
 }
 
@@ -117,9 +124,9 @@ MipsState to_state(const Context& c) {
 
 void seed_registers(Context& c, Rng& rng) {
     context_reset(c);
-    for (unsigned r = 1; r < 32; ++r) c.gpr[r].lo = rng.next();
-    c.hi.lo = rng.next();
-    c.lo.lo = rng.next();
+    for (unsigned r = 1; r < 32; ++r) c.gpr[r] = {rng.next(), rng.next()};
+    c.hi = {rng.next(), rng.next()};
+    c.lo = {rng.next(), rng.next()};
 }
 
 #endif
@@ -190,7 +197,10 @@ u64 pick_value(Rng& rng, bool canonical32, u32 i, u32 slot) {
     // The first cases are the edge pairs, the rest mix an edge value with a random one and two random ones.
     u64 v;
     if (i < kEdge64.size() * kEdge64.size() && i % 3 != 2) {
-        const u32 pair = slot == 0 ? i / static_cast<u32>(kEdge64.size()) : i % static_cast<u32>(kEdge64.size());
+        // The pairs in an order (167 has no factor in common with their number) in which a few cases reach every value.
+        constexpr u32 values = static_cast<u32>(kEdge64.size());
+        const u32 at = i * 167 % (values * values);
+        const u32 pair = slot == 0 ? at / values : at % values;
         v = canonical32 ? sx(kEdge32[pair % kEdge32.size()]) : kEdge64[pair];
     } else {
         v = rng.next();
@@ -244,6 +254,16 @@ Division division_rule(Op op, u32 a, u32 b) {
     return {~0ull, sx(a)};  // DIVU by zero
 }
 
+// The one stop an instruction of the shared subset can raise.
+StopReason stop_of(const ee::Insn& in, const FormClass& cls) {
+    switch (cls.kind) {
+        case Kind::Load: case Kind::Store: return StopReason::AddressError;
+        case Kind::TrapReg: case Kind::TrapImm: return StopReason::Trap;
+        case Kind::AlwaysStops: return in.op == Op::BREAK ? StopReason::Break : StopReason::UnboundKernelCall;
+        default: return StopReason::IntegerOverflow;
+    }
+}
+
 struct FormsReport {
     u64 forms = 0, cases = 0, branch_tests = 0, branch_cases = 0, stop_cases = 0;
     std::map<std::string, u64> explained;
@@ -256,6 +276,7 @@ bool check_form_case(Engines& engines, const guest_tests::FormTest& test, const 
     Context c;
     seed_registers(c, rng);
     apply_inputs(c, in, cls, x);
+    const Context start = c;
     const MipsState before = to_state(c);
     std::memcpy(layout::host_address(ee::kTestScratch), memory.data(), memory.size());
 
@@ -284,7 +305,9 @@ bool check_form_case(Engines& engines, const guest_tests::FormTest& test, const 
     };
     if (stop || error != uc::kErrOk) {
         ++report.stop_cases;
-        if (stop && error != uc::kErrOk) return true;  // both raised: a trap, an overflow or an address error
+        const bool memory = cls.kind == Kind::Load || cls.kind == Kind::Store;
+        if (stop && stop->reason == stop_of(in, cls) && (memory ? Oracle::is_unaligned(error) : Oracle::is_exception(error)))
+            return true;  // the same exception
         findings.add({test.name, describe(), stop ? std::format("stopped: {}", stop_reason_name(stop->reason)) : "ran",
                       error != uc::kErrOk ? std::format("stopped: {}", oracle.error_text(error)) : "ran"});
         return false;
@@ -293,7 +316,7 @@ bool check_form_case(Engines& engines, const guest_tests::FormTest& test, const 
     if (three_operand) after.gpr[in.rd] = after.lo;
     std::array<u8, ee::kTestScratchSize> oracle_memory{};
     oracle.read(ee::kTestScratch, oracle_memory.data(), oracle_memory.size());
-    std::string diff = state_diff(c, after);
+    std::string diff = state_diff(c, start, after);
     if (diff.empty() &&
         std::memcmp(oracle_memory.data(), layout::host_address(ee::kTestScratch), oracle_memory.size()) != 0) {
         size_t at = 0;
@@ -308,7 +331,7 @@ bool check_form_case(Engines& engines, const guest_tests::FormTest& test, const 
         static_cast<u32>(c.gpr[in.rt].lo) == static_cast<u32>(after.gpr[in.rt])) {
         MipsState expect = after;
         expect.gpr[in.rt] = c.gpr[in.rt].lo;
-        if (state_diff(c, expect).empty()) {
+        if (state_diff(c, start, expect).empty()) {
             ++report.explained["F-INT-LWR (LWR leaves bits 63:32 of rt, the oracle sign-extends)"];
             return true;
         }
@@ -330,14 +353,15 @@ void check_division_edges(const guest_tests::FormTest& test, const ee::Insn& in,
             seed_registers(c, rng);
             if (in.rs) c.gpr[in.rs].lo = sx(a);
             if (in.rt) c.gpr[in.rt].lo = sx(b);
+            const Context start = c;
             run_guest(c, test.function);
             // A register that is $zero reads 0 whatever the case says (a form such as divu zero, zero, a0).
             const Division want = division_rule(in.op, in.rs ? a : 0, in.rt ? b : 0);
             ++report.cases;
-            if (c.lo.lo != want.lo || c.hi.lo != want.hi)
-                findings.add({test.name, std::format("a={} b={}", h64(a), h64(b)),
-                              std::format("LO {} HI {}", h64(c.lo.lo), h64(c.hi.lo)),
-                              std::format("F-INT-DIV: LO {} HI {}", h64(want.lo), h64(want.hi))});
+            MipsState expect = to_state(start);
+            expect.lo = want.lo, expect.hi = want.hi;
+            if (const std::string diff = state_diff(c, start, expect); !diff.empty())
+                findings.add({test.name, std::format("a={} b={}", h64(a), h64(b)), diff, "F-INT-DIV"});
         }
     }
 }
@@ -348,7 +372,18 @@ struct BranchCase {
     u64 a0 = 0, a1 = 0, a2 = 0;
     u32 fcr31 = 0;
     u32 f1 = 0, f2 = 0;
+    u32 condition = 0;  // BC0: the word that stands for CPCOND0
 };
+
+bool is_bc0(ee::BranchKind k) { return k == ee::BranchKind::Bc0f || k == ee::BranchKind::Bc0t; }
+bool is_bc1(ee::BranchKind k) {
+    return k == ee::BranchKind::Bc1f || k == ee::BranchKind::Bc1t || k == ee::BranchKind::Bc1fl || k == ee::BranchKind::Bc1tl;
+}
+u32 condition_word() {
+    u32 v;
+    std::memcpy(&v, layout::host_address(ee::kTestCondition), 4);
+    return v;
+}
 
 bool signed_negative(u64 v) { return static_cast<s64>(v) < 0; }
 
@@ -371,6 +406,8 @@ Expected expectation(ee::BranchKind kind, const BranchCase& in) {
         case K::Bgez: case K::Bgezl: case K::Bgezal: case K::Bgezall: e.taken = !signed_negative(a); break;
         case K::Bc1f: case K::Bc1fl: e.taken = (in.fcr31 & fpu::fcr31::C) == 0; break;
         case K::Bc1t: case K::Bc1tl: e.taken = (in.fcr31 & fpu::fcr31::C) != 0; break;
+        case K::Bc0f: e.taken = in.condition == 0; break;
+        case K::Bc0t: e.taken = in.condition != 0; break;
         default: e.taken = true; break;
     }
     switch (kind) {
@@ -405,6 +442,9 @@ std::vector<BranchCase> branch_cases(ee::BranchKind kind, Rng& rng, u32 count, u
                 add({rng.next(), rng.next(), 0, c_bit | (static_cast<u32>(rng.next()) & 0x3C078u), 0x3F80'0000,
                      0x3F80'0000});
             break;
+        case K::Bc0f: case K::Bc0t:  // the slot of variant 1 stores $a1, the opposite condition
+            for (const u32 condition : {0u, 1u}) add({rng.next(), 1 - condition, ee::kTestCondition, 0, 0, 0, condition});
+            break;
         default:
             for (const u64 a : values)
                 for (const u64 b : values) add({a, b, callee, 0, 0, 0});
@@ -421,10 +461,11 @@ std::vector<BranchCase> branch_cases(ee::BranchKind kind, Rng& rng, u32 count, u
 
 void check_branch_tests(Engines& engines, const CpuOptions& options, Findings& findings, FormsReport& report) {
     using K = ee::BranchKind;
+    set_cop0_condition_handler([](Context&, u32) { return condition_word() != 0; });
     for (u64 index = 0; index < guest_tests::kBranchCount; ++index) {
         const guest_tests::BranchTest& test = guest_tests::kBranches[index];
         const K kind = static_cast<K>(test.kind);
-        const bool uses_unicorn = !(kind == K::Bc1f || kind == K::Bc1t || kind == K::Bc1fl || kind == K::Bc1tl);
+        const bool uses_unicorn = !is_bc1(kind) && !is_bc0(kind);
         Rng rng(options.seed * 1000 + index);
         ++report.branch_tests;
         for (const BranchCase& in : branch_cases(kind, rng, options.cases, test.callee)) {
@@ -438,6 +479,8 @@ void check_branch_tests(Engines& engines, const CpuOptions& options, Findings& f
             c.fcr31 = in.fcr31;
             c.fpr[1] = in.f1;
             c.fpr[2] = in.f2;
+            std::memcpy(layout::host_address(ee::kTestCondition), &in.condition, 4);
+            const Context start = c;
             const MipsState before = to_state(c);
             // The code is in guest memory too: a jump table's entries are read from it.
             std::memcpy(layout::host_address(test.base), test.code, test.words * 4);
@@ -450,7 +493,8 @@ void check_branch_tests(Engines& engines, const CpuOptions& options, Findings& f
             }
             ++report.branch_cases;
             const auto describe = [&] {
-                return std::format("a0={} a1={} a2={} fcr31={}", h64(in.a0), h64(in.a1), h64(in.a2), h64(in.fcr31));
+                return std::format("a0={} a1={} a2={} fcr31={} cpcond0={}", h64(in.a0), h64(in.a1), h64(in.a2), h64(in.fcr31),
+                                   in.condition);
             };
             if (stop) {
                 findings.add(
@@ -470,8 +514,7 @@ void check_branch_tests(Engines& engines, const CpuOptions& options, Findings& f
             if (e.slot_ran && test.variant == 0) t0 = 1;
             if (e.slot_ran && test.variant == 1) {
                 if (kind == K::Jalr || kind == K::JalrOtherLink || kind == K::JrRegister) a2 = 0;
-                else if (kind != K::JrTable && kind != K::Bc1f && kind != K::Bc1t && kind != K::Bc1fl &&
-                         kind != K::Bc1tl)
+                else if (kind != K::JrTable && !is_bc1(kind) && !is_bc0(kind))
                     a0 = sx(static_cast<u32>(in.a0) + 1);
             }
             switch (kind) {
@@ -506,7 +549,8 @@ void check_branch_tests(Engines& engines, const CpuOptions& options, Findings& f
             expect("a0", a0, c.gpr[ee::kRegA0].lo);
             expect("a2", a2, c.gpr[ee::kRegA2].lo);
             expect("ra", ee::kTestExit, c.gpr[ee::kRegRa].lo);
-            if (kind == K::Bc1f || kind == K::Bc1t || kind == K::Bc1fl || kind == K::Bc1tl) {
+            if (is_bc0(kind)) expect("CPCOND0", test.variant == 1 ? in.a1 : in.condition, condition_word());
+            if (is_bc1(kind)) {
                 const bool c_after = test.variant == 1 && e.slot_ran ? true : (in.fcr31 & fpu::fcr31::C) != 0;
                 expect("fcr31.C", c_after, (c.fcr31 & fpu::fcr31::C) != 0);
             }
@@ -522,12 +566,32 @@ void check_branch_tests(Engines& engines, const CpuOptions& options, Findings& f
                     findings.add({test.name, describe(), "ran", std::format("stopped: {}", oracle.error_text(error))});
                     continue;
                 }
-                const std::string d = state_diff(c, oracle.read_state());
+                const std::string d = state_diff(c, start, oracle.read_state());
                 if (!d.empty()) findings.add({test.name, describe(), d, "Unicorn"});
             }
         }
         set_function_table(nullptr, 0);
     }
+    set_cop0_condition_handler(nullptr);
+}
+
+// The branches and jumps of the game's reached code that no branch group holds, and their sites.
+std::map<std::string, u32> untested_branches(const Paths& paths) {
+    std::set<Op> tested;
+    for (u64 index = 0; index < guest_tests::kBranchCount; ++index) {
+        const guest_tests::BranchTest& test = guest_tests::kBranches[index];
+        for (u64 w = 0; w < test.words; ++w)
+            if (const Op op = ee::decode(test.code[w]).op; ee::has_delay_slot(op)) tested.insert(op);
+    }
+    const EeImage image = load_executable(paths);
+    const ee::Analysis analysis(image);
+    std::map<std::string, u32> out;
+    for (u32 a = analysis.code_start(); a < analysis.code_end(); a += 4) {
+        if (!analysis.is_code(a)) continue;
+        const Op op = ee::decode(image.word(a)).op;
+        if (ee::has_delay_slot(op) && !tested.contains(op)) ++out[std::string(ee::op_name(op))];
+    }
+    return out;
 }
 
 #endif
@@ -609,7 +673,10 @@ u64 run_unicorn_forms(const Paths& paths, const CpuOptions& options, JsonWriter&
     out.end_object();
     out.key("branch_groups").begin_object();
     out.field("tests", report.branch_tests).field("cases", report.branch_cases);
-    out.field("oracles", "Unicorn (R4000) for every form but BC1, and the branch's definition for all, including BC1");
+    out.field("oracles", "Unicorn (R4000) for every form but BC0 and BC1, and the branch's definition for all, including those");
+    out.key("reached_branches_without_a_test").begin_object();
+    for (const auto& [op, sites] : untested_branches(paths)) out.field(op, sites);
+    out.end_object();
     out.end_object();
     out.key("explained_differences").begin_array();
     for (const auto& [what, count] : report.explained)
@@ -625,12 +692,13 @@ u64 run_unicorn_forms(const Paths& paths, const CpuOptions& options, JsonWriter&
               "the R5900's three-operand forms: Unicorn runs the word with rd cleared; HI and LO are compared with it "
               "and rd with LO");
     exclusion("ADD, ADDI, SUB, DADD, DADDI, DSUB overflow, the trap instructions, BREAK and SYSCALL",
-              "Unicorn raises an exception and the translated code stops: both must happen, nothing else is compared");
+              "Unicorn raises an exception and the translated code stops for the matching reason; nothing else is compared");
     exclusion("misaligned LH, LHU, LW, LWU, LD, SH, SW, SD", "both raise an address error; compared as stops");
     exclusion("32-bit operations (ADD..SRAV, MULT, DIV, MADD) with operands that are not sign-extended words",
               "MIPS III leaves the result undefined; the inputs are canonical sign-extended words");
     exclusion("LWR with a misaligned address, the bits above bit 31 of rt",
-              "F-INT-LWR: the R5900 keeps them (recalled), the oracle sign-extends; the low 32 bits are compared");
+              "F-INT-LWR: the R5900 keeps them (ps2autotests, ee/lsu.expected), the oracle sign-extends; the low 32 bits are "
+              "compared");
     exclusion("LQ, SQ, MULT1 and the other pipeline-1 forms, MFSA, MTSA, MTSAB, MTSAH, CACHE, COP0",
               "R5900-only or privileged; listed below with their reached sites");
     out.end_array();
@@ -712,6 +780,17 @@ std::string not_a_candidate(const ee::Analysis& a, const ee::Function& f,
         }
     }
     return returns ? std::string() : "no return";
+}
+
+// Whether a stop of the translated code is what the oracle's error stands for in a function of the shared subset.
+bool same_stop(StopReason reason, int error) {
+    if (Oracle::is_unaligned(error)) return reason == StopReason::AddressError;
+    switch (error) {
+        case uc::kErrReadUnmapped: case uc::kErrWriteUnmapped:
+            return reason == StopReason::MemoryFault || reason == StopReason::HardwareReached;
+        case uc::kErrException: return reason == StopReason::IntegerOverflow;
+        default: return false;
+    }
 }
 
 // Whether the oracle stopped on a load or store whose address base + offset is not a sign-extended 32-bit
@@ -839,7 +918,7 @@ u64 run_unicorn_functions(const Paths& paths, const CpuOptions& options, JsonWri
             seed_registers(c, rng);
             // Every register holds a sign-extended word: the 32-bit instructions are defined only for those, and
             // Unicorn's SRA, for one, shifts bit 32 into bit 31 of its result when the input is not.
-            for (unsigned r = 1; r < 32; ++r) c.gpr[r].lo = sx(static_cast<u32>(c.gpr[r].lo));
+            for (unsigned r = 1; r < 32; ++r) c.gpr[r].lo = sx(static_cast<u32>(c.gpr[r].lo));  // the upper halves stay
             c.hi.lo = sx(static_cast<u32>(c.hi.lo));
             c.lo.lo = sx(static_cast<u32>(c.lo.lo));
             // Pointers into the scratch area, and small and extreme integers as sign-extended words.
@@ -863,6 +942,7 @@ u64 run_unicorn_functions(const Paths& paths, const CpuOptions& options, JsonWri
             c.gpr[29].lo = kFunctionStackTop;
             c.gpr[28].lo = image.gp();
             c.gpr[31].lo = kSentinel;
+            const Context start = c;
             const MipsState before = to_state(c);
 
             Oracle& oracle = engines.pick(cand.r2);
@@ -892,11 +972,11 @@ u64 run_unicorn_functions(const Paths& paths, const CpuOptions& options, JsonWri
                                    h64(before.gpr[6]), h64(before.gpr[7]));
             };
             if (stop || error != uc::kErrOk) {
-                if (stop && error != uc::kErrOk) {
+                if (stop && same_stop(stop->reason, error)) {
                     ++both_stopped;
                     continue;
                 }
-                if (!stop && Oracle::is_exception(error)) {
+                if (Oracle::is_exception(error)) {
                     load_oracle();
                     if (stopped_on_wide_address(oracle, image, cand.start)) {
                         ++wide_address;
@@ -908,7 +988,7 @@ u64 run_unicorn_functions(const Paths& paths, const CpuOptions& options, JsonWri
                               error != uc::kErrOk ? std::format("stopped: {}", oracle.error_text(error)) : "returned"});
                 continue;
             }
-            std::string diff = state_diff(c, oracle.read_state());
+            std::string diff = state_diff(c, start, oracle.read_state());
             // All of RAM, so a store anywhere shows.
             if (const u8* mine = layout::host_address(0);
                 diff.empty() && std::memcmp(mine, oracle_ram.data(), layout::kRamSize) != 0) {

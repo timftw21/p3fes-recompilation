@@ -56,8 +56,12 @@ inline constexpr int kScancodeCount = 512;
 inline constexpr int kA = 4, kD = 7, kE = 8, kQ = 20, kS = 22, kW = 26, kC = 6, kX = 27, kZ = 29, kV = 25, kReturn = 40,
                      kSpace = 44, kRightShift = 229, kLeftShift = 225, kBackspace = 42, kTab = 43, kRight = 79,
                      kLeft = 80, kDown = 81, kUp = 82, kI = 12, kJ = 13, kK = 14, kL = 15, kU = 24, kO = 18, kF = 9,
-                     kR = 21, kLeftBracket = 47, kRightBracket = 48;
+                     kR = 21, kLeftBracket = 47, kRightBracket = 48, kEscape = 41, kF1 = 58, kF3 = 60, kF9 = 66,
+                     kF10 = 67, kF11 = 68;
 } // namespace sdl
+
+// How far a trigger is pulled before it counts as pressed: half its travel.
+inline constexpr int kTriggerPull = 16384;
 
 // What drives one control. A key or a button of 0 / -1 means none; a trigger axis is for L2 and R2 on a gamepad.
 struct Binding {
@@ -98,6 +102,10 @@ struct PadFrame {
 // reaches 0x00 / 0xFF on both axes (the game runs only from a stick length of 125 of 128; input_map.cpp, stick()).
 PadFrame compute_frame(const Bindings& bindings, const Snapshot& snapshot, float dead_zone = 0.2f);
 
+// The buttons that were down when the settings gave the pad back stay up for the game until each is let go, so the
+// press that chose Resume is not one of the game's. `held` is what was down then, and loses each button at its release.
+void withhold_held(PadFrame& frame, u16& held);
+
 // The word and axes packed into one 64-bit value for the atomic the EE thread reads: buttons (a 1 for down) in
 // bits 0-15, the four axes in bits 16-47.
 u64 pack_frame(const PadFrame& frame);
@@ -108,6 +116,9 @@ inline constexpr u64 kIdleFrame = 0x8080'8080ull << 16;
 // Binds a key to a control; the key leaves any other control that had it. Returns that control, or Count.
 Control assign_key(Bindings& bindings, Control control, int scancode);
 Control assign_button(Bindings& bindings, Control control, int gamepad_button);
+Control assign_trigger(Bindings& bindings, Control control, int gamepad_axis); // pulled past half its travel
+// A key the program keeps for itself (Esc cancels a rebind; the others are the shortcuts of README.md, "Controls").
+bool reserved_key(int scancode);
 void clear_key(Bindings& bindings, Control control);
 void clear_button(Bindings& bindings, Control control);
 

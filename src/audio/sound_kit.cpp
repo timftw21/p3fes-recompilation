@@ -1,6 +1,7 @@
 #include "audio/sound_kit.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace p3fes::audio {
@@ -44,9 +45,9 @@ void records(Bytes b, size_t table, u32 last, F visit) {
     }
 }
 
-// The kit's volume operations turn 7 bits into 15 by x * 129, so the loudest voice has 0x3FFF of the chip's 0x7FFF:
-// half scale (knowledge/audio_rules.md A-VOLUME).
-constexpr float kVoiceScale = 0.5f;
+// A voice's volume register is full scale at 0x3FFF (0x4001 to 0x7FFF are the inverted phase), and the kit's product of
+// a volume and a velocity of 127 is 0x3F01 of 0x4000 (knowledge/audio_rules.md A-VOLUME).
+constexpr float kVoiceScale = 127 * 127 / 16384.0f;
 
 float pan_left(int pan) { return pan <= 64 ? 1.0f : (127 - pan) / 63.0f; }
 float pan_right(int pan) { return pan >= 64 ? 1.0f : pan / 64.0f; }
@@ -118,16 +119,22 @@ bool ToneBank::parse(Bytes hd, std::string& error) try {
             const size_t count = (set.size() - header) / 50;
             if (count > 128) fail("invalid Setb tone count");
             for (size_t i = 0; i < count; ++i) {
-                const auto r = slice(set, 4 + 50 * i, 50);
+                const auto r = slice(set, header + 50 * i, 50);
+                const auto signed8 = [&](size_t at) { return static_cast<s8>(r[at]); };
+                const auto signed16 = [&](size_t at) { return static_cast<s16>(load<u16>(r, at)); };
                 auto& t = tones.emplace_back();
-                t.vag = load<u16>(r, 4);
-                t.volume = r[7];
-                t.pan = r[8];
-                t.transpose = static_cast<s8>(r[9]);
-                t.fine = static_cast<s8>(r[10]);
-                t.mix = r[17];
-                t.adsr1 = load<u16>(r, 18);
-                t.adsr2 = load<u16>(r, 20);
+                t.vag = load<u16>(r, 0);
+                t.volume = r[3];
+                t.pan = r[4];
+                t.transpose = signed8(5);
+                t.fine = signed8(6);
+                t.priority = r[9];
+                t.mix = r[13];
+                t.adsr1 = load<u16>(r, 14);
+                t.adsr2 = load<u16>(r, 16);
+                // Bits 0 and 2, and 4 and 6, start the modulation with the key on: every modulated tone on the disc.
+                if (r[49] & 0x05) t.vibrato = {r[18], load<u16>(r, 24), load<u16>(r, 38), signed16(28), signed16(30)};
+                if (r[49] & 0x50) t.tremolo = {r[19], load<u16>(r, 26), load<u16>(r, 40), signed8(32), signed8(33)};
                 t.present = t.vag < vags.size() && vags[t.vag].rate != 0;
             }
         });
@@ -305,26 +312,31 @@ bool SoundKit::bank_hd(u32 id, std::span<const u8> hd, std::string& error) {
     if (id >= banks_.size()) return false;
     auto bank = std::make_unique<ToneBank>();
     if (!bank->parse(hd, error)) return false;
-    if (banks_[id]) retire_bank(id);
+    if (banks_[id]) end_where([&](const SequenceInstance& s) { return s.bank == id; });
     banks_[id] = std::move(bank);
     return true;
 }
 
 void SoundKit::bank_bd(u32 id, u32 address, u32 size) {
     if (id >= banks_.size()) return;
-    if (bank_size_[id]) retire_bank(id);
+    if (bank_size_[id]) end_where([&](const SequenceInstance& s) { return s.bank == id; });
     bank_address_[id] = address;
     bank_size_[id] = size;
 }
 
-void SoundKit::retire_bank(u32 id) {
-    for (auto& s : instances_) if (s.active && s.bank == id) s.active = false;
-    mixer_.kill_bank(mixer_.position(), id);
+void SoundKit::end(SequenceInstance& s) {
+    s.active = false;
+    playing_[s.track] &= ~(1u << s.handle);
+}
+
+// Voices already sounding play on: they need nothing of the sequence, its player or the bank's headers.
+template<class F> void SoundKit::end_where(F matches) {
+    for (auto& s : instances_) if (s.active && matches(s)) end(s);
 }
 
 void SoundKit::bank_deleted(u32 id, u32 parts) {
     if (id >= banks_.size()) return;
-    retire_bank(id);
+    end_where([&](const SequenceInstance& s) { return s.bank == id; });
     if (parts & 1) banks_[id].reset();
     if (parts & 2) bank_address_[id] = bank_size_[id] = 0;
 }
@@ -340,20 +352,8 @@ bool SoundKit::data_created(u32 id, std::span<const u8> sq, std::string& error) 
 
 void SoundKit::data_deleted(u32 id) {
     if (id >= data_.size()) return;
-    for (auto& s : instances_) if (s.active && s.data == id) stop(s.handle, mixer_.position());
+    end_where([&](const SequenceInstance& s) { return s.data == id; });
     data_[id].reset();
-}
-
-u32 SoundKit::active_count() const {
-    u32 n = 0;
-    for (const SequenceInstance& s : instances_) n += s.active;
-    return n;
-}
-
-u32 SoundKit::active_on_track(u32 track) const {
-    u32 n = 0;
-    for (const SequenceInstance& s : instances_) n += s.active && s.track == track;
-    return n;
 }
 
 void SoundKit::set_master(u64 now, u32 left7, u32 right7) {
@@ -373,13 +373,23 @@ void SoundKit::set_effect(u64 now, bool enabled, s32 left, s32 right, bool clear
     mixer_.reverb(now, enabled, left / 32768.0f, right / 32768.0f, clear);
 }
 
-void SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 index, u64 now) {
-    static_assert(std::tuple_size_v<decltype(instances_)> == 32);
-    SequenceInstance& s = instances_[handle & 31];
-    if (s.active) mixer_.stop_owner(now, s.serial); // a handle that comes round again takes over
+s32 SoundKit::free_handle(u32 track, u32 from) const {
+    if (track >= kTracks || playing_[track] == UINT32_MAX) return -1;
+    const u32 first = from % kHandles;
+    return static_cast<s32>((first + std::countr_one(std::rotr(playing_[track], static_cast<int>(first)))) % kHandles);
+}
+
+bool SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 index, u64 now) {
+    const SequenceData* d = this->data(data);
+    if (!d) return false;
+    const bool effect = set < d->se_sets.size() && index < d->se_sets[set].size() && d->se_sets[set][index].present;
+    const bool song = d->se_sets.empty() && set == 0 && index < d->midi.size() && d->midi[index].present;
+    if (track >= kTracks || handle >= kHandles || active(handle, track) || (!effect && !song)) return false;
+    SequenceInstance& s = instances_[track * kHandles + handle];
     s = SequenceInstance{};
     s.active = true;
-    s.handle = handle & 31;
+    playing_[track] |= 1u << handle;
+    s.handle = handle;
     s.track = track;
     s.serial = next_serial_++;
     s.bank = bank;
@@ -388,8 +398,7 @@ void SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 ind
     s.channel_volume.fill(100);
     s.channel_pan.fill(64);
     ++sequences_started;
-    const SequenceData* d = this->data(data);
-    if (d && set < d->se_sets.size() && index < d->se_sets[set].size() && d->se_sets[set][index].present) {
+    if (effect) {
         const SeSequence& q = d->se_sets[set][index];
         s.midi = false;
         s.header = q.header;
@@ -404,7 +413,7 @@ void SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 ind
         s.tick = read_vlq(p, limit);
         if (s.tick == kNone) { ++unknown_events; finish(s, now); }
         s.position = static_cast<u32>(p - d->bytes.data());
-    } else if (d && set == 0 && index < d->midi.size() && d->midi[index].present && d->se_sets.empty()) {
+    } else {
         const MidiSequence& m = d->midi[index];
         s.midi = true;
         s.offset = m.offset;
@@ -416,29 +425,24 @@ void SoundKit::start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 ind
         s.tick = read_vlq(p, limit);
         if (s.tick == kNone) { ++unknown_events; finish(s, now); }
         s.position = static_cast<u32>(p - d->bytes.data());
-    } else {
-        // A sequence the data does not hold: the instance stays until it is stopped (knowledge/audio_rules.md
-        // A-KIT-MISSING).
-        s.offset = s.end = s.position = 0;
-        s.idle = true;
     }
-}
-
-bool SoundKit::stop(u32 handle, u64 now) {
-    if (handle >= instances_.size() || !instances_[handle].active) return false;
-    SequenceInstance& s = instances_[handle];
-    mixer_.stop_owner(now, s.serial);
-    s.active = false;
     return true;
 }
 
-void SoundKit::stop_track(u32 track, u64 now) {
-    for (SequenceInstance& s : instances_)
-        if (s.active && s.track == track) stop(s.handle, now);
+bool SoundKit::stop(u32 handle, u32 track, u64 now) {
+    if (!active(handle, track)) return false;
+    SequenceInstance& s = instances_[track * kHandles + handle];
+    mixer_.stop_owner(now, s.serial);
+    end(s);
+    return true;
+}
+
+void SoundKit::detach(u32 track) {
+    end_where([&](const SequenceInstance& s) { return s.track == track; });
 }
 
 void SoundKit::finish(SequenceInstance& s, u64) {
-    s.active = false;
+    end(s);
     ++sequences_ended;
 }
 
@@ -446,14 +450,15 @@ void SoundKit::advance(u64 now) {
     for (;;) {
         SequenceInstance* next = nullptr;
         u64 earliest = now;
-        for (auto& s : instances_) {
-            if (!s.active || s.idle) continue;
-            const u64 at = event_time(s);
-            if (at < earliest || (at == earliest && !next)) {
-                earliest = at;
-                next = &s;
+        for (u32 track = 0; track < kTracks; ++track)
+            for (u32 left = playing_[track]; left; left &= left - 1) {
+                SequenceInstance& s = instances_[track * kHandles + static_cast<u32>(std::countr_zero(left))];
+                const u64 at = event_time(s);
+                if (at < earliest || (at == earliest && !next)) {
+                    earliest = at;
+                    next = &s;
+                }
             }
-        }
         if (!next) break;
         if (next->midi) run_midi(*next, earliest);
         else run_se(*next, earliest);
@@ -472,8 +477,10 @@ void SoundKit::trigger_se(SequenceInstance& s, u64 at, u32 tone, u8 velocity) {
     const VagEntry& vag = bank->vags[t.vag];
     VoiceStart v;
     v.owner = s.serial;
-    v.bank = s.bank;
     v.tone = tone;
+    v.priority = t.priority;
+    v.vibrato = t.vibrato;
+    v.tremolo = t.tremolo;
     const u64 end = u64{bank_address_[s.bank]} + std::min(vag.end, bank_size_[s.bank]);
     if (end > UINT32_MAX || u64{bank_address_[s.bank]} + vag.offset + kVagBlockBytes > end) {
         ++missing_tones;
@@ -500,7 +507,7 @@ void SoundKit::trigger_se(SequenceInstance& s, u64 at, u32 tone, u8 velocity) {
 void SoundKit::run_se(SequenceInstance& s, u64 now) {
     const SequenceData* d = this->data(s.data);
     if (!d) {
-        s.active = false;
+        end(s);
         return;
     }
     const u8* base = d->bytes.data();
@@ -583,7 +590,6 @@ void SoundKit::note_on(SequenceInstance& s, u64 at, u32 channel, u32 note, u32 v
             }
             VoiceStart v;
             v.owner = s.serial;
-            v.bank = s.bank;
             v.tone = (channel << 8) | note;
             v.address = bank_address_[s.bank] + vag.offset;
             v.end = static_cast<u32>(end);
@@ -610,7 +616,7 @@ void SoundKit::note_on(SequenceInstance& s, u64 at, u32 channel, u32 note, u32 v
 void SoundKit::run_midi(SequenceInstance& s, u64 now) {
     const SequenceData* d = this->data(s.data);
     if (!d) {
-        s.active = false;
+        end(s);
         return;
     }
     const u8* base = d->bytes.data();

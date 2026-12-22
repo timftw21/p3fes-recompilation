@@ -376,13 +376,14 @@ void FrameRate::begin(cpu::Context& c) {
     rate.remainder_ = (rate.remainder_ + span) % period;
     const auto* pacer = s.kernel.options().vblank_hook;
     const u64 before = rate.outputs;
+    bool drawn = true;
     // Include a shared deadline. Its shadow also needs the current pose, while the committed
     // tick must retain the game's original draw order and side effects.
     for (; time <= span && !cpu::stop_requested(); time += period) {
         // Skip a stale sample only when its successor is already due. A sample close to the
         // start of a tick must have time to run, even when the two clocks nearly coincide.
         if (pacer && pacer->frame_late(s.kernel.display().fields, time + period, span)) continue;
-        const bool drawn = rate.draw_step(c, static_cast<float>(time) / static_cast<float>(span));
+        drawn = rate.draw_step(c, static_cast<float>(time) / static_cast<float>(span));
         if (prefix) {
             rate.journal_->restore_prefix(s.graphics.list);
             s.graphics.current.clears = clears;
@@ -390,7 +391,8 @@ void FrameRate::begin(cpu::Context& c) {
         if (!drawn) break;
     }
     if (prefix) rate.journal_->prefix.cached.clear();
-    rate.show_tick = before == rate.outputs;
+    // The finished tick stands in for a step that could not run, also after others of the same tick were shown.
+    rate.show_tick = before == rate.outputs || !drawn;
 }
 
 bool FrameRate::draw_step(const cpu::Context& start, float fraction) {

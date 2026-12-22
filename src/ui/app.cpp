@@ -39,6 +39,48 @@ double seconds_since(std::chrono::steady_clock::time_point t) {
 
 fs::path path_from_utf8(const char* text) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(text))); }
 
+// The saves of `card` an import would replace, by the names the overlay lists them under. None for a file that cannot be
+// read: the import itself says what is wrong with it.
+std::vector<std::string> saves_replaced(const CardJob& job, const fs::path& card) {
+    std::vector<std::string> names;
+    try {
+        if (fs::file_size(job.file) > memcard::kCardImageBytes) return names;
+        const std::vector<u8> bytes = read_file(job.file);
+        memcard::CardImageContents contents;
+        std::string ignored;
+        if (job.kind == CardJob::Kind::ImportImageFile)
+            memcard::parse_card_image(bytes, contents, ignored);
+        else if (memcard::PsuSave save; memcard::parse_psu(bytes, save, ignored))
+            contents.saves.push_back(std::move(save));
+        for (const memcard::SaveInfo& here : memcard::list_saves(card))
+            if (std::ranges::contains(contents.saves, here.folder, &memcard::PsuSave::folder))
+                names.push_back(here.title.empty() ? here.folder : here.title);
+    } catch (const std::exception&) {
+    }
+    return names;
+}
+
+std::string replace_question(const std::vector<std::string>& names, int slot) {
+    if (names.size() == 1)
+        return std::format("{} in slot {} will be replaced. This cannot be undone.", names[0], slot + 1);
+    constexpr size_t kShown = 8;
+    std::string text = std::format("{} saves in slot {} will be replaced. This cannot be undone.\n", names.size(), slot + 1);
+    for (size_t i = 0; i < std::min(names.size(), kShown); ++i) text += "\n" + names[i];
+    if (names.size() > kShown) text += std::format("\nand {} more", names.size() - kShown);
+    return text;
+}
+
+// Asks in a box of the system's own: without a graphics device the window can show nothing.
+bool ask_restart(SDL_Window* window, const std::string& why) {
+    const std::string text =
+        std::format("The game stopped because {}. Restart it? Progress since your last save is lost.", why);
+    static constexpr SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Restart"},
+                                                           {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Quit"}};
+    const SDL_MessageBoxData box{SDL_MESSAGEBOX_ERROR, window, "New Moon", text.c_str(), 2, buttons, nullptr};
+    int chosen = 0;
+    return SDL_ShowMessageBox(&box, &chosen) && chosen == 1;
+}
+
 } // namespace
 
 App::App(AppOptions options)
@@ -46,8 +88,10 @@ App::App(AppOptions options)
       user_(options_.user_directory.empty() ? paths_.root / "data" / "user" : options_.user_directory),
       captures_(paths_.local / "debug", pacer_), overlay_(*this), presenter_(*this) {
     std::string error;
-    if (!load_settings(settings_file(), settings_, error))
+    if (!load_settings(settings_file(), settings_, error)) {
         std::println(stderr, "settings: {} (the defaults are used)", error);
+        settings_unread_ = true;
+    }
     saved_settings_ = settings_;
     if (options_.smoke_seconds > 0) {
         // A smoke test never goes fullscreen and never keeps what it did.
@@ -68,6 +112,9 @@ App::~App() {
 
 bool App::create_window() {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    // ImGui's backend turns this off and captures the mouse itself in its new frame, which SDL refuses outside this
+    // thread. With SDL's own capture a drag in the settings goes on past the window's edge.
+    SDL_SetHintWithPriority(SDL_HINT_MOUSE_AUTO_CAPTURE, "1", SDL_HINT_OVERRIDE);
     const auto flags = SDL_INIT_VIDEO | SDL_INIT_EVENTS | (options_.install ? 0 : SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
     if (!SDL_Init(flags)) {
         std::println(stderr, "SDL could not start: {}", SDL_GetError());
@@ -135,10 +182,12 @@ void App::refresh_lists() {
     SDL_free(displays);
     devices = AudioOutput::devices();
     std::array<std::vector<memcard::SaveInfo>, memcard::kSlots> saves;
-    {
+    try {
         std::lock_guard cards(live_pad_.cards); // not halfway through a save the game is writing
         for (size_t slot = 0; slot < memcard::kSlots; ++slot)
             saves[slot] = memcard::list_saves(memcards_directory() / std::format("slot{}", slot + 1));
+    } catch (const std::exception& e) {
+        overlay_.toast(std::format("Could not read the memory cards | {}", e.what()));
     }
     std::lock_guard lock(mutex_);
     packages_ = std::move(packages);
@@ -172,6 +221,16 @@ void App::process_jobs() {
         // The game runs on while the overlay is open: its card commands wait for this job, and it sees the changed card
         // (cards_changed) as a card taken out and put back between two of them (S-MC2-PERSISTENT).
         std::lock_guard cards(live_pad_.cards);
+        if ((job.kind == CardJob::Kind::ImportFile || job.kind == CardJob::Kind::ImportImageFile) && !job.replace) {
+            if (const auto names = saves_replaced(job, card); !names.empty()) {
+                CardQuestion question{job, replace_question(names, job.slot)};
+                question.job.replace = true;
+                std::lock_guard lock(mutex_);
+                card_question_ = std::move(question), card_question_new_ = true;
+                card_message_.clear();
+                continue;
+            }
+        }
         switch (job.kind) {
         case CardJob::Kind::Import: {
             static const SDL_DialogFileFilter filters[] = {{"PS2 save files (.psu)", "psu"}, {"All files", "*"}};
@@ -259,7 +318,7 @@ void App::process_jobs() {
         }
         case CardJob::Kind::ImportFile: {
             std::string folder;
-            if (memcard::import_psu(job.file, card, true, folder, error))
+            if (memcard::import_psu(job.file, card, job.replace, folder, error))
                 message = std::format("Imported {} into slot {}.", folder, job.slot + 1);
             else
                 message = "The import failed: " + error;
@@ -276,12 +335,11 @@ void App::process_jobs() {
             break;
         }
         case CardJob::Kind::Delete:
-            if (memcard::delete_save(card, job.folder, error)) {
+            if (memcard::delete_save(card, job.folder, error))
                 message = std::format("Deleted {} from slot {}.", job.folder, job.slot + 1);
-                live_pad_.cards_changed.fetch_or(1u << job.slot);
-            } else {
+            else
                 message = "The delete failed: " + error;
-            }
+            live_pad_.cards_changed.fetch_or(1u << job.slot); // a delete that failed may have removed some of the files
             break;
         case CardJob::Kind::Refresh: break;
         }
@@ -382,7 +440,7 @@ void App::apply_audio() {
         a = settings_.audio;
     }
     audio_.set_volume(options_.mute ? 0.0f : a.volume);
-    if (!audio_.is_open() || (audio_.device_name() != (a.device.empty() ? "system default" : a.device))) {
+    if (audio_.outdated(a.device)) {
         std::string error;
         audio_ok_ = audio_.open(a.device, error);
         if (!audio_ok_)
@@ -400,6 +458,8 @@ void App::set_overlay_open(bool open) {
         live_pad_.store_frame({});
         input_.set_rumble({});
         refresh_lists_.store(true);
+    } else {
+        cancel_rebind(); // a control still waiting for its key would take the game's next one
     }
     // The game runs on underneath (K-PAUSE): its pad reads neutral while the overlay has the keyboard and gamepad
     // (update_input), and its pictures and sound go on.
@@ -423,6 +483,7 @@ void App::update_input() {
     if (overlay_.is_open() || overlay_.restarting() || rebind_control_.load() >= 0) {
         live_pad_.store_frame({});
         input_.set_rumble({});
+        pad_neutral_ = true;
         return;
     }
     const input::Snapshot snapshot = input_.snapshot();
@@ -433,6 +494,8 @@ void App::update_input() {
         frame = input::compute_frame(settings_.controls.bindings, snapshot, settings_.controls.dead_zone);
         rumble_strength = settings_.controls.rumble;
     }
+    if (std::exchange(pad_neutral_, false)) pad_held_ = frame.buttons;
+    input::withhold_held(frame, pad_held_);
     live_pad_.store_frame(frame);
     const input::Rumble r = live_pad_.load_rumble();
     input_.set_rumble({static_cast<u16>(static_cast<float>(r.small_motor) * rumble_strength),
@@ -454,6 +517,10 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
     case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
     case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
         update_frame_rate();
+        break;
+    case SDL_EVENT_AUDIO_DEVICE_ADDED:
+    case SDL_EVENT_AUDIO_DEVICE_REMOVED:
+        if (!e.adevice.recording) apply_audio(); // the chosen device was unplugged, or is back
         break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_RESIZED:
@@ -482,7 +549,7 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
     const int rebind = rebind_control_.load();
     if (rebind >= 0) {
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && rebind_keyboard_.load()) {
-            if (e.key.scancode != SDL_SCANCODE_ESCAPE && e.key.scancode != SDL_SCANCODE_F1) {
+            if (!input::reserved_key(static_cast<int>(e.key.scancode))) {
                 std::lock_guard lock(mutex_);
                 const input::Control taken = input::assign_key(
                     settings_.controls.bindings, static_cast<input::Control>(rebind), static_cast<int>(e.key.scancode));
@@ -491,7 +558,10 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
                     overlay_.toast(std::format("{} had that key; it is now unbound.",
                                                input::control_name(taken, settings_.controls.playstation_labels)));
             }
-            if (e.key.scancode != SDL_SCANCODE_F1) rebind_control_.store(-1);
+            if (e.key.scancode == SDL_SCANCODE_ESCAPE || !input::reserved_key(static_cast<int>(e.key.scancode)))
+                rebind_control_.store(-1);
+            else
+                overlay_.toast(std::format("{} is one of New Moon's own keys.", SDL_GetScancodeName(e.key.scancode)));
             return;
         }
         if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && !rebind_keyboard_.load()) {
@@ -499,6 +569,16 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
                 std::lock_guard lock(mutex_);
                 input::assign_button(settings_.controls.bindings, static_cast<input::Control>(rebind),
                                      e.gbutton.button);
+                settings_changed();
+            }
+            rebind_control_.store(-1);
+            return;
+        }
+        if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && !rebind_keyboard_.load() && e.gaxis.value > input::kTriggerPull &&
+            (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) {
+            if (rebind < static_cast<int>(input::kButtonCount)) {
+                std::lock_guard lock(mutex_);
+                input::assign_trigger(settings_.controls.bindings, static_cast<input::Control>(rebind), e.gaxis.axis);
                 settings_changed();
             }
             rebind_control_.store(-1);
@@ -536,10 +616,16 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
         default: break;
         }
     }
-    if (overlay_.wants_event()) {
+    // While the settings are closed ImGui still has to hear what ends (a key or button let go, the focus) and which
+    // gamepads there are, or it opens again with a key held down or without the pad.
+    const bool pads_changed = e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED;
+    if (overlay_.wants_event() || pads_changed || e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+        e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         std::lock_guard lock(mutex_);
         overlay_.process_event(e);
     }
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (pads_changed) lock.lock(); // the Controls tab shows the gamepad's name
     input_.handle_event(e);
 }
 
@@ -552,8 +638,8 @@ void App::save_settings_if_changed() {
         copy = settings_;
     }
     std::string error;
-    if (save_settings(settings_file(), copy, error))
-        saved_settings_ = copy;
+    if ((!settings_unread_ || set_aside_settings(settings_file(), error)) && save_settings(settings_file(), copy, error))
+        saved_settings_ = copy, settings_unread_ = false;
     else
         overlay_.toast("The settings could not be saved: " + error);
 }
@@ -722,7 +808,7 @@ void App::start_game() {
         loaded.warnings.push_back(std::format("Mods disabled for this session | {}", e.what()));
     }
     if (quit_.load()) return;
-    if (!loaded.warnings.empty()) overlay_.toast("Some mods could not load. Check Settings | Mods.");
+    if (!loaded.warnings.empty()) overlay_.toast("Some mods need attention. Check Settings | Mods.");
     {
         std::lock_guard lock(mutex_);
         active_mods_ = std::move(loaded);
@@ -803,10 +889,12 @@ int App::run_game_loop() {
     if (options_.smoke_seconds <= 0)
         achievements_.start(paths_.iso, user_, paths_.local / "cache" / "retroachievements");
     start_game();
+    if (settings_unread_)
+        overlay_.toast("The settings could not be read, so the defaults are used. The file is kept as settings.json.bad.");
 
     const auto started = std::chrono::steady_clock::now();
     last_mouse_activity_ms_ = SDL_GetTicks();
-    auto last_save_check = started;
+    auto last_save_check = started, last_idle = started;
     bool quit = false, stop_shown = false, smoke_done = false;
     std::string screenshot;
     double rate = 0, smoke_seconds = 0;
@@ -821,6 +909,20 @@ int App::run_game_loop() {
             while (SDL_PollEvent(&e)) handle_event(e, quit);
         }
         if (quit_.load()) quit = true;
+        if (presenter_.device_lost() && !quit) {
+            // Nothing the window draws can be seen any more, and what the game had on the device is gone. A restart makes
+            // a new device (Presenter::lend_device).
+            stop_game();
+            set_overlay_open(false);
+            overlay_.set_stop_visible(false);
+            if (options_.smoke_seconds <= 0 && (overlay_.restart_stage() == Overlay::RestartStage::Stopping ||
+                                                ask_restart(window_, presenter_.error()))) {
+                overlay_.set_restart(Overlay::RestartStage::Stopping);
+                stop_shown = false;
+            } else {
+                quit = true;
+            }
+        }
         if (options_.smoke_restart_at > 0 && restart_check.at < 0 && seconds_since(started) >= options_.smoke_restart_at)
             request_restart(), restart_check.at = seconds_since(started);
         if (restart_.exchange(false) && !quit && !overlay_.restarting()) {
@@ -858,6 +960,7 @@ int App::run_game_loop() {
         }
         if (ee_done_.load() && !stop_shown) {
             if (ee_.joinable()) ee_.join();
+            live_pad_.store_rumble({}); // a motor the game left on would run on under the stop window
             presenter_.run_ended();
             presenter_.request_redraw();
             if (overlay_.restart_stage() == Overlay::RestartStage::Stopping && !quit) {
@@ -876,10 +979,14 @@ int App::run_game_loop() {
             } else {
                 overlay_.set_stop_visible(true);
                 std::lock_guard lock(mutex_);
-                if (overlay_.is_open()) overlay_.set_open(false);
+                set_overlay_open(false);
             }
         }
         if (!presenter_.renderer_alive()) presenter_.compose_standalone();
+        if (!ee_running_.load() && seconds_since(last_idle) > 1.0) {
+            last_idle = std::chrono::steady_clock::now();
+            achievements_.idle(); // pending unlocks go on syncing while no blank calls frame()
+        }
 
         if (options_.smoke_captures && !smoke_captured && seconds_since(started) >= options_.smoke_captures_at) {
             smoke_captured = true;
@@ -934,9 +1041,11 @@ int App::run_game_loop() {
     }
 
     stop_game();
-    const int code = stop_.stopped && !stop_.user_quit ? stop_.exit_code : 0;
+    int code = stop_.stopped && !stop_.user_quit ? stop_.exit_code : 0;
     if (options_.smoke_seconds > 0) {
-        // The game may have stopped on its own in the time (a named stop): that is the exit code.
+        // The game may have stopped on its own in the time (a named stop): that is the exit code. A window that never
+        // showed a picture, or could not go on showing them, is a failure too.
+        if (!code && (presenter_.first_frame_ms() < 0 || !presenter_.error().empty())) code = 1;
         write_smoke_report(code, screenshot, rate, smoke_seconds, overlay_check, restart_check);
     }
     save_settings_if_changed();

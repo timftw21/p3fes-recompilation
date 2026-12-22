@@ -19,16 +19,16 @@ namespace {
 
 Kernel* g_kernel = nullptr;
 
-// One field is 262.5 lines at 9370 bus clocks, which the console's NTSC timing makes 59.94 fields a second
+// One interlaced field is 262.5 lines at 9370 bus clocks, which the console's NTSC timing makes 59.94 fields a second
 // (60000 / 1001): 294,912,000 * 1001 / 60000 = 24,600,576 / 5 EE cycles. The vertical blank starts after the
-// 240th of 262 lines of the field and ends where the next field begins (ps2tek: NTSC VBOFF 240, VBON 22).
+// 240th line of the field and ends where the next field begins (ps2tek: NTSC VBOFF 240).
 constexpr u64 kFieldCyclesNumerator = 24'600'576;
 constexpr u64 kFieldCyclesDenominator = 5;
-constexpr u64 kFieldLines = 262, kActiveLines = 240;
+constexpr u64 kFieldHalfLines = 525, kActiveHalfLines = 480;
 
 u64 vblank_start_time(u64 field) {
-    const unsigned __int128 lines = static_cast<unsigned __int128>(field) * kFieldLines + kActiveLines;
-    return static_cast<u64>(lines * kFieldCyclesNumerator / (kFieldCyclesDenominator * kFieldLines));
+    const unsigned __int128 half_lines = static_cast<unsigned __int128>(field) * kFieldHalfLines + kActiveHalfLines;
+    return static_cast<u64>(half_lines * kFieldCyclesNumerator / (kFieldCyclesDenominator * kFieldHalfLines));
 }
 u64 vblank_end_time(u64 field) {
     return static_cast<u64>(static_cast<unsigned __int128>(field + 1) * kFieldCyclesNumerator /
@@ -297,6 +297,7 @@ Thread* Kernel::wait_queue_pop(Semaphore& s) {
 s32 Kernel::i_wakeup_thread(u32 id) {
     Thread* t = thread_by_id(static_cast<s32>(id == 0 && current_ ? current_->id : id));
     if (!t || t->state == ThreadState::Dormant) return -1;
+    if (t == current_ && t->state == ThreadState::Ready) return -1; // RUN: no effect (K-WAKEUP)
     if (t->wait == WaitKind::Sleep && (t->state == ThreadState::Waiting || t->state == ThreadState::WaitingSuspended))
         release_waiter(*t, 0);
     else
@@ -583,10 +584,11 @@ void Kernel::fire(const Event& e) {
         ++vblanks_;
         display_.fields = e.a + 1;
         display_.field_parity = static_cast<u32>(e.a & 1);
-        // The kernel's default VSYNC handler (SetVSyncFlag, ps2tek): it stores 1 in the flag and the GS
-        // status in the second variable. It runs for every vertical blank.
+        // The kernel's default VSYNC handler (SetVSyncFlag, K-VSYNC): it stores 1 in the flag, and the GS status in
+        // the second variable when both are given. The pointers serve one blank: sceGsSyncV's are on its stack.
         if (vsync_flag_pointer) wr32(vsync_flag_pointer, 1);
-        if (vsync_csr_pointer) wr64(vsync_csr_pointer, vsync_csr_value(display_));
+        if (vsync_flag_pointer && vsync_csr_pointer) wr64(vsync_csr_pointer, vsync_csr_value(display_));
+        vsync_flag_pointer = vsync_csr_pointer = 0;
         intc_stat |= 1u << intc::VblankStart;
         // The GS raises its own interrupt at the start of the vertical blank unless IMR's VSMSK is set.
         if (!(gs_imr & (u64{1} << 11))) intc_stat |= 1u << intc::Gs;

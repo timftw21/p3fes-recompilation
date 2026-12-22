@@ -3,6 +3,13 @@
 // src/render/gs.h on thousands of random states (the check `p3fes-tool gs --check-state` of DESIGN.txt section 8 makes
 // on the GPU). Nothing here needs the guest code, the disc or a packet.
 
+#include <d3d11on12.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#undef near
+#undef far
+
 #include <cmath>
 #include <print>
 
@@ -105,19 +112,201 @@ public:
 };
 
 std::unique_ptr<Renderer> g_renderer;
+u32 g_unread_scenes = 0;
 
-// Draws the scene and reads back the frame (and depth) words.
+// Draws the scene and reads back the frame (and depth) words. A scene that cannot be read back is counted and leaves
+// zeros, so that a check can look at its pixels.
 bool run_scene(Scene& scene, std::vector<u32>& frame, std::vector<u32>* depth = nullptr) {
     g_renderer->submit(std::move(scene.list));
-    if (!g_renderer->read_target(1, 0, 0, scene.width, scene.height, frame)) return false;
-    return !depth || g_renderer->read_target(2, 0, 0, scene.width, scene.height, *depth);
+    const bool ok = g_renderer->read_target(1, 0, 0, scene.width, scene.height, frame) &&
+                    (!depth || g_renderer->read_target(2, 0, 0, scene.width, scene.height, *depth));
+    if (!ok) {
+        ++g_unread_scenes;
+        frame.assign(size_t(scene.width) * scene.height, 0);
+        if (depth) depth->assign(frame.size(), 0);
+    }
+    return ok;
 }
 
 u32 at(const std::vector<u32>& v, u32 w, u32 x, u32 y) { return v[size_t(y) * w + x]; }
 
+// R-COLOUR-ROUND: of an interpolated colour, alpha or fog value the integer part counts, rising or falling, and a constant
+// stays what it is over a whole display.
+void check_interpolation(const auto& expect) {
+    Vertex v[4];
+    v[1].x = 16, v[2].y = 16;
+    for (Vertex& q : v) q.r = 100, q.g = 200, q.b = 77, q.a = 40;
+    v[2].r = 200, v[2].g = 100, v[2].a = 140; // 6.25 a row
+    Scene colours(16, 16);
+    colours.set(colours.base());
+    colours.list.draw(Prim::Triangle, v, 3);
+    std::vector<u32> f;
+    const bool drawn = run_scene(colours, f);
+    std::string wrong;
+    for (u32 y = 0; y < 16; ++y) {
+        const int step = int(y * 25 / 4), fall = int((y * 25 + 3) / 4);
+        if (at(f, 16, 0, y) != word(100 + step, 200 - fall, 77, 40 + step))
+            wrong += std::format(" row {} {}", y, hex8(at(f, 16, 0, y)));
+    }
+    expect(drawn && wrong.empty(), "interpolated colour and alpha are truncated, not rounded", wrong);
+
+    Scene fogged(16, 16);
+    GsState s = fogged.base();
+    s.fog = true; // to black
+    fogged.set(s);
+    for (Vertex& q : v) q.r = q.g = q.b = 255;
+    v[2].fog = 100;
+    fogged.list.draw(Prim::Triangle, v, 3);
+    const bool fog_drawn = run_scene(fogged, f);
+    wrong.clear();
+    for (u32 y = 0; y < 16; ++y)
+        if (const u32 want = (y * 25 / 4) * 255 >> 8; (at(f, 16, 0, y) & 255) != want)
+            wrong += std::format(" row {} {} not {}", y, at(f, 16, 0, y) & 255, want);
+    expect(fog_drawn && wrong.empty(), "the interpolated fog value is truncated, not rounded", wrong);
+
+    Scene constant(640, 448);
+    constant.set(constant.base());
+    const u32 colour = word(1, 77, 254, 129);
+    for (u32 i = 0; i < 4; ++i) {
+        v[i] = {}, v[i].x = i & 1 ? 640.0f : 0.0f, v[i].y = i & 2 ? 448.0f : 0.0f;
+        v[i].r = 1, v[i].g = 77, v[i].b = 254, v[i].a = 129;
+    }
+    constant.list.draw(Prim::TriangleStrip, v, 4);
+    expect(run_scene(constant, f) && std::ranges::all_of(f, [&](u32 w) { return w == colour; }),
+           "a constant colour survives interpolation over the whole display");
+}
+
+// R-ZTEST: a draw with TEST.ZTE clear writes no depth.
+void check_depth_without_test(const auto& expect) {
+    Scene sc(4, 1);
+    sc.fill(2, 5);
+    GsState s = sc.base();
+    s.depth_test = s.depth_mask = false;
+    sc.set(s);
+    sc.sprite(0, 0, 2, 1, 1, 2, 3, 4, 9);
+    std::vector<u32> f, d;
+    const bool ok = run_scene(sc, f, &d);
+    expect(ok && f[0] == word(1, 2, 3, 4) && d[0] == 5, "a draw without TEST.ZTE leaves the depth buffer alone",
+           std::format("{} depth {}", hex8(f[0]), d[0]));
+}
+
+struct ErrorSink : render::FrameSink {
+    u32 presented = 0;
+    std::vector<std::string> heard;
+    void after_list(Renderer&, const DrawList&, bool shown) override { presented += shown; }
+    void failed(Renderer&, const std::string& message) override { heard.push_back(message); }
+};
+
+void add_present(DrawList& list, u32 number, u32 size) {
+    Command c;
+    c.op = Cmd::Present;
+    c.handle = 1, c.a = number, c.b = c.c = size;
+    list.add(c);
+}
+
+// R-ERRORS: a list that fails delivers the textures behind the failure, and says so until a good list. A sink's renderer
+// (play) keeps a bounded history.
+void check_failed_list(const auto& expect, bool warp) {
+    ErrorSink sink;
+    render::RendererOptions options;
+    options.threaded = false, options.force_warp = warp, options.sink = &sink;
+    std::string error;
+    auto r = Renderer::create(options, error);
+    if (!r) return expect(false, "a renderer with a sink is created", error);
+    const u32 texel = 0x80332211;
+    Scene bad(8, 8);
+    Command c;
+    c.op = Cmd::Upload, c.prim = u8(Kind::Texture), c.handle = 1, c.c = c.d = 1, c.address = 1u << 20; // no such pixels
+    bad.list.add(c);
+    bad.texture(2, 1, 1, psm::CT32, &texel, 4);
+    add_present(bad.list, 1, 8);
+    r->submit(std::move(bad.list));
+    const std::string first = r->last_error();
+    expect(!first.empty() && r->first_error() == first && sink.presented == 0 && sink.heard == std::vector{first},
+           "a list that fails sets the renderer's error and tells the sink", first);
+    DrawList next;
+    GsState s = bad.base();
+    s.textured = true, s.texture = 2, s.function = 1;
+    next.set_state(s);
+    Vertex v[2];
+    v[1].x = v[1].y = 8;
+    next.draw(Prim::Sprite, v, 2);
+    add_present(next, 2, 8);
+    r->submit(std::move(next));
+    std::vector<u32> f;
+    const bool read = r->read_target(1, 0, 0, 8, 8, f);
+    expect(read && f[0] == texel && sink.presented == 1, "the next list draws with a texture the failed list brought",
+           read ? hex8(f[0]) : "");
+    expect(r->last_error().empty() && r->first_error() == first && sink.heard.size() == 1,
+           "a good list clears the last error, and the first one stays");
+    for (u32 n = 3; n <= 200; ++n) {
+        DrawList list;
+        add_present(list, n, 8);
+        r->submit(std::move(list));
+    }
+    const auto stats = r->frame_stats();
+    expect(stats.size() == 64 && stats.front().frame == 137 && stats.back().frame == 200 && r->recent_stats(3).frame == 197 &&
+               r->totals().commands == 3 + 198, // the good lists
+           "with a sink the renderer keeps the last 64 lists' statistics and the totals of all",
+           std::format("{} kept, {} commands", stats.size(), r->totals().commands));
+}
+
+// R-ERRORS: a lost device is noticed, and a new renderer refuses it. Direct3D 11 on the software renderer's Direct3D 12 device
+// can be removed without touching the machine's own.
+void check_lost_device(const auto& expect) {
+    using Microsoft::WRL::ComPtr;
+    const HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    void* const entry = d3d12 ? reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
+    const auto create = reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(entry);
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D12Device5> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D11Device> d3d11;
+    const D3D12_COMMAND_QUEUE_DESC desc{};
+    constexpr D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_1;
+    bool made = create && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+                SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))) &&
+                SUCCEEDED(create(adapter.Get(), level, IID_PPV_ARGS(&device))) &&
+                SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))) &&
+                SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    if (made) {
+        IUnknown* queues[] = {queue.Get()};
+        made = SUCCEEDED(D3D11On12CreateDevice(device.Get(), 0, &level, 1, queues, 1, 0, &d3d11, nullptr, nullptr));
+    }
+    if (!made) return expect(false, "a Direct3D 11 device on the software Direct3D 12 device is created");
+    ErrorSink sink;
+    render::RendererOptions options;
+    options.threaded = false, options.sink = &sink, options.device = d3d11.Get();
+    std::string error;
+    auto r = Renderer::create(options, error);
+    if (!r) return expect(false, "a renderer draws on a device it is given", error);
+    const auto draw = [&](u32 n) {
+        Scene sc(8, 8);
+        sc.set(sc.base());
+        sc.sprite(0, 0, 8, 8, 1, 2, 3, 4);
+        add_present(sc.list, n, 8);
+        r->submit(std::move(sc.list));
+    };
+    draw(1);
+    expect(!r->device_lost() && r->last_error().empty() && sink.presented == 1, "a renderer draws on a device it is given",
+           r->last_error());
+    r->wait_idle();
+    queue->Signal(fence.Get(), 1); // the software renderer does not survive a removal in the middle of its work
+    fence->SetEventOnCompletion(1, nullptr);
+    device->RemoveDevice();
+    draw(2), draw(3);
+    expect(r->device_lost() && r->last_error().contains("device was lost") && sink.heard.size() == 1 && sink.presented <= 2,
+           "a lost device is noticed at the next list and reported once", r->last_error());
+    r.reset();
+    r = Renderer::create(options, error);
+    expect(!r && error.contains("device was lost"), "a renderer refuses a lost device", error);
+}
+
 } // namespace
 
-int render_selftest(const Paths& paths, JsonWriter& out) {
+int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
     std::vector<Result> results;
     const auto expect = [&](bool ok, std::string name, std::string detail = {}) {
         results.push_back({std::move(name), ok, std::move(detail)});
@@ -138,7 +327,8 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
 
     render::RendererOptions options;
     options.threaded = false;
-    options.force_warp = std::getenv("P3FES_WARP") != nullptr; // P3FES_WARP=1 checks the same cases on WARP
+    options.force_warp = warp || std::getenv("P3FES_WARP"); // the same cases on WARP
+    g_unread_scenes = 0;
     std::string error;
     g_renderer = Renderer::create(options, error);
     if (!g_renderer) {
@@ -1058,7 +1248,7 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
     {
         Scene sc(16, 16);
         GsState st = sc.base();
-        st.depth_mask = false; // depth writes on (the test stays off)
+        st.depth_mask = false, st.depth_test = true, st.depth_method = 1; // depth writes on
         sc.set(st);
         graphics::MeshTransform t;
         t.raster_w = 16, t.raster_h = 16;
@@ -1310,8 +1500,8 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             expect(near(px & 255, e.r) && near((px >> 8) & 255, e.g) && near((px >> 16) & 255, e.b),
                    "the shader's fogged colour is the GS's fog of the model's F (within one step)",
                    std::format("pixel {}, expected {} {} {}", hex8(px), e.r, e.g, e.b));
-            const u32 far_px = at(f, 16, 3, 2);
-            expect(far_px == 0 || (near(far_px & 255, 200) && near((far_px >> 8) & 255, 100) && (far_px >> 16 & 255) <= 1),
+            const u32 far_px = at(f, 16, 0, 0); // inside (-0.8, -0.8), (1.87, -0.8), (0.53, 1.87), the second mesh's corners
+            expect(near(far_px & 255, 200) && near((far_px >> 8) & 255, 100) && (far_px >> 16 & 255) <= 1,
                    "past the fog's end a mesh is the fog colour", std::format("pixel {}", hex8(far_px)));
         }
     }
@@ -1666,7 +1856,7 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
             const auto mesh_scene = [] {
                 Scene sc(16, 16);
                 GsState st = sc.base();
-                st.depth_mask = false;
+                st.depth_mask = false, st.depth_test = true, st.depth_method = 1;
                 sc.set(st);
                 graphics::MeshTransform t;
                 t.raster_w = 16, t.raster_h = 16;
@@ -1997,6 +2187,7 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
     {
         render::RendererOptions threaded_options;
         threaded_options.threaded = true;
+        threaded_options.force_warp = options.force_warp;
         std::string why;
         auto threaded = Renderer::create(threaded_options, why);
         bool same = false;
@@ -2025,6 +2216,12 @@ int render_selftest(const Paths& paths, JsonWriter& out) {
         }
         expect(same, "a render thread draws the same pixels as the caller's thread");
     }
+    check_interpolation(expect);
+    check_depth_without_test(expect);
+    check_failed_list(expect, options.force_warp);
+    check_lost_device(expect);
+    expect(g_unread_scenes == 0 && g_renderer->first_error().empty(), "every scene was drawn and read back",
+           std::format("{} unread {}", g_unread_scenes, g_renderer->first_error()));
 
     flush();
     g_renderer.reset();

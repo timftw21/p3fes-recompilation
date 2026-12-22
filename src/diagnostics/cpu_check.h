@@ -96,7 +96,8 @@ u64 run_mmi_checks(const CpuOptions& options, JsonWriter& out);
 u64 run_r5900_checks(const CpuOptions& options, JsonWriter& out);
 // What every function leaves behind, run once from fixed inputs, as a hash of its registers and of the memory it
 // changed: two builds of the generated code (promotion on and off, say) must give the same answers. Not a check by
-// itself: always returns 0; the two runs' output is compared outside.
+// itself: always returns 0; the two runs' output is compared outside. A function that loops on is ended after a fixed number
+// of loop back-edges, so the output is the same on a busy host.
 u64 run_signatures(const Paths& paths, const CpuOptions& options, JsonWriter& out);
 // Timings, not a check: always returns 0.
 u64 run_bench(const Paths& paths, const CpuOptions& options, JsonWriter& out);

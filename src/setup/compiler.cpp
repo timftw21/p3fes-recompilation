@@ -24,6 +24,28 @@ Staging::~Staging() {
 }
 
 namespace {
+// This environment without the developer options the tools would obey. New Moon Setup's launcher clears the same
+// names, but a code mod is compiled long after it has gone.
+std::wstring tool_environment() {
+    wchar_t* const all = GetEnvironmentStringsW();
+    if (!all) fail("Windows could not read the environment.");
+    std::wstring block;
+    for (const wchar_t* entry = all; *entry; entry += wcslen(entry) + 1) {
+        const std::wstring_view text(entry);
+        const auto name = text.substr(0, text.find(L'=', 1));
+        const bool dropped = std::ranges::any_of(
+            std::array{L"CL", L"_CL_", L"LINK", L"_LINK_", L"CCC_OVERRIDE_OPTIONS", L"CLANG_CONFIG_FILE_SYSTEM_DIR",
+                       L"CLANG_CONFIG_FILE_USER_DIR", L"INCLUDE", L"LIB", L"LIBPATH"},
+            [&](const wchar_t* other) {
+                return CompareStringOrdinal(name.data(), int(name.size()), other, -1, TRUE) == CSTR_EQUAL;
+            });
+        if (!dropped) block.append(text).push_back(L'\0');
+    }
+    FreeEnvironmentStringsW(all);
+    block.push_back(L'\0');
+    return block;
+}
+
 // Only compiler processes started by this installation are waited on or cancelled.
 // A separate log for each child keeps diagnostics out of the window and avoids a
 // pipe blocking the compiler while a different child is being waited on.
@@ -43,6 +65,7 @@ struct Job {
     void start(const fs::path& exe, const fs::path& dir, const std::wstring& args, const fs::path& output) {
         log = output;
         std::wstring command = L"\"" + exe.native() + L"\" " + args;
+        std::wstring environment = tool_environment();
         SECURITY_ATTRIBUTES attr{sizeof(attr), nullptr, TRUE};
         HANDLE file = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &attr,
                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -52,8 +75,9 @@ struct Job {
         startup.dwFlags = STARTF_USESTDHANDLES;
         startup.hStdOutput = startup.hStdError = file;
         PROCESS_INFORMATION info{};
-        const BOOL started = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                                            nullptr, dir.c_str(), &startup, &info);
+        const BOOL started = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+                                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.data(),
+                                            dir.c_str(), &startup, &info);
         const DWORD error = GetLastError();
         CloseHandle(file);
         if (!started) fail("Windows could not start {} (error {}).", display(exe.filename()), error);
@@ -167,6 +191,7 @@ void compile_script(const fs::path& compiler, const fs::path& source, const fs::
 fs::path build_mods(Paths paths, mods::Patches& patches, const std::atomic<bool>& cancel,
                     std::atomic<double>& progress) {
     if (!patches.code) return {};
+    patches.split();
     wchar_t exe[32768];
     if (!GetModuleFileNameW(nullptr, exe, 32768)) fail("Cannot locate the player.");
     const fs::path binary(exe);
@@ -174,10 +199,7 @@ fs::path build_mods(Paths paths, mods::Patches& patches, const std::atomic<bool>
                        std::to_string(fs::last_write_time(binary).time_since_epoch().count());
     const auto folder = cache / patches.id();
     const auto ready = [&] {
-        const auto mask = read_file(folder / "instructions.bin");
-        if (mask.size() != patches.writes.size()) fail("Invalid code mod cache");
-        size_t index = 0;
-        std::erase_if(patches.writes, [&](const auto&) { return mask[index++] != 0; });
+        patches.drop_code(read_file(folder / "instructions.bin"));
         return folder;
     };
     if (fs::is_regular_file(folder / "p3fes-guest.dll")) return ready();

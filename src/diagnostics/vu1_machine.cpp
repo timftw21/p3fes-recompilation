@@ -42,19 +42,24 @@ u8 field_of(u32 two_bits) { return static_cast<u8>(8 >> two_bits); } // x = 0 ->
 Machine::Machine() {
     vu_.vf[0][3] = 0x3F80'0000;
     vu_.vu_r = 0x3F80'0000;
-    flags_.push_back({0, 0, 0, 0});
+    flags_.push_back({0, 0, 0, 0, 0});
 }
 
 Machine::Flags Machine::visible_flags() const {
-    for (auto it = flags_.rbegin(); it != flags_.rend(); ++it)
-        if (it->at <= cycle_) return *it;
-    return flags_.front();
+    Flags v = flags_.front();
+    for (const Flags& f : flags_) { // in the order of issue, so in the order of `at`
+        if (f.at > cycle_) break;
+        if (f.set & kMac) v.mac = f.mac;
+        if (f.set & kStatus) v.status = f.status;
+        if (f.set & kClip) v.clip = f.clip;
+    }
+    return v;
 }
 
-void Machine::push_flags(u64 at) {
-    flags_.push_back({at, vu_.vu_mac, vu_.vu_status, vu_.vu_clip});
-    // Keep the history short: only entries that may still become visible, and the newest visible one.
-    if (flags_.size() > 64) {
+void Machine::push_flags(u8 set) {
+    flags_.push_back({cycle_ + kFmacLatency, vu_.vu_mac, vu_.vu_status, vu_.vu_clip, set});
+    // Keep the history short: only entries that may still become visible, and what is visible now.
+    if (flags_.size() > 16) {
         const Flags v = visible_flags();
         std::erase_if(flags_, [&](const Flags& f) { return f.at <= cycle_; });
         flags_.insert(flags_.begin(), v);
@@ -201,6 +206,7 @@ size_t Machine::vif_unpack(const std::vector<u32>& w, size_t at, u32 code) {
     };
     const u32 cl = cycle_cl_ ? cycle_cl_ : 1, wl = cycle_wl_ ? cycle_wl_ : 1;
     const bool filling = wl > cl;
+    const u32 mode = v45 ? 0 : mode_; // V4-5 ignores STMOD
     for (u32 n = 0; n < num; ++n) {
         const u32 k = n % wl;
         const bool has_data = !filling || k < cl;
@@ -230,8 +236,9 @@ size_t Machine::vif_unpack(const std::vector<u32>& w, size_t at, u32 code) {
             u32 out = 0;
             if (m == 0) {
                 out = value[c];
-                if (mode_ == 1) out += row_[c];
-                else if (mode_ == 2) out += row_[c], row_[c] = out;
+                if (mode == 1) out += row_[c];
+                else if (mode == 2) out += row_[c], row_[c] = out;
+                else if (mode == 3) row_[c] = out; // reserved in the manual (UNVERIFIED)
             } else if (m == 1) {
                 out = row_[c];
             } else if (m == 2) {
@@ -250,6 +257,7 @@ size_t Machine::vif_unpack(const std::vector<u32>& w, size_t at, u32 code) {
 void Machine::run_program(u32 pc, u32 stop_before) {
     pc &= 2047;
     program_ = pc;
+    late_vi_ = 0;
     ++run_serial_;
     // MSCNT resumes at another PC, and a later upload can reuse the same slot.
     entry_ = {current_upload(), pc};
@@ -295,41 +303,62 @@ void Machine::step(u32& pc, bool& ending, u32& end_countdown, bool& branch_pendi
     const u32 lw = p.lower_word;
     const u32 l_ft = (lw >> 16) & 31, l_fs = (lw >> 11) & 31, l_fd = (lw >> 6) & 31, l_dest = (lw >> 21) & 15;
     const u32 it = l_ft & 15, is = l_fs & 15, id = l_fd & 15;
-    // Stalls: a VF register read before the op that writes it has completed; DIV and EFU waits.
-    const auto ready = [&](u32 r) {
-        u64 at = 0;
-        for (u64 f : vf_ready_[r & 31]) at = std::max(at, f);
-        return at;
-    };
+    // Stalls: a field of a VF register read before the op that writes it has completed (each field is checked by itself; Q,
+    // P, I and ACC are never checked); an ILW's register tested by a branch; DIV and EFU waits.
     u64 need = cycle_;
-    const auto needs = [&](u32 r) {
-        if (r) need = std::max(need, ready(r));
+    const auto needs = [&](u32 r, u32 mask) {
+        if (!r) return;
+        for (u32 c = 0; c < 4; ++c)
+            if (mask & (8 >> c)) need = std::max(need, vf_ready_[r][c]);
     };
-    if (p.upper != Upper::NOP) needs(u.fs), needs(u.ft);
-    switch (p.lower) {
-    case Lower::SQ: case Lower::SQI: case Lower::SQD: case Lower::MOVE: case Lower::MR32: case Lower::DIV:
-    case Lower::RSQRT: case Lower::MTIR: case Lower::RINIT: case Lower::RXOR: case Lower::ESADD: case Lower::ERSADD:
-    case Lower::ELENG: case Lower::ERLENG: case Lower::EATANxy: case Lower::EATANxz: case Lower::ESUM: case Lower::ESQRT:
-    case Lower::ERSQRT: case Lower::ERCPR: case Lower::ESIN: case Lower::EATAN: case Lower::EEXP:
-        needs(l_fs);
-        if (p.lower == Lower::DIV || p.lower == Lower::RSQRT) needs(l_ft);
+    switch (p.upper) {
+    case Upper::NOP: break;
+    case Upper::CLIP: needs(u.fs, 0xE), needs(u.ft, 1); break;
+    case Upper::OPMULA: case Upper::OPMSUB: needs(u.fs, 0xE), needs(u.ft, 0xE); break;
+    case Upper::ADDbc: case Upper::SUBbc: case Upper::MADDbc: case Upper::MSUBbc: case Upper::MULbc: case Upper::MAXbc:
+    case Upper::MINIbc: case Upper::ADDAbc: case Upper::SUBAbc: case Upper::MADDAbc: case Upper::MSUBAbc: case Upper::MULAbc:
+        needs(u.fs, u.dest), needs(u.ft, field_of(u.bc));
         break;
-    case Lower::SQRT: needs(l_ft); break;
+    case Upper::ADD: case Upper::SUB: case Upper::MADD: case Upper::MSUB: case Upper::MUL: case Upper::MAX: case Upper::MINI:
+    case Upper::ADDA: case Upper::SUBA: case Upper::MADDA: case Upper::MSUBA: case Upper::MULA:
+        needs(u.fs, u.dest), needs(u.ft, u.dest);
+        break;
+    default: needs(u.fs, u.dest); break; // the Q and I forms, ABS, ITOF and FTOI: ft is not a source
+    }
+    const u32 l_fsf = field_of((lw >> 21) & 3), l_ftf = field_of((lw >> 23) & 3);
+    bool efu_wait = false;
+    switch (p.lower) {
+    case Lower::SQ: case Lower::SQI: case Lower::SQD: case Lower::MOVE: needs(l_fs, l_dest); break;
+    case Lower::MR32: needs(l_fs, (l_dest >> 1) | ((l_dest & 1) << 3)); break; // x takes y, ..., w takes x
+    case Lower::MTIR: case Lower::RINIT: case Lower::RXOR: needs(l_fs, l_fsf); break;
+    case Lower::DIV: case Lower::RSQRT: needs(l_fs, l_fsf), needs(l_ft, l_ftf); break;
+    case Lower::SQRT: needs(l_ft, l_ftf); break;
+    case Lower::ESADD: case Lower::ERSADD: case Lower::ELENG: case Lower::ERLENG: case Lower::EATANxy: case Lower::EATANxz:
+    case Lower::ESUM: needs(l_fs, l_dest), efu_wait = true; break;
+    case Lower::ESQRT: case Lower::ERSQRT: case Lower::ERCPR: case Lower::ESIN: case Lower::EATAN: case Lower::EEXP:
+        needs(l_fs, l_fsf), efu_wait = true;
+        break;
     case Lower::WAITQ: need = std::max(need, q_ready_); break;
-    case Lower::WAITP: need = std::max(need, p_ready_); break;
+    case Lower::WAITP: efu_wait = true; break;
+    case Lower::IBEQ: case Lower::IBNE: need = std::max({need, vi_ready_[it], vi_ready_[is]}); break;
+    case Lower::IBLTZ: case Lower::IBGTZ: case Lower::IBLEZ: case Lower::IBGEZ: case Lower::JR: case Lower::JALR:
+        need = std::max(need, vi_ready_[is]);
+        break;
     default: break;
     }
     if (p.lower == Lower::DIV || p.lower == Lower::SQRT || p.lower == Lower::RSQRT) need = std::max(need, q_ready_);
+    // An EFU stall ends a cycle before P is written; nothing can read P in that cycle.
+    if (efu_wait && p_ready_) need = std::max(need, p_ready_ - 1);
     cycle_ = need;
     if (q_ready_ && cycle_ >= q_ready_) vu_.vu_q = q_pending_, q_ready_ = 0;
-    if (p_ready_ && cycle_ >= p_ready_) p_ = p_pending_, p_ready_ = 0;
+    if (p_ready_ && cycle_ + efu_wait >= p_ready_) p_ = p_pending_, p_ready_ = 0;
 
     // ---- upper: computed into a temporary from the registers before this pair ----
     alignas(16) u32 upper_out[4];
     bool upper_writes = false;
     u32 upper_reg = 0;
     u8 upper_mask = 0;
-    bool flags_changed = false;
+    u8 flags_changed = 0;
     {
         const u8 dest = static_cast<u8>(u.dest);
         const u32* s = vf(u.fs);
@@ -341,13 +370,13 @@ void Machine::step(u32& pc, bool& ending, u32& end_countdown, bool& branch_pendi
             u32* out = to_acc ? vu_.vu_acc : upper_out;
             v0::exact::fmac(vu_, op, out, s, t, dest);
             if (!to_acc) upper_writes = true, upper_reg = u.fd, upper_mask = dest;
-            flags_changed = true;
+            flags_changed = kMac | kStatus;
         };
         const auto fmac_s = [&](F op, u32 scalar, bool to_acc) {
             u32* out = to_acc ? vu_.vu_acc : upper_out;
             v0::exact::fmac_scalar(vu_, op, out, s, scalar, dest);
             if (!to_acc) upper_writes = true, upper_reg = u.fd, upper_mask = dest;
-            flags_changed = true;
+            flags_changed = kMac | kStatus;
         };
         const u32 q = vu_.vu_q, i = vu_.vu_i;
         switch (p.upper) {
@@ -391,11 +420,11 @@ void Machine::step(u32& pc, bool& ending, u32& end_countdown, bool& branch_pendi
         case Upper::MADDA: fmac(F::Madd, true); break;
         case Upper::MSUBA: fmac(F::Msub, true); break;
         case Upper::MULA: fmac(F::Mul, true); break;
-        case Upper::OPMULA: v0::exact::opmula(vu_, s, t); flags_changed = true; break;
+        case Upper::OPMULA: v0::exact::opmula(vu_, s, t); flags_changed = kMac | kStatus; break;
         case Upper::OPMSUB:
             v0::exact::opmsub(vu_, upper_out, s, t);
             upper_writes = true, upper_reg = u.fd, upper_mask = 0xE;
-            flags_changed = true;
+            flags_changed = kMac | kStatus;
             break;
         case Upper::MAXbc: v0::vmax_scalar(upper_out, s, bc, dest), upper_writes = true, upper_reg = u.fd, upper_mask = dest; break;
         case Upper::MINIbc: v0::vmini_scalar(upper_out, s, bc, dest), upper_writes = true, upper_reg = u.fd, upper_mask = dest; break;
@@ -414,12 +443,12 @@ void Machine::step(u32& pc, bool& ending, u32& end_countdown, bool& branch_pendi
             upper_writes = true, upper_reg = u.ft, upper_mask = dest;
             break;
         }
-        case Upper::CLIP: v0::vclip(vu_, s, t[3]); flags_changed = true; break;
+        case Upper::CLIP: v0::vclip(vu_, s, t[3]); flags_changed = kClip; break;
         case Upper::NOP: break;
         default: ++stats.unsupported; break;
         }
     }
-    if (flags_changed) push_flags(cycle_ + kFmacLatency);
+    if (flags_changed) push_flags(flags_changed);
 
     // ---- lower ----
     const auto mem_q = [&](u32 qword) { return mem_.data() + size_t{qword & 0x3FF} * 16; };
@@ -456,6 +485,9 @@ void Machine::step(u32& pc, bool& ending, u32& end_countdown, bool& branch_pendi
         std::memcpy(&f, &vu_.vf[reg][c], 4);
         return static_cast<double>(f);
     };
+    // A conditional branch in the cycle after an integer operation still reads that register's old value.
+    const auto tested = [&](u32 r) { return r && r == late_vi_ && cycle_ == late_cycle_ ? late_value_ : vi[r]; };
+    const u16 old_it = vi[it], old_is = vi[is], old_id = vi[id];
     bool branch = false;
     u32 target = 0;
     const u32 next = (pc + 1) & 2047;
@@ -512,25 +544,25 @@ void Machine::step(u32& pc, bool& ending, u32& end_countdown, bool& branch_pendi
     case Lower::FCEQ: vi[1] = (visible_flags().clip & 0xFF'FFFF) == imm24; break;
     case Lower::FCAND: vi[1] = (visible_flags().clip & imm24) != 0; break;
     case Lower::FCOR: vi[1] = ((visible_flags().clip | imm24) & 0xFF'FFFF) == 0xFF'FFFF; break;
-    case Lower::FCSET: vu_.vu_clip = imm24; push_flags(cycle_); break;
+    case Lower::FCSET: vu_.vu_clip = imm24; push_flags(kClip); break;
     case Lower::FCGET: if (it) vi[it] = static_cast<u16>(visible_flags().clip & 0xFFF); break;
     case Lower::FSEQ: if (it) vi[it] = (visible_flags().status & 0xFFF) == imm12; break;
     case Lower::FSAND: if (it) vi[it] = static_cast<u16>(visible_flags().status & imm12); break;
-    case Lower::FSOR: if (it) vi[it] = ((visible_flags().status | imm12) & 0xFFF) == 0xFFF; break;
-    case Lower::FSSET: vu_.vu_status = (vu_.vu_status & 0x3F) | (imm12 & 0xFC0); push_flags(cycle_); break;
+    case Lower::FSOR: if (it) vi[it] = static_cast<u16>((visible_flags().status & 0xFFF) | imm12); break;
+    case Lower::FSSET: vu_.vu_status = (vu_.vu_status & 0x3F) | (imm12 & 0xFC0); push_flags(kStatus); break;
     case Lower::FMEQ: if (it) vi[it] = (visible_flags().mac & 0xFFFF) == vi[is]; break;
     case Lower::FMAND: if (it) vi[it] = static_cast<u16>(visible_flags().mac & vi[is]); break;
-    case Lower::FMOR: if (it) vi[it] = ((visible_flags().mac | vi[is]) & 0xFFFF) == 0xFFFF; break;
+    case Lower::FMOR: if (it) vi[it] = static_cast<u16>(visible_flags().mac | vi[is]); break;
     case Lower::B: branch = true, target = (next + imm11) & 2047; break;
     case Lower::BAL: if (it) vi[it] = static_cast<u16>((pc + 2) & 2047); branch = true, target = (next + imm11) & 2047; break;
     case Lower::JR: branch = true, target = vi[is] & 2047; break;
     case Lower::JALR: { const u32 to = vi[is]; if (it) vi[it] = static_cast<u16>((pc + 2) & 2047); branch = true, target = to & 2047; break; }
-    case Lower::IBEQ: branch = vi[it] == vi[is], target = (next + imm11) & 2047; break;
-    case Lower::IBNE: branch = vi[it] != vi[is], target = (next + imm11) & 2047; break;
-    case Lower::IBLTZ: branch = static_cast<s16>(vi[is]) < 0, target = (next + imm11) & 2047; break;
-    case Lower::IBGTZ: branch = static_cast<s16>(vi[is]) > 0, target = (next + imm11) & 2047; break;
-    case Lower::IBLEZ: branch = static_cast<s16>(vi[is]) <= 0, target = (next + imm11) & 2047; break;
-    case Lower::IBGEZ: branch = static_cast<s16>(vi[is]) >= 0, target = (next + imm11) & 2047; break;
+    case Lower::IBEQ: branch = tested(it) == tested(is), target = (next + imm11) & 2047; break;
+    case Lower::IBNE: branch = tested(it) != tested(is), target = (next + imm11) & 2047; break;
+    case Lower::IBLTZ: branch = static_cast<s16>(tested(is)) < 0, target = (next + imm11) & 2047; break;
+    case Lower::IBGTZ: branch = static_cast<s16>(tested(is)) > 0, target = (next + imm11) & 2047; break;
+    case Lower::IBLEZ: branch = static_cast<s16>(tested(is)) <= 0, target = (next + imm11) & 2047; break;
+    case Lower::IBGEZ: branch = static_cast<s16>(tested(is)) >= 0, target = (next + imm11) & 2047; break;
     case Lower::XTOP: if (it) vi[it] = static_cast<u16>(top_); break;
     case Lower::XITOP: if (it) vi[it] = static_cast<u16>(itop_); break;
     case Lower::XGKICK: xgkick(vi[is]); break;
@@ -563,6 +595,17 @@ void Machine::step(u32& pc, bool& ending, u32& end_countdown, bool& branch_pendi
     default: ++stats.unsupported; break;
     }
     vi[0] = 0;
+    late_vi_ = 0;
+    switch (p.lower) {
+    case Lower::IADD: case Lower::ISUB: case Lower::IAND: case Lower::IOR: late_vi_ = id, late_value_ = old_id; break;
+    case Lower::IADDI: case Lower::IADDIU: case Lower::ISUBIU: case Lower::MTIR: case Lower::SQI: case Lower::SQD:
+        late_vi_ = it, late_value_ = old_it;
+        break;
+    case Lower::LQI: case Lower::LQD: late_vi_ = is, late_value_ = old_is; break;
+    case Lower::ILW: case Lower::ILWR: vi_ready_[it] = it ? cycle_ + kFmacLatency : 0; break;
+    default: break; // a branch may follow a flag test at once; no upload has one right after XTOP or XITOP
+    }
+    late_cycle_ = cycle_ + 1;
 
     // The upper's result: written after the lower's (the upper wins a shared destination), valid FMAC latency later.
     if (upper_writes && upper_reg) {
@@ -670,6 +713,7 @@ void Machine::xgkick(u32 address) {
     };
     bool first_vertex = true;
     const auto vertex = [&](GifVertex v) {
+        v.prim = static_cast<u16>(prim_), v.queued = ++queued_;
         if (first_vertex) kick.prim = static_cast<u32>(prim_), first_vertex = false;
         kick.vertices.push_back(v);
         ++stats.vertices;
@@ -679,7 +723,7 @@ void Machine::xgkick(u32 address) {
         register_write(reg, value);
         if (reg == 0x18) kick.xyoffset = value;
         switch (reg) {
-        case 0x00: prim_ = value & 0x7FF; break;
+        case 0x00: prim_ = value & 0x7FF, queued_ = 0; break;
         case 0x01:
             current_.r = static_cast<u8>(value), current_.g = static_cast<u8>(value >> 8);
             current_.b = static_cast<u8>(value >> 16), current_.a = static_cast<u8>(value >> 24);
@@ -711,7 +755,10 @@ void Machine::xgkick(u32 address) {
         const u32 nloop = lo & 0x7FFF, nreg = static_cast<u32>((lo >> 60) & 15) ? static_cast<u32>((lo >> 60) & 15) : 16;
         const bool eop = (lo >> 15) & 1, pre = (lo >> 46) & 1;
         const u32 flg = (lo >> 58) & 3;
-        if (pre) a_d(0x00, (lo >> 47) & 0x7FF);
+        if (nloop) { // with NLOOP 0 only EOP counts
+            q_gif_ = 0x3F80'0000;
+            if (pre && flg == 0) a_d(0x00, (lo >> 47) & 0x7FF); // PRE is for PACKED data
+        }
         if (flg == 0) { // PACKED
             for (u32 n = 0; n < nloop; ++n)
                 for (u32 r = 0; r < nreg; ++r, ++qa) {

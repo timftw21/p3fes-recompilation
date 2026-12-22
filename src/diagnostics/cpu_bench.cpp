@@ -3,6 +3,10 @@
 // of random words) many times in a row; the report is nanoseconds per call. The same command on code generated
 // with and without register promotion is what compares the two.
 
+#include <windows.h>
+
+#include <malloc.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -146,9 +150,10 @@ u64 mix(u64 h, u64 v) {
     return h ^ (h >> 29);
 }
 
-// The architectural state that survives a function: registers (both halves), HI, LO, SA, the FPU's registers and
-// accumulator and its condition bit, the VU0 registers, Q and I. The cause and sticky bits of FCR31 and the VU0
-// flags are left out: code generated without exact flags does not compute them.
+// The architectural state that survives a function: registers (both halves), HI, LO, SA, COP0, the FPU's registers and
+// accumulator and its condition bit, the VU0 registers, Q and I, and both accumulators' overflow latches, which later
+// multiply-adds read. The cause and sticky bits of FCR31 and the VU0 flags are left out: code generated without exact
+// flags does not compute them.
 u64 hash_registers(const Context& c) {
     u64 h = 0xCBF2'9CE4'8422'2325ull;
     for (unsigned r = 1; r < 32; ++r) h = mix(mix(h, c.gpr[r].lo), c.gpr[r].hi);
@@ -160,24 +165,43 @@ u64 hash_registers(const Context& c) {
     for (unsigned r = 1; r < 32; ++r)
         for (const u32 lane : c.vf[r]) h = mix(h, lane);
     for (const u32 lane : c.vu_acc) h = mix(h, lane);
+    for (const u16 v : c.vi) h = mix(h, v);
+    for (const u32 v : c.cop0) h = mix(h, v);
+    h = mix(mix(h, c.fpu_acc_overflow), c.vu_acc_overflow);
     return mix(mix(h, c.vu_q), c.vu_i);
 }
 
-// The pages of RAM that differ from `pristine`: their numbers and contents.
-u64 hash_memory(const std::vector<u8>& pristine) {
+// The pages of RAM that differ from `pristine`, their numbers and contents, put back as they were. From `zeros` on, pristine
+// RAM is all zero, and a page of zeros is known by itself.
+u64 hash_and_restore_memory(const std::vector<u8>& pristine, size_t zeros) {
     constexpr size_t kPage = 4096;
-    const u8* now = layout::host_address(0);
+    u8* now = layout::host_address(0);
     u64 h = 0x1234'5678'9ABC'DEF0ull;
     for (size_t at = 0; at < pristine.size(); at += kPage) {
-        if (std::memcmp(now + at, pristine.data() + at, kPage) == 0) continue;
+        if (at >= zeros ? !now[at] && std::memcmp(now + at, now + at + 1, kPage - 1) == 0
+                        : std::memcmp(now + at, pristine.data() + at, kPage) == 0)
+            continue;
         h = mix(h, at);
         for (size_t k = 0; k < kPage; k += 8) {
             u64 word;
             std::memcpy(&word, now + at + k, 8);
             h = mix(h, word);
         }
+        std::memcpy(now + at, pristine.data() + at, kPage);
     }
     return h;
+}
+
+// How many loop back-edges a function may take for its signature. A count of the guest's own work, so that the point where
+// a function that waits for something is cut does not depend on the host.
+constexpr s32 kSignatureBackEdges = 1 << 20;
+
+// A function that recurses without end on these inputs uses up the host's stack: a stop, not a crash.
+bool on_this_stack(u64 address, u64* bytes) {
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    *bytes = high - low;
+    return address >= low && address < high;
 }
 
 #endif
@@ -295,21 +319,31 @@ u64 run_signatures(const Paths& paths, const CpuOptions& options, JsonWriter& ou
     arena.load_image(image);
     set_function_table(guest::kFunctionTable, guest::kFunctionTableSize);
     const std::vector<u8> pristine(layout::host_address(0), layout::host_address(0) + layout::kRamSize);
+    size_t zeros = pristine.size();
+    while (zeros && !pristine[zeros - 1]) --zeros;
+    zeros = (zeros + 4095) & ~size_t{4095};
+    // One scratch area for all functions; their arguments differ.
+    Rng scratch_rng(options.seed * 104729);
+    std::vector<u8> scratch(kScratchSize);
+    for (size_t at = 0; at < scratch.size(); at += 4) {
+        const u32 word = scratch_rng.below(2) ? kScratch + 0x1000 + (scratch_rng.below(0x4000) & ~15u)
+                                              : static_cast<u32>(scratch_rng.next());
+        std::memcpy(&scratch[at], &word, 4);
+    }
     Context c;
+    // Only for code that hangs without a loop of its own; a function it ends has no signature.
     Watchdog watchdog;
+    u32 cut = 0, unsigned_count = 0;
+    set_safe_point_handler([](Context&, u32 pc) { stop(StopReason::TimeLimit, pc); });
+    set_stack_fault_classifier(on_this_stack);
 
     out.field("note", "per function: address, how it ended, a hash of the registers (when it returned) and of the "
-                      "memory it changed");
+                      "memory it changed; loop_limit: still running after back_edge_limit loop back-edges; none: ended by "
+                      "the host (its stack or its time), where a hash would not repeat");
+    out.field("back_edge_limit", kSignatureBackEdges);
     out.key("functions").begin_array();
     for (const auto& [start, f] : analysis.functions()) {
-        std::memcpy(layout::host_address(0), pristine.data(), pristine.size());
         Rng rng(options.seed * 104729 + start);
-        std::vector<u8> scratch(kScratchSize);
-        for (size_t at = 0; at < scratch.size(); at += 4) {
-            const u32 word =
-                rng.below(2) ? kScratch + 0x1000 + (rng.below(0x4000) & ~15u) : static_cast<u32>(rng.next());
-            std::memcpy(&scratch[at], &word, 4);
-        }
         std::memcpy(layout::host_address(kScratch), scratch.data(), scratch.size());
         static constexpr u64 kPlain[] = {0, 1, 2, 4, 8, 16, 0xFF, 0x100, 0x1000, 0xFFFF'FFFF'FFFF'FFFFull,
                                          0xFFFF'FFFF'FFFF'FFFEull, 0x7FFF'FFFFull, 0x1234'5678ull,
@@ -318,6 +352,7 @@ u64 run_signatures(const Paths& paths, const CpuOptions& options, JsonWriter& ou
         for (unsigned r = 1; r < 32; ++r)
             c.gpr[r].lo = static_cast<u64>(static_cast<s64>(static_cast<s32>(rng.next())));
         for (u32& word : c.fpr) word = static_cast<u32>(rng.next());
+        c.budget = kSignatureBackEdges;
         g_job = {};
         g_job.target = lookup_function(start);
         g_job.gp = image.gp();
@@ -326,23 +361,29 @@ u64 run_signatures(const Paths& paths, const CpuOptions& options, JsonWriter& ou
             arg = rng.below(2) ? kScratch + 0x1000 + (rng.below(0x4000) & ~15u) : kPlain[rng.below(14)];
 
         std::string status = "returned";
-        watchdog.arm(std::chrono::milliseconds(50));
+        watchdog.arm(std::chrono::seconds(10));
         try {
             run_guest(c, driver);
         } catch (const GuestStop& stop) {
             status = std::format("{} at 0x{:08x} ({:#x}, {:#x})", stop_reason_name(stop.reason), stop.pc, stop.arg0,
                                  stop.arg1);
-            if (stop.reason == StopReason::TimeLimit) status = "time_limit";
+            if (stop.reason == StopReason::TimeLimit) status = stop_requested() ? "host_time_limit" : "loop_limit";
+            if (stop.reason == StopReason::StackOverflow) status = "stack_overflow", _resetstkoflw();
         }
         watchdog.disarm();
+        const bool repeats = status != "host_time_limit" && status != "stack_overflow";
+        cut += status == "loop_limit", unsigned_count += !repeats;
         // A function that stopped leaves the registers as of its last write-back, which is not the same in every
         // build of the code, so only its memory counts.
         const u64 registers = status == "returned" ? hash_registers(c) : 0;
-        const u64 memory = status == "time_limit" ? 0 : hash_memory(pristine);
+        const u64 memory = hash_and_restore_memory(pristine, zeros);
         out.begin_array().value(std::format("0x{:08x}", start)).value(status);
-        out.value(std::format("{:016x}", mix(registers, memory))).end_array();
+        out.value(repeats ? std::format("{:016x}", mix(registers, memory)) : "none").end_array();
     }
     out.end_array();
+    set_safe_point_handler(nullptr);
+    set_stack_fault_classifier(nullptr);
+    out.field("ended_by_the_loop_limit", cut).field("without_a_signature", unsigned_count);
     return 0;
 #endif
 }

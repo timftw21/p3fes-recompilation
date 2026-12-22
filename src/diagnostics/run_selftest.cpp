@@ -191,6 +191,16 @@ void main_rotate(Context& c) {
     note(4);
     ksys(c, KExit, 0);
 }
+// K-WAKEUP: a wakeup of the running thread does nothing and fails, by its id or as thread 0 of the interrupt form.
+void main_wakes_itself(Context& c) {
+    const u32 out = kParamArea + 0x9100;
+    note(static_cast<int>(ksys(c, Wakeup, 1)));
+    note(static_cast<int>(ksys(c, iWakeup, 1)));
+    note(static_cast<int>(ksys(c, iWakeup, 0)));
+    ksys(c, Refer, 0, out);
+    note(static_cast<int>(rd32(out + 0x2C))); // no wakeup is pending
+    ksys(c, KExit, 0);
+}
 void thread_notes_2(Context&) { note(2); }
 void thread_notes_3(Context&) { note(3); }
 
@@ -379,19 +389,67 @@ void main_dmac_and_count(Context& c) {
     ksys(c, KExit, 0);
 }
 
-// The kernel's own VSYNC handler stores 1 and the GS status at every vertical blank, with the field parity.
+// The kernel's own VSYNC handler stores 1 and the GS status at the next vertical blank, with the field parity. The
+// pointers serve that blank only, and the status needs both (K-VSYNC).
 void main_vsync_flag(Context& c) {
     const u32 flag = kParamArea + 0x9000, csr = kParamArea + 0x9008;
-    wr32(flag, 0);
-    ksys(c, SetVSyncFlag, flag, csr);
+    const auto wait_a_field = [&] {
+        const u64 fields = running_kernel()->display().fields;
+        while (running_kernel()->display().fields == fields) {
+            bp(c, 0x0020'0094u);
+            poll_loop(c, 0x0020'0090u);
+        }
+    };
     for (int field = 0; field < 3; ++field) {
+        wr32(flag, 0);
+        ksys(c, SetVSyncFlag, flag, csr);
         while (rd32(flag) == 0) {
             bp(c, 0x0020'0094u);
             poll_loop(c, 0x0020'0090u);
         }
         note(static_cast<int>(((rd64(csr) >> 13) & 1) * 10 + ((rd64(csr) >> 3) & 1)));
-        wr32(flag, 0);
     }
+    wr32(flag, 0);
+    wr64(csr, 0);
+    wait_a_field(); // nothing is registered any more
+    note(rd32(flag) == 0 && rd64(csr) == 0 ? 2 : -2);
+    ksys(c, SetVSyncFlag, 0, csr);
+    wait_a_field();
+    note(rd64(csr) == 0 ? 3 : -3);
+    ksys(c, SetVSyncFlag, flag, 0);
+    wait_a_field();
+    note(rd32(flag) == 1 && rd64(csr) == 0 ? 4 : -4);
+    ksys(c, KExit, 0);
+}
+
+// K-FIELD and K-TIMER-COUNT: a field is 262.5 lines, so timer 0 on HBLANK counts 525 of them in two fields.
+std::array<u32, 3> g_blank_time{}, g_blank_lines{};
+void handler_reads_lines(Context& c) {
+    if (g_flag < 3) {
+        g_blank_time[g_flag] = mfc0(c, cop0reg::Count);
+        g_blank_lines[g_flag] = timer_load(c, 0x0020'0500u, 0x1000'0000u);
+    }
+    if (g_flag++ == 2) ksys(c, iWakeup, 1);
+    c.gpr[2].lo = 0;
+}
+void main_counts_lines(Context& c) {
+    timer_store(c, 0x0020'00C0u, 0x1000'0000u, 0);
+    timer_store(c, 0x0020'00C4u, 0x1000'0010u, 0x83); // HBLANK, count enable: the game's own mode
+    ksys(c, AddIntc, kVblankStart, kHandler2, 0, 0, 0);
+    ksys(c, EnableIntc, kVblankStart);
+    ksys(c, Sleep);
+    ksys(c, KExit, 0);
+}
+
+// K-TIMER-SEED: the first store to timer 0's COUNT adds the boot time, later stores and other timers do not.
+void main_boot_ticks(Context& c) {
+    constexpr u32 kPc = 0x0020'00D0u, kCount0 = 0x1000'0000u, kCount1 = 0x1000'0800u;
+    timer_store(c, kPc, kCount1, 0);
+    note(static_cast<int>(timer_load(c, kPc, kCount1)));
+    timer_store(c, kPc, kCount0, 0);
+    note(static_cast<int>(timer_load(c, kPc, kCount0)));
+    timer_store(c, kPc, kCount0, 0);
+    note(static_cast<int>(timer_load(c, kPc, kCount0)));
     ksys(c, KExit, 0);
 }
 
@@ -534,6 +592,12 @@ int thread_selftest(JsonWriter& out) {
               exited(s) && s.trace == std::vector<int>{1, 2, 3, 4}, describe(s));
     }
     {
+        Scenario s = base(main_wakes_itself);
+        run_scenario(s);
+        check("a wakeup of the running thread fails and leaves nothing pending",
+              exited(s) && s.trace == std::vector<int>{-1, -1, -1, 0}, describe(s));
+    }
+    {
         Scenario s = base(main_semaphore);
         s.table.push_back({kThreadA, thread_waits_sema});
         run_scenario(s);
@@ -592,7 +656,7 @@ int thread_selftest(JsonWriter& out) {
         b.table.push_back({kThreadA, thread_waits_for_handler});
         b.table.push_back({kHandler, handler_wakes});
         run_scenario(b);
-        // The first vertical blank starts 240 of 262 lines into the first field: 4,507,..., cycles, reached by
+        // The first vertical blank starts 240 of 262.5 lines into the first field: 4,498,391 cycles, reached by
         // counting back-edges alone.
         const u64 first = a.result.cycles;
         check("a busy-wait loop lets the virtual clock reach VBLANK; the handler wakes a higher-priority thread, which "
@@ -639,8 +703,33 @@ int thread_selftest(JsonWriter& out) {
         Scenario s = base(main_vsync_flag);
         run_scenario(s);
         // CSR as stored: FIELD (bit 13) alternates from one vertical blank to the next, VSINT (bit 3) is set.
-        check("SetVSyncFlag: the default VSYNC handler stores the flag and the GS status with an alternating field",
-              exited(s) && s.trace == std::vector<int>{1, 11, 1}, describe(s));
+        check("SetVSyncFlag: the default VSYNC handler stores the flag and the GS status with an alternating field, "
+              "once for each call, and the status only when both destinations are given",
+              exited(s) && s.trace == std::vector<int>{1, 11, 1, 2, 3, 4}, describe(s));
+    }
+    {
+        Scenario s = base(main_counts_lines);
+        s.table.push_back({kHandler2, handler_reads_lines});
+        run_scenario(s);
+        // 240 lines of 24,600,576 / 5 / 262.5 cycles; then 262 or 263 lines a field, 525 in two.
+        check("a field is 262.5 lines: the first blank comes after 240 of them, and timer 0 counts 525 HBLANKs in two "
+              "fields",
+              exited(s) && g_blank_time[0] == 4'498'391 && g_blank_time[2] - g_blank_time[0] == 9'840'230 &&
+                  g_blank_lines[2] - g_blank_lines[0] == 525,
+              describe(s) + std::format(" cycles {} {} {} lines {} {} {}", g_blank_time[0], g_blank_time[1],
+                                        g_blank_time[2], g_blank_lines[0], g_blank_lines[1], g_blank_lines[2]));
+    }
+    {
+        Scenario s = base(main_boot_ticks);
+        s.options.timer_boot_ticks = 0x1234;
+        run_scenario(s);
+        Scenario plain = base(main_boot_ticks);
+        run_scenario(plain);
+        check("play's boot time is added once, to the first count timer 0 is given; without it timers start at "
+              "zero",
+              exited(s) && s.trace == std::vector<int>{0, 0x1234, 0} && exited(plain) &&
+                  plain.trace == std::vector<int>{0, 0, 0},
+              describe(s) + " / " + describe(plain));
     }
     // The diagnostic mode (recompile --safe-points blocks): the slow path at every basic block. The interrupt
     // scenarios give the same results when each stand-in block start takes it, and the clock still counts only
@@ -661,7 +750,7 @@ int thread_selftest(JsonWriter& out) {
               "a handler that wakes a higher-priority thread, a DMAC handler held back by DI, Count and the VSYNC flag",
               exited(a) && a.trace == std::vector<int>{10, 20, 30, 1} && exited(d) &&
                   d.trace == std::vector<int>{1, 59, 2} && g_count_delta == 16'000 && exited(v) &&
-                  v.trace == std::vector<int>{1, 11, 1},
+                  v.trace == std::vector<int>{1, 11, 1, 2, 3, 4},
               describe(a) + " / " + describe(d) + " / " + describe(v) + std::format(" count delta {}", g_count_delta));
     }
     {

@@ -49,6 +49,7 @@ constexpr u32 kReadPtr = kGp - 0x4350, kWritePtr = kGp - 0x4354, kBusy = kGp - 0
 // The RenderWare driver's images of the GS registers its render state setter keeps (G-RW-BLEND).
 constexpr u32 kRwPrim = kGp - 0x4F30, kRwAlpha = kGp - 0x4288, kRwTest = kGp - 0x42B0;
 constexpr u32 kRwFrame = kGp - 0x42B8, kRwClamp = kGp - 0x4298;
+constexpr u64 kRwDimx = 0x6071'2435'7160'3524; // the driver's dither matrix (0x004dfdd0, G-RW-DITHER)
 // The RenderWare driver's display variables (0x004e1060 writes them from the video mode it selects).
 constexpr u32 kDriverFlags = 0x0096'5754, kDriverWidth = 0x0096'5748, kDriverHeight = 0x0096'574C,
               kDriverDepth = 0x0096'5750;
@@ -103,14 +104,29 @@ bool accounted_builder(u32 function) {
 
 void add_command(GraphicsState& g, const Command& cmd) { g.list.add(cmd); }
 
+void create_target(GraphicsState& g, const TargetRecord& t) {
+    Command cmd;
+    cmd.op = Cmd::CreateTarget;
+    cmd.handle = t.handle;
+    cmd.prim = t.depth ? 1 : 0;
+    cmd.a = t.width;
+    cmd.c = t.format;
+    cmd.d = t.base;
+    add_command(g, cmd);
+    ++g.current.targets;
+}
+
 // Returns the handle of the render target for a frame or depth buffer at `base` (in 2,048-word pages), creating it (and
-// its CreateTarget command) the first time a call names it. `blocks` is the buffer's width in 64-pixel units.
-Handle target_at(GraphicsState& g, u32 base, u32 blocks, u32 format, bool depth) {
+// its CreateTarget command) the first time a call names it. `blocks` is the buffer's width in 64-pixel units. A page
+// the driver has given to a camera texture (`raster`) of another format holds a new picture: the target is made again.
+Handle target_at(GraphicsState& g, u32 base, u32 blocks, u32 format, bool depth, bool raster = false) {
     for (TargetRecord& t : g.targets)
         if (t.base == base && t.depth == depth) {
+            const bool again = raster && t.format != format;
             if (blocks) t.width_blocks = blocks;
             if (blocks) t.width = blocks * 64;
             t.format = format;
+            if (again) create_target(g, t);
             return t.handle;
         }
     TargetRecord t;
@@ -121,15 +137,7 @@ Handle target_at(GraphicsState& g, u32 base, u32 blocks, u32 format, bool depth)
     t.format = format;
     t.depth = depth;
     g.targets.push_back(t);
-    Command cmd;
-    cmd.op = Cmd::CreateTarget;
-    cmd.handle = t.handle;
-    cmd.prim = depth ? 1 : 0;
-    cmd.a = t.width;
-    cmd.c = format;
-    cmd.d = base;
-    add_command(g, cmd);
-    ++g.current.targets;
+    create_target(g, t);
     return t.handle;
 }
 
@@ -880,8 +888,11 @@ constexpr u32 kRasterExtOffset = kGp - 0x4248;
 
 // The GS pixel format of a RenderWare raster: its palette bits and format nibble (rwRASTERFORMAT1555 0x100, 565 0x200,
 // 4444 0x300, LUM8 0x400, 8888 0x500, 888 0x600, 16 0x700, 24 0x800, 32 0x900, 555 0xA00; PAL8 0x2000, PAL4 0x4000)
-// as the game's rasters name them in the creation flags (G-RW-FORMAT, UNVERIFIED).
-u32 psm_of(u32 flags) {
+// as the game's rasters name them in the creation flags (G-RW-FORMAT, UNVERIFIED). Without one the raster's depth says
+// (0x004d95f4 to 0x004d966c).
+u32 psm_of(u32 flags, u32 depth) {
+    if (!(flags & 0x0F00))
+        flags |= depth == 32 ? 0x500 : depth == 24 ? 0x600 : depth == 8 ? 0x2100 : depth == 4 ? 0x4100 : 0x100;
     if (flags & 0x4000) return 0x14; // PSMT4 (rwRASTERFORMATPAL4)
     if (flags & 0x2000) return 0x13; // PSMT8 (rwRASTERFORMATPAL8)
     switch ((flags >> 8) & 0xF) {
@@ -909,7 +920,7 @@ GraphicsState::RasterRecord* adopt_raster(GraphicsState& g, u32 raster) {
     if (raster < 0x0010'0000 || !guest_ram_range(raster, 0x24) || (raster & 3) || rd32(raster) != raster) return nullptr;
     const u32 w = rd32(raster + kRasterWidth), h = rd32(raster + kRasterHeight), d = rd32(raster + kRasterDepth);
     const u32 type = rd8(raster + 0x20) & 7, flags = u32{rd8(raster + 0x23)} << 8 | type;
-    const u32 psm = psm_of(flags);
+    const u32 psm = psm_of(flags, d);
     const bool depth_ok = psm == 0x14 ? d == 4 : psm == 0x13 ? d == 8 : psm == 2 ? d == 16 : d == 24 || d == 32;
     if (type != 4 || w < 1 || w > 1024 || h < 1 || h > 1024 || !depth_ok) return nullptr;
     GraphicsState::RasterRecord r;
@@ -944,7 +955,7 @@ void rw_raster_create(Context& c) {
     r.type = flags & 7; // rwRASTERTYPENORMAL 0, ZBUFFER 1, CAMERA 2, TEXTURE 4, CAMERATEXTURE 5
     r.is_target = r.type == 2 || r.type == 1 || r.type == 5;
     r.format = flags;
-    r.psm = psm_of(flags);
+    r.psm = psm_of(flags, r.depth);
     ++g.rw_creates;
     Command cmd;
     cmd.a = r.width, cmd.b = r.height, cmd.c = r.psm, cmd.d = flags;
@@ -1084,7 +1095,7 @@ RasterLevel raster_level(const GraphicsState::RasterRecord& r, u32 level, bool p
     // Native raster storage has the minimum rectangle returned by 0x004db200, including for small mips.
     if (padded) {
         const bool indexed = r.psm == 0x13 || r.psm == 0x14;
-        u32 min_width = indexed ? 8 : r.psm == 2 ? 4 : 2;
+        u32 min_width = indexed || r.psm == 1 ? 8 : r.psm == 2 ? 4 : 2;
         if (swizzled) min_width = r.psm == 0x14 ? 32 : 16;
         w = std::max(w, min_width);
         h = std::max(h, swizzled ? 4u : 1u);
@@ -1150,10 +1161,9 @@ void rw_raster_unlock(Context& c) {
 void rw_raster_lock_palette(Context&) {}
 
 namespace {
-// at_residency: the palette is read where the driver uploads it (0x004efa00). A 256-entry palette of a raster whose pixels
-// are in the GS's order is then in the GS's order too, CSM1 (entries 8 to 15 and 16 to 23 swapped in each 32), as the
-// school's and the dormitory's textures show (G-RW-PAL-CSM1); the renderer un-swizzles it.
-void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_residency = false) {
+// A 256-entry palette is in the GS's order wherever it is read, CSM1 (entries 8 to 15 and 16 to 23 swapped in each 32):
+// the driver only copies it, and TEX0 never asks for another order (G-RW-PAL-CSM1). The renderer un-swizzles it.
+void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r) {
     if (!r || (r->psm != 0x14 && r->psm != 0x13)) return;
     const u32 entries = r->psm == 0x14 ? 16 : 256;
     const u32 palette = rd32(r->address + 8);
@@ -1170,7 +1180,7 @@ void record_palette(GraphicsState& g, GraphicsState::RasterRecord* r, bool at_re
         // render state set): the draws from now on use the palette.
         if (g.rw_texture_raster == r->address) g.rw_state.palette = r->palette;
     }
-    const u32 layout = at_residency && entries == 256 && gs_ordered(*r) ? graphics::kCsm1 : 0;
+    const u32 layout = entries == 256 ? graphics::kCsm1 : 0;
     {
         // The entries are hashed where they are and copied into the list only when they changed.
         const u64 h = hash_wide(guest_ptr(palette), entries * size_t{4}, layout);
@@ -1223,7 +1233,7 @@ void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r) {
             if (padded) pixels += 0x50;
         }
     }
-    if (r.psm == 0x13 || r.psm == 0x14) record_palette(g, &r, true);
+    if (r.psm == 0x13 || r.psm == 0x14) record_palette(g, &r);
 }
 
 
@@ -1235,6 +1245,14 @@ void rw_raster_resident(Context& c) {
     auto* r = it != g.rasters.end() ? &it->second : adopt_raster(g, raster);
     if (r) record_raster_residency(g, *r);
 }
+
+namespace {
+void set_texture_clamp(graphics::GsState& s, u64 clamp) {
+    s.wrap_s = clamp & 3;
+    s.wrap_t = (clamp >> 2) & 3;
+    for (u32 i = 0; i < 4; ++i) s.region[i] = (clamp >> (4 + 10 * i)) & 0x3FF;
+}
+} // namespace
 
 // The state a RenderWare draw uses: the draw environment's (frame, scissor, tests) with RenderWare's render states
 // (texture, addressing, filter, blend, fog, depth test and write) on top, drawn into the camera's targets.
@@ -1248,10 +1266,17 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
     s.textured = r.textured, s.texture = r.texture, s.palette = r.palette, s.texture_is_target = r.texture_is_target;
     s.target_texture_psm = r.target_texture_psm;
     s.target_texture_size[0] = r.target_texture_size[0], s.target_texture_size[1] = r.target_texture_size[1];
-    s.wrap_s = r.wrap_s, s.wrap_t = r.wrap_t, s.bilinear = r.bilinear;
+    s.bilinear = r.bilinear;
     s.mip_levels = r.mip_levels, s.mip_filter = r.mip_filter;
     s.lod_bias = r.lod_bias, s.lod_scale = r.lod_scale;
-    std::copy_n(r.region, 4, s.region);
+    // CLAMP_1 is the driver's image: the setter ignores mirror and border (the sprite helper asks for border), and
+    // the PS2All bridges put their material's addressing there. A screen effect sends its own past it (G-RW-CLAMP).
+    if (r.clamp_override) {
+        s.wrap_s = r.wrap_s, s.wrap_t = r.wrap_t;
+        std::copy_n(r.region, 4, s.region);
+    } else {
+        set_texture_clamp(s, rd64(kRwClamp));
+    }
     s.blend = r.blend, s.blend_a = r.blend_a, s.blend_b = r.blend_b, s.blend_c = r.blend_c, s.blend_d = r.blend_d;
     s.blend_fix = r.blend_fix;
     s.fog = r.fog;
@@ -1335,6 +1360,7 @@ graphics::Vertex im2d_vertex(u32 p) {
     o.g = guest_read<float>(p + 0x24);
     o.b = guest_read<float>(p + 0x28);
     o.a = guest_read<float>(p + 0x2c);
+    o.fog = 255.0f; // no fog, as the programs without FOGENABLE send it (G-IM2D-FOG)
     if (cpu::g_frame_fraction && cpu::g_frame_fraction < 1.f) sample_control_vertex(p, o);
     o.r = std::trunc(o.r * rgb_scale);
     o.g = std::trunc(o.g * rgb_scale);
@@ -1472,22 +1498,15 @@ void game_restore_frame_mask(Context& c) {
     set_result(c, 1);
 }
 
-namespace {
-void set_texture_clamp(u64 clamp) {
-    auto& s = gfx().rw_state;
-    s.wrap_s = clamp & 3;
-    s.wrap_t = (clamp >> 2) & 3;
-    for (u32 i = 0; i < 4; ++i) s.region[i] = (clamp >> (4 + 10 * i)) & 0x3FF;
-}
-} // namespace
-
 void game_set_texture_clamp(Context& c) {
-    set_texture_clamp(arg64(c, 0));
+    graphics::GsState& s = gfx().rw_state;
+    set_texture_clamp(s, arg64(c, 0));
+    s.clamp_override = true;
     set_result(c, 1);
 }
 
 void game_restore_texture_clamp(Context& c) {
-    set_texture_clamp(rd64(kRwClamp));
+    gfx().rw_state.clamp_override = false;
     set_result(c, 1);
 }
 
@@ -1548,9 +1567,6 @@ void rw_render_state_set(Context& c) {
     ++g.rw_state_sets;
     const u32 state = arg32(c, 0), value = arg32(c, 1);
     graphics::GsState& s = g.rw_state;
-    const auto wrap = [](u32 v) {
-        return static_cast<u8>(v == 3 ? 1 : 0);
-    }; // rwTEXTUREADDRESSCLAMP: CLAMP, else REPEAT
     const auto blend = [&] {
         const u32 src = g.rw_source_blend, dst = g.rw_dest_blend;
         s.blend = !(src == 2 && dst == 1);
@@ -1589,9 +1605,11 @@ void rw_render_state_set(Context& c) {
             }
         }
         break;
-    case 2: s.wrap_s = s.wrap_t = wrap(value); break; // TEXTUREADDRESS
-    case 3: s.wrap_s = wrap(value); break;            // TEXTUREADDRESSU
-    case 4: s.wrap_t = wrap(value); break;            // TEXTUREADDRESSV
+    case 2: // TEXTUREADDRESS, U and V: rw_draw_state reads the image, which only wrap (1) and clamp (3) change and send
+    case 3:
+    case 4:
+        if (value == 1 || value == 3) s.clamp_override = false;
+        break;
     case 7: s.gouraud = value != 1; break;            // SHADEMODE: flat 1, Gouraud 2
     case 12: g.rw_vertex_alpha = value != 0; break;   // VERTEXALPHAENABLE: blending uses the alpha
     case 6: s.depth_test = value != 0; break;         // ZTESTENABLE
@@ -1645,7 +1663,7 @@ Handle raster_render_target(GraphicsState& g, u32 raster, bool depth) {
         const u32 ext = (parent ? parent : raster) + rd32(kRasterExtOffset);
         const u32 word = rd32(ext + 8);
         if (word == 0) return own();
-        const Handle h = target_at(g, (word >> 5) & 0x1FF, (word >> 14) & 0x3F, (word >> 20) & 0x3F, depth);
+        const Handle h = target_at(g, (word >> 5) & 0x1FF, (word >> 14) & 0x3F, (word >> 20) & 0x3F, depth, !depth);
         TargetRecord& t = g.targets[h - 1];
         if (!depth && t.height < height) t.height = height;
         return h;
@@ -1767,8 +1785,12 @@ void rw_camera_begin_update(Context& c) {
         c.budget = budget;
         ++g.wide_camera_resyncs;
     }
+    const u32 raster = rd32(camera + 0x60);
+    // DTHE for a raster of fewer than 24 bits (0x004d8794 to 0x004d87c4), with 0x004dfdd0's matrix (G-RW-DITHER).
+    g.state.dither = raster && rd32(raster + kRasterDepth) < 24;
+    g.state.dimx = kRwDimx;
     g.camera.address = camera;
-    g.camera.frame = raster_render_target(g, rd32(camera + 0x60), false);
+    g.camera.frame = raster_render_target(g, raster, false);
     g.camera.depth = raster_render_target(g, rd32(camera + 0x64), true);
     g.camera.active = true;
 }
@@ -2090,7 +2112,7 @@ void write_renderer_report(JsonWriter& out, const GraphicsState& g) {
     out.field("feature_level", std::format("0x{:x}", d.feature_level)).field("video_memory_bytes", d.video_memory);
     const auto filters = r.filters();
     out.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa);
-    if (const std::string e = r.last_error(); !e.empty()) out.field("error", e);
+    if (const std::string e = r.first_error(); !e.empty()) out.field("error", e);
     const auto stats = r.frame_stats();
     const auto write = [&](const render::FrameStats& f) {
         out.begin_object().field("frame", f.frame).field("commands", f.commands).field("draws", f.draws);

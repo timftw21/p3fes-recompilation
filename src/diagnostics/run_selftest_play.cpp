@@ -1,9 +1,11 @@
 // run --selftest cards | input | play (DESIGN.txt section 8): the pure parts of the playable executable, headless
 // and without SDL: the memory card folder model and .psu files, the input mapping and remapping, the settings
-// file, the clock helpers and the frame pacer against a clock of its own. Nothing here needs the disc or a window.
+// file, the clock helpers, the frame pacer against a clock of its own and the player's packages. Nothing here needs a
+// window, and only some of the package checks need the disc (they are left out without it).
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +14,12 @@
 #include <thread>
 
 #include "diagnostics/run.h"
+#include "install/disc.h"
+#include "mods/files.h"
+#include "mods/patches.h"
+#include "mods/textures.h"
+#include "recompiler/elf.h"
+#include "render/gs.h"
 #include "system/audio_source.h"
 #include "system/console_clock.h"
 #include "system/memcard.h"
@@ -145,6 +153,25 @@ int cards_selftest(const Paths& paths, JsonWriter& out) {
     const fs::path psu2 = work / "save1_again.psu";
     t.check("exporting the imported save again gives the same .psu bytes",
             export_psu(card, "BASLUS-21621Save1", psu2, error) && read_file(psu2) == psu_bytes, error);
+    {
+        // A card's times are Japan time: nine hours ahead of the file's UTC time, whatever the host's zone.
+        const auto seconds = [](const system::DateTime& time) { return system::unix_from_date_time(time, 0); };
+        const std::string file(reinterpret_cast<const char*>(psu_bytes.data()) + 512 * 3 + 0x40);
+        const system::DateTime in_psu = system::decode_mc_time(psu_bytes.data() + 512 * 3 + 0x18),
+                               on_disk = entry_times(card / "BASLUS-21621Save1" / file).modified;
+        PsuSave dated;
+        dated.folder = "DATED";
+        dated.created = dated.modified = {2007, 1, 1, 9, 0, 0};
+        dated.files = {{"data", {1}, {2006, 12, 31, 9, 30, 0}, {2007, 1, 1, 9, 0, 5}}};
+        const fs::path dated_card = work / "dated";
+        const bool wrote = write_save(dated_card, dated, false, error);
+        const EntryTimes got = wrote ? entry_times(dated_card / "DATED" / "data") : EntryTimes{};
+        t.check("a .psu's times are Japan time: the file's UTC time and nine hours, both ways",
+                wrote && seconds(in_psu) - seconds(on_disk) == 9 * 3600 &&
+                    got.modified == system::DateTime{2007, 1, 1, 0, 0, 5} &&
+                    got.created == system::DateTime{2006, 12, 31, 0, 30, 0},
+                std::format("{} s, {}", seconds(in_psu) - seconds(on_disk), error));
+    }
     t.check("importing over an existing save asks for replace",
             !import_psu(psu, card, false, imported, error) && error.contains("already"), error);
     t.check("importing with replace works", import_psu(psu, card, true, imported, error), error);
@@ -160,6 +187,71 @@ int cards_selftest(const Paths& paths, JsonWriter& out) {
     t.check("an existing save fits its own space on a full card",
             free_clusters(card) == 0 && import_psu(psu, card, true, imported, error));
     fs::remove(filler);
+    {
+        // A name no ANSI code page has a character for (half of a surrogate pair).
+        const fs::path unnameable = card / std::wstring{L'S', wchar_t{0xD800}};
+        fs::create_directories(unnameable);
+        size_t found = 0;
+        std::string thrown;
+        try { found = list_saves(card).size(); } catch (const std::exception& e) { thrown = e.what(); }
+        t.check("a folder whose name cannot be a save's is left out of the list", found == 2, thrown);
+        fs::remove_all(unnameable);
+    }
+    {
+        PsuSave several;
+        several.folder = "SEVERAL";
+        for (const char* name : {"a", "b", "c", "d"}) several.files.push_back({name, {1}, {}, {}});
+        const fs::path busy_card = work / "busy";
+        bool ok = write_save(busy_card, several, false, error), refused = false;
+        {
+            const InputFile held(busy_card / "SEVERAL" / "c"); // open without letting others delete it
+            refused = !delete_save(busy_card, "SEVERAL", error);
+        }
+        ok = ok && refused && list_saves(busy_card).size() == 1 && list_saves(busy_card)[0].files == 4;
+        t.check("a save with a file in use is not deleted, nor any part of it", ok, error);
+        t.check("it is deleted once the file is closed, and nothing stays beside the card",
+                delete_save(busy_card, "SEVERAL", error) && list_saves(busy_card).empty() &&
+                    std::ranges::none_of(fs::directory_iterator(work), [](const fs::directory_entry& e) {
+                        return e.path().filename().native().starts_with(L".p3fes-card-");
+                    }),
+                error);
+    }
+
+    // What a program that died in the middle of a replacement leaves beside the cards (M-RECOVER).
+    {
+        const fs::path cards = work / "recover", slot = cards / "slot2";
+        fs::create_directories(slot);
+        const auto staged = [&](const fs::path& folder, const char* save, bool unfinished) {
+            write_file(folder / "previous" / "slot2" / save / "data", std::vector<u8>{1});
+            if (unfinished) write_file(folder / "new" / "data", std::vector<u8>{2});
+        };
+        const auto first_byte = [&](const char* save) {
+            const fs::path file = slot / save / "data";
+            return fs::exists(file) ? int{read_file(file).at(0)} : -1;
+        };
+        // No process has id 1: ids are multiples of 4.
+        staged(cards / ".p3fes-card-1-1-0", "LOST", true);
+        staged(cards / ".p3fes-card-1-1-1", "TAKEN", true);
+        write_file(slot / "TAKEN" / "data", std::vector<u8>{3});
+        staged(cards / ".p3fes-card-1-1-2", "REPLACED", false);
+        CardStaging live(slot);
+        staged(live.path, "BUSY", true);
+        // This program's id with another start time: the id was used again.
+        const std::string name = display(live.path.filename());
+        const fs::path reused = cards / (name.substr(0, name.find('-', std::strlen(".p3fes-card-"))) + "-1-3");
+        staged(reused, "REUSED", true);
+        recover_saves(cards);
+        t.check("a save moved aside by a replacement that never finished goes back to its card",
+                first_byte("LOST") == 1 && !fs::exists(cards / ".p3fes-card-1-1-0") && first_byte("REUSED") == 1 &&
+                    !fs::exists(reused));
+        t.check("it never replaces a save the card has, and is kept", first_byte("TAKEN") == 3 &&
+                fs::exists(cards / ".p3fes-card-1-1-1" / "previous" / "slot2" / "TAKEN" / "data"));
+        t.check("after a finished replacement the old save is removed, not put back",
+                first_byte("REPLACED") == -1 && !fs::exists(cards / ".p3fes-card-1-1-2"));
+        t.check("the folder of a program that is still running is left alone",
+                first_byte("BUSY") == -1 && fs::exists(live.path / "previous" / "slot2" / "BUSY" / "data") &&
+                    fs::exists(live.path / "new" / "data"));
+    }
 
     // Hostile and damaged files are refused with a plain message and leave the card as it was.
     std::vector<u8> bad = psu_bytes;
@@ -226,11 +318,20 @@ int cards_selftest(const Paths& paths, JsonWriter& out) {
             }
             return image.size() == kCardImageBytes;
         }());
+        const std::vector<u8> plain = write_card_image(all, false, error);
+        // A console takes a block 2 that is not erased for a write cut short and copies block 1 over the block it names.
+        t.check("backup block 2 is erased to ones, spare bytes too, so a console has nothing to repair", [&] {
+            const auto erased = [](const std::vector<u8>& card_image, size_t page_bytes) {
+                const size_t block = size_t{16} * page_bytes, at = load<u32>(card_image, 0x44) * block;
+                return at == 1022 * block && card_image.size() >= at + block &&
+                       std::ranges::all_of(std::span(card_image).subspan(at, block), [](u8 b) { return b == 0xFF; });
+            };
+            return erased(image, 528) && erased(plain, 512);
+        }());
         CardImageContents back;
         const bool parsed_ok = parse_card_image(image, back, error);
         t.check("the image reads back as the same saves, files and times", parsed_ok && same(all, back.saves) &&
                 back.skipped.empty(), error);
-        const std::vector<u8> plain = write_card_image(all, false, error);
         CardImageContents back_plain;
         t.check("an image without ECC (8,388,608 bytes) reads back the same",
                 plain.size() == kCardImageBytesNoEcc && parse_card_image(plain, back_plain, error) &&
@@ -557,6 +658,44 @@ int input_selftest(JsonWriter& out) {
         Snapshot s;
         s.keys.set(static_cast<size_t>(x_key));
         t.check("after the remap the key presses Circle", compute_frame(b, s).buttons == 0x2000);
+        // Triggers: L1 and L2 of a gamepad change places, and a trigger given a button can have the trigger again.
+        Bindings swapped = defaults;
+        const auto of = [&](Control c) { return swapped.controls[static_cast<size_t>(c)]; };
+        const Control had_axis = assign_trigger(swapped, Control::L1, sdl::kAxisLeftTrigger);
+        const Control had_button = assign_button(swapped, Control::L2, sdl::kButtonLeftShoulder);
+        t.check("binding a trigger takes it from its control and drops a button binding",
+                had_axis == Control::L2 && had_button == Control::Count && of(Control::L1).button == -1 &&
+                    of(Control::L1).trigger_axis == sdl::kAxisLeftTrigger && of(Control::L2).trigger_axis == -1);
+        Snapshot pulled;
+        pulled.gamepad = true;
+        pulled.axes[sdl::kAxisLeftTrigger] = 32767;
+        t.check("a trigger bound to L1 presses L1", compute_frame(swapped, pulled).buttons == 0x0400);
+        assign_trigger(swapped, Control::L2, sdl::kAxisLeftTrigger);
+        t.check("a control that was given a button takes its trigger back",
+                of(Control::L2).trigger_axis == sdl::kAxisLeftTrigger && of(Control::L2).button == -1 &&
+                    compute_frame(swapped, pulled).buttons == 0x0100);
+        t.check("the program's own keys (Esc, F1, F3, F9, F10, F11) are not for binding, and no default is one of them",
+                reserved_key(41) && reserved_key(58) && reserved_key(60) && reserved_key(66) && reserved_key(67) &&
+                    reserved_key(68) && !reserved_key(59) && !reserved_key(0) &&
+                    std::ranges::none_of(defaults.controls, [](const Binding& one) { return reserved_key(one.key); }));
+    }
+    {
+        // The settings close on a press of Cross (0x4000) while Down (0x0040) is held too.
+        u16 held = 0x4040;
+        PadFrame f;
+        const auto after = [&](u16 buttons) {
+            f = PadFrame{};
+            f.buttons = buttons;
+            f.axes = {1, 2, 3, 4};
+            withhold_held(f, held);
+            return f.buttons;
+        };
+        const u16 closing = after(0x4040), with_start = after(0x4048), cross_up = after(0x0040), again = after(0x4040),
+                  down_up = after(0x4000), down = after(0x4040);
+        t.check("a button held when the settings close stays up for the game until it is let go, any other passes",
+                closing == 0 && with_start == 0x0008 && cross_up == 0 && again == 0x4000 && down_up == 0x4000 &&
+                    down == 0x4040 && f.axes == std::array<u8, 4>{1, 2, 3, 4},
+                std::format("{:04x} {:04x} {:04x} {:04x} {:04x} {:04x}", closing, with_start, cross_up, again, down_up, down));
     }
     {
         const PadFrame f = [&] {
@@ -579,6 +718,11 @@ int input_selftest(JsonWriter& out) {
                 full.small_motor == 65535 && full.large_motor == 0x8080 && half.small_motor == 32768 &&
                     half.large_motor == 0x4040 && off.small_motor == 0 && off.large_motor == 0,
                 std::format("{} {} / {} {}", full.small_motor, full.large_motor, half.small_motor, half.large_motor));
+        const u8 same[6] = {0x96, 0x96, 0, 0, 0, 0}; // the game gives both motors one intensity
+        const Rumble even = rumble_from_actuators(align, same, 1.0f);
+        t.check("rumble: the small motor follows bit 0 of its byte, so an even intensity leaves it off",
+                even.small_motor == 0 && even.large_motor == 0x9696,
+                std::format("{} {}", even.small_motor, even.large_motor));
         const u8 none[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
         t.check("an unaligned request rumbles nothing", rumble_from_actuators(none, act, 1.0f) == Rumble{});
     }
@@ -606,10 +750,220 @@ public:
     }
 };
 
+// Player packages (src/mods/). A synthetic archive, sprite and patches, then dummy packages against the disc's own index.
+// `executable` is the extracted SLUS_216.21 and `iso` the disc image; the parts that need them are skipped without them.
+void mods_checks(Checks& t, const fs::path& work, const fs::path& executable, const fs::path& iso) {
+    using namespace mods;
+    // Some paths below are longer than the 259 characters Windows usually allows.
+    const auto deep = [](const fs::path& path) { return fs::path(L"\\\\?\\" + fs::absolute(path).native()); };
+    std::error_code ec;
+    fs::remove_all(deep(work), ec);
+    const auto patch = [&](std::string_view text) {
+        write_text(work / "patch.pnach", text);
+        return work / "patch.pnach";
+    };
+    std::vector<u8> ram(32u << 20);
+    const auto word = [&](u32 at) { return load<u32>(ram.data() + at); };
+
+    { // a block that clears its own trigger, a plain line inside a block and a new group
+        Patches p;
+        const u32 groups = p.add(patch("patch=1,EE,D083C000,extended,02000000\n"
+                                       "patch=1,EE,1083C000,extended,00000001\n"
+                                       "patch=1,EE,0083C020,word,00000007\n"
+                                       "patch=1,EE,2083C010,extended,12345678\n"
+                                       "patch=1,EE,D083C030,extended,02000001\n"
+                                       "patch=1,EE,2083C034,extended,00000009\n"
+                                       "[Other]\npatch=1,EE,2083C038,extended,0000000A\n"));
+        p.apply_data(ram.data(), true);
+        t.check("a PNACH condition is tested once for its whole block",
+                word(0x83C000) == 1 && word(0x83C010) == 0x12345678 && word(0x83C020) == 7);
+        t.check("a PNACH condition ends at a labelled group", word(0x83C034) == 0 && word(0x83C038) == 10 && groups == 1);
+        p.apply_data(ram.data(), false);
+        ram[0x83C010] = 0;
+        p.apply_data(ram.data(), false);
+        t.check("a PNACH block whose condition fails writes nothing", ram[0x83C010] == 0);
+    }
+    { // a helper routine with its data in one byte string, and a data word below the executable
+        Patches p;
+        p.add(patch("patch=1,EE,009D2D30,bytes,9d00023c502d428ca8c50e0800000000efbeaddeefcdab89\n"
+                    "patch=1,EE,000F0000,double,00000000AFBF0000\npatch=1,EE,000F0008,word,CAFEF00D\n"));
+        p.split();
+        std::vector<u8> code;
+        for (const auto& write : p.writes)
+            code.push_back((write.address >= 0x9D2D30 && write.address < 0x9D2D40) || write.address < 0xF0008);
+        p.drop_code(code);
+        std::ranges::fill(ram, u8{0});
+        p.apply_data(ram.data(), true);
+        t.check("the data in a code patch reaches guest memory and its instructions do not",
+                code.size() == 9 && p.writes.size() == 2 && word(0x9D2D30) == 0 && word(0x9D2D40) == 0xDEADBEEF &&
+                    word(0x9D2D44) == 0x89ABCDEF && word(0xF0000) == 0 && word(0xF0008) == 0xCAFEF00D);
+    }
+    { // archives
+        const auto member = [](std::string_view name, std::span<const u8> data) {
+            std::vector<u8> out(256 + (data.size() + 63) / 64 * 64);
+            std::ranges::copy(name, out.begin());
+            const u32 size = u32(data.size());
+            std::memcpy(out.data() + 252, &size, 4);
+            std::ranges::copy(data, out.begin() + 256);
+            return out;
+        };
+        const auto join = [](std::initializer_list<std::vector<u8>> parts) {
+            std::vector<u8> out;
+            for (const auto& part : parts) out.insert(out.end(), part.begin(), part.end());
+            out.resize(out.size() + 256);
+            return out;
+        };
+        const auto bytes = [](const Source& file) { return file ? read_bytes(file, 0, file->size()) : std::vector<u8>{}; };
+        const auto script = pattern(100, 1), changed = pattern(300, 2), model = pattern(70, 3);
+        const auto outer = std::make_shared<Bytes>(
+            join({member("init/inner.fpc", join({member("a.bf", script), member("b.rmd", model)})), member("c.bin", model)}));
+        Source merged = outer;
+        try {
+            merged = merge_archive(outer, "x.pac", {{"init/inner/a.bf", std::make_shared<Bytes>(changed)}});
+        } catch (const Failure&) { // the check below reads the unchanged archive
+        }
+        t.check("a loose file replaces a member of an FPC inside an archive",
+                bytes(read_member(outer, "x.pac", "init/inner/a.bf")) == script &&
+                    bytes(read_member(merged, "x.pac", "init/inner/a.bf")) == changed &&
+                    bytes(read_member(merged, "x.pac", "init/inner.fpc/b.rmd")) == model &&
+                    bytes(read_member(merged, "x.pac", "c.bin")) == model && !read_member(merged, "x.pac", "init/inner/z.bf"));
+
+        // Three textures: "a", another "a" and a Shift-JIS name whose second byte is a backslash (U+8868).
+        std::vector<u8> sprite(32 + 3 * 8);
+        std::memcpy(sprite.data() + 8, "SPR0", 4);
+        sprite[20] = 3, sprite[24] = 32;
+        for (u32 i = 0; i < 3; ++i) {
+            const u32 at = u32(sprite.size()), size = 80;
+            std::memcpy(sprite.data() + 32 + 8 * i + 4, &at, 4);
+            sprite.resize(at + size);
+            std::memcpy(sprite.data() + at + 4, &size, 4);
+            std::memcpy(sprite.data() + at + 8, "TMX0", 4);
+            std::memcpy(sprite.data() + at + 36, i == 2 ? "\x95\x5C" : "a", i == 2 ? 2 : 1);
+            sprite[at + 64] = u8(i + 1);
+        }
+        const auto spr = std::make_shared<Bytes>(sprite);
+        const auto texture = [&](std::string_view name) {
+            const auto file = read_member(spr, "x.spr", std::string(name));
+            return file ? int(read_bytes(file, 64, 1)[0]) : 0;
+        };
+        t.check("sprite textures have Aemulus's numbers and UTF-8 names",
+                texture("a.tmx") == 1 && texture("a(2).tmx") == 2 && texture("a(1).tmx") == 0 &&
+                    texture("\xE8\xA1\xA8.tmx") == 3);
+    }
+    { // a 64 x 64 PSMCT24 name as PCSX2 writes it for the game's TEXA (TA0 0, TA1 0x80)
+        const auto key = texture_key("0123456789abcdef-80001981"), indexed = texture_key("0123456789abcdef-1-00005994");
+        t.check("a 24-bit texture's name matches its format",
+                key && indexed && key->format == texture_format(render::psm::CT24, 64, 64) &&
+                    indexed->format == texture_format(render::psm::T4, 64, 64));
+    }
+    if (fs::exists(executable)) {
+        const EeImage image(read_file(executable));
+        u32 slot = 0x700000;
+        while (image.word(slot)) slot += 4;
+        for (const bool as_bytes : {false, true}) {
+            Patches p;
+            p.add(patch(as_bytes ? std::format("patch=1,EE,{:08X},bytes,302d9d00\npatch=1,EE,009D2D30,bytes,0800e00300000000\n", slot)
+                                 : std::format("patch=1,EE,{:08X},word,009D2D30\npatch=1,EE,009D2D30,word,03E00008\n", slot)));
+            EeImage copy = image;
+            const auto callbacks = p.prepare(copy);
+            t.check(std::format("a new callback given as {} is found", as_bytes ? "bytes" : "words"),
+                    callbacks == std::vector<u32>{0x9D2D30});
+        }
+        // I_B_07CA.BIN is empty and shares its LBA with I_B_0811A.BIN.
+        std::vector<u8> memory(image.end());
+        std::ranges::copy(image.image(), memory.begin() + image.base());
+        Result moved;
+        moved.rofs["DATA.CVM"] = {{77046, 0, 77048, 0}, {77046, 297856, 77048, 297856}, {79966, 263744, 79966, 4096}};
+        std::string error;
+        try {
+            moved.mount(memory.data());
+        } catch (const Failure& e) {
+            error = e.what();
+        }
+        u32 records = 0;
+        const std::span<const u8> index(memory.data() + 0x5E5150, 378768);
+        for (u64 at = 0; at + 16 <= index.size(); at += 8) {
+            const u32 size = load<u32>(index, at), lba = load<u32>(index, at + 8);
+            records += lba == 77048 && (size == 0 || size == 297856);
+            records += lba == 79966 && size == 4096;
+        }
+        t.check("an empty file and its neighbour at one LBA are both relocated", error.empty() && records == 3, error);
+    }
+    if (iso.empty()) return;
+    // Packages. Every file is a dummy; nothing is written outside `work`.
+    const fs::path root = work / "mods";
+    const auto cheat = [&](std::string_view package, std::string_view name, std::string_view text) {
+        write_text(root / utf8_path(package) / "cheats" / utf8_path(name), text);
+    };
+    cheat("One", "94A82AAA.pnach", "patch=1,EE,0083B000,word,00000003\n");
+    cheat("Two", "94A82AAA.pnach", "patch=1,EE,0083B010,word,00000004\n");
+    cheat("Europe", "SLES-55354_8DEBD446.pnach", "patch=1,EE,0083B020,word,00000005\n");
+    cheat("Serial", "SLUS-21621_94A82AAA.pnach", "patch=1,EE,0083B030,word,00000006\n");
+    const auto load = [&](std::initializer_list<std::string> names) {
+        const std::vector<std::string> list(names);
+        return load_packages(iso, root, &list);
+    };
+    const auto warned = [](const Result& r, std::string_view text) {
+        return std::ranges::any_of(r.warnings, [&](const auto& w) { return w.contains(text); });
+    };
+    const auto pair = load({"One", "Two", "Serial"});
+    t.check("code mods with the same file name do not conflict",
+            pair.conflicts == 0 && pair.warnings.empty() && pair.files.size() == 3 && pair.patches.count == 3);
+    const auto europe = load({"Europe"});
+    t.check("a PNACH for another serial is refused", europe.patches.count == 0 && warned(europe, "Different game version"));
+    cheat("Groups", "94A82AAA.pnach", "[3x]\npatch=1,EE,0083B000,word,3\n[10x]\npatch=1,EE,0083B000,word,A\n");
+    const auto groups = load({"Groups"});
+    t.check("labelled groups and values that override each other in one file are reported",
+            groups.conflicts == 1 && warned(groups, "2 labelled groups") && warned(groups, "one address"));
+
+    // A folder past Windows's 259 characters, and a name that is not Unicode next to a good file.
+    const fs::path nested = root / "Long" / std::wstring(200, L'x') / "Inner";
+    fs::create_directories(deep(nested / "cheats"));
+    write_text(deep(nested / "cheats" / "94A82AAA.pnach"), "patch=1,EE,0083B040,word,00000007\n");
+    std::string found;
+    for (const auto& package : discover(root))
+        if (package.name == "Inner") found = package.folder;
+    t.check("a package behind a long path is found and loaded", !found.empty() && load({found}).patches.count == 1);
+    fs::create_directories(root / "Odd" / "DATA");
+    write_text(root / "Odd" / "DATA" / fs::path(std::wstring(L"bad") + wchar_t(0xD800) + L".bin"), "x");
+    cheat("Odd", "94A82AAA.pnach", "patch=1,EE,0083B050,word,00000008\n");
+    const auto odd = load({"Odd", "One"});
+    t.check("one unreadable name does not turn off the other files",
+            odd.patches.count == 2 && warned(odd, "not valid Unicode"));
+
+    // A file before the shared LBAs grows by two sectors, so everything after it moves.
+    write_file(root / "Grow" / "DATA" / "BUSTUP" / "BUST_DUMMY.BIN", pattern(267840, 4));
+    // The field's PAC and FPC share a name; this model is in the FPC.
+    write_file(root / "Field" / "DATA" / "FIELD" / "PACK" / "F004_007" / "m004_072.RMD", pattern(5000, 5));
+    std::string error;
+    try {
+        const auto grown = load({"Grow", "Field"});
+        t.check("a grown portrait relocates every later file", grown.disc && grown.warnings.empty(),
+                grown.warnings.empty() ? "" : grown.warnings.front());
+        t.check("a loose field model goes to the archive that has it",
+                grown.files.contains("data/field/pack/f004_007.fpc/m004_072.rmd"));
+        const IsoVolume disc(*grown.disc, 0, grown.disc->size(), "disc");
+        const auto* cvm = disc.find("DATA.CVM");
+        const IsoVolume data(*grown.disc, disc.file_offset(*cvm) + 0x1800, cvm->size - 0x1800, "DATA.CVM");
+        const auto* portrait = data.find("BUSTUP/BUST_DUMMY.BIN");
+        t.check("the assembled disc has the new file", portrait && data.read_all(*portrait) == pattern(267840, 4));
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    t.check("a relocated disc passes the ROFS check", error.empty(), error);
+    fs::remove_all(deep(work), ec);
+}
+
 } // namespace
 
 int play_selftest(const Paths& paths, JsonWriter& out) {
     Checks t(out);
+    fs::path iso;
+    try {
+        iso = paths.iso.empty() ? find_iso(paths.root) : paths.iso;
+    } catch (const Failure&) { // the package checks need the disc
+    }
+    mods_checks(t, paths.local / "selftest_mods", paths.executable(), iso);
     constexpr double kPeriodMs = 1001.0 / 60.0; // 16.6833
     {
         FakeClock clock;
@@ -674,6 +1028,28 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
                 std::abs(static_cast<double>(clock.now.load() - first) / 1e6 - kPeriodMs) < 0.01 &&
                     pacer.vblanks() == 2 && pacer.hitches() == 0 && pacer.span().first_field == 1);
     }
+    {
+        FakeClock clock;
+        system::FramePacer pacer(clock);
+        const bool early = pacer.frame_late(1, 1, 2);
+        pacer.vblank(10);
+        const u64 start = clock.now.load();
+        // An extra frame at step / steps of the two blanks from a field on (33.367 ms) is late once its time has passed.
+        const auto late_at = [&](u64 ns, u64 field, u32 step, u32 steps) {
+            clock.now = start + ns;
+            return pacer.frame_late(field, step, steps);
+        };
+        t.check("an extra frame is late once its share of the tick has passed, counted from its own blank",
+                !late_at(16'600'000, 10, 1, 2) && late_at(16'700'000, 10, 1, 2) && !late_at(16'700'000, 10, 2, 2) &&
+                    !late_at(33'300'000, 10, 2, 2) && late_at(33'400'000, 10, 2, 2) && !late_at(33'400'000, 12, 1, 2) &&
+                    late_at(50'100'000, 12, 1, 2));
+        t.check("no frame is late before the schedule starts, or for a blank before it",
+                !early && !late_at(1'000'000'000, 9, 1, 2));
+        clock.now = start + 100'000'000;
+        pacer.vblank(11); // a hitch: the schedule restarts here
+        t.check("after a hitch the extra frames are timed from the new schedule",
+                pacer.hitches() == 1 && !late_at(116'600'000, 11, 1, 2) && late_at(116'700'000, 11, 1, 2));
+    }
 
     // The audio pull interface.
     {
@@ -696,34 +1072,58 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         t.check("a connected source fills the buffer (interleaved, left first) through the pull function",
                 system::audio_source_connected() && ramp.calls == 1 && buffer[2 * 5] == 5.0f &&
                     buffer[2 * 5 + 1] == -5.0f);
+        // Two sources take turns while the audio thread pulls. Each fills the whole buffer with its own value and
+        // notices a pull that begins or ends after set_audio_source() has replaced it (its state could be gone by then).
+        struct Tone {
+            float value;
+            std::atomic<bool> owned{false};
+            std::atomic<int> pulls{0}, late{0};
+        } tones[2] = {{3.0f}, {7.0f}};
+        const system::AudioPullFn fill = [](void* user, float* out, int frames) {
+            Tone& tone = *static_cast<Tone*>(user);
+            const bool before = tone.owned.load();
+            ++tone.pulls;
+            std::ranges::fill(std::span(out, static_cast<size_t>(frames) * 2), tone.value);
+            if (!before || !tone.owned.load()) ++tone.late;
+        };
         std::atomic<bool> stop{false};
-        std::atomic<int> bad{0};
+        std::atomic<int> torn{0};
         std::thread audio([&] {
-            float local[32 * 2];
+            std::vector<float> local(4096 * 2);
             while (!stop.load()) {
-                system::pull_audio(local, 32);
-                // every buffer is the ramp or silence, never a mix of the two
-                const bool ramp_buffer = local[2 * 3] == 3.0f, silent = local[2 * 3] == 0.0f;
-                if (!ramp_buffer && !silent) ++bad;
+                system::pull_audio(local.data(), 4096);
+                const float first = local[0];
+                if ((first != 0.0f && first != 3.0f && first != 7.0f) ||
+                    !std::ranges::all_of(local, [&](float v) { return v == first; }))
+                    ++torn;
             }
         });
+        int never_pulled = 0;
         for (int i = 0; i < 2000; ++i) {
-            system::set_audio_source(nullptr, nullptr);
-            system::set_audio_source(
-                [](void* user, float* out, int frames) {
-                    ++static_cast<Ramp*>(user)->calls;
-                    for (int j = 0; j < frames; ++j)
-                        out[2 * j] = static_cast<float>(j), out[2 * j + 1] = -static_cast<float>(j);
-                },
-                &ramp);
+            Tone &next = tones[i & 1], &previous = tones[(i & 1) ^ 1];
+            const int seen = next.pulls.load();
+            next.owned = true;
+            system::set_audio_source(fill, &next);
+            previous.owned = false;
+            // Wait until the audio thread is in a pull of it: the next change comes in the middle.
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (next.pulls.load() == seen && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+            if (next.pulls.load() == seen) ++never_pulled;
         }
+        system::set_audio_source(nullptr, nullptr);
+        tones[0].owned = tones[1].owned = false;
+        const int pulled = tones[0].pulls + tones[1].pulls;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool silent_after = tones[0].pulls + tones[1].pulls == pulled;
         stop = true;
         audio.join();
-        system::set_audio_source(nullptr, nullptr);
         system::pull_audio(buffer, 64);
-        t.check("replacing the source while the audio thread pulls never gives a torn buffer, and a null source is "
-                "silence again",
-                bad.load() == 0 && !system::audio_source_connected() && buffer[2 * 5] == 0.0f);
+        t.check("replacing the source while the audio thread pulls never gives a buffer of two sources",
+                torn == 0 && never_pulled == 0, std::format("{} torn, {} never pulled", torn.load(), never_pulled));
+        t.check("no pull of a source runs once set_audio_source() has replaced it",
+                tones[0].late == 0 && tones[1].late == 0 && silent_after,
+                std::format("{} late pulls", tones[0].late + tones[1].late));
+        t.check("a null source is silence again", !system::audio_source_connected() && buffer[2 * 5] == 0.0f);
     }
 
     // Settings.
@@ -742,6 +1142,9 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.audio.device = "Speakers (Test)";
         s.controls.playstation_labels = false;
         s.controls.rumble = 0.5f;
+        s.controls.dead_zone = 0.35f;
+        s.mods = {"Second", "A folder with spaces"}; // the order is the load order
+        s.enhancements.frame_rate = 144;
         s.enhancements.original = false;
         s.enhancements.resolution_scale = 3;
         s.enhancements.widescreen = true;
@@ -763,7 +1166,8 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         ui::Settings bad;
         t.check("text that is not JSON is an error and leaves the defaults",
                 !ui::settings_from_json("{not json", bad, error) && bad == ui::Settings{} && !error.empty(), error);
-        const fs::path file = paths.local / "selftest_settings" / "settings.json";
+        // Letters no ANSI code page has together: the settings are under the user's name for most players.
+        const fs::path file = paths.local / L"selftest_settings \u30bb\u0416\u0e01" / "settings.json";
         std::error_code ec;
         fs::remove_all(file.parent_path(), ec);
         ui::Settings loaded;
@@ -771,7 +1175,17 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
                 ui::load_settings(file, loaded, error) && loaded == ui::Settings{});
         t.check("settings save atomically and load back",
                 ui::save_settings(file, s, error) && ui::load_settings(file, loaded, error) && loaded == s &&
-                    !fs::exists(file.string() + ".tmp"),
+                    std::distance(fs::directory_iterator(file.parent_path()), fs::directory_iterator{}) == 1,
+                error);
+        const std::string_view broken = "{\"display\":";
+        write_text(file, broken);
+        const bool refused = !ui::load_settings(file, loaded, error) && loaded == ui::Settings{};
+        const bool aside = ui::set_aside_settings(file, error) && ui::save_settings(file, s, error);
+        const fs::path bad_file = file.parent_path() / "settings.json.bad";
+        const std::vector<u8> kept = fs::exists(bad_file) ? read_file(bad_file) : std::vector<u8>{};
+        t.check("a settings file that cannot be read is kept as settings.json.bad when the settings are saved",
+                refused && aside && std::string_view(reinterpret_cast<const char*>(kept.data()), kept.size()) == broken &&
+                    ui::load_settings(file, loaded, error) && loaded == s,
                 error);
         fs::remove_all(file.parent_path(), ec);
         auto original = s.enhancements;

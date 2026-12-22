@@ -62,7 +62,8 @@ LLVM 23.1.6 for Windows x64 (offline Setup only)
   Licence:  Apache 2.0 with LLVM exceptions (third_party/llvm/llvm-LICENSE.txt,
             clang-LICENSE.txt and lld-LICENSE.txt)
   Used by:  New Moon Setup, to compile and link the player's translated module.
-            The compiler, linker and Clang headers are removed after installation.
+            The compiler, linker and Clang headers stay in the installed folder
+            (data/local/compiler) to build code mods.
 
 Direct3D 11, DXGI and FXC (the Windows SDK's HLSL compiler) come from the Windows SDK and are not redistributed:
   the renderer's HLSL (src/render/shaders/gs.hlsl) and the window's

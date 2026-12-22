@@ -10162,6 +10162,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0050d3a0	0x0050d3f0	20	call	yes			
 0x0050d3f0	0x0050d408	6	call	yes			
 0x0050d408	0x0050d468	24	call	yes			
+0x0050d488	0x0050d4c0	14	code_pointer	yes			
 0x0050d4c0	0x0050d500	16	data_pointer	no			
 0x0050d500	0x0050d510	4	call	yes	FindAddress	Sony libkernl	syscall 131
 0x0050d548	0x0050d644	63	call	yes			
@@ -10420,6 +10421,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00522f38	0x00522f94	23	call	yes			
 0x00522f98	0x00522fc0	10	tail_jump	yes			
 0x00522fc0	0x00523550	355	call	yes			
+0x00523550	0x00523580	12	code_pointer	yes			
 0x00523580	0x005236ec	91	call	yes			
 0x005236f0	0x0052372c	15	call	yes			
 0x00523730	0x00523778	18	call	yes			
@@ -10691,7 +10693,8 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x00537770	0x0053777c	3	tail_jump	yes			
 0x00537780	0x0053778c	3	call	yes			
 0x00537790	0x005377cc	15	call	yes			
-0x00537804	0x00537838	13	data_pointer	no			
+0x00537804	0x00537808	1	data_pointer	no			
+0x00537808	0x00537838	12	code_pointer	no			
 0x00537838	0x00537854	7	code_pointer	no			
 0x00537858	0x00537890	14	call	yes			
 0x00537890	0x005379ac	71	call	no			
@@ -11947,6 +11950,7 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0056f598	0x0056f5c0	10	tail_jump	no			
 0x0056f5c0	0x0056f5ec	11	tail_jump	no			
 0x0056f5f0	0x0056f618	10	tail_jump	no			
+0x0056f618	0x0056f640	10	code_pointer	no			
 0x0056f640	0x0056f668	10	tail_jump	yes			
 0x0056f708	0x0056f730	10	call	no			
 0x0056f730	0x0056f758	10	call	no			
@@ -11957,6 +11961,8 @@ start	end	instructions	seed	direct_path_from_entry	name	library	evidence
 0x0056f800	0x0056f828	10	call	no			
 0x0056f828	0x0056f850	10	call	no			
 0x0056f850	0x0056f888	13	call	no			
+0x0056f888	0x0056f8f8	28	code_pointer	no			
+0x0056f8f8	0x0056f974	31	code_pointer	no			
 0x0056f978	0x0056f9c4	19	tail_jump	no			
 0x0056f9c8	0x0056f9fc	13	call	no			
 0x0056fa00	0x0056fab8	46	code_pointer	no			

@@ -205,7 +205,7 @@ Analysis::Analysis(const EeImage& image, bool index_image_pointers, std::span<co
             resolve_jump(pc, decode(image_.word(pc)), start, targets);
             for (const u32 target : targets) explore(start, target);
         }
-        if (jump_tables_.size() == tables_before && pending_.empty()) break;
+        if (jump_tables_.size() == tables_before && pending_.empty() && !scan_flow_addresses()) break;
     }
     build_functions(index_image_pointers, original_entries);
     find_flow_refs();
@@ -592,8 +592,8 @@ void Analysis::resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector
     jump_tables_.push_back(std::move(table));
 }
 
-void Analysis::scan_pointers() {
-    // Function starts are where code is; take the code range reached so far.
+// Function starts are where code is: the code range reached so far. Empty (first >= second) when there is none.
+std::pair<u32, u32> Analysis::reached_range() const {
     u32 lo = ~0u, hi = 0;
     for (size_t i = 0; i < code_.size(); ++i)
         if (code_[i]) {
@@ -608,27 +608,68 @@ void Analysis::scan_pointers() {
         lo = std::max(lo, 0x00100000u);
         hi = std::min(hi, 0x005a2000u);
     }
-    if (lo >= hi) return;
-    // Addresses built in code.
-    // An address built in code that lies in code the analysis reached but is no function start: a function that follows
-    // `jr ra` and its delay slot (and zero padding) is entered only through that address (0x00100230 after the syscall
-    // stub 0x00100220 is a callback of the scheduler), so it splits the function it was folded into.
-    const auto follows_return = [&](u32 va) {
+    return {lo, hi};
+}
+
+// Takes an address built in code as a function start when it looks like one. The address can also lie in code the
+// analysis reached: a function that follows `jr ra` or a tail jump, its delay slot and zero padding is entered only
+// through that address (0x00100230 after the syscall stub 0x00100220 is a callback of the scheduler; 0x00537808 after
+// the jump at 0x005377fc is one of CRI's), so it splits the function it was folded into.
+void Analysis::add_built_address(u32 va) {
+    if (seeds_.contains(va)) return;
+    const auto follows_function = [&] {
         for (u32 p = va, pad = 0; pad < 9 && p >= image_.base() + 8; p -= 4, ++pad) {
-            if (image_.word(p - 8) == kJrRa) return true;
+            const u32 before = image_.word(p - 8);
+            if (before == kJrRa || decode(before).op == Op::J) return true;
             // A system call stub that never returns (ExitThread's) ends in `syscall` and zero padding.
             if (pad >= 1 && image_.word(p - 4) == 0x0000000Cu) return true;
             if (image_.word(p - 4) != 0) return false;
         }
         return false;
     };
-    for (const ConstantRef& c : constants_)
-        if (c.kind == RefKind::Address && c.value >= lo && c.value < hi && !seeds_.contains(c.value)) {
-            if (plausible_function_start(c.value, true))
-                add_seed(c.value, Seed::CodePointer);
-            else if (is_code(c.value) && (c.value & 3) == 0 && follows_return(c.value))
-                add_seed(c.value, Seed::CodePointer);
+    if (plausible_function_start(va, true) || (is_code(va) && follows_function())) add_seed(va, Seed::CodePointer);
+}
+
+// The addresses `explore` cannot see: built from a register set in an earlier block, or copied to another one. The flow
+// of the whole function gives them, so this runs when the seeds have settled. True when it added one.
+bool Analysis::scan_flow_addresses() {
+    const auto [lo, hi] = reached_range();
+    std::set<std::pair<u32, u32>> built;  // (address, the instruction that completes it)
+    for (auto it = seeds_.begin(); it != seeds_.end(); ++it) {
+        const auto next = std::next(it);
+        const u32 start = it->first, end = std::min(next == seeds_.end() ? hi : next->first, hi);
+        if (start >= end || !is_code(start)) continue;
+        const auto in = constant_inputs(image_, start, end, jump_tables_, [&](u32 pc) { return is_code(pc); });
+        const auto note = [&](u32 pc, Regs& r) {
+            const Insn insn = decode(image_.word(pc));
+            apply_constant(image_, insn, r);
+            if (insn.op != Op::ADDIU && insn.op != Op::DADDIU && insn.op != Op::ORI) return;
+            if (const auto value = r[insn.rt]; value && *value >= lo && *value < hi) built.emplace(*value, pc);
+        };
+        for (u32 i = 0; i < in.size(); ++i) {
+            if (!in[i]) continue;
+            Regs r = *in[i];
+            const u32 pc = start + i * 4;
+            note(pc, r);
+            if (has_delay_slot(decode(image_.word(pc)).op) && image_.contains(pc + 4, 4)) note(pc + 4, r);
         }
+    }
+    std::set<u32> added;
+    for (const auto& [va, pc] : built) {
+        const size_t before = seeds_.size();
+        add_built_address(va);
+        if (seeds_.size() != before) added.insert(va);
+        if (added.contains(va)) constants_.push_back({pc, va, RefKind::Address, 0});
+    }
+    return !added.empty();
+}
+
+void Analysis::scan_pointers() {
+    const auto [lo, hi] = reached_range();
+    if (lo >= hi) return;
+    // Addresses built in code.
+    for (const ConstantRef& c : constants_)
+        if (c.kind == RefKind::Address && c.value >= lo && c.value < hi) add_built_address(c.value);
     // Words in data.
     data_pointers_.clear();
     const auto img = image_.image();

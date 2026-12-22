@@ -16,18 +16,27 @@ namespace {
 constexpr u16 kDirectoryMode = 0x8427, kFileMode = 0x8497;
 constexpr size_t kEntrySize = 512, kDataAlign = 1024;
 constexpr s64 kFileTimeToUnix = 11644473600;
+// Times on a card are Japan time whatever zone the console is set to (M-PSU-TIME).
+constexpr int kCardTimeZone = 9 * 60;
 
 system::DateTime from_file_time(FILETIME time, int offset_minutes) {
     const u64 ticks = u64{time.dwHighDateTime} << 32 | time.dwLowDateTime;
     return system::date_time_from_unix(static_cast<s64>(ticks / 10'000'000) - kFileTimeToUnix, offset_minutes);
 }
 
+// Gives a file or folder a card entry's times.
 void set_file_times(const fs::path& path, const system::DateTime& created, const system::DateTime& modified) {
     const auto convert = [](const system::DateTime& t, FILETIME& ft) {
         SYSTEMTIME st{};
         st.wYear = t.year, st.wMonth = t.month, st.wDay = t.day;
         st.wHour = t.hour, st.wMinute = t.minute, st.wSecond = t.second;
-        return SystemTimeToFileTime(&st, &ft);
+        if (!SystemTimeToFileTime(&st, &ft)) return false;
+        const u64 ticks = u64{ft.dwHighDateTime} << 32 | ft.dwLowDateTime;
+        constexpr u64 zone = u64{kCardTimeZone} * 60 * 10'000'000;
+        if (ticks < zone) return false;
+        ft.dwLowDateTime = static_cast<DWORD>(ticks - zone);
+        ft.dwHighDateTime = static_cast<DWORD>((ticks - zone) >> 32);
+        return true;
     };
     FILETIME c{}, m{};
     const FILETIME* creation = convert(created, c) ? &c : nullptr;
@@ -39,6 +48,48 @@ void set_file_times(const fs::path& path, const system::DateTime& created, const
     const bool saved = SetFileTime(h, creation, nullptr, modification) != 0;
     CloseHandle(h);
     if (!saved) fail("cannot set the time on {}", display(path));
+}
+
+// Writes a new file and waits until its data is on the disk. NTFS journals the rename that follows but not the data:
+// without the wait a power cut could leave the save's name on a file whose bytes were never written.
+void write_flushed(const fs::path& path, std::span<const u8> data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) fail("cannot create {}", display(path));
+    bool ok = true;
+    while (ok && !data.empty()) {
+        DWORD written = 0;
+        const auto want = static_cast<DWORD>(std::min<size_t>(data.size(), 1u << 30));
+        ok = WriteFile(h, data.data(), want, &written, nullptr) && written != 0;
+        data = data.subspan(written);
+    }
+    ok = ok && FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok) fail("write error in {}", display(path));
+}
+
+// A staging folder names the program that made it: its process id and start time (ids are reused), then a counter.
+std::wstring staging_name(DWORD process, u64 start, u64 serial) {
+    return std::format(L".p3fes-card-{}-{:x}-{}", process, start, serial);
+}
+
+bool process_start(HANDLE process, u64& start) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return false;
+    start = u64{created.dwHighDateTime} << 32 | created.dwLowDateTime;
+    return true;
+}
+
+// Whether the program that made a staging folder may still be using it. One that cannot be asked counts as running.
+bool still_running(DWORD process, u64 start) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
+    if (!h) return GetLastError() != ERROR_INVALID_PARAMETER; // the error for an id no process has
+    DWORD code = 0;
+    u64 found = 0;
+    const bool ended = GetExitCodeProcess(h, &code) && code != STILL_ACTIVE;
+    const bool other = process_start(h, found) && found != start; // the id was used again
+    CloseHandle(h);
+    return !ended && !other;
 }
 
 } // namespace
@@ -53,7 +104,7 @@ EntryTimes entry_times(const fs::path& path, int offset_minutes) {
 void replace_contents(const fs::path& card, const fs::path& target, std::span<const u8> data) {
     CardStaging staging(card);
     const fs::path temp = staging.path / "write";
-    write_file(temp, data);
+    write_flushed(temp, data);
     WIN32_FILE_ATTRIBUTE_DATA original{};
     if (!GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &original))
         fail("cannot read the creation time of {}", display(target));
@@ -72,15 +123,50 @@ bool linked_entry(const fs::path& path) {
 
 CardStaging::CardStaging(const fs::path& card) {
     static std::atomic<u64> serial{0};
+    u64 start = 0;
+    if (!process_start(GetCurrentProcess(), start)) fail("cannot read this program's start time");
     fs::create_directories(card);
     do {
-        path = card.parent_path() / std::format(".p3fes-card-{}-{}", GetCurrentProcessId(), serial.fetch_add(1));
+        path = card.parent_path() / staging_name(GetCurrentProcessId(), start, serial.fetch_add(1));
     } while (!fs::create_directory(path));
 }
 
 CardStaging::~CardStaging() {
     std::error_code ec;
     if (!keep) fs::remove_all(path, ec);
+}
+
+void recover_saves(const fs::path& cards) {
+    std::vector<fs::path> abandoned;
+    std::error_code ec;
+    for (fs::directory_iterator it(cards, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        unsigned long process = 0;
+        unsigned long long start = 0, serial = 0;
+        if (swscanf_s(name.c_str(), L".p3fes-card-%lu-%llx-%llu", &process, &start, &serial) == 3 &&
+            name == staging_name(process, start, serial) && !linked_entry(it->path()) && !still_running(process, start))
+            abandoned.push_back(it->path());
+    }
+    for (const fs::path& folder : abandoned) {
+        try {
+            bool kept = false;
+            const fs::path previous = folder / "previous";
+            // Without "new" the replacement was completed, and the old save is the one the player replaced.
+            if (fs::exists(folder / "new") && fs::exists(previous))
+                for (const auto& card : fs::directory_iterator(previous)) {
+                    std::vector<fs::path> saves;
+                    for (const auto& save : fs::directory_iterator(card.path())) saves.push_back(save.path());
+                    for (const fs::path& save : saves) {
+                        // Without MOVEFILE_REPLACE_EXISTING the move fails when the card has a save of that name.
+                        const fs::path target = cards / card.path().filename() / save.filename();
+                        if (!MoveFileExW(save.c_str(), target.c_str(), 0)) kept = true;
+                    }
+                }
+            if (!kept) fs::remove_all(folder);
+        } catch (const std::exception&) {
+            // The folder stays as it is for the next start.
+        }
+    }
 }
 
 u64 clusters_for(u64 bytes) { return bytes / 1024 + (bytes % 1024 != 0); }
@@ -185,7 +271,8 @@ std::vector<SaveInfo> list_saves(const fs::path& card) {
     for (const auto& e : fs::directory_iterator(card, ec)) {
         if (linked_entry(e.path()) || !e.is_directory(ec)) continue;
         SaveInfo s;
-        s.folder = e.path().filename().string();
+        try { s.folder = e.path().filename().string(); }
+        catch (const std::exception&) { continue; } // a name the ANSI code page has no characters for: not a save's
         s.clusters = 1;
         u64 entries = 2;
         for (const auto& f : fs::directory_iterator(e.path(), ec)) {
@@ -358,11 +445,11 @@ bool read_save(const fs::path& card, std::string_view folder, PsuSave& save, std
             }
             f.data.resize(file.size());
             if (!f.data.empty()) file.read(0, f.data);
-            const auto times = entry_times(p);
+            const auto times = entry_times(p, kCardTimeZone);
             f.created = times.created, f.modified = times.modified;
             save.files.push_back(std::move(f));
         }
-        const auto times = entry_times(dir);
+        const auto times = entry_times(dir, kCardTimeZone);
         save.created = times.created, save.modified = times.modified;
     } catch (const std::exception& e) {
         error = std::format("a file of the save could not be read: {}", e.what());
@@ -376,8 +463,8 @@ bool write_save(const fs::path& card, const PsuSave& save, bool replace, std::st
         error = "that is not a save folder name";
         return false;
     }
-    const fs::path target = card / save.folder;
     try {
+        const fs::path target = card / save.folder; // throws for bytes the ANSI code page cannot read
         const bool exists = fs::exists(target);
         if (linked_entry(card) || linked_entry(target) || (exists && !fs::is_directory(target))) {
             error = "the destination is not a regular save folder";
@@ -414,7 +501,9 @@ bool write_save(const fs::path& card, const PsuSave& save, bool replace, std::st
             return false;
         }
         CardStaging staging(card);
-        const fs::path incoming = staging.path / "new", backup = staging.path / "previous";
+        // The names recover_saves reads after a crash: the old save waits under its card's and its own name.
+        const fs::path incoming = staging.path / "new",
+                       backup = staging.path / "previous" / card.filename() / save.folder;
         fs::create_directory(incoming);
         for (const PsuFile& f : save.files) {
             const fs::path dest = incoming / f.name;
@@ -422,11 +511,14 @@ bool write_save(const fs::path& card, const PsuSave& save, bool replace, std::st
                 error = std::format("the save contains a duplicate file name '{}'", f.name);
                 return false;
             }
-            write_file(dest, f.data);
+            write_flushed(dest, f.data);
             set_file_times(dest, f.created, f.modified);
         }
         set_file_times(incoming, save.created, save.modified);
-        if (exists) fs::rename(target, backup);
+        if (exists) {
+            fs::create_directories(backup.parent_path());
+            fs::rename(target, backup);
+        }
         try {
             fs::rename(incoming, target);
         } catch (...) {
@@ -486,14 +578,22 @@ bool delete_save(const fs::path& card, std::string_view folder, std::string& err
         error = "that is not a save folder name";
         return false;
     }
-    std::error_code ec;
-    if (linked_entry(card) || linked_entry(card / std::string(folder)) || !fs::is_directory(card / std::string(folder), ec)) {
-        error = "the card has no such save";
-        return false;
-    }
-    fs::remove_all(card / std::string(folder), ec);
-    if (ec) {
-        error = ec.message();
+    try {
+        const fs::path target = card / std::string(folder);
+        std::error_code ec;
+        if (linked_entry(card) || linked_entry(target) || !fs::is_directory(target, ec)) {
+            error = "the card has no such save";
+            return false;
+        }
+        // The whole save leaves the card in one step, or none of it when a file is in use.
+        CardStaging staging(card);
+        fs::rename(target, staging.path / "deleted", ec);
+        if (ec) {
+            error = ec.message();
+            return false;
+        }
+    } catch (const std::exception& e) {
+        error = e.what();
         return false;
     }
     return true;

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "system/audio_source.h"
 #include "system/guest_memory.h"
 #include "system/natives.h"
 #include "system/services.h"
@@ -238,6 +239,7 @@ void ps2rna_exec_server(Context&) {
     const u64 now = s.kernel.now();
     // Samples arriving at this exchange cannot fill a gap in the preceding interval.
     s.audio->advance(now);
+    if (s.options.live_audio) pull_unheard(s.audio->mixer.behind());
     for (RnaHandle& h : cri.handles) {
         if (!h.used) continue;
         const u32 guest = h.guest, active = std::min<u32>(rd8(guest + kActive), h.channels);
@@ -305,6 +307,7 @@ void ps2rna_exec_server(Context&) {
             h.posted_pan0 = h.pan[0];
             h.posted_pan1 = h.pan[1];
         }
+        if (h.playing) s.audio->mixer.stream_queued(slot_of(cri, h), h.ch[0].fill);
     }
 }
 

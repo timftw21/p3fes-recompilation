@@ -244,6 +244,7 @@ void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11R
     const bool stats = app_.settings().display.stats_overlay;
     if (!wants_frames() && !stats) return;
     if (!host_.ready() && !host_.init(app_.window(), device, context)) return;
+    host_.set_scale(SDL_GetWindowDisplayScale(app_.window()) * host_.base_scale()); // the window may be on another display
     // App starts and stops SDL text input on the main thread.
     ImGui::GetPlatformIO().Platform_SetImeDataFn = nullptr;
     // The SDL backend normally shows the cursor every frame, even for stats and notifications.
@@ -252,6 +253,19 @@ void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11R
     else
         ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     host_.begin_frame();
+    // The press that binds a gamepad button reaches ImGui as well (its backend polls the pad) and would choose the same
+    // cell again: no gamepad navigation from the wait for it until every button is let go.
+    if (app_.rebinding() >= 0 && !app_.rebinding_keyboard()) {
+        pad_muted_ = true;
+    } else if (pad_muted_) {
+        pad_muted_ = false;
+        for (int key = ImGuiKey_GamepadStart; key <= ImGuiKey_GamepadR3; ++key)
+            pad_muted_ |= ImGui::IsKeyDown(static_cast<ImGuiKey>(key));
+    }
+    if (pad_muted_)
+        ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    else
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     if (const auto stage = restart_stage(); stage != RestartStage::None) {
         draw_restart(stage);
         host_.render(target);
@@ -543,6 +557,7 @@ void Overlay::draw_settings() {
             if (!ImGui::BeginTabItem(kTabs[i].name, nullptr, flags)) continue;
             if (i != current_tab_) {
                 SecureZeroMemory(password_, sizeof(password_));
+                app_.cancel_rebind(); // its prompt is on the Controls tab
                 current_tab_ = i;
                 if (i == kCardsTab) app_.request_refresh_lists();
             }
@@ -893,7 +908,7 @@ void Overlay::tab_controls() {
     const int active = app_.rebinding();
     if (active >= 0) {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(kNotice, "Press a %s for %s", app_.rebinding_keyboard() ? "key" : "gamepad button",
+        ImGui::TextColored(kNotice, "Press a %s for %s", app_.rebinding_keyboard() ? "key" : "gamepad button or trigger",
                            std::string(input::control_name(static_cast<input::Control>(active), ps)).c_str());
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) app_.cancel_rebind();
@@ -1011,6 +1026,8 @@ void Overlay::tab_cards() {
         }
         ImGui::PopID();
     }
+    if (app_.take_card_question()) ImGui::OpenPopup("Replace saves?");
+    if (confirm("Replace saves?", app_.card_question().text, "Replace")) app_.post_job(app_.card_question().job);
     if (confirm("Delete this save?",
                 std::format("{} will be deleted from slot {}. This cannot be undone.", confirm_name_, confirm_slot_ + 1),
                 "Delete"))

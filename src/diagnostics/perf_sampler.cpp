@@ -83,6 +83,7 @@ Sampler::Sampler(const SamplerOptions& options, void* ee_thread, void* render_th
     };
     add(ee_thread, "ee");
     if (options.render_thread) add(render_thread, "render");
+    else close_handle(render_thread);
     wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     thread_ = std::thread([this] { loop(); });
 }
@@ -215,7 +216,7 @@ public:
         DWORD displacement = 0;
         if (!SymGetLineFromAddrW64(process_, pc, &displacement, &found) || !found.FileName) return {};
         std::wstring file = found.FileName;
-        if (const size_t slash = file.find_last_of(L"\/"); slash != std::wstring::npos) file.erase(0, slash + 1);
+        if (const size_t slash = file.find_last_of(L"\\/"); slash != std::wstring::npos) file.erase(0, slash + 1);
         return std::format("{}:{}", display(fs::path(file)), found.LineNumber);
     }
 

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <print>
+#include <ranges>
 
 #include "common/cpu.h"
 #include "common/file.h"
@@ -92,7 +93,8 @@ commands:
                                              --frames ends the run after the Nth present (the game showing a new
                                              display buffer) with the reason frames and the frame summary;
                                              --trace-calls counts the targets of indirect calls in the report
-             --screenshots <n,n,...|last>    write PNGs of the presented display buffer at those presents (4:3, and
+             --screenshots [<n,n,...|last>]  write PNGs of the presented display buffer at those presents (the last
+                                             when none is named; 4:3, and
                                              the native image next to it) to data/local/screenshots/
              --screenshot-every <n>          and of every nth present
              --input <file>                  port 1's DualShock 2 follows a script (system/input_script.h):
@@ -104,7 +106,9 @@ commands:
              --mods <folder>                 enable unpacked packages in alphabetical folder order
              --vu-census                     run every VIF1 transfer through the tool-only VU1 reference machine and
                                              list the microprograms that ran (knowledge/vu1_programs.md, "Checks")
-             --vu-check                      ... and compare each vertex they kicked with the vertex shader's model
+             --vu-check                      ... and compare each vertex they kicked with the vertex shader's model:
+                                             exit 1 when none was compared or one on the screen differs. Both exit 1
+                                             for a VIF1 code or an instruction the machine does not know
              --vu-check-from <n>, --vu-check-every <n>   compare only from present n on, or 12 presents in every n
              --vu-check-length <n>           presents per sample including one for the previous draw list (minimum 2)
              --stop-on-opaque                a transfer of GS packets whose builder is not bound ends the run naming
@@ -119,18 +123,19 @@ commands:
              --fxaa                          smooth edges in the final picture, including captures
              --fps <hz> [--fps-from <tick>]  run higher-rate movement and drawing after this original game tick
              --ticks <n>                     end after n original ticks at any rate (input scripts also count ticks)
-             --frame-audit <first tick>      list active tasks and recurring time steps, measure additional motion
+             --frame-audit [<first tick>]    list active tasks and recurring time steps, measure additional motion
                                              and fingerprint the original updates. Use --no-render for a fast pass.
              --motion-trace                  include the first mesh's position and orientation per task and frame
                                              in --frame-audit for inspecting motion over a short interval
              --check-timing                  compare --frame-audit with a second run at the original rate for the
                                              same --ticks and inputs. Report changed tasks, draws, clock and audio.
-             --selftest fault|threads|services|graphics|render|audio|cards|input|play|all
+             --selftest fault|threads|services|graphics|render|audio|cards|input|play|all [--warp]
                                              prove that a host fault in the guest window becomes a stop report, that
                                              the kernel's scheduler, context switch, interrupts and virtual clock
                                              behave (including faults and stops on a second guest thread), and that
                                              the native services (IOP boot, disc, pads, memory cards, sound, ADX
                                              output, timers) answer as their rules say, through the generated thunks
+                                             (--warp: the render checks on the software device)
              --audio-capture <file.wav>      write what the mixer produced (48 kHz stereo, 16-bit PCM) at the end
                                              of the run
              --stop-on-timer-overflow        stop at a timer mode that enables an overflow interrupt (the game's own
@@ -186,10 +191,6 @@ struct Args {
     }
 };
 
-struct UsageError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
 u32 parse_hex32(std::string_view text) {
     if (text.starts_with("0x") || text.starts_with("0X")) text.remove_prefix(2);
     u32 v = 0;
@@ -209,6 +210,8 @@ Paths paths_for(const Args& args) {
     if (args.has("iso")) p.iso = utf8_path(args.get("iso"));
     return p;
 }
+
+Args parse_args(int argc, const char* const* argv);
 
 // ---- selftest ----
 
@@ -255,6 +258,56 @@ int selftest(JsonWriter& out) {
                      hex(split.finish()) == hex(Sha256::of({reinterpret_cast<const u8*>(text.data()), text.size()})));
     }
     sha256_set_hardware(cpu_has_sha());
+
+    // The command line: each option by its name, its kind of value and nothing else.
+    {
+        const auto parses = [](const std::vector<const char*>& words) -> std::optional<Args> {
+            std::vector<const char*> argv{"p3fes-tool"};
+            argv.insert(argv.end(), words.begin(), words.end());
+            try {
+                return parse_args(static_cast<int>(argv.size()), argv.data());
+            } catch (const UsageError&) {
+                return std::nullopt;
+            }
+        };
+        const auto run = parses({"run", "--headless", "--frames", "12", "--seconds", "1.5", "--screenshots", "--no-render",
+                                 "--iso", "a b.iso"});
+        all &= check(out, "options: flags, numbers, text and a value left out",
+                     run && run->has("headless") && run->get("frames") == "12" && run->get("seconds") == "1.5" &&
+                         run->has("screenshots") && run->get("screenshots").empty() && run->has("no-render") &&
+                         run->get("iso") == "a b.iso");
+        std::string accepted;
+        const std::vector<const char*> wrong[] = {
+            {}, {"walk"}, {"run", "--secnds", "3"}, {"run", "--"}, {"run", "frames"}, {"run", "--headless", "1"},
+            {"run", "--frames"}, {"run", "--frames", "--headless"}, {"run", "--frames", "12abc"}, {"run", "--frames", "-5"},
+            {"run", "--frames", "99999999999"}, {"run", "--seconds", "nan"}, {"run", "--seconds", "1.5s"},
+            {"bench", "--repeat", "abc"}, {"inspect", "--address", "100000", "--count", "abc"}, {"verify", "--frames", "1"}};
+        for (const auto& words : wrong)
+            if (parses(words))
+                accepted += (words.empty() ? "(nothing)" : std::string(words[0]) + " " + words.back()) + "; ";
+        all &= check(out, "options: unknown ones, missing values and malformed numbers are refused",
+                     accepted.empty(), accepted);
+    }
+
+    // The benchmark's comparison: only two complete, equal fingerprints are the same.
+    {
+        const auto differences = [](std::string_view a, std::string_view b) {
+            JsonValue x, y;
+            std::string error;
+            const bool has_a = json_parse(a, x, error), has_b = json_parse(b, y, error);
+            return fingerprint_differences(has_a ? &x : nullptr, has_b ? &y : nullptr).size();
+        };
+        constexpr std::string_view full = R"({"images":[{"present":3,"sha256":"aa"},{"present":5,"sha256":"bb"}],"audio":{"sha256":"cc"}})";
+        constexpr std::string_view one = R"({"images":[{"present":3,"sha256":"aa"}],"audio":{"sha256":"cc"}})";
+        constexpr std::string_view other = R"({"images":[{"present":3,"sha256":"aa"},{"present":5,"sha256":"b0"}],"audio":{"sha256":"c0"}})";
+        constexpr std::string_view silent = R"({"images":[{"present":3,"sha256":"aa"},{"present":5,"sha256":"bb"}],"audio":null})";
+        constexpr std::string_view unread = R"({"images":[{"present":3,"sha256":"unavailable"}],"audio":{"sha256":"cc"}})";
+        all &= check(out, "fingerprints: a missing one, image or audio hash is a difference",
+                     differences(full, full) == 0 && differences(full, other) == 2 && differences(full, one) == 1 &&
+                         differences(one, full) == 1 && differences(silent, full) == 1 && differences(full, silent) == 1 &&
+                         differences(unread, unread) == 1 && differences(full, "") == 1 && differences("", full) == 1 &&
+                         differences("", "") == 1);
+    }
 
     // R5900 decoding and disassembly.
     struct Case {
@@ -561,24 +614,78 @@ int inspect(const Args& args, JsonWriter& out) {
     return 0;
 }
 
-Args parse_args(int argc, char** argv) {
+// The options of each command (--iso goes with all of them). Numbers are checked here, before the command reads them.
+struct CommandOptions {
+    std::string_view command, flags, text, whole, decimal; // without a value, and by the kind of value
+    std::string_view optional;                              // text that may be left out (it is empty then)
+};
+constexpr CommandOptions kCommands[] = {
+    {"selftest", "", "", "", "", ""},
+    {"verify", "", "", "", "", ""},
+    {"extract", "", "file to", "", "", ""},
+    {"census", "movies", "", "", "", ""},
+    {"inspect", "vu-programs", "address function vu data callers file", "count", "", ""},
+    {"recompile", "", "stage promote flags safe-points", "shard-kib", "", ""},
+    {"movie", "", "file frames dir", "", "", ""},
+    {"cpu", "unicorn unicorn-functions model mmi bench signatures leaf-only detail", "only",
+     "cases sample seed iterations repeat", "", ""},
+    {"boot", "plan", "", "top", "", ""},
+    {"mods", "", "dir", "", "", ""},
+    {"run",
+     "headless trace-calls stop-on-opaque stop-on-timer-overflow no-render warp d3d-debug widescreen fxaa vu-usage "
+     "vu-census vu-check vu-listing vu-dump-constants motion-trace check-timing profile no-profile-render "
+     "no-fingerprint no-zones",
+     "input card-seed mods selftest audio-capture perf-capture perf-name profile-lines hash-presents",
+     "frames ticks fps-from screenshot-every vu-check-from vu-check-every vu-check-length scale anisotropy msaa",
+     "seconds virtual-seconds fps profile-hz profile-seconds", "screenshots frame-audit"},
+    {"perf", "", "file baseline", "top", "", ""},
+    {"bench", "quick warp no-profile widescreen fxaa", "scenario baseline out", "repeat scale anisotropy msaa",
+     "profile-hz", ""},
+};
+
+bool lists(std::string_view names, std::string_view name) {
+    return std::ranges::any_of(names | std::views::split(' '),
+                               [&](const auto& word) { return !name.empty() && std::string_view(word) == name; });
+}
+
+Args parse_args(int argc, const char* const* argv) {
     Args a;
     if (argc < 2) throw UsageError("no command");
     a.command = argv[1];
+    if (a.command == "help" || a.command == "--help") return a;
+    const auto* takes = std::ranges::find(kCommands, a.command, &CommandOptions::command);
+    if (takes == std::end(kCommands)) usage_error("unknown command {}", a.command);
     for (int i = 2; i < argc; ++i) {
-        std::string_view k = argv[i];
-        if (!k.starts_with("--")) throw UsageError(std::format("unexpected argument {}", k));
-        k.remove_prefix(2);
-        std::string v = "1";
-        if (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--")) v = argv[++i];
-        a.options[std::string(k)] = v;
+        const std::string_view k = argv[i];
+        if (!k.starts_with("--")) usage_error("unexpected argument {}", k);
+        const std::string_view name = k.substr(2);
+        const bool whole = lists(takes->whole, name), decimal = lists(takes->decimal, name);
+        const bool optional = lists(takes->optional, name);
+        const bool value = whole || decimal || optional || name == "iso" || lists(takes->text, name);
+        if (!value && !lists(takes->flags, name)) usage_error("{} has no option {}", a.command, k);
+        std::string v;
+        if (value && i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--")) v = argv[++i];
+        else if (value && !optional) usage_error("{} wants a value", k);
+        if (whole && whole_number(v, k) > UINT32_MAX) usage_error("{} wants a number below 2^32, not '{}'", k, v);
+        if (decimal) (void)decimal_number(v, k);
+        a.options[std::string(name)] = v;
     }
     return a;
 }
 
 }  // namespace
 
+// The command line in UTF-8 on Windows: a path in the ANSI one has lost what the code page cannot hold.
+#ifdef _WIN32
+int wmain(int argc, wchar_t** wide) {
+    std::vector<std::string> text;
+    std::vector<const char*> pointers;
+    text.reserve(argc);
+    for (int i = 0; i < argc; ++i) pointers.push_back(text.emplace_back(display(wide[i])).c_str());
+    const char* const* argv = pointers.data();
+#else
 int main(int argc, char** argv) {
+#endif
     JsonWriter out;
     int code = 0;
     std::string command = argc >= 2 ? argv[1] : "";
@@ -639,22 +746,27 @@ int main(int argc, char** argv) {
         } else if (args.command == "run") {
             code = run_command(paths_for(args), args.options, out);
         } else if (args.command == "movie") {
+            if (!args.has("file")) throw UsageError("movie wants --file <path in a CVM archive>");
             code = movie_command(paths_for(args), args.options, out);
         } else if (args.command == "perf") {
             code = perf_command(paths_for(args), args.options, out);
         } else if (args.command == "bench") {
             code = bench_command(paths_for(args), args.options, out);
         } else if (args.command == "cpu") {
+            if (std::ranges::none_of(std::array{"unicorn", "unicorn-functions", "model", "mmi", "bench", "signatures"},
+                                     [&](const char* check) { return args.has(check); }))
+                throw UsageError("cpu wants one of --unicorn, --unicorn-functions, --model, --mmi, --bench, --signatures");
+            if (args.has("only")) (void)parse_hex32(args.get("only"));
             code = cpu_command(paths_for(args), args.options, out);
-        } else if (args.command == "help" || args.command == "--help") {
+        } else {
             std::print("{}", kUsage);
             return 0;
-        } else {
-            throw UsageError(std::format("unknown command {}", args.command));
         }
     } catch (const UsageError& e) {
+        out = JsonWriter();
+        out.begin_object().field("ok", false).field("usage_error", e.what()).end_object();
         std::println(stderr, "{}\n\n{}", e.what(), kUsage);
-        return 2;
+        code = 2;
     } catch (const cpu::GuestStop& e) {
         // A guest stop unwinds out of translated code to here (src/cpu/stop.h).
         out = JsonWriter();
@@ -677,7 +789,7 @@ int main(int argc, char** argv) {
     std::print("{}", out.text());
     try {
         const Paths p = default_paths();
-        if (!command.empty() && command != "help") write_text(p.local / "reports" / (command + ".json"), out.text());
+        if (std::ranges::contains(kCommands, command, &CommandOptions::command)) write_text(p.local / "reports" / (command + ".json"), out.text());
     } catch (...) {
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

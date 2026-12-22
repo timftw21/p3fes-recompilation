@@ -176,11 +176,13 @@ void Captures::write_frame(std::unique_ptr<graphics::DrawList> list, std::vector
         write_text(dir / "draw_list.json", j.text());
         write_file(dir / "vertices.bin", {reinterpret_cast<const u8*>(list->vertices.data()),
                                           list->vertices.size() * sizeof(graphics::Vertex)});
-        if (!rgba.empty()) {
-            std::string error;
-            render::write_png(dir / "frame.png", width, height, rgba.data(), error);
-        }
-        message = "Frame captured: " + display(dir);
+        std::string missing; // why there is no picture
+        if (rgba.empty())
+            missing = "the picture could not be read back";
+        else
+            render::write_png(dir / "frame.png", width, height, rgba.data(), missing);
+        message = missing.empty() ? "Frame captured: " + display(dir)
+                                  : std::format("Frame captured without its picture ({}): {}", missing, display(dir));
     } catch (const std::exception& e) {
         message = std::string("The frame capture failed: ") + e.what();
     }
@@ -208,8 +210,9 @@ std::string Captures::poll() {
         data.samples.assign(samples_.begin(), samples_.begin() + static_cast<std::ptrdiff_t>(n));
         data.presents_asked = n;
         const std::string text = perf::capture_json(data);
-        const fs::path file = stamped("performance").string() + ".json";
         try {
+            fs::path file = stamped("performance");
+            file += ".json";
             write_text(file, text);
             return "Performance captured: " + display(file);
         } catch (const std::exception& e) {

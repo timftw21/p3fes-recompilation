@@ -499,15 +499,17 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             return s.put_scalar(kResFpr + r, std::format(
                 "g_frame_fraction ? as<u32>(22.f - camp_remaining) : ({})", value));
         case 0x001d60dc: // camera return, before the sine curve
-        case 0x00271280: case 0x00271298: case 0x002714a4: // title background behind save selection
         case 0x00268b94: // opening particles
-        case 0x0026a6ec: case 0x0026a740: case 0x0026a7bc: case 0x0026a8cc:
-        case 0x0026aae4: case 0x0026ae18: case 0x0026ae90: case 0x0026c1bc: // title layer clocks
         case 0x0026b5f8: case 0x0026b67c: case 0x0026bdd0: case 0x0026be54: // staggered title option slides
-        case 0x0026f1f0: case 0x0026f4c4: case 0x0026fe88: case 0x0026ff68:
-        case 0x00270108: case 0x002709c8: // logo and the layers behind the campaign menu
+        case 0x0026f4c4: case 0x0026ff68: case 0x002709c8: // logo and the layers behind the campaign menu
         case 0x00270be8: case 0x00270c44: case 0x00270efc: // timed overlays
             return s.put_scalar(kResFpr + r, std::format("frame_phase({})", value));
+        // Layer clocks that count up, wrap to zero and drive a sine or a repeating scroll (0x0026a2c0, 0x0026ddc0).
+        case 0x0026a6ec: case 0x0026a740: case 0x0026a7bc: case 0x0026a8cc:
+        case 0x0026aae4: case 0x0026ae18: case 0x0026ae90: case 0x0026c1bc: // title
+        case 0x0026f1f0: case 0x0026fe88: case 0x00270108: // logo and campaign menu
+        case 0x00271280: case 0x00271298: case 0x002714a4: // title background behind save selection
+            return s.put_scalar(kResFpr + r, std::format("frame_phase_cyclic({})", value));
         case 0x003494f8: case 0x00349524: // EPL sine and cosine, phase step at +8(s3)
             return s.put_scalar(kResFpr + r, std::format("frame_phase({}, g_frame_fraction ? peek<u32>(ea({}, 8)) : 0)", value, s.gpr(19)));
         default: return s.put_scalar(kResFpr + r, value);

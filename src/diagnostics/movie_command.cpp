@@ -66,7 +66,10 @@ int movie_command(const Paths& paths, const std::map<std::string, std::string>& 
     std::ranges::sort(wanted);
     wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
     for (const u64 index : wanted) {
-        if (!decoder.frame(index, frame)) { ok = false; break; }
+        if (!decoder.frame(index, frame)) { // only a frame that was asked for has to exist
+            ok = ok && !options.contains("frames");
+            break;
+        }
         const fs::path path = dir / std::format("{}_{:05}.png", stem, frame.index);
         std::string error;
         const bool wrote = render::write_png(path, frame.width, frame.height, frame.rgba.data(), error);

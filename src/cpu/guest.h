@@ -83,11 +83,16 @@ P3FES_INLINE u32 frame_step(u32 increment) {
 }
 
 // These visual clocks have already advanced by one increment before the game evaluates their curve.
-P3FES_INLINE u32 frame_phase(u32 phase, u32 increment = 0x3f800000u) {
-    if (g_frame_fraction == 0 || !phase) return phase;
+// The cyclic form is for a clock the game wraps to zero and feeds to a periodic curve: at zero it has just advanced
+// too, and the elapsed part of that step lies before zero. The plain form leaves zero alone (a clock not started yet).
+P3FES_INLINE u32 frame_phase_cyclic(u32 phase, u32 increment = 0x3f800000u) {
+    if (g_frame_fraction == 0) return phase;
     u8 flags = 0;
     const u32 remaining = fastf::mul(increment, as<u32>(1.0f - g_frame_fraction), flags);
     return fastf::sub(phase, remaining, flags);
+}
+P3FES_INLINE u32 frame_phase(u32 phase, u32 increment = 0x3f800000u) {
+    return phase ? frame_phase_cyclic(phase, increment) : phase;
 }
 
 P3FES_INLINE u32 pulse_alpha(u32 tick, u32 peak) {

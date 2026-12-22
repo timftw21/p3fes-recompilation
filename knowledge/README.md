@@ -17,7 +17,7 @@ recalled, own choice, owner-approved or UNVERIFIED).
 | `functions.tsv` | every function: range, reached instructions, how it was found, whether the entry point reaches it directly, name, library and evidence where known |
 | `instruction_mnemonics.tsv` | reached instructions by mnemonic: class, count, functions |
 | `syscall_sites.tsv` | every reached `syscall`, its number and kernel call name (PS2SDK's numbering) |
-| `hardware_sites.tsv` | every reached access to an EE hardware register: unit, register, function |
+| `hardware_sites.tsv` | every reached load and store of an EE hardware register, and every address of one the code builds (the `kind` column): unit, register, function |
 | `indirect_jumps.tsv` | every `jr` other than `jr ra`: jump tables and tail calls through pointers |
 | `undecodable_words.tsv` | reached words that do not decode as R5900 instructions (none) |
 | `vu_code.tsv`, `vu_instructions.tsv` | every VU microprogram upload (DMA packets whose VIF stream holds MPG commands) and its instructions by slot and mnemonic |
@@ -102,22 +102,36 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
   that boot reads each CVM's header and volume descriptor but skips the
   directory sectors. Moving file data therefore needs both the virtual ISO
   records for native readers and the ROFS records in the new guest image.
-  The two copies are assembled before play. Each relocated ROFS record is
-  checked against the original LBA and length.
+  The two copies are assembled before play. A ROFS record is matched by its
+  original LBA and length together, because the empty `BUSTUP/I_B_07CA.BIN` and
+  `I_B_08C8.BIN` share an LBA with the file after them. Loading tries the
+  relocation on a copy of the executable first, so a mismatch turns the mods off
+  instead of stopping the game.
 - **Mod formats (observed).** The [FES catalog](https://gamebanana.com/games/8502)
   includes whole CVM paths, loose members in folders named after their parent
   archives, and [Aemulus](https://github.com/TekkaGB/AemulusModManager)
   packages combining files, patch lists and texture overrides. P3FastStart
   targets a BF in COMUPACK.PAK. Useful Descriptions targets BMDs in DATMSG.PAK.
   The archive header is a 252-byte name field and a little-endian length,
-  with the next record on a 64-byte boundary. SPR0 holds a count at +20 and
+  with the next record on a 64-byte boundary. PAK, PAC, BIN and FPC files share
+  it. Of the 401 FPCs, 388 have a PAC of the same name, so a loose member goes to
+  the one that holds it. SPR0 holds a count at +20 and
   a table pointer at +24. Each eight-byte entry points to a TMX0 at +4.
+  Names are Shift-JIS. Aemulus calls the second texture of a name `name(2)`, and
+  gives a FLOW source the original BF as its base, inside an archive or not.
   Elemental Icons for Skills uses a TBP to edit section 1 of MSG.TBL.
   FES table sections have a four-byte little-endian length followed by data
   and padding to a 16-byte boundary. The texture lookup uses the
   [PCSX2 hash layout](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/Renderers/HW/GSTextureCache.cpp)
   on the renderer's linear pixels and the logical palette. The filename's
-  former TCC bit does not select different pixels.
+  former TCC bit does not select different pixels, and neither do the TEXA bits of
+  a PSMCT24 name (the game's TEXA is constant: G-GS-DEFAULTS).
+- **PNACH files (observed).** The rules follow
+  [PCSX2's patch code](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Patch.cpp).
+  A D or E condition is tested once and covers the next `extended` lines only. A
+  `[label]` starts a new group. PCSX2 leaves labelled groups off until the player
+  picks them. New Moon applies them all and says so in the Mods tab. The version
+  is read from `94A82AAA...` and from `SLUS-21621_94A82AAA...` names.
 - **Code patches (observed).** The scrollable message patch in
   [P3P Textboxes](https://gamebanana.com/mods/533764) jumps from 0x003b1494
   to 0x009d2d30 and from 0x003b16a0 to 0x009d2e00. Both detours belong to
@@ -129,21 +143,24 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
   [Manual Skill Inheritance](https://gamebanana.com/mods/531295) extends a
   switch at 0x003ddd3c with a new target at 0x009d2400. Empty slots still
   stop at the switch's checked default if ever selected.
+  Patches are cut into aligned words before translation. Words that the translated
+  control flow reaches become native code. The rest are data, wherever they are,
+  and are written to guest RAM, which starts from the original executable.
 - **Executable:** MIPS R5900, EABI64, CodeWarrior MIPS C 2.4.1.01. One LOAD segment maps 0x00100000-0x009ACC80
   (9,096,320 bytes; a second LOAD entry is empty); entry 0x00100008, gp 0x007D2CF0. No symbols, relocations or unwind
   tables; code and data share one section.
-- **Code:** reached code spans 0x00100008-0x005A1CEC: 1,162,354 instructions in 13,008 functions, 6,783 reached from
-  the entry point through calls, tail jumps and code pointers (seeds: 9,084 call targets, 293 tail-jump targets, 1,470
-  addresses built in code, 2,160 data words). 5,047 `jalr` sites; 2,933 data words hold function starts (RenderWare's
+- **Code:** reached code spans 0x00100008-0x005A1CEC: 1,162,449 instructions in 13,014 functions, 6,785 reached from
+  the entry point through calls, tail jumps and code pointers (seeds: 9,084 call targets, 293 tail-jump targets, 1,476
+  addresses built in code, 2,160 data words). 5,048 `jalr` sites; 2,934 data words hold function starts (RenderWare's
   device and plugin tables, CRI's callbacks, the game's own tables). No reached word fails to decode and no branch
   leaves the image. 552 jump tables (6,686 entries, each sized by its switch's bound check) and 16 tail calls through
   a pointer; none unresolved.
 - **Instructions:** 225 mnemonics; 3,634 VU0 macro, 1,695 MMI, 72,588 FPU, 262 COP0. There is no `vcallms` or
   `vcallmsr`: VU0 runs only in macro mode, so there are no VU0 microprograms to translate. 68 reached `syscall` sites
   use 59 kernel calls (`syscall_sites.tsv`).
-- **Hardware accesses:** 1,253 in 135 functions: DMAC 831 (mostly the scratchpad channels D8 and D9 and the IPU
-  channels D3 and D4), IPU 221 (CRI's MPEG decoder), timers 81, GS 51 (CSR and the display registers), VIF1 36, GIF
-  14, INTC 11, MISC 4, VIF0 4.
+- **Hardware accesses:** 871 loads and stores in 103 functions: DMAC 653 (mostly the scratchpad channels D8 and D9 and
+  the IPU channels D3 and D4), IPU 119 (CRI's MPEG decoder), GS 31 (CSR and the display registers), timers 28, VIF1 19,
+  GIF 9, INTC 6, VIF0 4, MISC 2. With the 382 addresses the code builds, the census lists 1,253 sites in 135 functions.
 - **VU1 microcode:** 118 uploads between 0x005A1D80 and 0x0077DA00, each a DMA packet chain whose VIF stream carries
   MPG commands: 123,879 instructions, all distinct, none undecodable, 200 E bits and 505 XGKICKs. Far more than
   RenderWare's stock pipelines: most is the game's own (`vu1_programs.md`).
@@ -216,6 +233,9 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
     zero word before it is the delay-slot `nop` of an unreached function's `jr ra` (the timer 0 handler 0x00196fe0,
     built before `AddIntcHandler(9, ...)` at 0x001970f0). Neither applies to words in data (they took 258 case labels,
     and float tables, for functions);
+  - the flow of a whole function also gives the addresses completed in a later block (0x00523550, 0x0056f618) or
+    through a copied register (0x0056f888). A function can follow a tail jump as it can a `jr ra` (0x00537808, inside
+    what a data word had made a function of the padding before it);
   - words in data qualify in a run of four or more candidate pointers (up to three zero words between) when every one
     is a known function or a plausible start (0x0055e320, 0x0058c308: CRI's object method tables, the engine's
     callback tables). Case labels stay out through the all-entries check, by dropping a label another function's flow
@@ -238,8 +258,8 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
   Functions found this way start with `addiu sp` in about 80% of the cases checked and are short leaf callbacks in the
   rest. A rule that filled every gap in the code was tried and dropped (24,927 functions, 90% of them dead blocks).
 - **Checks** (optimized release and `--promote off --flags exact`, recompiler audit 2026-12-08, 0 mismatches):
-  `cpu --unicorn` 35,619 cases across 356 instruction forms and 3,402 across 52 branch and delay-slot groups;
-  `cpu --unicorn-functions` all 2,316 eligible leaf functions over 9,210 cases (54 inputs skipped because the original
+  `cpu --unicorn` 35,619 cases across 356 instruction forms and 3,618 across 58 branch and delay-slot groups;
+  `cpu --unicorn-functions` all 2,317 eligible leaf functions over 9,215 cases (53 inputs skipped because the original
   loops); `cpu --model` (float and VU0) 64,726,614; `cpu --mmi` 18,000; the R5900 reference (quadword, COP1/COP2
   memory, SA, EI/DI, MFC0, no-op forms) 5,200. Every reached instruction form is checked by one of these. The
   whole-function comparisons confirmed two R5900 choices against MIPS64: LWR's upper bits (F-INT-LWR) and 32-bit
@@ -552,7 +572,7 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
 ## Audio and movies
 
 - **The mixer** (`src/audio/mixer.cpp`; `audio_rules.md` A-RATE, A-DRIVE, A-STREAM-PCM, A-CAPTURE): one 48 kHz
-  stereo float mixer with a windowed-sinc resampler. `Mixer::pull` never allocates, blocks or logs (the audio device's
+  stereo float mixer that converts 24 kHz as CRI's driver does. `Mixer::pull` never allocates, blocks or logs (the audio device's
   thread calls it in play); `queue_pcm` and `close_pcm` feed stream slots (the movie's is `kMovieSlot`, four more are
   free). Headless runs drive it from the virtual clock, so two `run --audio-capture` runs give identical files. The
   audit (2026-12-07) keeps both channels on one source sample during starvation, resets resampling history at stream
@@ -575,10 +595,10 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
 - **Movies** (`movies.md`): Sofdec's player is bound at the ten mwPly functions the game calls (`mwply_*`,
   `src/system/movie.cpp`), so CRI's decoder, the IPU and DMA channels 3 and 4 are never reached. FFmpeg 8.1.3 decodes
   (`src/media/movie.cpp`: the mpeg demuxer over the disc image through the CVM volume, the MPEG video parser and
-  mpeg2video, since the demuxer gives no codec id (M-DEMUX), adpcm_adx, a worker six frames ahead); pictures reach the
+  mpeg2video, since the demuxer gives no codec id (M-DEMUX), adpcm_adx, a worker twelve frames ahead); pictures reach the
   game's work area as RGBA8 at the movie's rate on the virtual clock and the game's own draw (the upload 0x00191d70 and
   an Im2D strip) shows them; audio reaches the movie slot as pictures are given (M-AUDIO). The first movie is
-  `VOL:P3CTOP2.SFD` (2,670 frames, 4,276,288 audio sample frames, 640 x 448, 29.97 fps), the title's
+  `VOL:P3CTOP2.SFD` (2,670 frames, 4,276,272 audio sample frames, 640 x 448, 29.97 fps), the title's
   `VOL:P3CTOP.SFD`. The start wrapper 0x001023f0 is observed for the full path (M-PATH); binding it empty in an
   experiment did not avoid the IPU, which the decoder initialises when the player is created, so a movie can be skipped
   only by binding the player. `p3fes-tool movie --file <path> --frames a,b` writes frames straight from FFmpeg.
@@ -586,10 +606,8 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   its indexed size and MPEG version; the 41 audio tracks match their ADX header lengths exactly (packet boundaries
   explained the former multi-track counts; `census --movies`). Playback follows the selected archive and advances on
   status-only polling.
-- **UNVERIFIED** (`audio_rules.md`, `movies.md`): A-RESAMPLE (the console's filter), A-PAN, A-RNA-VOLUME (the unit),
-  A-ADSR, A-INTERP (cubic instead of the chip's Gaussian table), A-VOICES (and stealing), A-VOLUME, A-REVERB, F-SETB
-  (the unused fields, the pitch fields), F-PROG-SMPL-SSET, F-SE-EVENTS (the pitch slide's update interval), F-MIDI,
-  A-KIT-START, A-KIT-STOP (the query selectors), A-KIT-MISSING, A-KIT-END; M-CLOCK (the 100 ms preparation, skipped
+- **UNVERIFIED** (`audio_rules.md`, `movies.md`): A-ADSR, A-REVERB, F-PROG-SMPL-SSET, F-SE-EVENTS (the pitch slide's
+  update interval); M-CLOCK (the 100 ms preparation, skipped
   late frames), M-PIXELS (rounding, chroma placement, alpha 0x80), M-STATUS beyond what the game reads, M-FIT.
 
 ## Play: window, input, settings and cards
@@ -620,13 +638,16 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   become port 1's frame in one atomic word that `scePadRead` answers from (S-PAD-LIVE), the round stick gate stretched
   onto a DualShock 2's square one because the game runs only at a stick length of 125 of 128 (S-PAD-STICK). Rumble
   reaches SDL's two motors (S-PAD-RUMBLE-LIVE, UNVERIFIED). Both devices are remappable with PlayStation labels or
-  positions.
+  positions, a trigger to any of the 16 buttons; Esc and the program's own keys (F1, F3, F9, F10, F11) are refused. What
+  is held when the settings close is not the game's until it is let go (`input::withhold_held`). ImGui hears key and
+  button releases, the focus and gamepad changes while the settings are closed too.
 - **Settings** (`ui/settings.*`, `data/user/settings.json`, `run --selftest play`): display (mode, monitor,
   VSync, window size), system (time zone, date format, 12 or 24 hours), enhancements (the Original switch, the
   frame rate, internal resolution, filters and widescreen), audio
   (volume, device), controls (labels, rumble, dead zone, 24 bindings). A missing file is the defaults; values are
   clamped; unknown keys are ignored; saving writes a temporary file and renames it; a change is applied by the main loop
-  and saved a second later. The renderer takes scale and filters at the next draw list (R-SCALE, R-FILTERS).
+  and saved a second later. A file that cannot be read gives the defaults and is kept as `settings.json.bad` at the
+  first save. The renderer takes scale and filters at the next draw list (R-SCALE, R-FILTERS).
   The game takes widescreen at its next present (G-WIDE).
 - **System configuration** (K-CONFIG, K-OSD-LAYOUT): the executable asks the console for neither the clock nor the date
   notation (no `sceCdReadClock`, S-CDVD-API; no syscall 110 or 111). The time zone reaches `GetOsdConfigParam`
@@ -640,8 +661,23 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   failure, and times survive export and import.
 - **Audio device** (`ui/audio_device.*`, `system/audio_source.*`): an SDL3 stream (48 kHz, stereo, float) pulled from
   `system::pull_audio`; the mixer connects with `system::set_audio_source(fn, user)` and disconnects with a null
-  function (the call returns when no pull of the old source still runs). `run --selftest play` checks for torn buffers
-  while the source is replaced from another thread.
+  function (the call returns when no pull of the old source still runs). `run --selftest play` replaces one source by
+  another 2,000 times under a pulling thread: no buffer mixes two sources and no pull outlives its source. A device
+  named in the settings that is not connected leaves the default playing. SDL moves a default stream to the new default
+  itself, but keeps a named device's stream running in silence once it is unplugged, so the main loop looks at the
+  device again on SDL's added and removed events and at each change of the settings (`AudioOutput::outdated`).
+- **Graphics device loss** (a driver update or reset; `Presenter::device_works`): the presenter asks
+  `GetDeviceRemovedReason` before each composition and after a failed present. The main loop then ends the run and asks
+  in a system message box, since the window can show nothing, whether to restart; `Presenter::lend_device` drops the old
+  device with all that was made on it and the next renderer makes a new one. Checked with the real renderer and
+  presenter on a hidden window and a faked reason (Direct3D 11 has no call that removes a device), never with a real
+  loss. Other renderer errors appear as a message (`FrameSink::failed`).
+- **RetroAchievements** (`ui/achievements.*`, rcheevos 12.5): the blanks drive `rc_client_do_frame`; while no game runs
+  the main loop calls `rc_client_idle` once a second so that waiting unlocks still sync, but never for a game whose
+  activation is queued: it would read memory outside a frame and disable every achievement. `rc_client_destroy` and
+  `rc_client_logout` crash while a "game completed" event is pending (`rc_client_raise_mastery_event` reads the game
+  that `rc_client_unload_game` has just cleared), so the client is reset first. Checked offline against canned answers.
+  The User-Agent carries the release (`ui/version.h`).
 - **Installer** (`ui/installer.*`, `p3fes --install`): copies the image while hashing it (the original is never
   written), explains a file that is not a disc image, a different game or region (from the boot file: SLES European,
   SLPM and SLPS Japanese, SLUS another American game), a wrong size, a hash that differs and a full disk, then runs
@@ -720,6 +756,33 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
     game submits nothing, is correct (Remaining work, item 4).
 
 ## Correctness audits
+
+### All of `src/` · 2026-12-22
+
+Read every source file in full, in twelve areas, against the supported ISO's code and data, its IOP sound modules
+(disassembled as data) and public documentation. The rules named below hold each result with its source.
+
+| Area | Changed |
+| --- | --- |
+| Sound | Effects played at half level: 0x3FFF is a voice's full scale (A-VOLUME). Play's mixer follows the EE's clock and recovers from a device gap (A-LIVE). Added the tones' pitch and amplitude modulation, used by 28 of the 465 effect banks (A-LFO), CRI's own 24 kHz conversion (A-RESAMPLE), 32 handles for each player and the kit's voice stealing, release and return codes. |
+| 3D and the pixel pipeline | MatFX's dual pass also runs on geometry with one coordinate set. Unevenly scaled atomics are lit through the inverse LTM (V-PS2ALL-LIGHT-SCALE). The textured colour unit is 128.1. Fog, colour and alpha keep the integer part (R-COLOUR-ROUND). |
+| 2D | Texture addressing comes from the driver's CLAMP image, which ignores "border" (G-RW-CLAMP). Cameras on 16-bit rasters dither (G-RW-DITHER). |
+| Memory cards | An exported image leaves backup block 2 erased, as the console's recovery expects (M-RAW-BACKUP). Saves are flushed before they replace the old ones, and an interrupted replacement is recovered at the next start (M-WRITE, M-RECOVER). Entry times are Japan time. Imports ask before replacing a save. |
+| Kernel and timing | A field has 262.5 lines (K-FIELD). `SetVSyncFlag` serves one blank (K-VSYNC). Play seeds the random numbers differently at each start (K-TIMER-SEED). Wrapping title and menu clocks no longer jerk at higher frame rates. |
+| Mods | Files of any size can replace those that share an LBA with an empty file. Code patches keep the data beside their code, test a condition once and may detour into 0x003b1360 and 0x0011d6d0. FPC archives and `SERIAL_CRC` names are read. |
+| Play window | A lost graphics device, a full video memory and an unplugged sound device are recovered or reported. Closing the settings no longer passes the press to the game. Triggers can be bound. |
+| Recompiler and CPU | Five functions reached only through addresses the analysis missed are translated. No instruction result changed. |
+| Checks | The VU1 reference machine obeys the branch and field stall rules (V-VU1-BRANCH, V-VU1-STALL). `--vu-check`, renderer errors, missing fingerprints and unknown options fail a run. |
+
+**Results.** All nine runtime suites and the general checks passed. The CPU checks found no mismatch, and
+`cpu --signatures` gave the same result as before for each of the 13,008 functions that existed. The three
+[VU1 samples](vu1_programs.md#checks-the-reference-machine) passed. The movie benchmark kept its images and audio.
+The title, station, lobby and Tartarus images changed by at most 6 of 255 levels, apart from the protagonist's idle pose in
+the lobby, which follows the random seed. Their audio changed through the level and the 24 kHz conversion. In The Answer's first fight
+(`answer_text.txt`, present 25,400) the red haze gains its second layer, up to 30 levels.
+
+**Not settled.** No exported card image has been read by PCSX2 or a console. The sound levels, the 2D edges and the
+dissolve's dither have not been compared with footage. A real loss of the graphics device was only simulated.
 
 ### Renderer audit · 2026-12-11
 
@@ -866,8 +929,11 @@ GeForce RTX 5060 Ti, Windows 11, a release build.
   presents of the window (`first + count/4`, `first + count/2`, the last; left out of the statistics, since a readback
   stalls) and of the mixer's 16-bit output over the window (`Mixer::set_hash_window`). `bench` exits 1 when runs of a
   scenario disagree, and `bench --baseline <file>` / `perf --baseline <file>` when a fingerprint differs from the
-  baseline's. Hashes belong to one GPU and driver. Intended changes so far: the stream fixes of 2026-12-09 (audio of
-  `title`, `station`, `lobby`) and the VU1 check's rules (images; `vu1_programs.md`).
+  baseline's. An image, an audio hash or a whole fingerprint that one side lacks is a difference, and so is a scenario
+  the baseline does not have. Two captures without any (F10's) compare their times only. A run in which a draw list
+  failed exits 1. Hashes belong to one GPU and driver. Intended changes so far: the stream fixes of 2026-12-09 (audio of
+  `title`, `station`, `lobby`), the VU1 check's rules (images; `vu1_programs.md`) and the audit of 2026-12-22 (all but `movie`;
+  "Correctness audits").
 - **bench** (`bench [--scenario <name>] [--quick] [--repeat <n>] [--warp] [--no-profile] [--baseline <file>] [--out
   <file>] [--scale <n>] [--widescreen]`; a run refuses a baseline of another scale or aspect, and captures record
   `resolution_scale` and `widescreen`) runs each scenario as child processes of `run --headless --perf-capture` (three timed, one profiled), so

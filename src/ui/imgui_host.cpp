@@ -173,6 +173,7 @@ void ImGuiHost::shutdown() {
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
     ready_ = false;
+    scale_ = 0; // the next context starts at 1
 }
 
 void ImGuiHost::process_event(const SDL_Event& event) {

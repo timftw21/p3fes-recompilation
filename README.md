@@ -155,7 +155,7 @@ New Moon runs the blank part of startup at full speed on both launch and restart
 
 Save your progress before choosing **Restart**. An animated indicator stays on screen until the first new game frame. If code mods need compiling, the restart screen shows their build progress.
 
-- **Display** lets you choose the window mode, monitor, window size and vertical sync. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
+- **Display** lets you choose the window mode, monitor and vertical sync. Drag the edge of the window to resize it. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
 - **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.
 - Under **Enhancements**, turn off **Original** to change resolution, widescreen, frame rate, texture filtering or anti-aliasing. Turning **Original** back on keeps your choices for later.
   - For frame rate, pick a fixed rate or **Match monitor** to follow the display the window is on. F3 shows the measured rate. Movies keep their recorded speed.
@@ -163,8 +163,8 @@ Save your progress before choosing **Restart**. An animated indicator stays on s
   - **MSAA** (4x or 8x) smooths the edges of 3D models. Higher settings use more graphics memory, especially at high resolutions.
   - **FXAA** smooths the final picture and can soften text. You can use it alone or with MSAA.
 - **Audio:** volume and the output device.
-- **Controls:** rebind keys and controller buttons, show PlayStation labels or positions, rumble strength and the stick dead zone.
-- **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves, or delete them.
+- **Controls:** rebind keys, controller buttons and triggers, show PlayStation labels or positions, rumble strength and the stick dead zone.
+- **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves and whole cards, or delete saves. An import asks before it replaces a save.
 - **Game files:** what is installed.
 - Under **Mods**, enable unpacked packages, set their load order and review any problems. See [Using mods](#using-mods).
 - **Advanced:** frame pacing details and the capture buttons.
@@ -188,7 +188,7 @@ Check **Current session** after restarting. A warning can mean that only part of
 
 - **Game files** can come from unpacked Aemulus packages or a built HostFS folder containing `DATA`, `BTL` or `BGM`. Loose replacements can also target files inside Atlus archives and textures inside SPR sprites. New Moon applies Aemulus table patches to the version of each table loaded so far. Files that introduce entirely new disc paths are skipped and listed in the Mods tab.
 - **Texture packs** can use the original PCSX2 hash filenames. Put the DDS or PNG files under `texture_override` or `replacements` inside your mod. Use whole-number multiples of the original dimensions. New Moon matches the base texture and palette. Higher internal resolutions show more detail.
-- **Code patches** use the US game's `94A82AAA` PNACH files. Keep them in the package's `cheats` folder. The first start with a new combination can take several minutes while New Moon compiles a separate game module. Future starts reuse it. Supported formats include EE byte, short, word, double and byte-string writes, extended writes 0–2 and D/E comparisons on data. Conditional instruction changes and emulator plugins are unsupported. Disable incompatible patches if the game fails to start or behaves unexpectedly.
+- **Code patches** use the US game's `94A82AAA` PNACH files. Keep them in the package's `cheats` folder. The first start with a new combination can take several minutes while New Moon compiles a separate game module. Future starts reuse it. Supported formats include EE byte, short, word, double and byte-string writes, extended writes 0–2 and D/E comparisons on data. All labelled groups in a file are applied, so keep only the ones you want. Conditional instruction changes and emulator plugins are unsupported. Disable incompatible patches if the game fails to start or behaves unexpectedly.
 - **Script sources** need [Atlus Script Tools](https://github.com/tge-was-taken/Atlus-Script-Tools/releases/tag/v1.0-1c557a092dd7610829b7215be0f0f5101acf1d72). Put `AtlusScriptCompiler.exe` and its supporting files in `tools\AtlusScriptCompiler` next to the game, or set `P3FES_SCRIPT_COMPILER` to the executable's full path. Mods that add script commands may also need [Aemulus's FES function definitions](https://github.com/TekkaGB/AemulusModManager/blob/master/Libraries/Persona3FES/Modules/Common/Functions.json) in the compiler's matching `Libraries` folder. Precompiled `.bf` and `.bmd` replacements work on their own.
 
 For the [EXP increase pack](https://gamebanana.com/mods/632438), keep just one of the 3×, 5× or 10× patches. They modify the same instructions. [Quick Travel+](https://gamebanana.com/mods/398163) is only partially supported. Its scripts compile with Aemulus's definitions, but its two new sprite files have no original disc entries to replace.

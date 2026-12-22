@@ -41,6 +41,7 @@ public:
     ~Achievements();
     void start(const fs::path& iso, const fs::path& user, const fs::path& cache);
     void frame(bool first); // EE thread, once per original vertical blank, with RAM mapped
+    void idle();            // about once a second while no game runs: sends the unlocks still waiting
 
     Status status() const;
     void sign_in(const char* username, const char* password, bool remember);

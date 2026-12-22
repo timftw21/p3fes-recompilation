@@ -6,8 +6,8 @@
 // says how long, as `pause_us_mean`), so its wall times are slower than an unprofiled run's and only its proportions
 // are the profile's.
 //
-// While a thread is suspended the sampler allocates nothing, locks nothing and logs nothing: the samples go to a
-// buffer made before the window. Afterwards resolve() names each address: a translated guest function (the generated
+// While a thread is suspended the sampler allocates nothing, logs nothing and takes none of the program's locks: the
+// samples go to a buffer made before the window. Afterwards resolve() names each address: a translated guest function (the generated
 // function table's host pointers, with knowledge/functions.tsv's names for the guest addresses), a native function
 // (dbghelp against the program's PDB), or a module (a driver, a system library).
 
@@ -51,7 +51,7 @@ public:
     };
 
     // `ee_thread` and `render_thread` are handles with THREAD_SUSPEND_RESUME, THREAD_GET_CONTEXT and
-    // THREAD_QUERY_INFORMATION (the sampler duplicates them; the render handle may be null).
+    // THREAD_QUERY_INFORMATION (the sampler closes them; the render handle may be null).
     Sampler(const SamplerOptions& options, void* ee_thread, void* render_thread);
     ~Sampler();
     Sampler(const Sampler&) = delete;

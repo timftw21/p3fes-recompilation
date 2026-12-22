@@ -32,8 +32,12 @@ $report.frame_audit | Where-Object name -eq 'draw character model' | Select-Obje
   performance capture numbers count output frames including the additional ones. Use `--ticks` when
   comparing the same scene across rates. The audit window begins at the specified tick, inclusive.
 - `--check-timing` also runs the original cadence with the same inputs and compares clock cycles, mixed
-  audio, full-tick draws and each task's calls and writes. A difference sets exit code 1 and names the
-  affected tasks or totals. The JSON is also in `data/local/reports/run.json`.
+  audio, full-tick draws and each task's calls and writes. The draws include their vertices, normals,
+  skin weights, transforms, lights and GS state. They leave out texture handles and uploads, which an
+  extra frame can create earlier. The writes are those of game code below 0x00460000, outside the
+  stack. For one wider than 32 bits only its address, size and place in the order are compared.
+  A difference sets exit code 1 and names the affected tasks or totals. The JSON is also in
+  `data/local/reports/run.json`.
 - Start with `motion_gaps`. The tool groups draws by the task that issued them and hashes the
   vertices and transforms in draw order, following references to cached meshes. It checks tasks
   that drew on both sides of the interval. A missing layer has no draws between those ticks.
@@ -113,7 +117,8 @@ Display samples follow one continuous clock across tick boundaries. In integer u
 before sample 5. This keeps motion steps at 6.9444 ms. Dividing each tick evenly into four or five
 frames used to make some steps 25% longer than others. A full update between display samples
 still runs, draws offscreen and participates in the timing check. Effects can read that finished
-picture during the next tick. The display uses that update if the extra pass cannot run.
+picture during the next tick. The display uses that update if an extra pass cannot run, including
+after earlier samples of the same tick.
 
 On this build the driver flips the previous picture while drawing the next. For example, the
 Tartarus capture at tick 4550 clears and draws target 1 while the guest flip selects target 2.
@@ -203,6 +208,10 @@ whole sequence.
   The campaign logo and overlays use the clocks in 0x0026eed0. Each title option
   starts its ten-tick slide at a different offset from +0x91c. Sample both position
   and opacity through the last fraction. The counters wrap on their original ticks.
+  The layer clocks drive periodic curves, so they are sampled across the wrap too
+  (`frame_phase_cyclic`). Zero is the end of a step there, not a clock at rest.
+  So are six clocks of the campaign menu and the save background, which 0x0026ddc0
+  advances (0x0026f1f0, 0x0026fe88, 0x00270108, 0x00271280, 0x00271298 and 0x002714a4).
 - **Battle motion** starts in task 0x0027cc30 at priority 10. Its display path calls
   the unit loop at 0x00286540 and the camera at 0x002a46e0. The unit loop advances
   the path at 0x00280da0, updates the lighting and applies the root transform. Turn

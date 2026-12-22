@@ -190,6 +190,48 @@ struct FrameAudit {
         }
         return hash;
     }
+    // What the draws and clears of a complete tick use besides their vertices and transforms: the GS state (without the
+    // handles, which count what each run created), normals, skin weights, lights and brushes. Uploads are left out: an
+    // extra frame may already have made them.
+    static u64 state_digest(const graphics::DrawList& list) {
+        using namespace graphics;
+        u64 hash = 0;
+        const auto mix = [&](auto... v) { ((hash = (hash ^ static_cast<u64>(v)) * 1099511628211ull), ...); };
+        const auto append = [&](const auto& v, size_t first, size_t count) {
+            if (first < v.size()) hash = hash_wide(v.data() + first, std::min(count, v.size() - first) * sizeof(v.front()), hash);
+        };
+        const GsState* state = nullptr;
+        for (const auto& cmd : list.commands) {
+            if (cmd.op == Cmd::SetState) state = &list.states[cmd.handle];
+            if (cmd.op == Cmd::Clear) mix(cmd.a, cmd.b, cmd.c, cmd.address, cmd.reserved);
+            const bool cached = cmd.op == Cmd::DrawCached, mesh = cmd.op == Cmd::DrawMesh || cached;
+            if (cmd.op != Cmd::Draw && cmd.op != Cmd::DrawFill && !mesh) continue;
+            if (state) {
+                const GsState& s = *state;
+                mix(s.frame_mask, s.depth_mask, s.blend, s.blend_a, s.blend_b, s.blend_c, s.blend_d, s.blend_fix);
+                mix(s.alpha_test, s.alpha_method, s.alpha_ref, s.alpha_fail, s.dest_alpha_test, s.dest_alpha_method);
+                mix(s.depth_test, s.depth_method, s.fog, s.fog_colour[0], s.fog_colour[1], s.fog_colour[2]);
+                mix(s.texture != 0, s.palette != 0, s.texture_is_target, s.target_texture_size[0], s.target_texture_size[1]);
+                mix(s.target_texture_psm.value_or(UINT32_MAX), s.textured, s.function, s.tcc, s.wrap_s, s.wrap_t);
+                mix(s.region[0], s.region[1], s.region[2], s.region[3], s.bilinear, s.mip_levels, s.mip_filter);
+                mix(std::bit_cast<u32>(s.lod_bias), std::bit_cast<u32>(s.lod_scale), s.ta0, s.ta1, s.aem, s.clut_offset);
+                mix(s.gouraud, s.mesh_cull, s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3], s.offset[0], s.offset[1]);
+                mix(s.colour_clamp, s.exact_depth.has_value(), s.exact_depth.value_or(0), s.dimx, s.dither);
+                mix(s.alpha_blend_per_pixel, s.fba, s.scene_sample);
+            }
+            if (cmd.op == Cmd::DrawFill) append(list.fills, cmd.handle, 1);
+            if (cached) {
+                const auto& source = *list.cached[cmd.a];
+                append(source.normals, 0, source.normals.size());
+                if (cmd.handle) append(source.skin, 0, source.skin.size());
+            } else if (mesh) {
+                if (cmd.c != DrawList::kNoNormals) append(list.normals, size_t{cmd.c} * 3, size_t{cmd.d} * 3);
+                if (cmd.address && cmd.handle) append(list.skin, cmd.address - 1, cmd.d);
+            }
+        }
+        append(list.local_lights, 0, list.local_lights.size());
+        return hash;
+    }
     void finish_task(const graphics::DrawList& list) {
         if (current && player && current->target == 0x001e13f0) {
             // Unlike a mesh in camera space the player's root isolates steering from the
@@ -342,9 +384,11 @@ struct FrameAudit {
     // A recurring update must read back the preceding tick's value at the same destination.
     // Ignore scratch, the guest stack and library internals. Never walk a guest memory range.
     void store(u32 address, u32 bytes, u32 pc, u32 value) {
-        if (!current || in_extra || !pc || pc >= 0x00460000 || bytes > 4 || address < 0x00600000 || address >= 0x01ff0000 ||
+        if (!current || in_extra || !pc || pc >= 0x00460000 || address < 0x00600000 || address >= 0x01ff0000 ||
             pc == 0x001940e0 || pc == 0x001940e4) return;
-        current->state_hash = ((current->state_hash ^ (u64{pc} << 32 | value)) * 1099511628211ull) ^ address;
+        // A wider store comes without its value: its size stands for it, so its place and order still count.
+        current->state_hash = ((current->state_hash ^ (u64{pc} << 32 | (bytes > 4 ? bytes : value))) * 1099511628211ull) ^ address;
+        if (bytes > 4) return;
         u32 old = 0;
         std::memcpy(&old, system::guest_ptr(address), bytes);
         if (value == old) return;
@@ -395,7 +439,7 @@ struct FrameAudit {
         }
         if (!cpu::g_frame_fraction && measuring) {
             ++full;
-            const u64 values[] = {b, m, s};
+            const u64 values[] = {b, m, s, state_digest(list)};
             full_hash = hash_wide(values, sizeof(values), full_hash);
         }
         if (visible) {
@@ -514,12 +558,8 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     program.services.knowledge = paths.knowledge;
     program.services.trace_calls = options.contains("trace-calls");
     if (const auto it = options.find("fps"); it != options.end()) {
-        const std::string& value = it->second;
-        double hz = 0;
-        const auto end = value.data() + value.size();
-        auto result = std::from_chars(value.data(), end, hz);
-        if (result.ec != std::errc{} || result.ptr != end || !(hz >= 30 && hz <= 1000))
-            fail("run --fps wants a rate from 30 to 1000 Hz");
+        const double hz = decimal_number(it->second, "--fps");
+        if (!(hz >= 30 && hz <= 1000)) usage_error("run --fps wants a rate from 30 to 1000 Hz");
         program.services.fps_millihz = static_cast<u32>(std::round(hz * 1000));
     }
     if (const auto it = options.find("fps-from"); it != options.end())
@@ -539,12 +579,8 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     program.services.render_debug = options.contains("d3d-debug");
     // The internal resolution scale (an enhancement, knowledge/render_rules.md R-SCALE): 1 is the reference.
     if (const auto it = options.find("scale"); it != options.end()) {
-        int scale = 0;
-        try {
-            scale = std::stoi(it->second);
-        } catch (const std::exception&) {
-        }
-        if (scale < 1 || scale > 8) fail("run --scale wants a whole number from 1 to 8, not '{}'", it->second);
+        const u64 scale = whole_number(it->second, "--scale");
+        if (scale < 1 || scale > 8) usage_error("run --scale wants a whole number from 1 to 8, not '{}'", it->second);
         program.services.render_scale = static_cast<u32>(scale);
     }
     // Widescreen 16:9 (an enhancement, knowledge/graphics_bindings.md G-WIDE and render_rules.md R-WIDE).
@@ -562,11 +598,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
                 program.services.screenshot_last = true;
                 continue;
             }
-            try {
-                program.services.screenshot_frames.push_back(std::stoull(token));
-            } catch (const std::exception&) {
-                fail("run --screenshots wants frame numbers separated by commas, or last: '{}'", token);
-            }
+            program.services.screenshot_frames.push_back(whole_number(token, "--screenshots (or last)"));
         }
     }
     if (const auto it = options.find("screenshot-every"); it != options.end())
@@ -588,17 +620,16 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
         perf::RecorderOptions ro;
         const std::string& spec = it->second;
         const size_t colon = spec.find(':');
-        try {
-            ro.first = std::stoull(spec.substr(0, colon));
-            if (colon != std::string::npos) ro.count = std::stoull(spec.substr(colon + 1));
-        } catch (const std::exception&) {
-            fail("run --perf-capture wants <first present>[:<count>], not '{}'", spec);
-        }
+        ro.first = whole_number(spec.substr(0, colon), "--perf-capture <first present>[:<count>]");
+        if (colon != std::string::npos) ro.count = whole_number(spec.substr(colon + 1), "--perf-capture <first>:<count>");
         if (const auto n = options.find("perf-name"); n != options.end()) ro.name = n->second;
         ro.profile = options.contains("profile");
         if (const auto n = options.find("profile-lines"); n != options.end()) ro.profile_lines = n->second;
-        if (const auto n = options.find("profile-hz"); n != options.end()) ro.sampler.hz = std::stod(n->second);
-        if (const auto n = options.find("profile-seconds"); n != options.end()) ro.sampler.max_seconds = std::stod(n->second);
+        if (const auto n = options.find("profile-hz"); n != options.end()) ro.sampler.hz = parse_profile_hz(n->second);
+        if (const auto n = options.find("profile-seconds"); n != options.end())
+            ro.sampler.max_seconds = decimal_number(n->second, "--profile-seconds");
+        if (!(ro.sampler.max_seconds >= 1 && ro.sampler.max_seconds <= 3600))
+            usage_error("run --profile-seconds wants a buffer of 1 to 3600 seconds");
         ro.sampler.render_thread = !options.contains("no-profile-render");
         ro.fingerprint = !options.contains("no-fingerprint");
         ro.zones = !options.contains("no-zones");
@@ -607,7 +638,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
             std::ranges::replace(list, ',', ' ');
             std::istringstream tokens(list);
             std::string token;
-            while (tokens >> token) ro.hash_presents.push_back(std::stoull(token));
+            while (tokens >> token) ro.hash_presents.push_back(whole_number(token, "--hash-presents"));
         }
         ro.knowledge = paths.knowledge;
         ro.warp = options.contains("warp");
@@ -658,11 +689,11 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     const bool compare = options.contains("check-timing");
     if (compare && (!options.contains("frame-audit") || !program.services.tick_limit || !program.services.fps_millihz ||
                     program.services.frame_limit || vu1))
-        fail("run --check-timing needs --frame-audit, --ticks and --fps without --frames, --perf-capture or --vu-check");
+        usage_error("run --check-timing needs --frame-audit, --ticks and --fps without --frames, --perf-capture or --vu-check");
     if (const auto it = options.find("frame-audit"); it != options.end()) {
         audit = &timing;
         timing.trace_motion = options.contains("motion-trace");
-        if (!it->second.empty()) timing.first = std::stoull(it->second);
+        if (!it->second.empty()) timing.first = whole_number(it->second, "--frame-audit");
         program.services.audit_from = timing.first;
         program.services.store_observer = [](u32 a, u32 bytes, u32 pc, u32 value) { audit->store(a, bytes, pc, value); };
         program.services.call_observer = [](u32 target, u32 pc) { audit->call(target, pc); };
@@ -672,6 +703,14 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
         };
         if (!recorder) program.on_finish = [](system::Services& s) { audit->audio_hash = s.audio->mixer.hash_hex(); };
     }
+    std::string render_error; // the first list that failed: the pictures after it may be incomplete
+    program.on_finish = [&render_error, next = program.on_finish](system::Services& s) {
+        if (auto* renderer = s.graphics.renderer.get()) {
+            renderer->wait_idle();
+            render_error = renderer->first_error();
+        }
+        if (next) next(s);
+    };
     std::optional<system::ProgramOutcome> original;
     if (compare) {
         reference.first = timing.first;
@@ -701,10 +740,21 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
         if (!original->result.stop || original->result.stop->reason != StopReason::Frames ||
             original->result.cycles != r.cycles) differences.emplace_back("original run or clock");
     }
-    const bool clean = differences.empty() && r.stop && ((r.stop->reason == StopReason::Exit && r.stop->arg0 == 0) ||
+    // The checks of the run besides how it ended.
+    std::vector<std::string> failures;
+    if (!differences.empty()) failures.emplace_back("the frame rate changed the original timing (timing_differences)");
+    if (!render_error.empty()) failures.push_back("the renderer: " + render_error);
+    if (capture && !capture->complete) failures.emplace_back("the run ended before the capture's window was complete");
+    if (execute_vu) failures.append_range(vu1check::failures(*vu1, vu1_compare.get()));
+    const bool clean = failures.empty() && r.stop && ((r.stop->reason == StopReason::Exit && r.stop->arg0 == 0) ||
                                   (r.stop->reason == StopReason::Frames && (program.services.frame_limit || program.services.tick_limit)));
     out.begin_object();
     out.field("ok", clean);
+    if (!failures.empty()) {
+        out.key("failures").begin_array();
+        for (const auto& failure : failures) out.value(failure);
+        out.end_array();
+    }
     if (options.contains("mods")) mods::report(loaded_mods, out.key("mods"));
     out.field("ended", r.stop ? stop_reason_name(r.stop->reason) : "no_stop");
     out.field("entry", "0x00100008").field("host_seconds", outcome.seconds);
@@ -835,13 +885,33 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     }
     out.end_object();
     if (r.stop && r.stop->reason == StopReason::HostError) return 3;
-    if (capture && !capture->complete) return 1;
     return clean ? 0 : 1;
 }
 
 #endif
 
 }  // namespace
+
+u64 whole_number(std::string_view text, std::string_view what) {
+    u64 n = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), n);
+    if (error != std::errc{} || end != text.data() + text.size()) usage_error("{} wants a whole number, not '{}'", what, text);
+    return n;
+}
+
+double decimal_number(std::string_view text, std::string_view what) {
+    double n = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), n);
+    if (error != std::errc{} || end != text.data() + text.size() || !(n >= 0 && std::isfinite(n)))
+        usage_error("{} wants a number of 0 or more, not '{}'", what, text);
+    return n;
+}
+
+double parse_profile_hz(std::string_view text) {
+    const double hz = decimal_number(text, "--profile-hz");
+    if (!(hz >= 1 && hz <= 10000)) usage_error("--profile-hz wants a rate from 1 to 10000 Hz, not '{}'", text);
+    return hz;
+}
 
 render::Filters parse_filters(const std::map<std::string, std::string>& options) {
     const auto level = [&](const char* key, const auto& levels) {
@@ -852,7 +922,7 @@ render::Filters parse_filters(const std::map<std::string, std::string>& options)
             if (it->second == std::to_string(n)) return n;
             choices += std::format(" {}", n);
         }
-        fail("--{} expects one of{}, got '{}'", key, choices, it->second);
+        usage_error("--{} expects one of{}, got '{}'", key, choices, it->second);
     };
     return {static_cast<u16>(level("anisotropy", render::kAnisotropy)),
             static_cast<u8>(level("msaa", render::kMsaa)), options.contains("fxaa")};
@@ -860,11 +930,15 @@ render::Filters parse_filters(const std::map<std::string, std::string>& options)
 
 int run_command(const Paths& paths, const std::map<std::string, std::string>& options, JsonWriter& out) {
     if (const auto it = options.find("selftest"); it != options.end()) {
+        const bool draws = it->second == "render" || it->second == "all";
+        for (const auto& [name, value] : options)
+            if (name != "selftest" && name != "headless" && name != "iso" && !(name == "warp" && draws))
+                usage_error("run --selftest {} does not use --{}", it->second, name);
         if (it->second == "fault") return fault_selftest(out);
         if (it->second == "threads") return thread_selftest(out);
         if (it->second == "services") return services_selftest(paths, out);
         if (it->second == "graphics") return graphics_selftest(paths, out);
-        if (it->second == "render") return render_selftest(paths, out);
+        if (it->second == "render") return render_selftest(paths, options.contains("warp"), out);
         if (it->second == "audio") return audio_selftest(paths, out);
         if (it->second == "cards") return cards_selftest(paths, out);
         if (it->second == "input") return input_selftest(out);
@@ -875,7 +949,7 @@ int run_command(const Paths& paths, const std::map<std::string, std::string>& op
             const int b = thread_selftest(threads);
             const int d = services_selftest(paths, services);
             const int e = graphics_selftest(paths, graphics);
-            const int f = render_selftest(paths, render);
+            const int f = render_selftest(paths, options.contains("warp"), render);
             const int g = cards_selftest(paths, cards), h = input_selftest(input), i = play_selftest(paths, play);
             const int j = audio_selftest(paths, audio);
             const bool all = a == 0 && b == 0 && d == 0 && e == 0 && f == 0 && g == 0 && h == 0 && i == 0 && j == 0;
@@ -892,8 +966,18 @@ int run_command(const Paths& paths, const std::map<std::string, std::string>& op
             out.end_object();
             return all ? 0 : 1;
         }
-        fail("run --selftest knows: fault, threads, services, graphics, render, audio, cards, input, play, all");
+        usage_error("run --selftest knows: fault, threads, services, graphics, render, audio, cards, input, play, all");
     }
+    // An option that only another one uses, given alone, would be ignored without a word.
+    constexpr std::pair<const char*, const char*> kNeeds[] = {
+        {"perf-name", "perf-capture"}, {"profile", "perf-capture"}, {"profile-lines", "perf-capture"},
+        {"profile-hz", "perf-capture"}, {"profile-seconds", "perf-capture"}, {"no-profile-render", "perf-capture"},
+        {"hash-presents", "perf-capture"}, {"no-fingerprint", "perf-capture"}, {"no-zones", "perf-capture"},
+        {"motion-trace", "frame-audit"}, {"check-timing", "frame-audit"}, {"fps-from", "fps"},
+        {"vu-check-from", "vu-check"}, {"vu-check-every", "vu-check"}, {"vu-check-length", "vu-check"},
+        {"vu-dump-constants", "vu-check"}};
+    for (const auto& [name, needed] : kNeeds)
+        if (options.contains(name) && !options.contains(needed)) usage_error("run --{} needs --{}", name, needed);
 #if P3FES_HAVE_GUEST
     return run_guest_program(paths, options, out);
 #else

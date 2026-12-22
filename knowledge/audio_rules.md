@@ -7,7 +7,10 @@ names its source. Nothing here comes from an emulator's code: the formats were
 read from the game's own files (`p3fes-tool extract --file`), the algorithms
 from public documentation of the PlayStation and PlayStation 2 sound chips
 (psx-spx's SPU pages, ps2tek, PS2SDK's libsd headers, CRI's public ADX
-description) and from the game's code. Rules marked **UNVERIFIED** were
+description), from the game's code and from the IOP modules on the disc
+(`data/local/disc/LIB31/`: MODHSYN, MODSESQ, SKHSYNTH, SKSESQ, SKSOUND and
+CRI_ADXI, read as data; an address after a module's name is an offset in its
+code). Rules marked **UNVERIFIED** were
 chosen where nothing available settles them, or were recalled from
 documentation that could not be consulted again; check them first when a
 difference from the console appears. `run --selftest audio` is the check for
@@ -25,30 +28,47 @@ every rule it can check (the case names say which).
   runs render from the virtual clock (`Mixer::advance_to`, called with the
   sequencer first so that every event up to the time is already posted), so
   two runs give identical samples. In play the audio thread calls
-  `Mixer::render` (also `pull`); a command stamped before the render position
-  is applied at once and counted (`commands_late`), one stamped later waits
-  for its sample, so the integration sets the position
-  (`Mixer::set_position`) to the EE's virtual time when it starts the thread.
-  `render` and the code below it never allocate, block or log. Own choice.
+  `Mixer::render` (also `pull`) under A-LIVE. `render` and the code below it
+  never allocate, block or log. Own choice.
+- **A-LIVE** Play's clock (`Mixer::go_live`; headless runs never use it). The
+  EE publishes its time once a blank, after posting every event up to it, and
+  the voices' time line never passes that point: it waits instead. So events
+  keep the spacing they have in the sequence, and the sound kit is late by a
+  constant lead, the smallest one that allows it: one blank plus the device's
+  period (27 ms with a 10 ms period, 38 ms with 1,024 frames), more after a
+  late blank and given back within 20 s when more than 10 ms was not needed.
+  - Stream commands (PS2RNA's and the movie slot's) do not wait for the time
+    line: they apply at the next pull. The lead therefore delays neither
+    music, voices nor a movie's sound against the picture.
+  - A device that lost more than 100 ms (closed, changed, stalled) is noticed
+    at its next pull: the time line goes on where the EE is and every playing
+    stream skips what was not heard. While nothing pulls for half a second the
+    EE thread mixes unheard (`pull_unheard`), so commands never pile up.
+  - A device clock slower or faster than the host's: each PS2RNA stream's
+    position is compared with the consumption counter over 4 s, and a
+    difference over 2 ms is made up one sample at a time, each spread over 64
+    frames in a straight line, at most 47 a second (0.1%). Nothing is done
+    while the clocks agree. A movie is too short to need it.
+  Own choice. Checked by simulated devices (closed, 500 ppm slow and fast).
 - **A-CAPTURE** `run --audio-capture <file.wav>` keeps what the mixer produced
   (16-bit PCM, clipped at full scale) and writes it when the run ends. The
   samples are rendered on the EE thread in headless runs (that is what makes
   them reproducible), appended to a vector reserved for two minutes. Own
   choice.
-- **A-RESAMPLE** A stream whose rate is not 48 kHz goes through a windowed
-  sinc: 16 taps (8 each side), a Kaiser window with beta 8, a cutoff of 0.97
-  of the lower input or output Nyquist frequency, 512 phases for upsampling with linear interpolation
-  between them, each phase normalised to 1. The centre is 8 samples behind the
-  newest, so every tap is already in the ring (a delay of 8 input samples,
-  0.33 ms at 24 kHz). A 48 kHz stream is copied. Checked: an image above the
-  input's Nyquist frequency is at least 68 dB down and a 3 kHz tone keeps its
-  level. Own choice; the console's chip interpolates its 24 kHz ADX voices
-  with its own (Gaussian) filter, so the high frequencies differ. UNVERIFIED
-  against the console's output.
+- **A-RESAMPLE** CRI_ADXI converts and mixes in software and sends 48 kHz PCM
+  to the chip by block transfer, so the chip's own filter never touches ADX.
+  Its converter (chosen at 0x9650) copies 48 kHz and doubles 24 kHz (0xa3bc):
+  each sample is preceded by the mean of it and the one before, rounded down.
+  The disc has no other rate (`audio_streams.tsv`, `movies.tsv`). The mixer
+  does the same in whole numbers, a straight line between two samples; another
+  rate below 48 kHz would take the same line, as the driver's general case
+  does (0xad58). Checked to the sample, and on a tone: 3 kHz keeps 96%, its
+  image at 21 kHz is at 4%.
 - **A-PAN** A channel's pan runs from -15 (left) to +15 (right) and the gains
   are cos and sin of (pan + 15) / 30 * 90 degrees (constant power; the centre
-  is 0.7071 on each side). Source for the range: the setter at 0x00561310
-  clamps to -15..15. The law is own choice. UNVERIFIED.
+  is 0.7071 on each side). Source: the setter at 0x00561310 clamps to -15..15;
+  CRI_ADXI's table at 0xd310 is 255 times that cosine in whole numbers (180 at
+  the centre, 0x27e4).
 - **A-STREAM-PCM** `Mixer::queue_pcm(slot, channels, rate, samples, frames)`
   and `Mixer::pull(out, frames)` are the whole interface the other programs
   need; a mono stream is centred, a stereo one has channel 0 left and channel
@@ -83,8 +103,8 @@ every rule it can check (the case names say which).
   Source: observed (0x00560f78, 0x00558dd0, 0x0054c100, 0x0054c370).
 - **A-RNA-VOLUME** The handle's volume (+0x38) is clamped to -999..0 by the
   setter at 0x005612d0; the gain is 10 to the power volume / 200 (tenths of a
-  decibel, 0 loudest). The clamp is observed; the unit is from CRI's ADX
-  documentation as remembered. UNVERIFIED.
+  decibel, 0 loudest). Source: observed; the EE sends the driver
+  `0x007a8450[-volume]`, a table of 256 times that power in whole numbers.
 - **A-RNA-PANS** Each channel has its own pan (+0x40 and +0x44); the mixer
   config (rate, channel count, gains, pans) is posted when one of them
   changes, at the next ExecServer. Observed.
@@ -121,19 +141,37 @@ every rule it can check (the case names say which).
   summation. The measured table and arithmetic come from the PS1 SPU reference.
   The corresponding PS2 silicon has not been measured here. [SPU interpolation](https://psx-spx.consoledev.net/soundprocessingunitspu/)
 
-- **A-VOICES** 48 voices. A new voice takes a free one; with none free, the
-  one in its release with the lowest level, else the oldest of the lowest
-  priority. MIDI samples carry their bank priority. The kit's real allocation is not
-  documented. Own choice. UNVERIFIED.
+- **A-VOICES** 48 voices. A new voice takes a free one. With none free it takes,
+  of the voices whose priority is not above its own, a released one before a
+  held one, then the lowest priority, then the lowest envelope (a voice just
+  started counts as loud); with no such voice it is not played. Source:
+  MODHSYN 0x8cf8. Every sample and tone on the disc has priority 10. Left out:
+  the kit keeps tones with bit 4 or 5 of the routing byte to one core's 24
+  voices.
 - **A-VOLUME** A voice's gain is the product of the sequence's volume, the
-  trigger's velocity and the tone's volume (each over 127), times 0.5: the kit
-  turns a 7-bit volume into 15 bits by x * 129, so 127 is 0x3FFF, half of the
-  chip's 0x7FFF (S-SOUND-PARAMS in `iop_services.md`). The pan (0x40 the
-  centre) gives the left gain min(1, 2 (1 - p)) and the right min(1, 2 p), so a
-  centred voice is full on both sides. The master volume of core 1 (the kit's
-  SKSOUND operation 0x80, 7 bits each side) is a plain multiplier that is 1 at
-  127; the game sets 127. Own choices (the reference is how loud the stream
-  path is, which is not known). UNVERIFIED.
+  trigger's velocity and the tone's volume, each over 127, times 0x3F01 /
+  0x4000: the kit multiplies the 7-bit volumes and ends at 0x3FFF (MODHSYN
+  0x59f0, 0x4e5c, 0x4c80), which is full scale in a volume register (0x4001 to
+  0x7FFF are the inverted phase; the kit writes them for it). The port's volume
+  (0x100) and the channel's (0x80) are neutral. The pan (0x40 the centre) gives
+  the left gain min(1, 2 (1 - p)) and the right min(1, 2 p), so a centred voice
+  is full on both sides (MODHSYN 0x5134, within 1/63). The master volume of
+  core 1 (the kit's SKSOUND operation 0x80, 7 bits each side) is a multiplier
+  that is 1 at 127, where the register holds 0x3FFF; the game sets 127. A
+  stream of volume 0 passes the driver and its block transfer unchanged
+  (CRI_ADXI 0x0, 0x27e4), so voices and streams share one full scale.
+- **A-LFO** A tone can carry two modulations, for its pitch and its volume
+  (F-SETB has the fields; MODHSYN 0xa068, 0x9a4c, 0x4a24, 0x4c80). Each steps
+  with the kit's timer, 240 times a second (SKSOUND's default of 4,167 us, here
+  every 200 samples from the key on), through a wave between -0x4000 and
+  0x4000: 1 rising saw, 2 falling saw, 3 triangle, 4 square, 6 sine. A period
+  or fade of n ms is (256 n + 533) / 1066 steps. The pitch moves by depth *
+  wave / 0x4000 in 1/128 semitones; the volume is multiplied by 1 + depth *
+  wave / (128 * 0x4000) and ends at the register's top. The positive and the
+  negative half have their own depth. 110 tones in 28 of the 465 packed sound
+  effect files use it (`SKILL/*.SE` and BSE), all from the key on. Left out,
+  because none of them uses it: wave 5 (random), a start delay, a start phase,
+  depth by velocity, and modulation from the key off.
 - **A-REVERB** The game selects hall with clear (0x105). The native effect uses
   libsd's hall coefficients, stereo reflection delays, four comb taps and two
   all-pass stages, with a half-rate delay line and a 39-tap input and output filter.
@@ -161,16 +199,24 @@ holds are asserted by `run --selftest audio`.
   0xFF.
 - **F-SETB** The sound-effect tones. Chunk id, size, 0, the offset of the set
   table (0x14), where the highest set number is followed by the sets' offsets.
-  A set is a 4-byte word (8), then 50-byte tone records up to the next set (128
-  of them, fewer in a last set: the game's banks have 2, 7 and 1 sets). A
-  record: +4 u16 VAG index, +7 volume (0x7F), +8 pan (0x40 centre), +9 signed
-  transposition in semitones, +10 signed fine tune in 1/128 semitone (the
-  values seen are 13, 26, 38 and 64, i.e. 10, 20, 30 and 50 cents), +17 the
-  routing bits, +18 ADSR1, +20 ADSR2. The tone plays its VAG at the VAG's rate
-  shifted by the transposition and fine tune. The fields at +0 to +3, +11 to
-  +16 and +22 onwards (constants such as 0x0A, 0xFF 0xFF, 0x64 and 0x80) are
-  not used: UNVERIFIED what they hold. The meaning of +9 and +10 as pitch is
-  inferred from their values. UNVERIFIED.
+  A set is its header's size (8), a record's size (50), the lowest and the
+  highest tone (0 and up to 127) and 0xFF, then the records (128 of them, fewer
+  in a last set: the game's banks have 2, 7 and 1 sets). A record: +0 u16 VAG
+  index, +2 velocity curve (0, none), +3 volume (0x7F), +4 pan (0x40 centre),
+  +5 signed transposition in semitones, +6 signed fine tune in 1/128 semitone,
+  +7 a group whose voices cut each other and +8 its limit (0, none), +9
+  priority (10), +12 bit 0 a pan that may invert the phase, +13 the routing
+  bits, +14 ADSR1, +16 ADSR2. The modulations (A-LFO), pitch then volume: +18
+  and +19 the waves, +20 to +23 start phase and its random part, +24 and +26
+  u16 periods in ms, +28 and +30 s16 pitch depths up and down in 1/128
+  semitones, +32 and +33 s8 volume depths up and down in 1/128, +34 and +36
+  delays, +38 and +40 fade-ins in ms, +42 to +47 depth by velocity, +49 the
+  switches (bits 0 to 2 pitch, 4 to 6 volume: at the key on, at the key off,
+  both). The tone plays its VAG at the VAG's rate shifted by the transposition
+  and fine tune. Source: MODHSYN 0x86f4, 0x59f0, 0x4a24, 0xa068. The 464
+  `BTL.CVM:SKILL/*.SE` files each pack a HD, a BD and a SQ (a name in 252
+  bytes, a size, the bytes, up to a multiple of 64) for one battle skill; all
+  parse, and the fields given a value here have no other in a tone they play.
 - **F-PROG-SMPL-SSET** SOUND/BSE has one program, 29 splits, 29 sample sets,
   29 samples and 16 VAGs. Every shipped sample set has one layer. A sample-set
   header stores the velocity limits at +1/+2 and the layer count at +3, followed
@@ -183,13 +229,17 @@ holds are asserted by `run --selftest audio`.
 - **F-SQ** `Vers`, `Sequ` at 0x10 (size 0x20) whose slots at 0x24 and 0x28
   hold the absolute offsets of a `Midi` and a `Sesq` chunk.
 - **F-SESQ** The sound-effect sequences. Chunk id, size, the highest set
-  number, a 16-byte default header, then the sets' offsets from 0x20 (from the
-  chunk's start). A set: the highest sequence number, 0x0C, volume, pan, the
-  resolution (u16), 0xFFFFFFFF, then the sequences' offsets (from the
+  number, a 16-byte default header (volume, pan and resolution at +4, +5 and
+  +6), then the sets' offsets from 0x20 (from the chunk's start). A set: the
+  highest sequence number, 0x0C, volume, pan, the resolution (u16),
+  0xFFFFFFFF, then the sequences' offsets (from the
   *chunk's* start). A sequence: header size (0x10), volume, pan, resolution
   (1,000 ticks a second in every file), the events' size, 0, then the events.
   The game's `COMSE` holds 7 sets and 105 sequences, `BSE` 9 sets and 264,
-  `TEST` 1 and 3.
+  `TEST` 1 and 3. The kit multiplies the chunk's, the set's and the sequence's
+  volumes and resolutions and adds the pans (MODSESQ 0xbb0, 0xc44, 0x7f4);
+  those of the chunks and sets are 127, 64 and 1,000 in all 465 packed files,
+  so only the sequence's are read.
 - **F-SE-EVENTS** Each event is a quantity (7 bits a byte, a set top bit
   continues) of ticks, then a status byte: `90 hi lo velocity` triggers tone
   hi * 128 + lo (the Setb set hi, the record lo; the hi bytes seen run 0 to
@@ -208,7 +258,9 @@ holds are asserted by `run --selftest audio`.
   has a single key byte. Bit 7 of the last channel data byte suppresses the
   next delta. Running status survives metadata, and FF 2F ends playback.
   The shipped sequences contain 59 note-ons. Tempo changes retain fractional
-  sample time. Channel volume, pan and bend also reach active voices.
+  sample time. Channel volume, pan and bend also reach active voices. The game
+  never plays them: SKSESQ refuses a player on data without sound-effect
+  sequences (-402) and SKMIDI is not loaded.
   [Sony PS2 event reader](https://github.com/vgmtrans/vgmtrans/blob/master/src/main/formats/SonyPS2/SonyPS2Seq.cpp)
 
 ## The kit's calls
@@ -216,35 +268,39 @@ holds are asserted by `run --selftest audio`.
 - **A-KIT-START** `sesq_ctl(player, 0 or 7, 10, set, number)` starts the
   sequence `number` of the set `set` of the player's sequence data, plays
   its tones from the bank the player's entry was created on, and returns a
-  handle from a counter that wraps at 32. The meaning of the two numbers is
-  inferred: the game's table at 0x005D53E0 holds 6-byte entries whose last two
-  bytes it passes as the arguments (values 0 to 6 and 0 to 3, inside the sets
-  and sequence numbers the files hold). A handle that comes round while its
-  sequence still plays takes it over (its voices are released). UNVERIFIED.
+  handle. Each player has 32; one counter serves all players, and a start takes
+  the player's next free handle after the last one given out, never one a
+  sequence plays under (MODSESQ 0x21f8). -102 when all 32 are taken. A sequence
+  that ends frees its handle. Left out: operation 7, which the game never uses,
+  keeps the handle after the end. The meaning of the two numbers is inferred:
+  the game's table at 0x005D53E0 holds 6-byte entries whose last two bytes it
+  passes as the arguments (values 0 to 6 and 0 to 3, inside the sets and
+  sequence numbers the files hold).
 - **A-KIT-STOP** `sesq_ctl(player, 2, 10, handle)` releases the sequence's
-  voices and answers 0. An inactive handle, a handle outside 0–31 or one
-  owned by a different player gives -102. A query for any of these gives 0.
-  The start command requires a loaded bank and sequence data. SKSESQ's
-  control and query routines (offsets 0xcfc and 0xfe0) select a track.
-  The exact errors for stale handles are UNVERIFIED.
-  The query `sesq_query(player, 1, 10, handle)` answers 1 while the sequence
-  plays and 0 when it has ended or was stopped; selector 0 answers how many
-  sequences play on the track, 3 answers 0. The game ignores every result
-  (0x0010DB60), so the numbers of the selectors are UNVERIFIED.
-- **A-KIT-MISSING** A sequence the data does not hold (a number past the end of a loaded file) is started and stays until it is stopped, making no
-  sound. This keeps the game's ids and stops as they were before the kit had
-  data. UNVERIFIED.
+  voices and frees its handle. The kit then tries to free it once more, so a
+  stop that worked answers -302; -304 when no sequence plays under the handle,
+  -102 before the player's first start (SKSESQ 0xcfc, MODSESQ 0x1e20, 0x24a4).
+  The start command requires a loaded bank and sequence data (-201).
+  `sesq_query(player, selector, 10, handle)` answers -1 for a free handle; else
+  0 asks whether it plays (1), 1 whether its data has ended (0) and 3 for the
+  status word (0x103) (SKSESQ 0xfe0). The game ignores every result
+  (0x0010DA70, 0x0010DB60).
+- **A-KIT-MISSING** A sequence the data does not hold answers -102. Its handle is
+  passed over by the counter but not taken (MODSESQ 0x21f8).
 - **A-KIT-END** A sequence that reaches its end event ends; the voices it
-  started keep playing until their samples end or an `A0` releases them.
-  UNVERIFIED.
+  started keep playing until their samples end or an `A0` releases them
+  (MODSESQ 0x1aec sends no key off after an end event).
 - **A-KIT-TIME** Sequences run on the virtual clock: an event is posted to the
   mixer with the sample it is due at when the sequencer is next brought up to
   date (at every kit call and every PS2RNA ExecServer), so the sound is
-  sample-accurate and the status the game reads is the sequencer's state at
-  the virtual time of its call.
+  sample-accurate (in play after A-LIVE's lead) and the status the game reads is
+  the sequencer's state at the virtual time of its call. The kit itself works
+  240 times a second (SKSOUND's default), so its events fall up to 4.2 ms late.
 - **A-KIT-MEMORY** The BD is read where the game's VoiceTrans put it (2 MiB of
-  sound memory, S-SOUND-TRANSFER); the voices read it without a lock. The game
-  loads a bank before it plays it, so no voice reads a region while it is
-  written; a bank deleted while its voices play is the game's own business.
-  The HD and the sequence data are copied when they are created, so freeing
+  sound memory, S-SOUND-TRANSFER); the voices read it without a lock. Deleting a
+  player, its data or its bank ends its sequences and sends no key off: a voice
+  already sounding plays on (SKSESQ 0xb44, SKHSYNTH 0xc5c, MODHSYN 0x6a8). On
+  the console it would go on into whatever is loaded over its sample; here a
+  transfer first ends the voices whose samples it overwrites (own choice). The
+  HD and the sequence data are copied when they are created, so freeing
   their IOP memory afterwards (the game does) changes nothing.

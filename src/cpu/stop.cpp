@@ -1,6 +1,7 @@
 #include "cpu/stop.h"
 
 #include "common/json.h"
+#include "cpu/runtime.h"
 #include "recompiler/r5900.h"
 
 namespace p3fes::cpu {
@@ -82,7 +83,9 @@ GuestStop::GuestStop(StopReason r, u32 p, u64 a0, u64 a1, std::string_view t)
 }
 
 void stop(StopReason reason, u32 pc, u64 arg0, u64 arg1, std::string_view text) {
-    throw GuestStop(reason, pc, arg0, arg1, text);
+    GuestStop s(reason, pc, arg0, arg1, text);
+    s.function = function_containing(pc);
+    throw s;
 }
 
 void stop_address_error(u32 pc, u32 address, u32 size, bool store) {

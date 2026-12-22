@@ -42,6 +42,9 @@ public:
     // True when the engine stopped for an exception the architecture raises (a trap, an overflow, a reserved
     // instruction), as opposed to a fault in the harness's own memory map.
     static bool is_exception(int error) { return error == uc::kErrException || error == uc::kErrInsnInvalid; }
+    // The architecture's address error for a misaligned load or store, which Unicorn tells apart (UC_ERR_READ_UNALIGNED and
+    // UC_ERR_WRITE_UNALIGNED).
+    static bool is_unaligned(int error) { return error == 16 || error == 17; }
 
 private:
     struct Region {

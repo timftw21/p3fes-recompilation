@@ -85,6 +85,7 @@ private:
     Achievements::Notice notice_;
     std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>> badges_;
     std::atomic<bool> typing_{false};
+    bool pad_muted_ = false; // render thread: no gamepad navigation while a button is being bound
     char username_[128]{}, password_[512]{};
     bool remember_ = false, show_earned_ = true;
     std::string confirm_delete_, confirm_name_; // the save Delete asks about: its folder and what the list calls it

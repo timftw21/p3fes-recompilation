@@ -41,7 +41,7 @@ struct alignas(16) Context {
     u32 sa;       // the QFSRV shift amount, in bytes (MTSAB and MTSAH set it)
     u32 fcr31;    // COP1 control/status; only the bits ps2float.h's fcr31 namespace lists are kept
     u32 fpu_acc;  // COP1 accumulator, raw float bits
-    u32 pc;       // the guest address the running code last reported, for stop reports
+    u32 pc;       // unused (a stop carries its own pc); keeps the layout
 
     u32 fpr[32];  // COP1 registers, raw float bits
 
@@ -49,7 +49,7 @@ struct alignas(16) Context {
     // never writes them. Float registers hold raw bits, x in element 0 and w in element 3.
     alignas(16) u32 vf[32][4];
     alignas(16) u32 vu_acc[4];
-    u32 vu_q, vu_p, vu_i, vu_r;
+    u32 vu_q, vu_p, vu_i, vu_r;  // vu_p is unused (VU0 has no EFU); it keeps the layout
     u32 vu_mac;     // 16 bits: Z (3:0), S (7:4), U (11:8), O (15:12), x in the high bit of each nibble
     u32 vu_status;  // 12 bits: Z S U O I D (5:0), their sticky copies (11:6)
     u32 vu_clip;    // 24 bits: the last four CLIP results, six bits each, newest in the low bits

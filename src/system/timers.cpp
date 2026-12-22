@@ -4,6 +4,8 @@
 // than that (a compare interrupt, zero return, gating, or an overflow interrupt on a timer the game does not use
 // that way) stops the run with HardwareReached, naming the register.
 
+#include <utility>
+
 #include "recompiler/ps2_tables.h"
 #include "system/kernel.h"
 
@@ -16,8 +18,8 @@ namespace {
 constexpr u32 kClks = 3, kGate = 1u << 2, kZret = 1u << 6, kCue = 1u << 7, kCmpe = 1u << 8, kOvfe = 1u << 9,
               kOvff = 1u << 11, kModeMask = 0x3FF;
 
-// One HBLANK is one of the 262 lines of the virtual NTSC field (kernel.cpp: a field lasts 24,600,576 / 5 EE cycles).
-constexpr u64 kHblankNumerator = 262 * 5, kHblankDenominator = 24'600'576;
+// One HBLANK is one of the 262.5 lines of the virtual NTSC field (kernel.cpp: a field lasts 24,600,576 / 5 EE cycles).
+constexpr u64 kHblankNumerator = 525 * 5, kHblankDenominator = 2 * 24'600'576;
 
 // Timer ticks elapsed after `t` EE cycles of virtual time, for a CLKS value.
 s64 ticks_at(u32 clks, u64 t) {
@@ -117,7 +119,9 @@ void Kernel::timer_write(u32 address, u32 value, u32 pc) {
     timer_sync(t, at);
     switch (reg) {
     case 0x00: { // COUNT: later reads continue from the stored value
-        const s64 v = value & 0xFFFF;
+        // The first store to timer 0 also adds the time the console's IOP takes to boot (K-TIMER-SEED).
+        const u32 boot = index == 0 ? std::exchange(options_.timer_boot_ticks, 0) : 0;
+        const s64 v = (value + boot) & 0xFFFF;
         if (t.mode & kCue)
             t.offset = v - ticks_at(t.mode, at);
         else

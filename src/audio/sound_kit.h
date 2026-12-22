@@ -28,6 +28,8 @@ struct SeTone {
     u8 volume = 0, pan = 0x40;
     s8 transpose = 0; // semitones
     s8 fine = 0;      // 1/128 semitone
+    u8 priority = 0;
+    Modulation vibrato, tremolo;
     u16 adsr1 = 0, adsr2 = 0;
     u8 mix = 0; // the routing bits: 2 and 3 send to the reverb
 };
@@ -103,7 +105,6 @@ u32 read_vlq(const u8*& p, const u8* end);
 // ---- the sequencer ----
 struct SequenceInstance {
     bool active = false;
-    bool idle = false; // the sequence is not in the data: it lasts until it is stopped
     u32 handle = 0, track = 0, serial = 0;
     bool midi = false;
     u8 running = 0;          // MIDI running status
@@ -136,15 +137,17 @@ public:
     bool data_created(u32 id, std::span<const u8> sq, std::string& error);
     void data_deleted(u32 id);
 
-    // Starts a sequence of the data on a track whose entry plays the bank, under handle (0..31, the caller's counter).
-    void start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 index, u64 now);
+    // The track's first handle (0..31) from `from` on, round once, that no sequence plays under; -1 when all are taken.
+    s32 free_handle(u32 track, u32 from) const;
+    // Starts a sequence of the data on a track whose entry plays the bank, under a free handle of the track. False when
+    // the data does not hold it.
+    bool start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 index, u64 now);
     // Stops a sequence (its voices are released). False when the handle is not active.
-    bool stop(u32 handle, u64 now);
-    void stop_track(u32 track, u64 now); // every sequence of a track (its player was deleted)
-    bool active(u32 handle) const { return handle < instances_.size() && instances_[handle].active; }
-    bool active(u32 handle, u32 track) const { return active(handle) && instances_[handle].track == track; }
-    u32 active_count() const;
-    u32 active_on_track(u32 track) const;
+    bool stop(u32 handle, u32 track, u64 now);
+    void detach(u32 track); // the track's player is gone: its sequences end, their voices play on
+    bool active(u32 handle, u32 track) const {
+        return track < kTracks && handle < kHandles && (playing_[track] >> handle & 1);
+    }
     // Runs every sequence to the mixer sample `now`.
     void advance(u64 now);
 
@@ -160,7 +163,9 @@ public:
         midi_notes = 0;
 
 private:
-    void retire_bank(u32 id);
+    static constexpr u32 kTracks = 8, kHandles = 32;
+    void end(SequenceInstance& s);
+    template<class F> void end_where(F matches);
     void run_se(SequenceInstance& s, u64 now);
     void run_midi(SequenceInstance& s, u64 now);
     void trigger_se(SequenceInstance& s, u64 at, u32 tone, u8 velocity);
@@ -171,7 +176,8 @@ private:
     std::array<std::unique_ptr<ToneBank>, 8> banks_;
     std::array<std::unique_ptr<SequenceData>, 16> data_;
     std::array<u32, 8> bank_address_{}, bank_size_{};
-    std::array<SequenceInstance, 32> instances_;
+    std::vector<SequenceInstance> instances_ = std::vector<SequenceInstance>(kTracks * kHandles); // by track
+    std::array<u32, kTracks> playing_{}; // a bit for each handle a sequence plays under
     u32 next_serial_ = 1;
     bool muted_ = false;
     u32 master_left_ = 127, master_right_ = 127;

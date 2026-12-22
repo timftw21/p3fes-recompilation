@@ -130,11 +130,11 @@ bool Installer::copy_image(const fs::path& source, fs::path& installed, std::str
             return false;
         }
     }
+    fs::path part = installed;
+    part += ".part";
+    std::unique_ptr<OutputFile> out;
     try {
         const InputFile in(source);
-        fs::path part = installed;
-        part += ".part";
-        std::unique_ptr<OutputFile> out;
         if (!in_place) out = std::make_unique<OutputFile>(part);
         Sha256 hash;
         std::vector<u8> buffer(8u << 20);
@@ -169,6 +169,8 @@ bool Installer::copy_image(const fs::path& source, fs::path& installed, std::str
         set_step(kCopy, InstallerStep::State::Done,
                  std::format("{} copied; SHA-256 {}", format_size(size), digest.substr(0, 16) + "..."));
     } catch (const std::exception& e) {
+        out.reset();
+        if (!in_place) fs::remove(part, ec);
         problem = std::format("The disc image could not be copied: {}", e.what());
         return false;
     }
@@ -376,6 +378,7 @@ void Installer::draw(ImGuiHost&) {
         ImGui::TextWrapped("%s", problem.c_str());
         if (ImGui::Button("Try another file")) {
             finished_.store(false);
+            cancel_.store(false);
             std::lock_guard lock(mutex_);
             for (InstallerStep& s : steps_) s = InstallerStep{s.name, InstallerStep::State::Waiting, {}};
             problem_.clear();

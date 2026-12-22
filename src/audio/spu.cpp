@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
+#include <tuple>
 
 namespace p3fes::audio {
 
@@ -128,6 +130,40 @@ void Adsr::tick() {
     case Phase::Off:
         break;
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Modulation
+// ---------------------------------------------------------------------------------------------------------
+
+void Lfo::start(const Modulation& m) {
+    // Times in the kit's units: its timer's 4,167 us are 1,066 of 1/256 ms.
+    const auto ticks = [](u32 ms) { return (ms * 256 + 533) / 1066; };
+    shape_ = m;
+    phase_ = 0;
+    const u32 period = ticks(m.period_ms), fade = ticks(m.fade_ms);
+    step_ = m.wave && period ? 0x10000 / period : 0;
+    fade_ = fade ? std::max(0x10000 / fade, 1u) : 0;
+    level_ = fade ? 0 : 0x10000;
+}
+
+s32 Lfo::tick() {
+    phase_ = (phase_ + step_) & 0xFFFF;
+    const s32 p = static_cast<s32>(phase_);
+    s32 wave = 0;
+    switch (shape_.wave) {
+    case 1: wave = (p - 0x8000) >> 1; break;
+    case 2: wave = (0x7FFF - p) >> 1; break;
+    case 3: wave = p > 0xBFFF ? p - 0x10000 : p > 0x4000 ? 0x8000 - p : p; break;
+    case 4: wave = p > 0x7FFF ? 0x4000 : -0x4000; break;
+    case 6: wave = static_cast<s32>(0x7FFF * std::sin(p * (std::numbers::pi / 0x8000))) / 2; break;
+    default: break;
+    }
+    if (level_ < 0x10000) {
+        wave = wave * static_cast<s32>(level_) / 0x10000;
+        level_ = std::min(level_ + fade_, 0x10000u);
+    }
+    return wave * (wave < 0 ? shape_.down : shape_.up);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -269,6 +305,14 @@ static void apply_controls(Voice& v, MidiControls controls) {
     v.pitch = static_cast<u16>(std::lround(std::clamp(v.midi.pitch * std::exp2(bend / 12.0), 1.0, 16383.0)));
 }
 
+// One step of the kit's timer for a modulated voice (MODHSYN 0x4a24 and 0x4c80).
+static void modulate(Voice& v) {
+    v.modulation_wait = kModulationSamples;
+    if (v.vibrato.running()) v.vibrato_ratio = std::exp2(v.vibrato.tick() / 0x4000 / (128 * 12.0));
+    if (v.tremolo.running())
+        v.tremolo_gain = static_cast<float>(std::max(0x4000 + v.tremolo.tick() / 128, 0)) / 0x4000;
+}
+
 void Synth::midi_control(u32 owner, u32 channel, MidiControls controls) {
     for (auto& v : voices_)
         if (v.active && v.owner == owner && v.midi.channel == channel) apply_controls(v, controls);
@@ -293,37 +337,25 @@ void Synth::voice_on(const VoiceStart& s) {
             break;
         }
     if (!slot) {
-        // Steal: a voice already in its release with the lowest level first, else the oldest of the lowest priority.
-        Voice* best = nullptr;
-        for (Voice& v : voices_) {
-            if (!best) {
-                best = &v;
-                continue;
-            }
-            const bool v_rel = v.adsr.phase() == Adsr::Phase::Release,
-                       b_rel = best->adsr.phase() == Adsr::Phase::Release;
-            if (v_rel != b_rel) {
-                if (v_rel) best = &v;
-                continue;
-            }
-            if (v_rel && b_rel) {
-                if (v.adsr.level() < best->adsr.level()) best = &v;
-                continue;
-            }
-            if (v.priority < best->priority || (v.priority == best->priority && v.started < best->started)) best = &v;
-        }
-        slot = best;
+        // Steal (MODHSYN 0x8cf8): a released voice before a held one, then the lowest priority, then the lowest
+        // envelope, never one of a higher priority than the new voice. The kit takes a voice just started as loud.
+        const auto rank = [](const Voice& v) {
+            const Adsr::Phase phase = v.adsr.phase();
+            return std::tuple(phase != Adsr::Phase::Release, v.priority,
+                              phase == Adsr::Phase::Attack ? 0x7FFF : v.adsr.level());
+        };
+        for (Voice& v : voices_)
+            if (v.priority <= s.priority && (!slot || rank(v) < rank(*slot))) slot = &v;
+        if (!slot) return;
         ++stolen;
     }
     Voice& v = *slot;
     v = Voice{};
     v.active = true;
-    v.bank = s.bank;
     v.owner = s.owner;
     v.tone = s.tone;
     v.priority = s.priority;
-    v.started = ++order_;
-    v.next_block = s.address;
+    v.begin = v.next_block = s.address;
     v.loop_block = s.address;
     v.end = std::min(s.end, memory_size_);
     v.pitch = std::min<u16>(s.pitch, 0x3FFF);
@@ -333,6 +365,10 @@ void Synth::voice_on(const VoiceStart& s) {
     v.send_r = s.send_r;
     v.midi = s.midi;
     if (v.midi.channel != 0xFF) apply_controls(v, v.midi.controls);
+    v.vibrato.start(s.vibrato);
+    v.tremolo.start(s.tremolo);
+    v.modulated = v.vibrato.running() || v.tremolo.running();
+    v.modulation_wait = kModulationSamples;
     v.adsr.key_on(s.adsr1, s.adsr2);
     begin_block(v);
     ++started;
@@ -355,9 +391,9 @@ void Synth::stop_owner(u32 owner) {
         }
 }
 
-void Synth::kill_bank(u32 bank) {
+void Synth::kill_range(u32 from, u32 to) {
     for (Voice& v : voices_) {
-        if (v.active && v.bank == bank) {
+        if (v.active && v.begin < to && v.end > from) {
             v.active = false;
             ++ended;
         }
@@ -385,7 +421,16 @@ void Synth::render(float* l, float* r, u32 frames) {
         std::fill_n(send_r, n, 0.0f);
         for (Voice& v : voices_) {
             if (!v.active) continue;
+            // The volume registers end at 0x3FFF, the chip's full scale.
+            const auto scaled = [&](float gain) { return std::min(gain * v.tremolo_gain, 1.0f); };
+            float gain_l = scaled(v.gain_l), gain_r = scaled(v.gain_r);
+            float wet_l = scaled(v.send_l), wet_r = scaled(v.send_r);
             for (u32 i = 0; i < n; ++i) {
+                if (v.modulated && --v.modulation_wait == 0) {
+                    modulate(v);
+                    gain_l = scaled(v.gain_l), gain_r = scaled(v.gain_r);
+                    wet_l = scaled(v.send_l), wet_r = scaled(v.send_r);
+                }
                 const u32 phase = v.frac >> 4;
                 const s16* pcm = v.buf + v.index;
                 const s32 sample = ((kGaussian[255 - phase] * pcm[0]) >> 15) +
@@ -394,17 +439,20 @@ void Synth::render(float* l, float* r, u32 frames) {
                                    ((kGaussian[phase] * pcm[3]) >> 15);
                 const float s = static_cast<float>(sample) * (1.0f / 32768.0f) *
                                 (static_cast<float>(v.adsr.level()) * (1.0f / 32768.0f));
-                l[base + i] += s * v.gain_l;
-                r[base + i] += s * v.gain_r;
-                send_l[i] += s * v.send_l;
-                send_r[i] += s * v.send_r;
+                l[base + i] += s * gain_l;
+                r[base + i] += s * gain_r;
+                send_l[i] += s * wet_l;
+                send_r[i] += s * wet_r;
                 v.adsr.tick();
                 if (v.adsr.finished()) {
                     v.active = false;
                     ++ended;
                     break;
                 }
-                v.frac += v.pitch;
+                if (v.modulated)
+                    v.frac += static_cast<u32>(std::lround(std::clamp(v.pitch * v.vibrato_ratio, 1.0, 16383.0)));
+                else
+                    v.frac += v.pitch;
                 if (v.slide_frames) {
                     v.slide_pitch = --v.slide_frames ? v.slide_pitch * v.slide_ratio : v.slide_end;
                     v.pitch = static_cast<u16>(std::lround(std::clamp(v.slide_pitch, 1.0, 16383.0)));

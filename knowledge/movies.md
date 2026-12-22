@@ -89,7 +89,10 @@ its table.
 - **M-PIXELS** RGBA, byte order R G B A, alpha 0x80, converted from FFmpeg's
   4:2:0 with shared 2-by-2 chroma. The EE User's Manual specifies the
   coefficients, six-bit truncation of each product, a final one-bit rounding
-  step and clipping. The game uses opaque GS alpha. Physical picture parity
+  step and clipping. Green subtracts the two chroma products after their
+  truncation (Y 235, Cb 90, Cr 240 gives 179). PCSX2 truncates negative products
+  instead, which is 1 lower for most colours. The game uses opaque GS alpha.
+  Physical picture parity
   remains unverified. [EE User's Manual, section 8.6.1](https://studylib.net/doc/25813272/emotion-engine-user-s-manual)
 - **M-DEMUX** FFmpeg's `mpeg` demuxer gives Sofdec's video stream no codec id:
   the stream is parsed with the MPEG video parser and decoded with the

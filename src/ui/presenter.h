@@ -48,6 +48,7 @@ public:
     void after_list(render::Renderer& renderer, const graphics::DrawList& list, bool presented) override;
     void idle(render::Renderer& renderer) override;
     u32 idle_interval_ms() const override;
+    void failed(render::Renderer& renderer, const std::string& message) override;
     void renderer_closed() override;
 
     // ---- SDL thread ----
@@ -56,8 +57,12 @@ public:
     bool compose_standalone();
     // A restart: the device the next run's renderer is to draw on (RendererOptions::device; null before the first run),
     // after the last renderer has closed. The SDL thread leaves the device's context to that renderer from here on, so
-    // nothing is composed until it draws.
+    // nothing is composed until it draws. Null after a loss too, with everything made on the lost device let go: that
+    // renderer then makes a device of its own.
     void* lend_device();
+    // The graphics device is gone for good (its driver was updated or reset): error() says why, and nothing is composed
+    // until a run with a new device.
+    bool device_lost() const { return lost_.load(); }
     // The run's EE thread has ended (joined), whether or not its renderer ever started: the SDL thread composes again.
     void run_ended() { lent_.store(false); }
     bool renderer_alive() const { return alive_.load(); }
@@ -86,6 +91,8 @@ private:
     // `wait_for_display`: with VSync, wait up to one refresh for the display to take the last frame instead of skipping.
     void compose(render::Renderer* renderer, bool new_frame, bool wait_for_display = false);
     bool ensure_device(render::Renderer& renderer);
+    bool device_works();
+    void drop_device();
     bool make_resources();
     bool ensure_game_texture(u32 w, u32 h);
     void letterbox(u32 target_w, u32 target_h);
@@ -103,6 +110,7 @@ private:
     u32 game_w_ = 0, game_h_ = 0;
     bool have_game_ = false;
     std::atomic<bool> alive_{false}, dirty_{true}, capture_wanted_{false}, capture_ready_{false}, lent_{false};
+    std::atomic<bool> lost_{false};
     std::atomic<bool> game_pending_{false}; // a game frame's composition was skipped; the next one shows it
     std::atomic<u64> composed_{0}, skipped_{0}, game_presents_{0};
     double first_frame_ms_ = -1;

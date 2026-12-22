@@ -1,18 +1,36 @@
 #include "mods/files.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace p3fes::mods {
 
 bool is_archive(std::string_view name) {
     return name.ends_with(".pak") || name.ends_with(".pac") || name.ends_with(".bin") ||
-           name.ends_with(".arc") || name.ends_with(".spr");
+           name.ends_with(".arc") || name.ends_with(".fpc") || name.ends_with(".spr");
 }
 
 namespace {
 
+// The game's names are Shift-JIS and the player's are UTF-8. Bytes that are not Shift-JIS stay as they are.
+std::string utf8_name(std::string_view name) {
+#ifdef _WIN32
+    if (std::ranges::any_of(name, [](char c) { return c < 0; })) {
+        wchar_t wide[256];
+        char text[1024];
+        const int n = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, name.data(), int(name.size()), wide, 256);
+        const int size = n ? WideCharToMultiByte(CP_UTF8, 0, wide, n, text, sizeof(text), nullptr, nullptr) : 0;
+        if (size) return {text, size_t(size)};
+    }
+#endif
+    return std::string(name);
+}
+
 // A name in an Atlus archive is a key, never a host path. Some original keys
 // start with "../" (for example the status sprites in FACILITY/PSS_BOOK.PAK).
 std::string key(std::string_view name) {
-    std::string result = lower(name);
+    std::string result = lower(utf8_name(name));
     std::ranges::replace(result, '\\', '/');
     while (result.starts_with("../") || result.starts_with("./") || result.starts_with("/"))
         result.erase(0, result.find('/') + 1);
@@ -59,12 +77,49 @@ std::vector<Member> sprites(const Source& spr) {
         if (std::memcmp(tmx.data() + 8, "TMX0", 4) || offset < end || size < 64 || size > spr->size() - offset)
             fail("Invalid sprite texture directory");
         auto name = key(c_string(std::span(tmx).subspan(36)));
-        const int index = occurrences[name]++;
-        if (index) name += std::format("({})", index);
+        // Aemulus calls the second texture of a name "name(2)".
+        const int number = ++occurrences[name];
+        if (number > 1) name += std::format("({})", number);
         entries.push_back({name + ".tmx", offset, size});
         end = u64(offset) + size;
     }
     return entries;
+}
+
+// The entry a loose path belongs to, and the rest of the path inside it (empty when it names the entry itself).
+struct Place {
+    const Member* entry = nullptr;
+    std::string rest;
+};
+
+Place locate(const Source& archive, const std::vector<Member>& entries, const std::string& path) {
+    const auto direct = std::ranges::find(entries, path, &Member::name);
+    if (direct != entries.end()) return {&*direct, {}};
+    const Member* parent = nullptr;
+    for (const auto& entry : entries) {
+        if (!is_archive(entry.name)) continue;
+        const auto stem = entry.name.substr(0, entry.name.rfind('.'));
+        if (path.starts_with(stem + "/") || path.starts_with(entry.name + "/")) {
+            if (parent) fail("Ambiguous archive member {}", path);
+            parent = &entry;
+        }
+    }
+    // Some packages spell the sprite folder differently from the archive.
+    // Resolve a TMX by name only when exactly one sprite contains it.
+    if (!parent && path.ends_with(".tmx")) {
+        const auto texture = path.substr(path.rfind('/') + 1);
+        for (const auto& item : entries) {
+            if (!item.name.ends_with(".spr")) continue;
+            const auto textures = sprites(region(archive, item.header + 256, item.size));
+            if (std::ranges::find(textures, texture, &Member::name) == textures.end()) continue;
+            if (parent) fail("Ambiguous sprite texture {}", path);
+            parent = &item;
+        }
+        if (parent) return {parent, texture};
+    }
+    if (!parent) return {};
+    const size_t prefix = path.starts_with(parent->name + "/") ? parent->name.size() : parent->name.rfind('.');
+    return {parent, path.substr(prefix + 1)};
 }
 
 Source merge_sprite(const Source& spr, const Files& replacements) {
@@ -101,44 +156,27 @@ Source merge_sprite(const Source& spr, const Files& replacements) {
 
 } // namespace
 
+Source read_member(const Source& archive, const std::string& name, const std::string& path) {
+    if (name.ends_with(".spr")) {
+        const auto textures = sprites(archive);
+        const auto it = std::ranges::find(textures, path, &Member::name);
+        return it == textures.end() ? nullptr : region(archive, it->header, it->size);
+    }
+    const auto entries = directory(archive);
+    const auto [entry, rest] = locate(archive, entries, path);
+    if (!entry) return {};
+    const auto file = region(archive, entry->header + 256, entry->size);
+    return rest.empty() ? file : read_member(file, entry->name, rest);
+}
+
 Source merge_archive(const Source& archive, const std::string& name, const Files& members) {
     if (name.ends_with(".spr")) return merge_sprite(archive, members);
     const auto entries = directory(archive);
     std::map<std::string, Files> nested;
     for (auto& [path, replacement] : members) {
-        const auto direct = std::ranges::find(entries, path, &Member::name);
-        if (direct != entries.end()) {
-            nested[path][""] = replacement;
-            continue;
-        }
-        const Member* parent = nullptr;
-        for (const auto& entry : entries) {
-            if (!is_archive(entry.name)) continue;
-            const auto stem = entry.name.substr(0, entry.name.rfind('.'));
-            if (path.starts_with(stem + "/") || path.starts_with(entry.name + "/")) {
-                if (parent) fail("Ambiguous archive member {}", path);
-                parent = &entry;
-            }
-        }
-        // Some packages spell the sprite folder differently from the archive.
-        // Resolve a TMX by name only when exactly one sprite contains it.
-        if (!parent && path.ends_with(".tmx")) {
-            const auto texture = path.substr(path.rfind('/') + 1);
-            for (const auto& item : entries) {
-                if (!item.name.ends_with(".spr")) continue;
-                const auto textures = sprites(region(archive, item.header + 256, item.size));
-                if (std::ranges::find(textures, texture, &Member::name) == textures.end()) continue;
-                if (parent) fail("Ambiguous sprite texture {}", path);
-                parent = &item;
-            }
-            if (parent) {
-                nested[parent->name][texture] = replacement;
-                continue;
-            }
-        }
-        if (!parent) fail("No member {} in {}", path, name);
-        const size_t prefix = path.starts_with(parent->name + "/") ? parent->name.size() : parent->name.rfind('.');
-        nested[parent->name][path.substr(prefix + 1)] = replacement;
+        const auto [entry, rest] = locate(archive, entries, path);
+        if (!entry) fail("No member {} in {}", path, name);
+        nested[entry->name][rest] = replacement;
     }
     auto result = std::make_shared<Layout>();
     u64 pos = 0;

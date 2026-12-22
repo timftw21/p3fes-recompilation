@@ -24,6 +24,7 @@
 #include "stb_image.h"
 
 #include "cpu/layout.h"
+#include "ui/version.h"
 
 namespace p3fes::ui {
 namespace {
@@ -200,7 +201,7 @@ std::unique_ptr<Achievements::Badge> load_badge(const fs::path& cache, const std
 struct Achievements::Impl {
     const std::string iso;
     const fs::path login_file;
-    std::wstring agent = L"NewMoon-P3FES/1.0.0 (Windows) ";
+    std::wstring agent = std::format(L"NewMoon-P3FES/{} (Windows) ", kVersion);
     rc_client_t* client = nullptr;
     std::mutex runtime;
     std::atomic<bool> ticking{false};
@@ -260,8 +261,13 @@ struct Achievements::Impl {
         }
         ready.notify_one();
         worker.join();
+        settle_client();
         rc_client_destroy(client);
     }
+
+    // Before a client is let go: unloading its game raises the events still pending, and for the last achievement of a set
+    // ("game completed") rcheevos 12.5 then reads the game it has just cleared. A reset raises that event while it is there.
+    void settle_client() { rc_client_reset(client); }
 
     void enqueue(Job job) {
         {
@@ -405,6 +411,7 @@ struct Achievements::Impl {
                     return;
                 }
             }
+            settle_client();
             rc_client_logout(client);
             rc_client_destroy(client);
             create_client();
@@ -560,6 +567,15 @@ void Achievements::frame(bool first) {
     if (first) rc_client_reset(impl_->client);
     rc_client_do_frame(impl_->client);
     impl_->in_frame = false;
+}
+
+// A game still being activated reads memory from here, and would lose every achievement to the failed reads, so only a
+// loaded one is served. The worker can hold the runtime for the length of a disc hash: then the next call does it.
+void Achievements::idle() {
+    if (!impl_ || !impl_->ticking) return;
+    const std::unique_lock lock(impl_->runtime, std::try_to_lock);
+    if (lock && impl_->ticking && rc_client_get_load_game_state(impl_->client) == RC_CLIENT_LOAD_GAME_STATE_DONE)
+        rc_client_idle(impl_->client);
 }
 
 Achievements::Status Achievements::status() const {

@@ -80,6 +80,9 @@ struct KernelOptions {
     // variable), so only timer 0 is allowed. Zero stops the run (HardwareReached) at any mode that enables one, as
     // DESIGN.txt section 2 words it for the timers in general.
     u32 timer_overflow_interrupts = 0x1;
+    // Timer 0 counts from this many ticks after its first COUNT store: the time the console's IOP takes to boot, which
+    // seeds the game's random numbers (K-TIMER-SEED). Zero in headless and benchmark runs, so that they repeat.
+    u32 timer_boot_ticks = 0;
 };
 
 struct Thread {
@@ -219,7 +222,8 @@ public:
     // Raise an interrupt: it is delivered at a safe point where the running thread has interrupts enabled.
     void raise_intc(u32 cause);
     void raise_dmac(u32 channel);
-    // Calls function(a, b) when the clock reaches `time` (from the scheduler or a kernel call, not in a handler).
+    // Calls function(a, b) when the clock reaches `time`: from the scheduler, a kernel call or a slow safe point, also
+    // one inside an interrupt handler, so the function must not call guest code or wait.
     void schedule_native(u64 time, NativeEventFn function, u64 a, u64 b);
     void cancel_native(NativeEventFn function, u64 a);
     // The alarm service (natives.cpp binds libkernl's timer module at its public functions). Alarm times are bus

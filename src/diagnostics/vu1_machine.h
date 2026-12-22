@@ -25,6 +25,8 @@ struct GifVertex {
     u8 r = 0, g = 0, b = 0, a = 0, fog = 0;
     u32 s = 0, t = 0, q = 0; // floats as words (ST packed sets Q)
     bool drawing = true;     // false for XYZ3 / XYZF3 (ADC set: no drawing kick)
+    u16 prim = 0;            // PRIM as this vertex is kicked
+    u32 queued = 0;          // vertices kicked since PRIM was written, this one included
 };
 
 // One XGKICK: the program that sent it (the instruction index MSCAL started at) and what its packet drew.
@@ -115,16 +117,22 @@ private:
     std::array<std::array<u64, 4>, 32> vf_ready_{};
     u64 q_ready_ = 0, p_ready_ = 0;
     u32 q_pending_ = 0, p_pending_ = 0, p_ = 0;
-    u32 status_pending_bits_ = 0;
+    std::array<u64, 16> vi_ready_{}; // when an ILW's register can be tested
+    u32 late_vi_ = 0;                // the register the previous pair's integer operation wrote,
+    u16 late_value_ = 0;             // its value before that
+    u64 late_cycle_ = 0;             // and the one cycle in which a branch still reads it
+    static constexpr u8 kMac = 1, kStatus = 2, kClip = 4;
     struct Flags {
         u64 at;
         u32 mac, status, clip;
+        u8 set; // which of the three the op wrote
     };
     std::vector<Flags> flags_; // newest last; the first holds the state before any op
     Flags visible_flags() const;
-    void push_flags(u64 at);
+    void push_flags(u8 set);
     // GIF state carried between kicks
     u64 prim_ = 0;
+    u32 queued_ = 0;
     u32 q_gif_ = 0x3F80'0000;
     GifVertex current_;
     // results

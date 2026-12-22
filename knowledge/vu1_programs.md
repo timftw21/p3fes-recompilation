@@ -201,8 +201,8 @@ transform, the colours, a native geometry skipped).
 - A parallel camera (`projectionType` +0x14 = 2: the fields' 128 x 128 shadow
   camera) has no divide: `x = p'.x * raster_w`, `y = p'.y * raster_h`,
   `z_gs = z_scale * p'.z + z_shift`, `q = 1`.
-- The colour is the vertex colour (prelit RwRGBA times 0x80 / 255, or 0x80 when
-  unlit) times the material colour when the geometry has
+- The colour is the vertex colour (the prelit RwRGBA; without one the instancer
+  0x004a1430 writes 0xff000000, black with alpha 1) times the material colour when the geometry has
   `rpGEOMETRYMODULATEMATERIALCOLOR`, lit as below; fog 255 unless V-PS2ALL-FOG.
 
 Evidence: the camera at 0x00c36880 (view matrix +0x20, frame buffer raster
@@ -211,10 +211,9 @@ zShift +0x90 = -501). Applying the view window again magnified the picture 2.4 x
 3.2 times around the top left and pushed 116 of a frame's 209 meshes off the
 right edge; with this rule 6 of 77 fall outside, small ones at the edges, as a
 bounding-sphere cull allows, and the framing matches the 4/7 references. The
-reference machine confirms the positions. UNVERIFIED: the depth constants
-against the programs' (the comparison checks q, not z; the parallel camera's
-depth only by its range, near 65,528, far 7); that a mesh's texture is its
-material's raster with MODULATE.
+reference machine confirms the positions, and the depth to within 1 GS unit for
+at least 97% of the vertices (its samples are in the last section). UNVERIFIED:
+that a mesh's texture is its material's raster with MODULATE.
 
 ### V-PS2ALL-LIGHTING (RenderWare's lights, in the same vertex shader)
 
@@ -232,19 +231,18 @@ the draw (the game changes the set between passes; the shadow pass has its
 own). Per vertex, in normalized units:
 
 - `light = prelit + ambient * surface.ambient + sum over directional lights of
-  colour * surface.diffuse * max(0, -N . at)` (up to four directional). A lit
-  geometry without prelit colours starts from 0. `N` is the normal (morph
-  target 0, +0x18) as V-PS2ALL-NORMALS gives it, through the LTM over s
-  (V-PS2ALL-LIGHT-SCALE). Local lights add the contributions below.
-  `at` is the light frame's LTM `at` axis; the surface
+  colour * surface.diffuse * max(0, -N . at)` (up to four directional). `N` is
+  the normal (morph target 0, +0x18) as V-PS2ALL-NORMALS gives it, through the
+  matrix of V-PS2ALL-LIGHT-SCALE. Local lights add the contributions below.
+  `at` is the light frame's LTM `at` axis, not normalized (0x004a0128); the surface
   ambient and diffuse are the material's +0xc and +0x14.
 - Each RGB channel is `min(light, 1) * material colour * unit`, truncated
   (V-PS2ALL-COLOUR-TRUNC); alpha passes through unlit. `unit`, the GS colour of
-  1.0, is 128 for a textured draw and 255 otherwise (the school's plain walls,
-  flags 0x7b): the bridge 0x004a0e00 scales the material colour by 128 / 255 /
+  1.0, is 128.1 for a textured draw and 255 otherwise (the school's plain walls,
+  flags 0x7b): the bridge 0x004a0e00 scales the material colour by 128.1 / 255 /
   255 (0x3b011b50) when PRIM's TME is set in the draw's primitive word (gp -
-  0x4f30, bit 0x10), by 1 / 255 (0x3b808081) when not, and alpha always by 128
-  / 255 / 255.
+  0x4f30, bit 0x10), by 1 / 255 (0x3b808081) when not, and alpha always by 128.1
+  / 255 / 255 (0x0049cab0).
 - The cap is the programs': the school entrance floor's program 0x0075a900
   loads 255 at 0x0075ad20, caps the accumulated channels with `MINIi` at
   0x0075ad50 and multiplies by the material vector from VU address 1019 at
@@ -257,7 +255,7 @@ Captures of the reference run about 1.27 times
 brighter than the console's output (the 2D date banner and dialogue box, from
 the game's own palettes, measure 1.24 to 1.35 times ours). Doubling every colour
 (prelit bytes as GS colours) gave walls 40% too bright and contradicts the
-bridge's 128 / 255 / 255. UNVERIFIED: the hallway's brightness after the cap,
+bridge's 128.1 / 255 / 255. UNVERIFIED: the hallway's brightness after the cap,
 the specular coefficient (unused here).
 
 ### Light usage in SLUS-21621
@@ -332,7 +330,7 @@ constant block only on draws with local lights.
 
 The loops in 0x006b5e90 start at 0x006b64e8 (point), 0x006b6660 (hard
 spot) and 0x006b6850 (soft spot). They use the post-skin position and normal.
-For inverse object basis B, let s be the reciprocal length of B's up row.
+For inverse object basis B, let s be the reciprocal length of B's at row.
 The vector D points from the vertex to the lamp in object space. With
 q = 1 / length(D), light radius R (+0x14) and normal N, diffuse intensity is
 `max(0, dot(N,D)) * max(0, q - s/R)`. A coincident vertex contributes zero.
@@ -362,22 +360,26 @@ light paths unused. Degenerate cones remain unverified.
   renormalization. Fitted to the kicked colours over 6.5 million vertices,
   trunc(n * 127) / 128 leaves 1,896 skinned and 148 unskinned vertices off by 2
   or more, against 50,961 for trunc(n * 128), 94,749 for round(n * 127) and
-  101,249 for the normalized float normal. `ps2all_record` stores each normal as
-  trunc(n * 127) / 128 (a world sector's is already a byte, / 128); the shader
-  and model do not normalize. Observed (the instancer was not read).
+  101,249 for the normalized float normal. The instancer (0x004a1a10 to
+  0x004a1a54) multiplies by 127.0, converts with `cvt.w.s` and stores the low byte,
+  so a component beyond the byte wraps and one beyond a word becomes -1 or 0: on the
+  disc only garbage normals do (203 vertices of F009_006.FPC and F014_003.FPC). A
+  geometry without normals gets zeros. `ps2all_record` stores that byte / 128 (a
+  world sector's is already a byte); the shader and model do not normalize.
 - **V-PS2ALL-COLOUR-TRUNC** The programs convert the colour with FTOI0, which
-  truncates: truncating the shader's colour makes 93% of kicked colours exact
-  instead of 35%; the rest are one step apart where float rounding meets an
-  integer. Shader and model truncate.
-- **V-PS2ALL-LIGHT-SCALE** The programs light in object space: the light
-  directions come in through M^T / s^2 (VU1 quadwords 976 to 978, rows 1 / s
-  long) and are scaled back by s (quadword 979.w), so a scaled atomic is lit as
-  if unscaled. s is the length of the LTM's up row (a character with right row
-  0.9499 and up row 0.90218 shows 0.9022; a statue scaled 0.692 shows 0.692).
-  The shader's normal matrix is the LTM over s. At the school entrance on 4/7
-  (presents 32,000 to 35,000) it cut colour off by 4 or more, sampled over
-  presents 24,000 to 36,000, from 14,482 to 3,961 vertices, off by 8 or more from
-  1,914 to 210. Observed (`run --vu-dump-constants`).
+  truncates. Shader and model truncate. With the bridge's scale of 128.1 every
+  matched colour and alpha of the Tartarus sample below is exact (56,720 vertices);
+  a scale of 128 leaves 12,381 colours one step low.
+- **V-PS2ALL-LIGHT-SCALE** The programs light in object space: a light's direction
+  goes through the inverse of the atomic's LTM (VU1 quadwords 976 to 978; the
+  lighting set-up 0x004a06c0 calls RwMatrixInvert 0x004c32a0, the transpose for a
+  matrix flagged orthonormal) and is scaled by s (quadword 979.w), so an evenly
+  scaled atomic is lit as if unscaled. s is the reciprocal length of the inverse's
+  at row (0x004a074c to 0x004a0798), 1 for a matrix flagged orthonormal: 0.9022 for a
+  character with rows 0.9499, 0.9022 and 0.9023 long, 0.692 for a statue scaled
+  0.692. The shader's normal matrix is the inverse's transpose times s, whose dot
+  with the world direction is the program's. **Observed** (the code and
+  `run --vu-dump-constants`).
 
 ### V-PS2ALL-FOG
 
@@ -386,12 +388,12 @@ update 0x004eec20 writes: the end is `RwCamera::farPlane` (+0x84) when the word
 at gp - 0x41dc is set, else the driver's fog distance (the float at gp -
 0x41e0, written by 0x004d7ff8); the scale is `-255 / (end - RwCamera::fogPlane
 (+0x88))` (0x004eee04 to 0x004eee3c; 0xc37f0000 is -255.0). The shader computes
-`F = clamp((z - end) * scale, 0, 255)` from camera-space z; the pixel shader
-applies FOGCOL (`render_rules.md` R-FOG). It travels in
-`MeshTransform::colour_unit` y (fogged), z (end), w (scale); `vu1_model.h`
-`ps2all_fog` is the model, `run --selftest render` checks four cases. 473,463 of
-529,570 meshes are fogged in the Journey run to the lobby. UNVERIFIED: the clamp
-and the use of camera z (fog was within 1 in the Journey sample below).
+`F = trunc(clamp((z - end) * scale, 0, 255))` from camera-space z: the programs
+clamp with `max.w` and `mini.w` (0x006b9f38, 0x006b9f58), and FTOI4 with XYZF2's F
+drops the fraction. The pixel shader applies FOGCOL (`render_rules.md` R-FOG). It
+travels in `MeshTransform::colour_unit` y (fogged), z (end), w (scale);
+`vu1_model.h` `ps2all_fog` is the model, `run --selftest render` checks four cases.
+473,463 of 529,570 meshes are fogged in the Journey run to the lobby.
 
 ### V-PS2ALL-UV
 
@@ -453,7 +455,10 @@ register images (`graphics_bindings.md` G-RW-BLEND) before the kick:
   (0x004a134c, 0x00472b3c);
 - ALPHA_1 is the render state's (no bridge writes it for the first pass);
 - the texture's own address modes and filter (RwTexture +0x50) give CLAMP and
-  TEX1, not the render states (0x004a0eb4, 0x0049ca50).
+  TEX1, not the render states (0x004a0eb4, 0x0049ca50). The first two bridges set
+  them only when the raster changes (0x004a0e74, 0x00472304); in 560,000 draws with
+  the raster unchanged (Tartarus, The Answer, the lobby) they already held the
+  texture's own values.
 
 In the Journey run 1,598,476 meshes blend (almost every texture is 8888 or a
 palette of 8888), 2,316 do not. **Observed** from the bridges' code.
@@ -483,12 +488,17 @@ state's), +0x38 TEST.
   ALPHA_2 the slot's +0x28; TEST_2 the slot's +0x38 with TEST_1's depth test;
   FOGCOL the slot's +0x30; ZBUF_2 the depth buffer) with the second texture
   (effect 4: slot 0 +0; effect 6: slot 1 +0x40) and the second coordinate set
-  (through the matrix at +4 for effect 6). The binding records a second DrawMesh
-  with the first pass's vertex colours. Only the ST values change (0x006ec870). The dormitory's second textures are light maps (`f007_002_k1`
+  (through the matrix at +4 for effect 6). A geometry with one set gives it to both
+  passes: its pipeline (0x00469d60 picks 0x1100d) unpacks the set as V2-32, which
+  fills z and w with x and y, and the program reads the second set there. The
+  binding records a second DrawMesh with the first pass's vertex colours. Only the
+  ST values change (0x006ec870). The dormitory's second textures are light maps (`f007_002_k1`
   to `k3`, source alpha over) and shadow maps (`f007_001_shadow01`); the
   school's draw the lobby's floor emblem and the light on the entrance's floor
   and lockers (reference frames 13:03 and 15:05). 82,649 dual passes in the
-  Journey run.
+  Journey run. With one set: the drifting red haze over the lounge's floor in The
+  Answer's first fight (`f230_002effect_02`, additive, from present 24,872 of
+  `answer_text.txt`).
 - **Bump maps** (1, 3). 0x0046c5b0 and 0x0046d6f0 take the bump frame at
   slot +0, the texture at +4 (falling back to the material texture), and the
   product of the floats at +0xc and +0x10 as coefficient b. 0x006c7eb8 and
@@ -528,9 +538,9 @@ against RenderWare's order, which matters only for a scaled frame) and records a
 second DrawMesh whose `MeshTransform::env` holds the rows, the flag and the
 coefficient. `VSEnvironment` and its variants replace the coordinates and scale the colour
 (`vu1_model.h` `ps2all_env_st` and `ps2all_colour`; `run --selftest render`
-checks four cases). UNVERIFIED: that the input buffer's colour is the lit colour
-before the clamp (the lighting stage writes it back as floats), and that these
-programs read the normal at V-PS2ALL-NORMALS's scale.
+checks four cases). The programs scale the normal as V-PS2ALL-NORMALS says, lit or
+not (0x006d6ec0, 0x006d78e8). UNVERIFIED: that the input buffer's colour is the lit
+colour before the clamp (the lighting stage writes it back as floats).
 
 Env materials met: the dormitory's `f007_003_env01` (coefficient 0.5) and
 `f007_001_obj01` (0.3), ALPHA 0x68 (additive, FIX 0x80), FOGCOL 0 (fog fades the
@@ -701,20 +711,35 @@ driver's queue starts (packets nothing else reads):
 - **VU1:** each MSCAL'd program runs on its state; upper instructions use
   `cpu/vu0.h`'s exact float model (checked by `cpu --model`); an upper result is
   written after its pair's lower one; MAC, status and clip flags become visible
-  four cycles after issue, Q seven (RSQRT 13), with stalls on VF registers not
-  yet written.
-- **GIF:** XGKICK's output is decoded (PACKED, REGLIST and IMAGE).
-- **UNVERIFIED** (recalled, not read): V2 unpack fills z and w with x and y, V3
-  takes w from the next element, a filling write's extra quadwords, the EFU
-  (computed in double precision), RNEXT's generator, the latencies of lower VF
-  writes.
+  four cycles after issue (FCSET's and FSSET's too), Q seven (RSQRT 13).
+  - **V-VU1-STALL** An instruction waits for each *field* of a VF register it
+    reads, four cycles after the instruction that writes it; Q, P, I and ACC are
+    never waited for (ps2tek, "VU Pipelining"). Some programs are timed to the
+    cycle: the quad tanks 0x005cb8e0 and 0x005ccb60 start the next corner's
+    division four pairs before they multiply by the last one's Q, and the face
+    tests read an OPMSUB's flags with an FMAND exactly four pairs later.
+  - **V-VU1-BRANCH** A conditional branch in the pair right after an integer
+    operation reads the register's old value; the flag tests (FMAND, FCAND, ...)
+    are exempt (VU User's Manual 3.4.8). PS2fill relies on it: its loop lowers
+    the output address by one vertex and compares it with TOP in the next pair,
+    which writes all N vertices (0x00741470 at pairs 116, 135, 154 and 173,
+    0x007437c0 at 111, 130, 149 and 168). A branch waits for an ILW's register.
+- **GIF:** XGKICK's output is decoded (PACKED, REGLIST and IMAGE). Q is 1.0 at
+  each GIFtag, PRE counts only in PACKED mode, and with NLOOP 0 only EOP does.
+- **UNVERIFIED** (documented as indeterminate or not read in a primary source): V2
+  unpack fills z and w with x and y, V3 takes w from the next element, STMOD 3, a
+  filling write's extra quadwords, the EFU (computed in double precision) and
+  RNEXT's generator. Not modelled: an XGKICK that waits for the one before it.
 
 **Offline workflow.** `inspect --vu-programs` reassembles the original
 instructions for each census row. It starts the machine at a known arithmetic
 loop with synthetic registers, vertices and constants, and stops before
 the next stage. This isolates lights, both texture transforms, dual STQ,
 bump and reflection passes, the three brush paths, particle calculations
-and Im2D coordinates and colours. The Im2D checks cover two- and
+and Im2D coordinates and colours. Three checks hold the machine to V-VU1-STALL
+and V-VU1-BRANCH on the programs that depend on them: a whole PS2fill batch, the
+first corner's STQ of the perspective quad tanks, and the flags each face test
+reads after an OPMSUB. The Im2D checks cover two- and
 three-vertex batches, both with and without texture modulation. A failed check gives
 the upload and loop entry in `data/local/reports/inspect.json`. GPU checks
 in `run --selftest render` exercise the compiled shaders separately.
@@ -727,7 +752,20 @@ Candidates must be within one pixel on each axis and 0.5% in q. The score
 uses position, q, colour and UV to distinguish shared corners and MatFX
 passes. Colour and UV counts depend on that pairing. The check compares
 fog only with FGE on and compares UV after dividing ST by q for textured
-STQ vertices.
+STQ vertices. Depth is reported as a histogram in GS units.
+
+It also compares triangles with all three corners in the raster. A program
+leaves a rejected face undrawn (ADC) and the renderer culls it (R-MESH-CULL), so
+a triangle only one of the two draws is a difference. A strip's joint can leave
+undrawn a triangle that another kick draws, and that is not. The other way
+round, each vertex of a triangle the renderer draws in the raster must be at a
+place some kick of its own or the next present was.
+
+The run fails (`vu1check::failures`) when nothing was compared, when a vertex
+in the raster is unmatched or differs in colour or ST, when a triangle or a
+shader vertex has no counterpart, and when the machine met something it does not
+know. Vertices the programs' clipping makes, outside the raster or on the near
+plane, do not count.
 
 Use `--vu-check-from N --vu-check-every K --vu-check-length L` for L
 presents every K starting at N. L defaults to 12 with a minimum of 2.
@@ -736,24 +774,23 @@ also runs during the short lead-in to each sample. `worst_presents` names
 the largest colour and fog differences. `--vu-dump-constants` records
 the constants from a mismatching draw for diagnosis.
 
-**Samples by upload, 2026-12-17.** Three presents per window, original
-settings. The table counts individual vertices, with differences only
-among the matches. No sample reported an unsupported VIF operation.
+**Samples, 2026-12-22.** Three presents per window, original settings. Vertices
+and triangles are counted individually. No sample reported an unsupported VIF
+operation or instruction, and all three passed.
 
-| Input | First, interval, last present | Matched | Unmatched | RGB off by more than 1 | Checked UV off by more than 0.0001 |
-|---|---|---:|---:|---:|---:|
-| `tartarus_walk.txt` with card seed `user-20261209` | 4230, 500, 4250 | 56,720 | 536 | 0 | 0 |
-| `answer_text.txt` | 3600, 300, 6020 | 30,491 | 840 | 0 | 0 |
-| `answer_text.txt` | 7000, 600, 17210 | 708,818 | 7,424 | 32 | 296 |
+| Input | First, interval, last present | Matched | Unmatched | RGB off by more than 1 | UV off by more than 0.0001 | Triangles, of them undrawn | Shader vertices looked for |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `tartarus_walk.txt` with card seed `user-20261209` | 4230, 500, 4250 | 56,580 | 536 | 0 | 0 | 16,038, 7,424 | 13,547 |
+| `answer_text.txt` | 3600, 300, 6020 | 30,491 | 840 | 0 | 0 | 9,894, 3,966 | 9,480 |
+| `answer_text.txt` | 7000, 600, 17210 | 708,818 | 7,424 | 32 | 155 | 354,747, 159,143 | 298,864 |
 
-The later Answer sample checked UV on 685,468 vertices. All 32 RGB
-differences greater than one were outside the draw's raster. Of the 296
-UV differences, 137 were inside. These comprised 124 at entry 1837 of
-0x006b8d40 and 13 at entries 0 and 1927 of 0x006f8b10. The report gives
-these subsets as `colour_off_inside` and `uv_off_inside`. Pairing a clipped
-vertex with an original corner or selecting the wrong side of a seam
-can give a false difference. The source of the remaining differences
-has not been established. This run recorded no point or spot lights.
+Every unmatched vertex and every colour or UV difference lies outside the
+raster. Both draw the same side of every triangle compared, and every shader
+vertex looked for was kicked. The GS depth is within 1 for 97% to 99.97% of the
+vertices and never off by more than 31. A pair is chosen among the vertices at
+one place by whether all its values agree first: a figure's seams put several
+vertices with different UV within a pixel. No local input script reaches a 2D
+path fill, so PS2fill is checked offline only. No run had point or spot lights.
 
 **Earlier results, The Journey to present 24,500 (the dormitory at night).** 24,501
 VIF1 transfers, no VIF code unhandled, no program past its instruction limit.

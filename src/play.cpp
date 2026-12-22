@@ -11,7 +11,7 @@
 //   --smoke-test <seconds>   open a window (never fullscreen, muted), run for that many host seconds and save the
 //                            last back buffer to data/local/screenshots/play_smoke.png. The report in
 //                            data/local/reports/p3fes_smoke_test.json includes launch to first frame in milliseconds.
-//                            Exit with 0, or 1 if the game stopped.
+//                            Exit with 0, or 1 if the game stopped or the window did not show its picture.
 //   --user <folder>          keep settings and memory cards there instead of data/user
 //   --smoke-overlay <tab>    with --smoke-test: open the settings at tab 0-9 (display ... mods) for the screenshot
 //   --smoke-captures         with --smoke-test of 8 seconds or more: take the F9 and F10 captures at second 1.
@@ -25,6 +25,7 @@
 #include <string_view>
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include "ui/app.h"
 
@@ -48,16 +49,19 @@ Without options it starts the game. F1 opens the settings, F9 captures the next 
 
 } // namespace
 
-// Preserve non-ASCII paths in the installer's --source and --target arguments.
+// Preserve non-ASCII paths in the arguments: main()'s own are in the ANSI code page.
 #ifdef P3FES_PLAYER
 int wmain(int argc, wchar_t** wide) {
+#else
+int main() {
+    int argc = 0;
+    wchar_t** const wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+#endif
     std::vector<std::string> args;
     std::vector<const char*> argv;
     args.reserve(argc);
-    for (int i = 0; i < argc; ++i) argv.push_back(args.emplace_back(p3fes::display(wide[i])).c_str());
-#else
-int main(int argc, char** argv) {
-#endif
+    for (int i = 0; wide && i < argc; ++i) argv.push_back(args.emplace_back(p3fes::display(wide[i])).c_str());
+    argc = static_cast<int>(argv.size());
     using namespace p3fes;
     connect_output();
     ui::AppOptions options;

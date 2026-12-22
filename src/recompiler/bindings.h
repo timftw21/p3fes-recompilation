@@ -10,10 +10,10 @@
 //             empty     intentionally empty: the thunk does nothing; `evidence` says why that is the meaning
 //             iop       like native, for a function of the SIF layer whose native stops with IopReached
 //             unbound   identified, reaches the hardware or the IOP, no binding yet: the thunk stops
+//                       (UnboundFunction) naming the function, its caller and the thread
 //             observe   the function stays translated; the native named in `native` runs first, with the registers
 //                       the function was called with, and changes none of them (it records the call: the RenderWare
 //                       driver's device functions, whose guest-side bookkeeping stays exact)
-//                       (UnboundFunction) naming the function, its caller and the thread
 //   native    the native's name for kind native and iop; for a kernel call `kernel` (src/system/kernel_calls.cpp)
 //   writes    the registers the native writes: `all`, `none`, or a comma list (v0,v1,a0,hi,lo,f0). A call to
 //             a bound function changes every register unless the row declares what it writes.

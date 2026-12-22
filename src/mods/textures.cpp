@@ -90,6 +90,8 @@ std::optional<TextureKey> texture_key(std::string_view stem) {
         !parse(stem.substr(last + 1), key.format)) return {};
     if (first != last && !parse(stem.substr(first + 1, last - first - 1), key.palette)) return {};
     key.format &= ~(1u << 14);
+    // A PSMCT24 name also holds TEXA. The game never changes it, so only the format and size identify the texture.
+    if ((key.format & 63) == render::psm::CT24) key.format &= 0x3fff;
     return key;
 }
 

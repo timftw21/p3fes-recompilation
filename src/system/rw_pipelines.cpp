@@ -15,6 +15,7 @@
 #include <string>
 
 #include "common/fast_hash.h"
+#include "cpu/fpfast.h"
 #include "cpu/runtime.h"
 #include "render/vu1_model.h"
 #include "system/guest_memory.h"
@@ -177,26 +178,40 @@ void matrix_from_rw(u32 address, float out[16]) {
         out[row * 4 + 3] = row == 3 ? 1.0f : 0.0f;
     }
 }
-bool inverse_basis(u32 ltm, float out[9]) {
+// The 3 x 3 part of RwMatrixInvert (0x004c32a0): the transpose of a matrix flagged orthonormal, else the cofactors over the
+// determinant (0x004c2860), which counts as 1 when it is 0.
+void inverse_basis(u32 ltm, float out[9]) {
     float e[9];
     for (u32 r = 0; r < 3; ++r)
         for (u32 c = 0; c < 3; ++c) e[r * 3 + c] = rdf(ltm + 16 * r + 4 * c);
+    if ((rd32(ltm + 0xC) & 3) == 3) {
+        for (u32 r = 0; r < 3; ++r)
+            for (u32 c = 0; c < 3; ++c) out[r * 3 + c] = e[c * 3 + r];
+        return;
+    }
     const float det = e[0] * (e[4] * e[8] - e[5] * e[7]) - e[1] * (e[3] * e[8] - e[5] * e[6]) + e[2] * (e[3] * e[7] - e[4] * e[6]);
-    if (!(std::abs(det) > 1e-12f)) return false;
-    const float inv[9] = {(e[4] * e[8] - e[5] * e[7]) / det, (e[2] * e[7] - e[1] * e[8]) / det, (e[1] * e[5] - e[2] * e[4]) / det,
-                          (e[5] * e[6] - e[3] * e[8]) / det, (e[0] * e[8] - e[2] * e[6]) / det, (e[2] * e[3] - e[0] * e[5]) / det,
-                          (e[3] * e[7] - e[4] * e[6]) / det, (e[1] * e[6] - e[0] * e[7]) / det, (e[0] * e[4] - e[1] * e[3]) / det};
+    const float k = det != 0.0f ? 1.0f / det : 1.0f;
+    const float inv[9] = {(e[4] * e[8] - e[5] * e[7]) * k, (e[2] * e[7] - e[1] * e[8]) * k, (e[1] * e[5] - e[2] * e[4]) * k,
+                          (e[5] * e[6] - e[3] * e[8]) * k, (e[0] * e[8] - e[2] * e[6]) * k, (e[2] * e[3] - e[0] * e[5]) * k,
+                          (e[3] * e[7] - e[4] * e[6]) * k, (e[1] * e[6] - e[0] * e[7]) * k, (e[0] * e[4] - e[1] * e[3]) * k};
     std::copy_n(inv, 9, out);
-    return true;
+}
+
+// The scale the lighting set-up gives the programs with the inverse LTM (0x004a0728, V-PS2ALL-LIGHT-SCALE): 1 for an LTM
+// flagged orthonormal, else the reciprocal length of the inverse's at row, or 0 for a row of zeros.
+float light_scale(u32 ltm, const float inverse[9]) {
+    if ((rd32(ltm + 0xC) & 3) == 3) return 1.0f;
+    const float length = std::sqrt(inverse[6] * inverse[6] + inverse[7] * inverse[7] + inverse[8] * inverse[8]);
+    return length > 0.0f ? 1.0f / length : 0.0f;
 }
 
 // The environment matrix of MatFX's environment map (0x0046b060, V-PS2ALL-ENVMAP), its 3 x 3 part as rows: the atomic's
 // LTM times the inverse of the environment frame's LTM (only the inverse when the atomic's object type byte is 0xff),
 // made orthonormal (0x004c2fb0 when the product is not flagged so). Translations do not move normals, so only the 3 x 3
-// parts are used. False when the frame's matrix cannot be inverted.
-bool env_matrix(u32 atomic_ltm, u32 env_ltm, bool with_atomic, float out[9]) {
+// parts are used.
+void env_matrix(u32 atomic_ltm, u32 env_ltm, bool with_atomic, float out[9]) {
     float inv[9];
-    if (!inverse_basis(env_ltm, inv)) return false;
+    inverse_basis(env_ltm, inv);
     if (with_atomic) {
         for (u32 r = 0; r < 3; ++r) {
             const u32 row = atomic_ltm + 16 * r;
@@ -223,8 +238,10 @@ bool env_matrix(u32 atomic_ltm, u32 env_ltm, bool with_atomic, float out[9]) {
     const float ra = dot(right, at), ru = dot(right, up);
     for (u32 k = 0; k < 3; ++k) right[k] -= ra * at[k] + ru * up[k];
     normalise(right);
-    return true;
 }
+
+// 0x3b011b50 per material byte and vertex byte (0x0049cab0): the GS colour of a white textured vertex, 128.1.
+constexpr float kTexturedUnit = std::bit_cast<float>(0x3B01'1B50u) * 255.0f * 255.0f;
 
 void matrix_multiply(const float a[16], const float b[16], float out[16]) {
     for (u32 r = 0; r < 4; ++r)
@@ -322,9 +339,8 @@ void local_lights(GraphicsState& g, graphics::MeshTransform& t, u32 object, u32 
             const float reach = radius + rdf(object + 0x38);
             if (!(d2 < reach * reach)) return;
             if (!t.local_count) {
-                if (!inverse_basis(frame + 0x50, inverse)) return;
-                const float x = inverse[3], y = inverse[4], z = inverse[5];
-                scale = 1.0f / std::sqrt(x*x + y*y + z*z);
+                inverse_basis(frame + 0x50, inverse);
+                scale = light_scale(frame + 0x50, inverse);
             }
         }
         if (!t.local_count) {
@@ -333,7 +349,7 @@ void local_lights(GraphicsState& g, graphics::MeshTransform& t, u32 object, u32 
         }
         accepted[t.local_count] = light;
         auto& l = g.list.local_lights.back()[t.local_count++];
-        // 0x49ff10 supplies the inverse LTM and its up length. The programs work
+        // 0x49ff10 supplies the inverse LTM and light_scale. The programs work
         // in the mesh's space, after skinning, with radius and direction rescaled.
         for (u32 i = 0; i < 3; ++i) {
             l.colour[i] = rdf(light + 0x18 + 4*i) * diffuse;
@@ -419,7 +435,7 @@ void ps2all_record(Context& c) {
     const bool skinned_geometry = bone_count > 0 && bone_count <= 256 && guest_ok(bone_index) && guest_ok(bone_weight);
     const bool prelit_ok = (flags & 8) != 0 && guest_ok(prelit);
     const bool has_normals = (flags & 0x10) != 0 && guest_ok(normals);
-    const bool lights = (flags & 0x20) != 0 && has_normals; // rpGEOMETRYLIGHT (V-PS2ALL-LIGHTING)
+    const bool lights = (flags & 0x20) != 0; // rpGEOMETRYLIGHT (V-PS2ALL-LIGHTING); missing normals are zeros (V-PS2ALL-NORMALS)
     const bool strip = (rd32(header) & 1) != 0;
     // The key: the scalars through a short serial mix, each source array through the wide hash of its bytes (the range is
     // one stretch of RAM whichever mirror the address is in, so it is read in place).
@@ -450,8 +466,8 @@ void ps2all_record(Context& c) {
         by_reference = true;
         ++g.ps2all_cache_hits;
     } else {
-        // The vertex colour: the prelit colour; without one, white for a geometry that is not lit and 0 for one that is
-        // (its lights give it its colour). Alpha is the prelit alpha or 1.
+        // The vertex colour: the prelit colour; without one, the instancer's 0xff000000 (0x004a23e8): black, which the lights
+        // add to, with alpha 1.
         const auto vertex = [&](u32 index) {
             graphics::Vertex v;
             index = std::min(index, vertex_count - 1);
@@ -462,7 +478,7 @@ void ps2all_record(Context& c) {
                 v.r = float(rgba & 255) * kScale, v.g = float((rgba >> 8) & 255) * kScale, v.b = float((rgba >> 16) & 255) * kScale;
                 v.a = float(rgba >> 24) * kScale;
             } else {
-                v.r = v.g = v.b = lights ? 0.0f : 128.0f;
+                v.r = v.g = v.b = 0.0f;
                 v.a = 128.0f;
             }
             v.fog = 255.0f;
@@ -492,13 +508,15 @@ void ps2all_record(Context& c) {
                 built->uv2.push_back(rdf(texcoords2 + 8 * k)), built->uv2.push_back(rdf(texcoords2 + 8 * k + 4));
             }
             if (has_normals) {
-                // As the PS2 instance data holds them (V-PS2ALL-NORMALS): a signed byte, trunc(n * 127), which the programs
-                // scale by 1 / 128 (I = 0.0078125) and never renormalize. A world sector stores the byte already.
+                // As the PS2 instance data holds them (V-PS2ALL-NORMALS): the low byte of the integer part of n * 127 (mul.s,
+                // cvt.w.s and sb at 0x004a1a10), which the programs scale by 1 / 128 (I = 0.0078125) and never renormalize. A
+                // world sector stores the byte already.
                 index = std::min(index, vertex_count - 1);
                 for (u32 k = 0; k < 3; ++k) {
-                    const float n = is_sector ? float(guest_read<s8>(normals + 4 * index + k))
-                                              : std::clamp(std::trunc(rdf(normals + 12 * index + 4 * k) * 127.0f), -128.0f, 127.0f);
-                    out_normals.push_back(n / 128.0f);
+                    const s8 n = is_sector ? guest_read<s8>(normals + 4 * index + k)
+                                           : static_cast<s8>(cpu::fpu::cvt_w_s(cpu::fpu::mul_v(rd32(normals + 12 * index + 4 * k),
+                                                                                                std::bit_cast<u32>(127.0f))));
+                    out_normals.push_back(float(n) / 128.0f);
                 }
             }
         };
@@ -507,7 +525,7 @@ void ps2all_record(Context& c) {
             for (u32 i = 0; i + 3 <= index_count; ++i) {
                 u32 a = index_at(i), b = index_at(i + 1), d = index_at(i + 2);
                 if (a == b || b == d || a == d) continue; // a degenerate triangle joins strips
-                if (i & 1) std::swap(b, d);
+                if (i & 1) std::swap(a, b); // the strip's last vertex stays last: a flat triangle takes its colour (R-MESH-FLAT)
                 emit(a), emit(b), emit(d);
             }
         } else {
@@ -574,15 +592,14 @@ void ps2all_record(Context& c) {
     if (lights) {
         t.lit = 1.0f;
         if (!is_sector) {
-            // The programs light in object space: the lights come in through M^T / s^2 (VU1 quadwords 976 to 978, each row
-            // 1 / s long) and are scaled back by s (quadword 979.w), so a scaled atomic is lit as if it were not scaled
-            // (V-PS2ALL-LIGHT-SCALE). s is the length of the LTM's up row (0.90218 for a character whose right row is
-            // 0.9499 long: the VU1 reference machine shows 0.9022). The normal matrix is therefore the LTM over s.
-            const float ux = rdf(frame + 0x60), uy = rdf(frame + 0x64), uz = rdf(frame + 0x68);
-            const float s = std::sqrt(ux * ux + uy * uy + uz * uz);
-            const float inv = s > 0.0f ? 1.0f / s : 1.0f;
+            // The programs light in object space: a light's direction goes through the inverse of the LTM (VU1 quadwords 976
+            // to 978) and is scaled by s (quadword 979.w, light_scale), so an evenly scaled atomic is lit as if it were not
+            // scaled (V-PS2ALL-LIGHT-SCALE). The same cosine from the world direction needs the inverse's transpose times s.
+            float inverse[9];
+            inverse_basis(frame + 0x50, inverse);
+            const float s = light_scale(frame + 0x50, inverse);
             for (u32 r = 0; r < 3; ++r)
-                for (u32 k = 0; k < 3; ++k) t.normal_matrix[r * 4 + k] = rdf(frame + 0x50 + 16 * r + 4 * k) * inv;
+                for (u32 k = 0; k < 3; ++k) t.normal_matrix[r * 4 + k] = inverse[k * 3 + r] * s;
         }
         const float surface_ambient = rdf(material + 0xC), surface_diffuse = rdf(material + 0x14);
         u32 directional = 0, used = 4;
@@ -599,11 +616,8 @@ void ps2all_record(Context& c) {
                     used += 2;
                     const u32 lf = rd32(light + 4);
                     if (!guest_ok(lf)) continue;
-                    float d[3] = {rdf(lf + 0x70), rdf(lf + 0x74), rdf(lf + 0x78)};
-                    const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                    if (len <= 0.0f) continue;
                     for (u32 c3 = 0; c3 < 3; ++c3) {
-                        t.light_direction[directional][c3] = d[c3] / len;
+                        t.light_direction[directional][c3] = rdf(lf + 0x70 + 4 * c3); // as it is (0x004a0128)
                         t.light_colour[directional][c3] = rgb[c3] * surface_diffuse;
                     }
                     ++directional;
@@ -666,9 +680,9 @@ void ps2all_record(Context& c) {
             dump("callbacks (pd+4)", rd32(pd + 4), 0x20);
         }
     }
-    // The GS colour of 1.0: the bridge scales the material colour by 128 / 255 / 255 when the draw is textured (PRIM's TME,
+    // The GS colour of 1.0: the bridge scales the material colour by 128.1 / 255 / 255 when the draw is textured (PRIM's TME,
     // the word at gp - 0x4f30) and by 1 / 255 when it is not (0x004a1038; V-PS2ALL-LIGHTING).
-    t.colour_unit[0] = textured && guest_ok(base_texture) ? 128.0f : 255.0f;
+    t.colour_unit[0] = textured && guest_ok(base_texture) ? kTexturedUnit : 255.0f;
     // The fog (V-PS2ALL-FOG): with FOGENABLE (PRIM's FGE) the program computes each vertex's F from the constants the
     // driver's camera update 0x004eec20 puts in VU memory: the end is RwCamera::farPlane (+0x84) when the word at gp - 0x41dc
     // is set, else the driver's own fog distance (the float at gp - 0x41e0, set by 0x004d7ff8), and the scale is
@@ -753,8 +767,9 @@ void ps2all_record(Context& c) {
     // second texture (slot +0x00 for effect 4, the second slot +0x40 for effect 6), the second coordinate set (through the
     // RwMatrix at +0x04 for effect 6), PRIM TME, ABE and IIP (0x258, FGE from the pipe data), ALPHA_2 the slot's word +0x28,
     // FOGCOL the slot's +0x30 (0x01000000: the render state's), TEST_2 the slot's +0x38 with the depth test of TEST_1
-    // (0x00472970, 0x0046e170). The second kick replaces only the ST coordinates.
-    if ((effect == 4 || effect == 6) && textured2 && cached->uv2.size() == cached->vertices.size() * 2) {
+    // (0x00472970, 0x0046e170). The second kick replaces only the ST coordinates. A geometry with one coordinate set gives
+    // it to both passes (V-PS2ALL-MATFX).
+    if ((effect == 4 || effect == 6) && (textured2 ? cached->uv2.size() == cached->vertices.size() * 2 : textured)) {
         const u32 slot = effect == 4 ? fx : fx + 0x40, dual_matrix = effect == 6 ? rd32(fx + 4) : 0;
         graphics::GsState s2 = s;
         if (use_texture(g, s2, rd32(slot))) {
@@ -763,6 +778,7 @@ void ps2all_record(Context& c) {
             s2.blend = true;
             s2.blend_a = alpha & 3, s2.blend_b = (alpha >> 2) & 3, s2.blend_c = (alpha >> 4) & 3, s2.blend_d = (alpha >> 6) & 3;
             s2.blend_fix = static_cast<u8>(alpha >> 32);
+            s2.gouraud = true; // PRIM 0x258: IIP
             s2.set_tests(test);
             if (fogcol != 0x0100'0000ull)
                 s2.fog_colour[0] = static_cast<u8>(fogcol), s2.fog_colour[1] = static_cast<u8>(fogcol >> 8),
@@ -770,7 +786,9 @@ void ps2all_record(Context& c) {
             g.list.set_state(s2);
             graphics::MeshTransform second = t;
             set_uv(second, dual_matrix);
-            if (cached_triangles) {
+            if (!textured2) {
+                draw_original_uv(second);
+            } else if (cached_triangles) {
                 g.list.draw_cached(cached, second, true, draw_first_bone, draw_bones);
             } else {
                 g.matfx_dual_vertices = *triangles;
@@ -789,7 +807,8 @@ void ps2all_record(Context& c) {
         u32 effect_frame = rd32(slot);
         if (!guest_ok(effect_frame)) effect_frame = rd32(camera + 4);
         float m[9];
-        if (!guest_ok(effect_frame) || !env_matrix(frame + 0x50, effect_frame + 0x50, !is_sector, m)) return false;
+        if (!guest_ok(effect_frame)) return false;
+        env_matrix(frame + 0x50, effect_frame + 0x50, !is_sector, m);
         for (u32 r = 0; r < 3; ++r)
             for (u32 k = 0; k < 3; ++k) draw.env[r * 4 + k] = m[r * 3 + k];
         return true;
@@ -812,7 +831,7 @@ void ps2all_record(Context& c) {
     }
     // Environment is the second effect slot when it follows bump mapping (0x46d750).
     static const bool no_envmap = std::getenv("P3FES_NO_ENVMAP") != nullptr;
-    if ((effect == 2 || effect == 3) && mesh_normals && !no_envmap) {
+    if ((effect == 2 || effect == 3) && !no_envmap) { // a mesh without normals has zeros (V-PS2ALL-NORMALS)
         const u32 slot = effect == 3 ? fx + 0x40 : fx;
         graphics::GsState s2 = s;
         graphics::MeshTransform te = t;
@@ -824,6 +843,7 @@ void ps2all_record(Context& c) {
             s2.blend = true;
             s2.blend_a = alpha & 3, s2.blend_b = (alpha >> 2) & 3, s2.blend_c = (alpha >> 4) & 3, s2.blend_d = (alpha >> 6) & 3;
             s2.blend_fix = static_cast<u8>(alpha >> 32);
+            s2.gouraud = true; // PRIM 0x258: IIP
             s2.set_tests(test);
             if (fogcol != 0x0100'0000ull)
                 s2.fog_colour[0] = static_cast<u8>(fogcol), s2.fog_colour[1] = static_cast<u8>(fogcol >> 8),
@@ -946,7 +966,7 @@ static void record_ptank(u32 atomic, u32 pd) {
             transform.colour_unit[3] = -255.0f / range;
         }
     }
-    transform.colour_unit[0] = state.textured ? 128.0f : 255.0f;
+    transform.colour_unit[0] = state.textured ? kTexturedUnit : 255.0f;
     for (u32 k = 0; k < 4; ++k) transform.colour_scale[k] = guest_read<u8>(material_colour + k) / 255.0f;
 
     auto& vertices = g.im3d_vertices;
@@ -1176,7 +1196,7 @@ void natives::im3d_record(Context& c) {
         for (u32 i = 0; i + 3 <= count; ++i) {
             u32 a = index_at(i), b = index_at(i + 1), d = index_at(i + 2);
             if (a == b || b == d || a == d) continue;
-            if (i & 1) std::swap(b, d);
+            if (i & 1) std::swap(a, b); // the last vertex stays last, as in ps2all_record
             out.push_back(vertex(a)), out.push_back(vertex(b)), out.push_back(vertex(d));
         }
     } else {
@@ -1187,7 +1207,7 @@ void natives::im3d_record(Context& c) {
     // set-up 0x004a2560 multiplies them (0x004c2f30), and the camera's projection constants (V-PS2ALL-TRANSFORM).
     graphics::MeshTransform t = camera_transform(camera, ltm);
     t.program = mesh_program(pd);
-    // The colour: the vertex colour times the pipe data's material colour (+0x44), scaled by 128 / 255 / 255 when PRIM's
+    // The colour: the vertex colour times the pipe data's material colour (+0x44), scaled by 128.1 / 255 / 255 when PRIM's
     // TME is set and by 1 / 255 when it is not (0x004a28dc to 0x004a2900, 0x0049cab0), as for PS2All.
     const u32 colour = rd32(pd + 0x44);
     for (u32 k = 0; k < 4; ++k) t.colour_scale[k] = float((colour >> (8 * k)) & 255) / 255.0f;
@@ -1195,7 +1215,7 @@ void natives::im3d_record(Context& c) {
     graphics::GsState s = rw_mesh_state(g);
     const bool tme = (rd64(kGp - 0x4F30) & 0x10) != 0;
     if (!tme) s.textured = false, s.texture = 0, s.palette = 0, s.texture_is_target = false, s.target_texture_size[0] = s.target_texture_size[1] = 0;
-    t.colour_unit[0] = s.textured ? 128.0f : 255.0f;
+    t.colour_unit[0] = s.textured ? kTexturedUnit : 255.0f;
     // The blend: ABE when the material colour's alpha is not 255 (pipe data +0x47, the vertex alpha flag gp - 0x423c) or
     // the render state's texture has alpha (gp - 0x4238); the fixed material's alpha is 0xfe, so Im3D always blends
     // (0x004a27f8 to 0x004a282c). ALPHA_1 and TEST_1 are the render states' (rw_draw_state).

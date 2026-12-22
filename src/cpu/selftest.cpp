@@ -402,6 +402,44 @@ void test_float(Cases& t) {
     t.equal<u32>("float: sqrt(2) truncated", fpu::sqrt_s(kTwo, st), 0x3FB5'04F3);
     t.equal<u32>("float: rsqrt(1, 4) = 0.5", fpu::rsqrt_s(kOne, 0x4080'0000, st), kHalf);
     t.equal<u32>("float: rsqrt(3, 9) = 1", fpu::rsqrt_s(0x4040'0000, 0x4110'0000, st), kOne);
+    // Results recorded on consoles: ps2autotests cpu/ee_fpu, sqrt.expected (RSQRT) and arithmetic.expected (MAX, MIN).
+    struct Captured {
+        u32 fs, ft, result;
+    };
+    const Captured rsqrt_rows[] = {
+        {0x0000'0000, 0x8000'0000, 0x7FFF'FFFF}, {0x8000'0000, 0x0000'0000, 0xFFFF'FFFF},
+        {0x8000'0000, 0x8000'0000, 0xFFFF'FFFF}, {0x0000'0000, 0x3F80'0000, 0x0000'0000},
+        {0x4000'0000, 0x4000'0000, 0x3FB5'04F3}, {0x4040'0000, 0x4040'0000, 0x3FDD'B3D7},
+        {0x7FFF'FFFF, 0x7FFF'FFFF, 0x5FB5'04F2}, {0xFFFF'FFFF, 0x7FFF'FFFF, 0xDFB5'04F2},
+        {0x7FFF'FFFF, 0x0000'0000, 0x7FFF'FFFF}, {0x0000'0000, 0x7FFF'FFFF, 0x0000'0000},
+        {0x7F80'0000, 0x7F80'0000, 0x5F80'0000}, {0xFF80'0000, 0x7F80'0000, 0xDF80'0000},
+        {0x40A0'0000, 0x41C8'0000, 0x3F80'0000}, {0x41C8'0000, 0x41C8'0000, 0x40A0'0000},
+        {0x3F80'0000, 0xBF80'0000, 0x3F80'0000}, {0x3FFF'FFFF, 0x3F80'0000, 0x3FFF'FFFF},
+        {0x7F80'0001, 0x3F80'0000, 0x7F80'0001}, {0x0000'0001, 0x3F80'0000, 0x0000'0000},
+        {0x3F80'0000, 0x3FFF'FFFF, 0x3F35'04F3}, {0x3F80'0000, 0x7F80'0001, 0x1F80'0000},
+        {0x3F80'0000, 0x0000'0001, 0x7FFF'FFFF}, {0x3F80'0000, 0xFFFF'FFFF, 0x1F35'04F3},
+        {0x0000'1337, 0xDEAD'BEEF, 0x0000'0000}};
+    for (const Captured& c : rsqrt_rows)
+        t.equal<u32>(std::format("float: captured rsqrt({:08x}, {:08x})", c.fs, c.ft), fpu::rsqrt_v(c.fs, c.ft),
+                     c.result);
+    const Captured max_rows[] = {
+        {0x0000'0000, 0x8000'0000, 0x0000'0000}, {0x8000'0000, 0x0000'0000, 0x0000'0000},
+        {0x8000'0000, 0x8000'0000, 0x8000'0000}, {0x7FFF'FFFF, 0xFFFF'FFFF, 0x7FFF'FFFF},
+        {0xFFFF'FFFF, 0xFFFF'FFFF, 0xFFFF'FFFF}, {0x0000'0000, 0x7F80'0000, 0x7F80'0000},
+        {0xFF80'0000, 0x7F80'0000, 0x7F80'0000}, {0x3F80'0000, 0xBF80'0000, 0x3F80'0000},
+        {0x7F80'0001, 0x3F80'0000, 0x7F80'0001}, {0x0000'0001, 0x3F80'0000, 0x3F80'0000},
+        {0xFFFF'FFFF, 0x3F80'0000, 0x3F80'0000}, {0x0000'1337, 0xDEAD'BEEF, 0x0000'1337}};
+    for (const Captured& c : max_rows)
+        t.equal<u32>(std::format("float: captured max({:08x}, {:08x})", c.fs, c.ft), fpu::max_v(c.fs, c.ft), c.result);
+    const Captured min_rows[] = {
+        {0x0000'0000, 0x8000'0000, 0x8000'0000}, {0x8000'0000, 0x0000'0000, 0x8000'0000},
+        {0x7FFF'FFFF, 0x7FFF'FFFF, 0x7FFF'FFFF}, {0x7FFF'FFFF, 0xFFFF'FFFF, 0xFFFF'FFFF},
+        {0x0000'0000, 0x7F80'0000, 0x0000'0000}, {0xFF80'0000, 0x7F80'0000, 0xFF80'0000},
+        {0x3F80'0000, 0xBF80'0000, 0xBF80'0000}, {0x7F80'0001, 0x3F80'0000, 0x3F80'0000},
+        {0x0000'0001, 0x3F80'0000, 0x0000'0001}, {0x3F80'0000, 0x0000'0001, 0x0000'0001},
+        {0xFFFF'FFFF, 0x3F80'0000, 0xFFFF'FFFF}, {0x0000'1337, 0xDEAD'BEEF, 0xDEAD'BEEF}};
+    for (const Captured& c : min_rows)
+        t.equal<u32>(std::format("float: captured min({:08x}, {:08x})", c.fs, c.ft), fpu::min_v(c.fs, c.ft), c.result);
     // The product is rounded before the add (DESIGN.txt section 2): (1+2^-23)^2 is truncated to 1 + 2^-22,
     // so adding -(1 + 2^-22) leaves exactly zero. A fused multiply-add would leave 2^-46.
     t.equal<u32>("float: madd.s does not fuse", fpu::madd_s(0xBF80'0002, 0x3F80'0001, 0x3F80'0001, st), 0);
@@ -434,6 +472,12 @@ void test_float(Cases& t) {
     st = 0;
     t("float: rsqrt of two exponent-zero operands raises invalid",
       fpu::rsqrt_s(0x007FFFFF, 0x007FFFFF, st) == kMax && st == (fpu::fcr31::I | fpu::fcr31::SI));
+    // The flags of a negative radicand as an SCPH-75001 reports them (PCSX2 pull request 15228).
+    st = 0;
+    t("float: rsqrt(1, -1) = 1 raises invalid only",
+      fpu::rsqrt_s(kOne, kMinusOne, st) == kOne && st == (fpu::fcr31::I | fpu::fcr31::SI));
+    st = 0;
+    t("float: rsqrt(-1, 1) = -1 raises nothing", fpu::rsqrt_s(kMinusOne, kOne, st) == kMinusOne && st == 0);
     st = 0;
     t("float: rsqrt with a negative-zero divisor raises invalid and divide by zero",
       fpu::rsqrt_s(kOne, 0x80000000, st) == kMax &&
@@ -544,6 +588,10 @@ void test_vu0(Cases& t) {
     t("vu0: vsqrt clears D and I", c.vu_q == kTwo && (c.vu_status & 0x30) == 0);
     vu0::vsqrt(c, 0xC080'0000);
     t("vu0: vsqrt of a negative number sets I", c.vu_q == kTwo && (c.vu_status & 0x10) != 0);
+    context_reset(c);
+    vu0::vrsqrt(c, kOne, kMinusOne);  // the same SCPH-75001 capture as the FPU's RSQRT flags
+    t("vu0: vrsqrt(1, -1) = 1 sets I and IS only", c.vu_q == kOne && c.vu_status == 0x410,
+      std::format("status 0x{:x}", c.vu_status));
     // CFC2 and CTC2.
     context_reset(c);
     vu0::ctc2(c, 21, 0x3F80'0000, 0);
@@ -602,6 +650,13 @@ void test_runtime(Cases& t) {
     t("runtime: a call to an unverified target stops with UnknownIndirectTarget",
       miss && miss->reason == StopReason::UnknownIndirectTarget && miss->arg0 == 0x0010'0004 &&
           miss->pc == 0x0010'0020);
+    // Every stop raised from guest code names the function its pc is in, in the report too.
+    const auto unaligned = stopped([] { lw(0x1002, 0x0010'0014); });
+    t("runtime: a stop names the function that holds its pc",
+      miss && miss->function == 0x0010'0010 && unaligned && unaligned->function == 0x0010'0010 &&
+          stop_report_json(*unaligned).find("\"function\": \"0x00100010\"") != std::string::npos);
+    const auto outside = stopped([] { lw(0x1002, 0x000F'FFFC); });
+    t("runtime: a stop below the first function names none", outside && outside->function == 0);
     set_function_table(nullptr, 0);
     t("runtime: an empty function table rejects every address", !lookup_function(0) && !function_containing(1));
     set_function_table(prior_table, prior_count);

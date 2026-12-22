@@ -159,6 +159,7 @@ struct GsState {
     bool tcc = true;           // texture colour component: RGBA (1) or RGB (0)
     u8 wrap_s = 0, wrap_t = 0; // CLAMP.WMS/WMT: REPEAT 0, CLAMP 1, REGION_CLAMP 2, REGION_REPEAT 3
     u16 region[4] = {};        // MINU, MAXU, MINV, MAXV
+    bool clamp_override = false; // rw_state only: the game sent CLAMP_1 past the driver's image (G-RW-CLAMP)
     bool bilinear = false;
     u8 mip_levels = 1;
     u8 mip_filter = 0; // 0 uses level zero, 1 selects the nearest level, 2 blends adjacent levels
@@ -225,11 +226,12 @@ struct MeshTransform {
     float projection = 1; // RwCamera::projectionType: 1 perspective, 2 parallel
     float lit = 0;        // 1: the lights below are applied (the geometry is lit and has normals)
     float colour_scale[4] = {1, 1, 1, 1}; // the material colour (0 to 1) every vertex colour is multiplied by
-    float normal_matrix[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // the LTM's right, up and at rows (w unused)
+    // The inverse LTM's transpose times s (V-PS2ALL-LIGHT-SCALE), rows of 4 (w unused).
+    float normal_matrix[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     float ambient[4] = {0, 0, 0, 0};       // rgb: the ambient lights times the surface's ambient; w: directional lights
-    float light_direction[4][4] = {};      // xyz: the world direction each directional light travels
+    float light_direction[4][4] = {};      // xyz: the direction each directional light travels, as its frame has it
     float light_colour[4][4] = {};         // rgb: its colour times the surface's diffuse coefficient
-    // x: the GS colour of 1.0 for this mesh, 128 when it is textured (the texture is modulated: 0x80 is 1.0) and 255 when it
+    // x: the GS colour of 1.0 for this mesh, 128.1 when it is textured (the texture is modulated: 0x80 is 1.0), 255 when it
     // is not (the bridge scales the material colour by 128 / 255 / 255 or by 1 / 255: V-PS2ALL-LIGHTING); y: 1 when the
     // draw is fogged (the vertex's F is computed, V-PS2ALL-FOG), z: the fog's end distance, w: its scale, so that
     // F = clamp((camera z - end) * scale, 0, 255) with scale = -255 / (end - RwCamera::fogPlane).

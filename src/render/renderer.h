@@ -32,6 +32,8 @@ public:
     virtual void idle(Renderer&) {}
     // How long the thread waits for a list before it calls idle() again; 0 calls it at once (idle() then paces itself).
     virtual u32 idle_interval_ms() const { return 8; }
+    // A list could not be drawn as asked: last_error(), when it is new. For the player to read; must not block.
+    virtual void failed(Renderer&, const std::string& message) { (void)message; }
     // The renderer is gone (its thread has ended): the device stays alive in the sink's own references.
     virtual void renderer_closed() {}
 };
@@ -144,7 +146,8 @@ public:
     // The statistics of the list `lag` lists back (0 the latest); the GPU time of a list is known a few lists later.
     FrameStats recent_stats(size_t lag) const;
 
-    std::vector<FrameStats> frame_stats() const; // after wait_idle()
+    // Every list's, in order, after wait_idle(). With a sink (play) only the last 64: a session has no end.
+    std::vector<FrameStats> frame_stats() const;
     std::vector<ScreenshotRecord> screenshots() const;
     // SHA-256 (as hex) of the displayed image (RGBA8, 4:3 at the buffer's width) at each present RendererOptions::
     // hash_frames named, in present order. After wait_idle().
@@ -153,7 +156,13 @@ public:
     void* thread_handle() const;
     // The process's use of the adapter's local video memory in bytes (0 when the adapter cannot say).
     u64 video_memory_in_use() const;
+    // What went wrong with the last list (empty after a good one), and the first thing that went wrong in the run, which
+    // stays: a headless run that has one did not draw what it was asked to.
     std::string last_error() const;
+    std::string first_error() const;
+    // The device is gone (a driver update, a reset). Nothing is drawn any more, and a new renderer needs a new device. Any
+    // thread.
+    bool device_lost() const;
     // Totals over every frame so far.
     FrameStats totals() const;
 

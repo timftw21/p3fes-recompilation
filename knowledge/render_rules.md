@@ -29,6 +29,16 @@ record the list, `vu1_programs.md` the microprograms' place.
   its own list would deadlock the render thread. GPU timings remain pending
   until all three queries are available, following the
   [Direct3D GetData contract](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-getdata).
+- **R-ERRORS** (own choice) A failure costs as little of the picture as it can. When a list cannot be drawn to its end,
+  its remaining create, upload and destroy commands still run, because the recorder does not send a texture twice.
+  Without the video memory for MSAA's samples the list is drawn without MSAA, and without the memory for a new internal
+  resolution the targets keep the old one. Neither is tried again until the player asks for something else.
+  `last_error()` is the last list's and clears with a good one. `first_error()` stays, for headless runs. A frame sink
+  hears of each new message (`FrameSink::failed`). `GetDeviceRemovedReason` is asked after every list and failed
+  readback. Once it says the device is gone, `device_lost()` is set, nothing more is drawn, and a new renderer refuses
+  that device: drawing needs a [new
+  one](https://learn.microsoft.com/en-us/windows/uwp/gaming/handling-device-lost-scenarios). With a sink the renderer
+  keeps the statistics of the last 64 lists only.
 - **R-FORMATS** The renderer keeps a frame buffer and a depth buffer as `R32_UINT` textures
   holding the GS's own 32-bit words (R in the low byte, A in the high byte;
   Z as the integer the GS keeps) and does the whole pixel pipeline in the
@@ -68,9 +78,14 @@ record the list, `vu1_programs.md` the microprograms' place.
   (the GS's provoking vertex), so the renderer copies it into the other two.
 - **R-POINT-LINE** A point covers the nearest pixel centre. Lines use D3D's aliased line
   rasterizer with the GS pixel-centre offset. Exact diagonal line ties remain unverified.
-- **R-COLOUR-ROUND** An interpolated colour, alpha and fog value is rounded
-  to the nearest integer. The GS probably truncates its 9.4 fixed-point
-  interpolants: a gradient can be one level off. UNVERIFIED.
+- **R-COLOUR-ROUND** Of an interpolated colour, alpha or fog value the integer part counts. In the reconstructed GS
+  model the vertex's integer gets ten zero fraction bits
+  ([setup](https://github.com/aap/libgpu2/blob/master/src/pcalc.c)) and the texture stage drops the fraction
+  ([ClampC](https://github.com/aap/libgpu2/blob/master/src/txm.c)). A [comparison with a
+  devkit](https://github.com/aap/libgpu2/blob/master/doc/HARDWARE.md) found 51 of 85 frames identical and the rest
+  different in the lowest bits. The shader adds a 64th before truncating, which only absorbs the GPU's interpolation
+  error on a constant. The GS also truncates the slopes, so a gradient can still end one level apart. `run --selftest
+  render` checks rising and falling gradients.
 
 ## The pixel pipeline (src/render/shaders/gs.hlsl; model in src/render/gs.h)
 
@@ -149,9 +164,9 @@ rest.
 - **R-DATE** A CT32 or CT16 fragment passes when the stored alpha MSB matches DATM.
   Every CT24 fragment passes the destination-alpha test. A CT24 write preserves the high byte of its word.
 - **R-ZTEST** ZTST: NEVER, ALWAYS, GEQUAL (z >= buffer), GREATER (z > buffer).
-  TEST.ZTE = 0 is treated as ALWAYS (UNVERIFIED: the GS manual says a clear
-  ZTE must not be used, and the library's own environments never clear it).
-  ZBUF.ZMSK stops the depth write. A 16- or 24-bit depth buffer saturates incoming Z to its
+  TEST.ZTE = 0 passes every fragment and writes no depth, as in the GS model below (UNVERIFIED on a console: the manual
+  says a clear ZTE must not be used, and no draw of the game seen has one). The renderer's own clears write their exact
+  depth without a test. ZBUF.ZMSK stops the depth write. A 16- or 24-bit depth buffer saturates incoming Z to its
   maximum before comparison and write. A Z24 read ignores the high byte and a Z24 write preserves it.
   A draw with no depth target (`depth` = 0) skips the depth test and depth write.
   [Depth test in the reconstructed GS model](https://github.com/aap/libgpu2/blob/master/src/memif.c)
@@ -170,7 +185,9 @@ rest.
   colour in the 8-bit range (c & 0xF8) and alpha 0 or 0x80. The GS packs the
   five-bit values in 16 bits. The renderer stores the expanded values. With DTHE enabled the pixel
   selects a signed DIMX offset by its window coordinates before clamping and quantisation.
-  No game call that sets a nonzero matrix has been verified.
+  The matrix is the RenderWare driver's, 0x6071243571603524, and DTHE is on for
+  a camera on a 16-bit raster: the screen dissolve (`graphics_bindings.md`
+  G-RW-DITHER).
 - **R-DEPTH-BITS** PSMZ32 keeps 32 bits, PSMZ24 24 and PSMZ16(S) 16; the
   depth word is stored as an integer in the frame's `R32_UINT` texture.
 
@@ -185,8 +202,8 @@ rest.
   (the same buffer shown a line lower at half alpha, an interlace flicker
   filter) is not blended and no field combing is reproduced (DESIGN.txt
   section 4: output is progressive). UNVERIFIED: a reference video will show
-  whether the missing vertical blur is visible. Pillarboxing for a wider
-  window and the DXGI swap chain are step 5.
+  whether the missing vertical blur is visible. In play the image goes into the largest centred rectangle of the window
+  with its shape, black around it (`src/ui/presenter.cpp`, the swap chain in `src/ui/swapchain.cpp`).
 
 ## Reinterpretations
 

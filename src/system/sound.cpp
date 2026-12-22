@@ -23,7 +23,9 @@ using cpu::Context;
 namespace {
 
 // The kit's error codes (knowledge/iop_services.md S-KIT-ERRORS; read from the IOP modules' code, not from a console).
-constexpr s32 kNoSlot = -101, kBadParameter = -102, kNotLoaded = -201, kInUse = -202, kBadCommand = -310;
+constexpr s32 kNoSlot = -101, kBadParameter = -102, kNotLoaded = -201, kInUse = -202, kNotSelected = -302,
+              kNotPlaying = -304, kBadCommand = -310, kNoSequences = -402;
+constexpr u32 kTrackStarted = 0x80000; // KitTrack::flags, as SKSESQ keeps it: a sequence has been started
 constexpr u32 kSpu2Size = 2u << 20;
 
 // The IOP's own name for a missing argument: -1 means "allocate".
@@ -145,6 +147,7 @@ void sk_voice_trans(Context& c) {
         stop_iop(c, "SKSOUND voice transfer", 0x8000'0701u, 0x90F0,
                  std::format("IOP 0x{:x} to sound memory 0x{:x}, {} bytes: out of range", iop, spu2, size));
     tick(); // render the preceding interval before replacing any samples
+    audio().mixer.kill_range(now_samples(), spu2, spu2 + size);
     audio::upload_sound(s.spu2_ram, spu2, {services_.iop.data(iop), size});
     ++s.voice_trans_calls;
     s.voice_trans_bytes += size;
@@ -187,7 +190,7 @@ void hsyn_create(Context& c) {
             kit.bank_bd(static_cast<u32>(index), p4, p5);
         }
         ++s.banks_created;
-        return set_result(c, index);
+        return set_result(c, type == 2 ? 0 : index);
     }
     if (type == 5) { // an entry that plays a bank
         s32 track = allocate_request(id) ? first_free(s.tracks, 3, 0) : static_cast<s32>(id);
@@ -213,7 +216,7 @@ void hsyn_delete(Context& c) {
         if (id >= s.tracks.size()) return set_result(c, kNoSlot);
         if (!(s.tracks[id].flags & 2)) return set_result(c, kNotLoaded);
         tick();
-        audio().kit.stop_track(id, now_samples());
+        audio().kit.detach(id);
         s.tracks[id].flags &= ~2u;
         return set_result(c, 0);
     }
@@ -254,6 +257,7 @@ void sesq_create(Context& c) {
         if (t.flags & 1) return set_result(c, kInUse);
         if (p2 >= s.sequence_data.size()) return set_result(c, kNoSlot);
         if (!(s.sequence_data[p2].flags & 1)) return set_result(c, kNotLoaded);
+        if (audio().kit.data(p2)->se_sets.empty()) return set_result(c, kNoSequences); // MIDI data is SKMIDI's
         t.flags |= 1;
         t.kind = 10;
         t.data = p2;
@@ -279,8 +283,8 @@ void sesq_delete(Context& c) {
         if (id >= s.tracks.size()) return set_result(c, kNoSlot);
         if (!(s.tracks[id].flags & 1)) return set_result(c, kNotLoaded);
         tick();
-        audio().kit.stop_track(id, now_samples());
-        s.tracks[id].flags &= ~1u;
+        audio().kit.detach(id);
+        s.tracks[id].flags &= ~(kTrackStarted | 1);
         return set_result(c, 0);
     }
     set_result(c, kBadCommand);
@@ -288,50 +292,52 @@ void sesq_delete(Context& c) {
 
 // W7 (0x0051df58) SKSESQ control(player, op, kind, p3, p4): op 0 and 7 start a sequence (p3 the set, p4 the
 // sequence in it; the handle comes back and is released when the sequence ends), op 2 stops the sequence whose
-// handle is p3.
+// handle is p3. The kit then frees the handle a second time, so a stop that worked answers -302.
 void sesq_ctl(Context& c) {
     SoundState& s = sound();
     ++s.kit_calls;
     const u32 player = arg32(c, 0), op = arg32(c, 1), kind = arg32(c, 2);
     if (kind != 10) return set_result(c, 0);
     if (player >= s.tracks.size()) return set_result(c, kNoSlot);
-    const KitTrack& track = s.tracks[player];
+    KitTrack& track = s.tracks[player];
     if ((track.flags & 3) != 3) return set_result(c, kNotLoaded);
     tick();
     if (op == 0 || op == 7) {
         if ((s.banks[track.bank].flags & 3) != 3 || !(s.sequence_data[track.data].flags & 1))
             return set_result(c, kNotLoaded);
-        const u32 handle = s.sequence_handle_counter++ & 31;
-        audio().kit.start(handle, player, track.bank, track.data, arg32(c, 3) & 0xFFFF, arg32(c, 4) & 0xFFFF,
-                          now_samples());
+        // The next handle of the player no sequence plays under; the counter moves on even when the start fails.
+        audio::SoundKit& kit = audio().kit;
+        const s32 handle = kit.free_handle(player, s.sequence_handle_counter);
+        if (handle < 0) return set_result(c, kBadParameter);
+        s.sequence_handle_counter = static_cast<u32>(handle) + 1;
+        if (!kit.start(static_cast<u32>(handle), player, track.bank, track.data, arg32(c, 3) & 0xFF, arg32(c, 4) & 0xFF,
+                       now_samples()))
+            return set_result(c, kBadParameter);
+        track.flags |= kTrackStarted;
         ++s.sequences_started;
-        return set_result(c, static_cast<s32>(handle));
+        return set_result(c, handle);
     }
     if (op == 2) {
-        const u32 handle = arg32(c, 3);
-        if (!audio().kit.active(handle, player)) return set_result(c, kBadParameter);
-        audio().kit.stop(handle, now_samples());
+        if (!(track.flags & kTrackStarted)) return set_result(c, kBadParameter);
+        if (!audio().kit.stop(arg32(c, 3), player, now_samples())) return set_result(c, kNotPlaying);
         ++s.sequences_stopped;
-        return set_result(c, 0);
+        return set_result(c, kNotSelected);
     }
     set_result(c, kBadCommand);
 }
 
-// W8 (0x0051e028) SKSESQ query(player, selector, kind, handle): the game ignores every result. The status is the
-// sequencer's: selector 1 says whether the sequence `handle` is still playing, selector 0 how many are playing on the
-// player's track (knowledge/audio_rules.md A-KIT-QUERY, UNVERIFIED).
+// W8 (0x0051e028) SKSESQ query(player, selector, kind, handle): the game ignores every result. Selector 0 asks whether
+// the sequence `handle` plays, 1 whether its data has ended, 3 for its status word; -1 is a free handle, which a
+// sequence's becomes when it ends (knowledge/audio_rules.md A-KIT-STOP).
 void sesq_query(Context& c) {
     SoundState& s = sound();
     ++s.kit_calls;
     const u32 player = arg32(c, 0), selector = arg32(c, 1), kind = arg32(c, 2);
     if (kind != 10) return set_result(c, 0);
     tick();
-    switch (selector) {
-    case 0: return set_result(c, static_cast<s32>(audio().kit.active_on_track(player)));
-    case 1: return set_result(c, audio().kit.active(arg32(c, 3), player) ? 1 : 0);
-    case 3: return set_result(c, 0);
-    default: return set_result(c, kBadCommand);
-    }
+    if (selector != 0 && selector != 1 && selector != 3) return set_result(c, kBadCommand);
+    if (!audio().kit.active(arg32(c, 3), player)) return set_result(c, -1);
+    set_result(c, selector == 0 ? 1 : selector == 1 ? 0 : 0x103);
 }
 
 } // namespace natives

@@ -57,7 +57,7 @@ bool control_down(const Binding& b, const Snapshot& s) {
             s.buttons.test(static_cast<size_t>(b.button)))
             return true;
         if (b.trigger_axis >= 0 && b.trigger_axis < sdl::kAxisCount &&
-            s.axes[static_cast<size_t>(b.trigger_axis)] > 16384)
+            s.axes[static_cast<size_t>(b.trigger_axis)] > kTriggerPull)
             return true;
     }
     return false;
@@ -138,6 +138,11 @@ PadFrame compute_frame(const Bindings& bindings, const Snapshot& snapshot, float
     return f;
 }
 
+void withhold_held(PadFrame& f, u16& held) {
+    held &= f.buttons;
+    f.buttons &= static_cast<u16>(~held);
+}
+
 u64 pack_frame(const PadFrame& f) {
     return static_cast<u64>(f.buttons) | static_cast<u64>(f.axes[0]) << 16 | static_cast<u64>(f.axes[1]) << 24 |
            static_cast<u64>(f.axes[2]) << 32 | static_cast<u64>(f.axes[3]) << 40;
@@ -176,6 +181,23 @@ Control assign_button(Bindings& b, Control control, int button) {
     b.controls[index_of(control)].button = button;
     b.controls[index_of(control)].trigger_axis = -1; // a button replaces a trigger
     return taken;
+}
+
+Control assign_trigger(Bindings& b, Control control, int axis) {
+    Control taken = Control::Count;
+    for (size_t i = 0; i < kControlCount; ++i)
+        if (i != index_of(control) && axis >= 0 && b.controls[i].trigger_axis == axis) {
+            b.controls[i].trigger_axis = -1;
+            taken = static_cast<Control>(i);
+        }
+    b.controls[index_of(control)].trigger_axis = axis;
+    b.controls[index_of(control)].button = -1; // a trigger replaces a button
+    return taken;
+}
+
+bool reserved_key(int scancode) {
+    return scancode == sdl::kEscape || scancode == sdl::kF1 || scancode == sdl::kF3 || scancode == sdl::kF9 ||
+           scancode == sdl::kF10 || scancode == sdl::kF11;
 }
 
 void clear_key(Bindings& b, Control control) { b.controls[index_of(control)].key = 0; }
@@ -254,8 +276,8 @@ Rumble rumble_from_actuators(const u8 align[6], const u8 actuator[6], float stre
     strength = std::clamp(strength, 0.0f, 1.0f);
     Rumble r;
     for (size_t i = 0; i < 6; ++i) {
-        if (align[i] == 0) { // the small motor is on or off
-            if (actuator[i]) r.small_motor = static_cast<u16>(std::lround(65535.0f * strength));
+        if (align[i] == 0) { // the small motor is on or off: bit 0 of its byte
+            if (actuator[i] & 1) r.small_motor = static_cast<u16>(std::lround(65535.0f * strength));
         } else if (align[i] == 1) { // the large motor runs at 0-255
             r.large_motor = static_cast<u16>(std::lround(actuator[i] * 257.0f * strength));
         }

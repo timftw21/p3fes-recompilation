@@ -32,6 +32,10 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
         packages->patches.apply_data(arena.host(0), true);
     }
     kernel_options.gp = image.gp();
+    // Play, whose memory card times are the host's too: a different random seed at every start, as on the console.
+    if (options.services.host_clock)
+        kernel_options.timer_boot_ticks = static_cast<u32>(
+            (std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(108)) & 0xFFFF);
     Kernel kernel(kernel_options);
     kernel.entry_address = image.entry();
 

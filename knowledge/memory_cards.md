@@ -29,10 +29,22 @@ and is only recalled is UNVERIFIED until a real .psu or card image is read.
   the overlay use the same accounting. The root uses one cluster on an
   empty card. See S-MC2-ACCOUNTING in `iop_services.md`.
 - **M-WRITE** Each write stages a replacement beside the card on the same
-  volume. A file write preserves its creation time. A save import credits
+  volume. The new file's data is flushed to the disk before the rename:
+  the rename could outlive a power cut that loses
+  [cached data](https://learn.microsoft.com/windows/win32/fileio/file-caching).
+  A file write preserves its creation time. A save import credits
   the space occupied by the previous save and finishes writing the new save
   before moving the old one. A failed rename restores the previous save or
-  reports the path where its backup can be recovered.
+  reports the path where its backup can be recovered. A delete moves the
+  save out of the card in one step first, so a file in use by another
+  program leaves the save whole. chosen.
+- **M-RECOVER** The staging folder is `.p3fes-card-<process id>-<start time>-<n>`
+  beside the slots; a replaced save waits in it as
+  `previous/<slot>/<save>` until `new` has taken its place. When play opens
+  the cards, the folders of programs that have ended are cleaned up. A folder
+  that still holds `new` was cut short: its previous save goes back to the
+  slot, or stays in the folder when the slot has a save of that name. The
+  folder of a running program (same id and start time) is left alone. chosen.
 - **M-CHANGED** Importing or deleting a save marks each socket on the affected
   slot for revalidation on its next `GetInfo`.
 - **M-TIME** In play, `Stat` converts the entry's creation and modification
@@ -65,8 +77,11 @@ The format of uLaunchELF, mymc and the EMS tools: one save in one file.
   counted from the start of the data. The entry's length is the file's
   exact size. [EMS archive layout](https://www.ps2savetools.com/documents/ps2-save-game-format-for-ems-adapter-psu/)
 - **M-PSU-TIME** A time is reserved byte, second, minute, hour, day, month
-  and a 16-bit year (sceMcStDateTime). Export records creation and modification times for files and the save folder in UTC.
-  Import restores both timestamps when the archive supplies valid dates.
+  and a 16-bit year (sceMcStDateTime), in Japan time (UTC+9) whatever zone the
+  console is set to ([Time of Day](https://www.ps2savetools.com/ps2memcardformat.html);
+  mymc converts the same way). Export writes the creation and modification times
+  of the files and the save folder so, and import turns them back into the
+  files' own times when the archive supplies valid dates.
 - **M-PSU-IMPORT** Import accepts what export writes and what the public
   tools write as far as the rules above go: it reads the directory entry's
   count, skips "." and "..", takes every entry with the file bit, and
@@ -116,9 +131,17 @@ hand. The selftest checks only that what is written reads back.
   directory's cluster (+0x3C, relative to the area), the backup blocks 1023
   and 1022 (+0x40, +0x44), the indirect FAT cluster list (32 words at +0x50:
   8), the bad block list (32 words at +0xD0: -1), card type 2 (+0x150) and
-  flags 0x52 (+0x151). Import checks the page and cluster sizes, the cluster
+  flags 0x2B (+0x151: bit 0x01 ECC, 0x08 bad blocks listed; 0x10, erased
+  blocks read as zeros, is clear), as mymc writes them and PCSX2's card
+  reports them. Import checks the page and cluster sizes, the cluster
   count and the area's bounds and reads whatever list of FAT clusters the
-  card names; export writes this layout, with erased clusters as zeros.
+  card names; export writes this layout, with unused clusters as zeros.
+- **M-RAW-BACKUP** Backup block 2 (block 1022) is erased to ones, spare bytes
+  included. A console that finds it otherwise takes the last write for cut
+  short and copies backup block 1 over the erase block its first word names,
+  so zeros there would cost the card its superblock. Source: the format page
+  and [PS2SDK's mcman](https://github.com/ps2dev/ps2sdk/blob/master/iop/memorycard/mcman/src/main.c)
+  (`mcman_checkBackupBlocks`). UNVERIFIED on a console.
 - **M-RAW-FAT** The FAT has a 32-bit entry per allocatable cluster (relative
   to the area): bit 31 set when in use, the next cluster in the low 31 bits,
   0xFFFFFFFF at the end of a chain, 0x7FFFFFFF when free. Entry k is word
@@ -132,7 +155,8 @@ hand. The selftest checks only that what is written reads back.
   without bit 0x8000 is deleted and skipped. An empty file's cluster is
   0xFFFFFFFF.
 - **M-RAW-IMPORT** Import adds every save in the root to the slot, replacing
-  one of the same name, as a .psu import does (M-PSU-IMPORT's name and size
+  one of the same name once the player has confirmed it, as a .psu import does
+  (M-PSU-IMPORT's name and size
   rules apply). A file in the root, a save holding a folder or a name a card
   folder cannot hold is left out and named in the message. Export writes all
   of a slot's saves, with ECC, in name order, clusters allocated in order;

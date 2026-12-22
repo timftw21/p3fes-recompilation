@@ -291,11 +291,15 @@ int3 limit3(int3 v)
     return ((g_flags & F_CLAMP) != 0u) ? clamp(v, 0, 255) : (v & 255);
 }
 
+// The GS keeps the integer part of an interpolated colour, alpha or fog value (R-COLOUR-ROUND). The 64th only absorbs the
+// GPU's interpolation error, so that a constant stays what it is.
+int4 interpolated(float4 v) { return int4(clamp(v + 1.0 / 64.0, 0.0, 255.0)); }
+
 int4 shade_pixel(PSIn i, bool scaled, bool enhanced)
 {
     uint2 p = uint2(i.pos.xy);
     float4 shade = ((g_flags & F_FLAT_MESH) != 0u) ? i.flat_col : i.col;
-    int4 cf = int4(clamp(shade + 0.5, 0.0, 255.0));
+    int4 cf = interpolated(shade);
     int4 c = cf;
 
     // Texture mapping: the texture function (TFX) and the texture colour component (TCC).
@@ -339,7 +343,7 @@ int4 shade_pixel(PSIn i, bool scaled, bool enhanced)
 
     // The GS uses a denominator of 256 (R-FOG).
     if ((g_flags & F_FOG) != 0u) {
-        int f = int(clamp(i.zqf.z + 0.5, 0.0, 255.0));
+        int f = interpolated(i.zqf.z).x;
         int3 fogcol = int3(int(g_fogcol & 255u), int((g_fogcol >> 8) & 255u), int((g_fogcol >> 16) & 255u));
         c.xyz = (f * c.xyz + (256 - f) * fogcol) >> 8;
     }

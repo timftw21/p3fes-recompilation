@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "install/install.h"
@@ -54,6 +55,13 @@ struct CardJob {
     int slot = 0;
     std::string folder;
     fs::path file;
+    bool replace = false; // the player agreed to lose the saves of the same names (ImportFile, ImportImageFile)
+};
+
+// An import that would replace saves: the overlay asks `text`, and posts `job` when the player agrees.
+struct CardQuestion {
+    CardJob job;
+    std::string text;
 };
 
 struct AppOptions {
@@ -114,6 +122,9 @@ public:
     const std::vector<std::string>& audio_devices() const { return audio_devices_; }
     const std::vector<memcard::SaveInfo>& saves(int slot) const { return saves_[static_cast<size_t>(slot)]; }
     const std::string& card_message() const { return card_message_; }
+    // True once for each question; it stays in card_question().
+    bool take_card_question() { return std::exchange(card_question_new_, false); }
+    const CardQuestion& card_question() const { return card_question_; }
     fs::path memcards_directory() const { return user_ / "memcards"; }
     fs::path settings_file() const { return user_ / "settings.json"; }
     const fs::path& root() const { return paths_.root; }
@@ -175,6 +186,7 @@ private:
     fs::path user_;
     std::mutex mutex_;
     Settings settings_, saved_settings_;
+    bool settings_unread_ = false; // settings.json could not be read: it is set aside before the first save
     std::vector<mods::Package> packages_;
     mods::Result active_mods_;
     fs::path mod_module_;
@@ -185,6 +197,8 @@ private:
     bool display_applied_ = false;
     SDL_Window* window_ = nullptr;
     u64 last_mouse_activity_ms_ = 0;
+    bool pad_neutral_ = false; // the last frame stored was the neutral one of the settings
+    u16 pad_held_ = 0;         // what was down when they closed (input::withhold_held)
     std::atomic<u32> pixel_w_{0}, pixel_h_{0};
     std::atomic<bool> vsync_{true};
     std::atomic<u32> render_scale_{1};
@@ -211,6 +225,8 @@ private:
     std::vector<std::string> monitors_, audio_devices_;
     std::array<std::vector<memcard::SaveInfo>, memcard::kSlots> saves_;
     std::string card_message_;
+    CardQuestion card_question_;
+    bool card_question_new_ = false;
     std::mutex jobs_mutex_;
     std::deque<CardJob> jobs_;
     bool audio_ok_ = false;

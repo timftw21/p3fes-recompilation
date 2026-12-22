@@ -100,7 +100,8 @@ inline DrawConstants make_constants(const graphics::GsState& s, const TextureInf
     if (s.dest_alpha_test) f |= flag::DestAlphaTest;
     if (s.dest_alpha_method) f |= flag::DestAlphaOne;
     if (s.depth_test) f |= flag::DepthTest;
-    if (!s.depth_mask) f |= flag::DepthWrite;
+    // Without TEST.ZTE the GS writes no depth either; the renderer's own clears give an exact depth instead (R-ZTEST).
+    if (!s.depth_mask && (s.depth_test || s.exact_depth)) f |= flag::DepthWrite;
     if (s.colour_clamp) f |= flag::Clamp;
     if (s.alpha_blend_per_pixel) f |= flag::PerPixelAlpha;
     if (s.fba) f |= flag::ForceAlpha;

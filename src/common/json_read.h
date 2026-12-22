@@ -1,6 +1,7 @@
 #pragma once
-// A small JSON reader for the files people edit by hand (the reference catalogue, input scripts): RFC 8259 text
-// into a tree. Numbers are doubles; the order of an object's members is kept.
+// A small JSON reader for the files people edit by hand (settings, table patches, the reference catalogue): RFC 8259
+// text into a tree. Numbers are doubles; the order of an object's members is kept. Two things pass that the RFC does
+// not allow, so that a hand-edited settings file still loads: numbers such as 01 and 1., and text that is not UTF-8.
 
 #include <string>
 #include <string_view>

@@ -118,6 +118,10 @@ void mc2_open_cards(Services& s) {
             fs::create_directories(m.folder[i], ec);
             m.present[i] = m.formatted[i] = !ec && !memcard::linked_entry(m.folder[i]);
         }
+        // Before the game runs, so waiting for a card job of the overlay holds nothing up.
+        std::unique_lock<std::mutex> card_lock;
+        if (s.pad.live) card_lock = std::unique_lock(s.pad.live->cards);
+        memcard::recover_saves(s.options.card_directory);
         return;
     }
     // The seed can be anywhere, including above the requested scratch path.

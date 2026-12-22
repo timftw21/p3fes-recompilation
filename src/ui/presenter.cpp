@@ -58,6 +58,37 @@ bool Presenter::make_resources() {
     return true;
 }
 
+// A lost device stays lost: DXGI refuses each present from then on, and the renderer cannot draw or make anything.
+bool Presenter::device_works() {
+    if (lost_.load()) return false;
+    const HRESULT reason = device_->GetDeviceRemovedReason();
+    if (reason == S_OK) return true;
+    switch (reason) {
+    case DXGI_ERROR_DEVICE_HUNG:
+    case DXGI_ERROR_DEVICE_RESET: error_ = "the graphics device stopped responding and was reset"; break;
+    case DXGI_ERROR_DEVICE_REMOVED: error_ = "the graphics device was removed or its driver was updated"; break;
+    default:
+        error_ = std::format("the graphics driver failed (HRESULT 0x{:08x})", static_cast<u32>(reason));
+        break;
+    }
+    lost_.store(true);
+    return false;
+}
+
+// Lets go of the lost device and all that was made on it, under App's lock, once no renderer draws on it. The window can
+// only take a new swap chain when the old one is destroyed, which the context puts off until it is flushed.
+void Presenter::drop_device() {
+    app_.overlay().shutdown();
+    context_->ClearState();
+    chain_.reset();
+    vs_.Reset(), ps_.Reset(), sampler_.Reset();
+    game_.Reset(), game_rtv_.Reset(), game_srv_.Reset();
+    context_->Flush();
+    context_.Reset();
+    device_.Reset();
+    lost_.store(false);
+}
+
 bool Presenter::ensure_game_texture(u32 w, u32 h) {
     if (game_ && game_w_ == w && game_h_ == h) return true;
     game_.Reset();
@@ -116,7 +147,7 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame, bool wait_fo
     HRESULT hr = S_OK;
     {
         std::unique_lock lock(app_.ui_mutex());
-        if (!device_) return;
+        if (!device_ || !device_works()) return;
         u32 pw = 0, ph = 0;
         app_.window_pixel_size(pw, ph);
         if (pw == 0 || ph == 0) return; // minimised
@@ -215,7 +246,10 @@ void Presenter::compose(render::Renderer* renderer, bool new_frame, bool wait_fo
         record_stats(*renderer, last_render_ms_.load(std::memory_order_relaxed));
     }
     composed_.fetch_add(1);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) error_ = "the graphics device was lost";
+    if (FAILED(hr)) {
+        std::lock_guard lock(app_.ui_mutex());
+        device_works();
+    }
 }
 
 bool Presenter::take_capture(std::vector<u8>& rgba, u32& width, u32& height) {
@@ -224,6 +258,13 @@ bool Presenter::take_capture(std::vector<u8>& rgba, u32& width, u32& height) {
     rgba = capture_rgba_;
     width = capture_w_, height = capture_h_;
     return true;
+}
+
+// The renderer could not draw a list as asked: the overlay says why. For a lost device it can say nothing any more, and
+// the SDL thread takes over (App::run_game_loop).
+void Presenter::failed(render::Renderer&, const std::string& message) {
+    std::lock_guard lock(app_.ui_mutex());
+    if (!device_ || device_works()) app_.toast(message);
 }
 
 void Presenter::before_list(render::Renderer& renderer, const graphics::DrawList& list) {
@@ -339,6 +380,7 @@ void* Presenter::lend_device() {
     next_frame_ns_ = next_overlay_ns_ = 0;
     paced_millihz_ = 0;
     stats_ = {};
+    if (device_ && !device_works()) drop_device();
     if (!device_) return nullptr;
     lent_.store(true);
     return device_.Get();

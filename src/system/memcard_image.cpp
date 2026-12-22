@@ -23,6 +23,7 @@ constexpr u32 kEntry = 512, kEntriesPerCluster = kCluster / kEntry, kFatPerClust
 // area from 41 (8,135 clusters including replacements) and two backup erase blocks at the end.
 constexpr u32 kIndirectCluster = 8, kFatFirstCluster = 9, kFatClusters = 32, kAllocOffset = 41;
 constexpr u32 kAllocEnd = kClusters - kAllocOffset - 2 * kPagesPerBlock / kPagesPerCluster;
+constexpr u32 kBackupBlock1 = kPages / kPagesPerBlock - 1, kBackupBlock2 = kBackupBlock1 - 1;
 constexpr u32 kChainEnd = 0xFFFF'FFFF, kFree = 0x7FFF'FFFF, kInUse = 0x8000'0000;
 constexpr u16 kModeDirectory = 0x8427, kModeDotDot = 0xA426, kModeFile = 0x8497;
 constexpr u16 kExists = 0x8000, kIsFile = 0x0010, kIsDirectory = 0x0020;
@@ -353,21 +354,28 @@ std::vector<u8> write_card_image(const std::vector<PsuSave>& saves, bool ecc, st
     put32(super + 0x34, kAllocOffset);
     put32(super + 0x38, kAllocEnd);
     put32(super + 0x3C, root);
-    put32(super + 0x40, kPages / kPagesPerBlock - 1); // the backup blocks: the last two erase blocks
-    put32(super + 0x44, kPages / kPagesPerBlock - 2);
+    put32(super + 0x40, kBackupBlock1);
+    put32(super + 0x44, kBackupBlock2);
     put32(super + 0x50, kIndirectCluster);
     for (u32 i = 0; i < 32; ++i) put32(super + 0xD0 + 4 * i, 0xFFFF'FFFF); // no bad blocks
     super[0x150] = 2;    // card type: PS2
-    super[0x151] = 0x52; // card flags: ECC kept in the spare area, bad blocks listed, erased blocks read as zeros
+    super[0x151] = 0x2B; // card flags as a card reports them: 0x01 ECC, 0x08 bad blocks listed, not 0x10 (erased is 0)
     for (u32 i = 0; i < kFatClusters; ++i) {
         put32(clusters.data() + size_t{kIndirectCluster} * kCluster + 4 * i, kFatFirstCluster + i);
         std::memcpy(clusters.data() + size_t{kFatFirstCluster + i} * kCluster, fat.data() + size_t{i} * kFatPerCluster,
                     kCluster);
     }
+    // Backup block 2 is erased, which is all ones, the spare bytes too. Anything else tells a console that a write was
+    // cut short, and it copies backup block 1 over the erase block named there: zeros would name the superblock's.
+    std::memset(clusters.data() + size_t{kBackupBlock2} * kPagesPerBlock * kPageData, 0xFF, kPagesPerBlock * kPageData);
     if (!ecc) return clusters;
     std::vector<u8> image(kCardImageBytes, 0);
     for (u32 p = 0; p < kPages; ++p) {
         u8* page = image.data() + size_t{p} * (kPageData + kSpare);
+        if (p / kPagesPerBlock == kBackupBlock2) {
+            std::memset(page, 0xFF, kPageData + kSpare);
+            continue;
+        }
         std::memcpy(page, clusters.data() + size_t{p} * kPageData, kPageData);
         for (u32 c = 0; c < 4; ++c) {
             const auto e = card_ecc(std::span<const u8, 128>(page + c * 128, 128));

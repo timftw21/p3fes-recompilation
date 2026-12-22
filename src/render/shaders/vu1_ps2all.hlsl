@@ -44,11 +44,11 @@ cbuffer Mesh : register(b1)
     float4 m_depth;      // z_scale, z_shift, near, far
     float4 m_raster;     // raster width, raster height, projection type (1 perspective, 2 parallel), lit (1: light it)
     float4 m_colour;     // the material colour as a factor
-    float4 m_normal[3];  // the atomic's LTM rows (right, up, at): a model-space normal to world space
+    float4 m_normal[3];  // takes a model-space normal to where its dot with a world light direction is the program's
     float4 m_ambient;    // rgb: the ambient lights times the surface's ambient coefficient; w: directional lights
     float4 m_light_dir[4]; // xyz: the world direction each directional light travels
     float4 m_light_col[4]; // rgb: its colour times the surface's diffuse coefficient
-    float4 m_unit;         // x: the GS colour of 1.0 (128 textured, 255 untextured); y: fogged; z: fog end; w: fog scale
+    float4 m_unit;         // x: the GS colour of 1.0 (128.1 textured, 255 untextured); y: fogged; z: fog end; w: fog scale
     float4 m_env[4];       // effect frame, coefficient and bump depth constants
     uint m_local_count, m_local_index, m_program, m_pass;
     float4 m_uv_basis, m_uv_offset;
@@ -120,6 +120,9 @@ struct VSInSkin
     float4 weights : BLENDWEIGHT;
 };
 
+// The bridges scale every material alpha by 0x3b011b50, 128.1 / 255 / 255 (0x0049cab0), where the vertex alpha is in 1 / 128.
+static const float ALPHA_UNIT = 128.1 / 128.0;
+
 // Each entry supplies constant projection and material operations. FXC removes
 // the other programs' arithmetic, including the whole light loop for particles.
 static const int BASE = 0, UV = 1, ENVIRONMENT = 2, BUMP = 3, UNLIT = 4, SPRITE = 5, ROTATED = 6;
@@ -164,7 +167,8 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v, bool parallel, int 
     // The fog (V-PS2ALL-FOG): RenderWare's linear fog from the camera's constants, F = (z - end) * -255 / (end - fogPlane),
     // 255 (no fog) up to the fog plane and 0 (the fog colour) at the end, which is the far plane unless the driver's own
     // fog distance replaces it.
-    float fog = m_unit.y != 0.0 ? clamp((p.z - m_unit.z) * m_unit.w, 0.0, 255.0) : v.fog;
+    // The programs truncate it to the GS's integer (FTOI4 and XYZF2's F).
+    float fog = m_unit.y != 0.0 ? trunc(clamp((p.z - m_unit.z) * m_unit.w, 0.0, 255.0)) : v.fog;
     o.zqf = float4(zgs, 1.0, fog, 0.0);
     o.st = 0.0;
     // 0x75b668 and 0x75d790 accumulate the translation first, then right
@@ -173,8 +177,8 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v, bool parallel, int 
     if (effect == UV)
         st = m_uv_offset.xy + m_uv_basis.xy * v.st.x + m_uv_basis.zw * v.st.y;
     o.mesh_uvz = float3(st, p.z);
-    // The colour the program gives the GS (V-PS2ALL-LIGHTING): the vertex colour as a factor (the prelit colour, white, or 0
-    // for a lit mesh without prelit colours) plus, for a lit mesh, the ambient lights and each directional light's colour
+    // The colour the program gives the GS (V-PS2ALL-LIGHTING): the vertex colour as a factor (the prelit colour, or 0
+    // without one) plus, for a lit mesh, the ambient lights and each directional light's colour
     // times the cosine between the normal and the way back to the light. The VU caps that sum at 255 (1.0 here)
     // before multiplying by the material colour and the GS unit. Alpha passes through unlit.
     float3 c = v.col.rgb / 128.0;
@@ -210,8 +214,8 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v, bool parallel, int 
             o.mesh_uvz.xy += ne.xy * (m_env[3].y * m_env[3].z * min(w - m_env[3].w, 0.0));
         }
     }
-    // The programs convert the colour with FTOI0, which truncates (the VU1 reference machine: 93% of vertices exact).
-    o.col = trunc(clamp(float4(lit, v.col.a * m_colour.a), 0.0, 255.0));
+    // The programs convert the colour with FTOI0, which truncates.
+    o.col = trunc(clamp(float4(lit, v.col.a * m_colour.a * ALPHA_UNIT), 0.0, 255.0));
     o.flat_col = o.col;
     o.zflat = float3(m_depth.x, parallel ? -2.0 : -1.0, m_depth.y);
     return o;

@@ -557,7 +557,9 @@ GeneratedFunction FunctionEmitter::run() {
                 "    camp_remaining = peek<s32>(ea(c.gpr[4].lo, 4)) + step * (1.f - g_frame_fraction);\n"
                 "    if (camp_remaining < 0.f) camp_remaining = 0.f;\n"
                 "}\n";
-    if (entry_ == 0x003b1360) text += "u32 glyph_alpha = 0;\n";
+    // A code patch or a jump can enter another copy of either function in the middle, where these start at rest.
+    else if (assembled.body.contains("camp_remaining")) text += "float camp_remaining = 0.f;\n";
+    if (assembled.body.contains("glyph_alpha")) text += "u32 glyph_alpha = 0;\n";
     if (entry_ == 0x0018b700)
         text += "if (g_frame_fraction) p3fes::system::motion::panel_clock(static_cast<u32>(c.gpr[4].lo));\n";
     // Footsteps, menu sound cues and the sprite file queue run once per committed tick.

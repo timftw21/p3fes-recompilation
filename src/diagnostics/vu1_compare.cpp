@@ -15,12 +15,18 @@ namespace {
 constexpr float kCell = 16.0f;   // grid cell: one pixel
 constexpr float kMatch = 16.0f;  // a match is within one pixel on each axis
 constexpr float kMatchQ = 0.005f; // ... and within 0.5% in q (the depth tells meshes at the same place apart)
+// The same place: within 1/16 pixel (and the truncation to it) and 0.05% in q.
+constexpr float kPlace = 1.5f, kPlaceQ = 0.0005f;
+constexpr float kMatchUv = 0.0001f, kMatchColour = 1.5f; // the same value: rounding apart, and one GS colour step
+constexpr float kSmallFace = 2.0f; // triangles below one pixel's area (twice it, in pixels) have no certain side
 
 size_t bucket(float diff) {
     const u32 d = static_cast<u32>(std::min(std::abs(diff), 255.0f) + 0.5f);
     if (d == 0) return 0;
     return std::min<size_t>(std::bit_width(d), 7); // 1, 2-3, 4-7, ..., 64+
 }
+
+bool near_in_q(float a, float b, float tolerance) { return std::abs(a - b) <= tolerance * std::max(std::abs(a), 1e-9f); }
 
 float word_float(u32 w) {
     float f;
@@ -108,7 +114,7 @@ void Compare::add_frame(const graphics::DrawList& source) {
             (void)ox, (void)oy;
             e.r = out[0], e.g = out[1], e.b = out[2], e.a = out[3];
             e.fog = render::vu1::ps2all_fog(t, sv.camera_z, v.fog);
-            e.q = sv.q;
+            e.q = sv.q, e.z = sv.z;
             e.mesh = mesh_number;
             e.camera_z = sv.camera_z, e.fogged = t.colour_unit[1] != 0.0f, e.fog_end = t.colour_unit[2], e.fog_scale = t.colour_unit[3];
             e.textured = state && state->textured;
@@ -117,6 +123,9 @@ void Compare::add_frame(const graphics::DrawList& source) {
             f.grid[cell(static_cast<s64>(std::floor(e.x16 / kCell)), static_cast<s64>(std::floor(e.y16 / kCell)))].push_back(index);
         }
         f.transforms.push_back(t);
+        f.culls.push_back(state ? state->mesh_cull : graphics::MeshCull::None);
+        auto& raster = f.rasters[t.program];
+        raster = {std::max(raster[0], t.raster_w), std::max(raster[1], t.raster_h)};
         ++mesh_number;
     }
     model_vertices_ += f.vertices.size();
@@ -129,7 +138,7 @@ const Compare::Expected* Compare::match(const GifVertex& v, float x, float y, co
     const s64 cx = static_cast<s64>(std::floor(x / kCell)), cy = static_cast<s64>(std::floor(y / kCell));
     const Expected* best = nullptr;
     const float qv = word_float(v.q);
-    const bool st = (kick.prim & 0x110) == 0x10 && qv != 0;
+    const bool st = (v.prim & 0x110) == 0x10 && qv != 0;
     const float u = st ? word_float(v.s) / qv : 0, t = st ? word_float(v.t) / qv : 0;
     for (s64 dx = -1; dx <= 1; ++dx)
         for (s64 dy = -1; dy <= 1; ++dy) {
@@ -146,12 +155,105 @@ const Compare::Expected* Compare::match(const GifVertex& v, float x, float y, co
                 // Within 1/16 pixel and 0.01% in q a vertex is at the same place (a seam: the same corner in two meshes),
                 // and then colour and ST distinguish the corners and the two MatFX passes.
                 const float uv = st && e.textured ? std::min(1.0f, std::abs(e.u - u) + std::abs(e.v - t)) : 0;
+                const float dr = std::abs(e.r - v.r), dg = std::abs(e.g - v.g), db = std::abs(e.b - v.b), da = std::abs(e.a - v.a);
+                // One that agrees in every value goes before any that does not (a small, distant figure has several vertices
+                // within a pixel).
+                const bool agrees = std::max({dr, dg, db, da}) < kMatchColour &&
+                                    (!st || !e.textured || std::max(std::abs(e.u - u), std::abs(e.v - t)) <= kMatchUv);
                 const float d = std::max(ex - 1.0f, 0.0f) + std::max(ey - 1.0f, 0.0f) + 1000.0f * std::max(dq - 1e-4f, 0.0f) +
-                                0.1f * (std::abs(e.r - v.r) + std::abs(e.g - v.g) + std::abs(e.b - v.b) + std::abs(e.a - v.a)) + uv;
+                                (agrees ? 0.0f : 1.0f) + 0.1f * (dr + dg + db + da) + uv;
                 if (d < best_d) best_d = d, best = &e;
             }
         }
     return best;
+}
+
+// The vertices of `f` drawn by `upload` at the place (x, y, q), window units.
+template <class Visit>
+void Compare::at_place(const Frame& f, u32 upload, float x, float y, float q, Visit&& visit) const {
+    const s64 cx = static_cast<s64>(std::floor(x / kCell)), cy = static_cast<s64>(std::floor(y / kCell));
+    for (s64 dx = -1; dx <= 1; ++dx)
+        for (s64 dy = -1; dy <= 1; ++dy) {
+            const auto it = f.grid.find(cell(cx + dx, cy + dy));
+            if (it == f.grid.end()) continue;
+            for (const u32 i : it->second) {
+                const Expected& e = f.vertices[i];
+                if (e.upload == upload && std::abs(e.x16 - x) <= kPlace && std::abs(e.y16 - y) <= kPlace && near_in_q(e.q, q, kPlaceQ))
+                    visit(i);
+            }
+        }
+}
+
+// Whether the renderer draws the triangle starting at `t` (R-MESH-CULL: front faces wind counterclockwise on the screen);
+// nothing where the side is not certain (behind the camera, or too small).
+std::optional<bool> Compare::face_drawn(const Frame& f, const Expected* t) const {
+    for (u32 k = 0; k < 3; ++k)
+        if (t[k].camera_z <= 0) return std::nullopt;
+    const float area = ((t[1].x16 - t[0].x16) * (t[2].y16 - t[0].y16) - (t[2].x16 - t[0].x16) * (t[1].y16 - t[0].y16)) / 256.0f;
+    if (std::abs(area) < kSmallFace) return std::nullopt;
+    const graphics::MeshCull cull = f.culls[t->mesh]; // y grows downward: a counterclockwise area is negative
+    return cull == graphics::MeshCull::None || (cull == graphics::MeshCull::Back) == (area < 0);
+}
+
+bool Compare::in_raster(const Frame& f, const Expected& e) {
+    const graphics::MeshTransform& t = f.transforms[e.mesh];
+    return e.camera_z > 0 && e.x16 >= 0 && e.y16 >= 0 && e.x16 < 16 * t.raster_w && e.y16 < 16 * t.raster_h;
+}
+
+// The triangle the kicked vertex `last` completes, against the same triangle of the draw lists: the program rejects a face by
+// setting ADC, the renderer by the mesh's cull mode. A strip's joints can leave undrawn a triangle that another kick draws, so
+// one the program rejects is only marked here and counted by count_unkicked.
+void Compare::compare_face(const Kick& kick, size_t last, float ox, float oy) {
+    const GifVertex& v = kick.vertices[last];
+    const u32 type = v.prim & 7;
+    if (v.queued < 3 || last < 2 || (type != 4 && type != 5 && !(type == 3 && v.queued % 3 == 0))) return;
+    if (type == 5 && last + 1 < v.queued) return; // the fan began in an earlier kick
+    const GifVertex* corner[3] = {type == 5 ? &v - (v.queued - 1) : &v - 2, &v - 1, &v};
+    float x[3], y[3], q[3];
+    for (u32 k = 0; k < 3; ++k)
+        x[k] = static_cast<float>(corner[k]->x) - ox, y[k] = static_cast<float>(corner[k]->y) - oy, q[k] = word_float(corner[k]->q);
+    bool agreed = false;
+    const Expected* found = nullptr;
+    for (const Frame& f : frames_)
+        at_place(f, kick.upload, x[2], y[2], q[2], [&](u32 i) {
+            const Expected* t = &f.vertices[i / 3 * 3];
+            if (!in_raster(f, t[0]) || !in_raster(f, t[1]) || !in_raster(f, t[2])) return; // the programs' clipping redraws it
+            const auto at = [&](u32 k, u32 c) {
+                return std::abs(t[k].x16 - x[c]) <= kPlace && std::abs(t[k].y16 - y[c]) <= kPlace && near_in_q(t[k].q, q[c], kPlaceQ);
+            };
+            const u32 a = (i + 1) % 3, b = (i + 2) % 3;
+            if (!(at(a, 0) && at(b, 1)) && !(at(a, 1) && at(b, 0))) return;
+            const std::optional<bool> face = face_drawn(f, t);
+            if (!face) return;
+            found = t;
+            if (*face) (v.drawing ? t->drawn : t->undrawn) = true;
+            agreed = agreed || *face == v.drawing;
+        });
+    if (!found) return; // not a triangle of the lists
+    ProgramResult& pr = programs_[{kick.upload, kick.program}];
+    ++pr.faces;
+    if (!v.drawing) ++pr.faces_undrawn;
+    if (agreed || !v.drawing) return;
+    if (!pr.faces_only_vu1++)
+        pr.face_example = std::format("mesh {} ({:.1f},{:.1f}) ({:.1f},{:.1f}) ({:.1f},{:.1f})", found->mesh, x[0] / 16, y[0] / 16,
+                                      x[1] / 16, y[1] / 16, x[2] / 16, y[2] / 16);
+}
+
+// Shader vertices in the raster that no kick was at, in a frame whose own and next presents' kicks have been compared. Only
+// those of triangles the renderer draws: the programs' clipping kicks nothing of a triangle it rejects. And the triangles it
+// draws that were kicked, but never drawn.
+void Compare::count_unkicked(const Frame& f) {
+    for (size_t i = 0; i < f.vertices.size(); ++i) {
+        const Expected& e = f.vertices[i];
+        if (!in_raster(f, e) || !face_drawn(f, &f.vertices[i / 3 * 3]).value_or(false)) continue;
+        Unkicked& u = unkicked_[e.upload];
+        ++u.checked;
+        const auto example = [&] {
+            if (u.example.empty()) u.example = std::format("mesh {} ({:.2f},{:.2f}) q {:.6g}", e.mesh, e.x16 / 16, e.y16 / 16, e.q);
+        };
+        if (e.undrawn && !e.drawn) ++u.undrawn, example();
+        if (!e.kicked) ++u.unkicked, example();
+    }
 }
 
 void Compare::compare(const std::vector<Kick>& kicks) {
@@ -165,13 +267,17 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             continue;
         }
         const float ox = static_cast<float>(k.xyoffset & 0xFFFF), oy = static_cast<float>((k.xyoffset >> 32) & 0xFFFF);
-        for (const GifVertex& v : k.vertices) {
+        for (size_t index = 0; index < k.vertices.size(); ++index) {
+            const GifVertex& v = k.vertices[index];
+            const float vx = static_cast<float>(v.x) - ox, vy = static_cast<float>(v.y) - oy;
+            for (const Frame& f : frames_)
+                at_place(f, k.upload, vx, vy, word_float(v.q), [&](u32 i) { f.vertices[i].kicked = true; });
+            compare_face(k, index, ox, oy);
             if (!v.drawing) {
                 ++skipped_not_drawing_;
                 continue;
             }
             ++kicked_;
-            const float vx = static_cast<float>(v.x) - ox, vy = static_cast<float>(v.y) - oy;
             float best = 1e30f;
             const Expected* cur = match(v, vx, vy, frames_.back(), k, best);
             const Expected* prev = best > 0 ? match(v, vx, vy, frames_.front(), k, best) : nullptr;
@@ -179,6 +285,18 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             if (e) ++(prev ? matched_previous_ : matched_current_);
             if (!e) {
                 ++unmatched_, ++pr.unmatched;
+                float raster[2] = {0, 0};
+                bool near_plane = false;
+                for (const Frame& f : frames_) {
+                    if (const auto it = f.rasters.find(k.upload); it != f.rasters.end())
+                        raster[0] = std::max(raster[0], it->second[0]), raster[1] = std::max(raster[1], it->second[1]);
+                    for (const graphics::MeshTransform& t : f.transforms)
+                        near_plane = near_plane || (t.program == k.upload && t.near_plane > 0 &&
+                                                    near_in_q(1.0f / t.near_plane, word_float(v.q), kMatchQ));
+                }
+                if (!raster[0]) raster[0] = 640, raster[1] = 448; // nothing in the draw lists runs this program
+                if (near_plane) ++pr.unmatched_near_plane;
+                else if (vx >= 0 && vy >= 0 && vx < 16 * raster[0] && vy < 16 * raster[1]) ++pr.unmatched_inside;
                 const u32 region = (k.prim << 16) | ((v.x / 1024u) & 0xff) << 8 | ((v.y / 1024u) & 0xff);
                 if (pr.examples < 6 && unmatched_examples_.size() < 200 && unmatched_keys_.emplace(entry, region).second) {
                     // The nearest shader vertex at any depth in this frame's list, to tell a missing draw from a moved one.
@@ -216,21 +334,21 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             const auto& matched_frame = prev ? frames_.front() : frames_.back();
             const auto& draw = matched_frame.transforms[e->mesh];
             const bool inside = vx >= 0 && vy >= 0 && vx < 16*draw.raster_w && vy < 16*draw.raster_h;
-            if (e->textured && (k.prim & 0x110) == 0x10 && word_float(v.q) != 0) {
+            if (e->textured && (v.prim & 0x110) == 0x10 && word_float(v.q) != 0) {
                 ++pr.uv_checked;
                 const float u = word_float(v.s) / word_float(v.q), t = word_float(v.t) / word_float(v.q);
-                if (std::max(std::abs(u - e->u), std::abs(t - e->v)) > 0.0001f) {
+                if (std::max(std::abs(u - e->u), std::abs(t - e->v)) > kMatchUv) {
                     if (inside) ++pr.uv_off_inside;
                     if (!pr.uv_off++)
                         pr.uv_example = std::format("mesh {} ({:.2f},{:.2f}) prim {:#x} VU ({:.6g}, {:.6g}) model ({:.6g}, {:.6g})",
-                                                    e->mesh, vx/16, vy/16, k.prim, u, t, e->u, e->v);
+                                                    e->mesh, vx/16, vy/16, v.prim, u, t, e->u, e->v);
                 }
             }
             const float dp = std::max(std::abs(e->x16 - vx), std::abs(e->y16 - vy)); // in 1/16 pixel
             ++(e->skinned ? position_hist_skinned_ : position_hist_)[bucket(dp)];
             const float dc = std::max({std::abs(e->r - v.r), std::abs(e->g - v.g), std::abs(e->b - v.b)});
             ++colour_hist_[bucket(dc)];
-            if (dc >= 1.5f) {
+            if (dc >= kMatchColour) {
                 if (inside) ++pr.colour_off_inside;
                 if (!bad) bad = &bad_by_present_[frames_seen_];
                 ++(*bad)[0];
@@ -239,13 +357,14 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             ++colour_trunc_hist_[bucket(std::max({std::trunc(e->r) - v.r, std::trunc(e->g) - v.g, std::trunc(e->b) - v.b},
                                                   [](float a, float b) { return std::abs(a) < std::abs(b); }))];
             ++alpha_hist_[bucket(e->a - v.a)];
-            const bool fogging = (k.prim & 0x20) != 0; // PRIM.FGE: the GS uses F only then
+            ++depth_hist_[bucket(e->z - static_cast<float>(v.z))];
+            const bool fogging = (v.prim & 0x20) != 0; // PRIM.FGE: the GS uses F only then
             if (fogging) ++fog_hist_[bucket(e->fog - v.fog)];
             if (fogging && std::abs(e->fog - v.fog) >= 1.5f) {
                 if (!bad) bad = &bad_by_present_[frames_seen_];
                 ++(*bad)[2];
             }
-            (dc < 1.5f ? pr.colour_exact : pr.colour_off) += 1;
+            (dc < kMatchColour ? pr.colour_exact : pr.colour_off) += 1;
             if (e->has_variants) {
                 const size_t sk = e->skinned ? 1 : 0;
                 u32 best = 0;
@@ -303,6 +422,38 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             }
         }
     }
+    if (frames_.front().was_current) count_unkicked(frames_.front());
+    frames_.back().was_current = true;
+}
+
+std::vector<std::string> Compare::failures() const {
+    std::vector<std::string> why;
+    if (!matched_) why.push_back("no vertex was compared");
+    for (const auto& [entry, r] : programs_) {
+        const auto off = [&](u64 count, std::string_view what) {
+            if (count) why.push_back(std::format("upload 0x{:08x} entry {}: {} {}", entry.first, entry.second, count, what));
+        };
+        off(r.unmatched_inside, "vertices on the screen match nothing in the draw list");
+        off(r.colour_off_inside, "vertices on the screen are off by 2 or more in colour");
+        off(r.uv_off_inside, "vertices on the screen are off in ST");
+        off(r.faces_only_vu1, "triangles are drawn by VU1 and rejected by the renderer");
+    }
+    for (const auto& [upload, u] : unkicked_) {
+        if (u.unkicked) why.push_back(std::format("upload 0x{:08x}: {} of {} shader vertices on the screen were not kicked", upload, u.unkicked, u.checked));
+        if (u.undrawn) why.push_back(std::format("upload 0x{:08x}: {} triangles are rejected by VU1 and drawn by the renderer", upload, u.undrawn));
+    }
+    return why;
+}
+
+std::vector<std::string> failures(const Machine& machine, const Compare* compare) {
+    std::vector<std::string> why = compare ? compare->failures() : std::vector<std::string>();
+    if (machine.vif_unsupported()) why.push_back(std::format("{} VIF operations are not understood", machine.vif_unsupported()));
+    if (!machine.last_problem().empty()) why.push_back(machine.last_problem());
+    for (const auto& [entry, s] : machine.programs()) {
+        if (s.unsupported) why.push_back(std::format("upload 0x{:08x} entry {}: {} instructions are not understood", entry.first, entry.second, s.unsupported));
+        if (s.overruns) why.push_back(std::format("upload 0x{:08x} entry {}: ran away {} times", entry.first, entry.second, s.overruns));
+    }
+    return why;
 }
 
 void Compare::report(JsonWriter& out) const {
@@ -319,6 +470,7 @@ void Compare::report(JsonWriter& out) const {
     hist("colour_difference_if_truncated", colour_trunc_hist_);
     hist("alpha_difference", alpha_hist_);
     hist("fog_difference", fog_hist_);
+    hist("depth_difference", depth_hist_);
     hist("position_difference_sixteenths", position_hist_);
     hist("position_difference_sixteenths_skinned", position_hist_skinned_);
     out.field("matched_this_frame", matched_current_).field("matched_previous_frame", matched_previous_);
@@ -363,10 +515,23 @@ void Compare::report(JsonWriter& out) const {
             .field("uv_off_inside", r.uv_off_inside).field("colour_off_inside", r.colour_off_inside)
             .field("uv_example", r.uv_example)
             .field("matched", r.matched)
-            .field("unmatched", r.unmatched)
+            .field("unmatched", r.unmatched).field("unmatched_inside", r.unmatched_inside)
+            .field("unmatched_near_plane", r.unmatched_near_plane)
+            .field("faces", r.faces).field("faces_undrawn", r.faces_undrawn)
+            .field("faces_only_vu1", r.faces_only_vu1)
+            .field("face_example", r.face_example)
             .field("colour_within_1", r.colour_exact)
             .field("colour_off", r.colour_off)
             .end_object();
+    out.end_array();
+    out.key("shader_vertices_on_the_screen").begin_array();
+    for (const auto& [upload, u] : unkicked_)
+        out.begin_object().field("upload", std::format("0x{:08x}", upload)).field("path", render::vu1::program(upload).name())
+           .field("checked", u.checked).field("not_kicked", u.unkicked).field("faces_only_shader", u.undrawn)
+           .field("example", u.example).end_object();
+    out.end_array();
+    out.key("failures").begin_array();
+    for (const std::string& e : failures()) out.value(e);
     out.end_array();
     out.key("examples").begin_array();
     for (const std::string& e : examples_) out.value(e);

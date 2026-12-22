@@ -2,7 +2,7 @@
 // The one native mixer (DESIGN.txt section 5): 48 kHz, stereo, float. Three kinds of input reach it:
 //   - PCM streams (CRI ADX through PS2RNA and the movies' audio): 16-bit samples at the stream's own rate, with a
 //   volume
-//     and a pan for each channel, resampled to 48 kHz by a windowed-sinc filter;
+//     and a pan for each channel, converted to 48 kHz as CRI's IOP driver does;
 //   - the sound kit's synthesizer voices (audio/spu.h), started and released by timed commands;
 //   - the reverb the kit's effect mode turns on.
 // The control side (the EE thread) only posts commands stamped with the mixer sample they apply at and pushes stream
@@ -55,7 +55,7 @@ enum class CommandKind : u8 {
     StopOwner, // owner
     PitchSlide,
     MidiControl,
-    KillBank,
+    KillRange, // owner, tone: from and to in sound memory
     KillVoices,
     Master, // f[0] left, f[1] right
     Reverb, // a: enabled, f[0]: volume
@@ -107,8 +107,22 @@ struct StreamChannel {
     float gain_l = 0, gain_r = 0;
 };
 
+// Play: how far the device has fallen behind PS2RNA's consumption counter (positive) or run ahead of it, against what
+// it was when the stream started. A difference is made up a sample at a time.
+struct StreamDrift {
+    s64 sum = 0, reference = 0;
+    u32 pulls = 0, frames = 0; // of the window being averaged
+    bool measured = false;
+    s64 owed = 0;                // samples still to skip (positive) or to stretch (negative)
+    u32 steps = 0, pause = 0;    // frames left of the current sample, and before the next
+};
+
+inline constexpr u64 kUntracked = UINT64_MAX;
+
 struct StreamSlot {
     std::array<StreamChannel, 2> channel;
+    std::atomic<u64> consumed{kUntracked}; // PS2RNA's counter, as a position in the ring (the control side)
+    StreamDrift drift;
     std::array<bool, 2> starved{};
     u32 channels = 0;
     u32 rate = kSampleRate;
@@ -147,11 +161,18 @@ public:
     // Converts an EE cycle count to the mixer's sample count.
     static u64 samples_at(u64 ee_cycles) { return ee_cycles / kEeCyclesPerSample; }
     u64 position() const { return position_.load(std::memory_order_acquire); }
-    // Play: puts the render position at sample (the audio thread's clock starts at 0 when it does; the integration sets
-    // it to the EE's virtual time when it starts the thread and whenever the two drift apart by more than a buffer, so
-    // that the commands the control side stamps with virtual time land where they should). Call it from the thread that
-    // renders, or while it is stopped.
-    void set_position(u64 sample) { position_.store(sample, std::memory_order_release); }
+    // Play, from `now` (a sample count) on: the audio thread renders and the commands' time line follows the EE's
+    // (knowledge/audio_rules.md A-LIVE). Call it before the audio thread starts.
+    void go_live(u64 now);
+    // Play: every command stamped before `now` has been posted. The time line never passes this point.
+    void publish(u64 now) { ee_time_.store(now, std::memory_order_release); }
+    // Play: how far the time line is behind the last publish.
+    u64 behind() const {
+        const u64 at = position(), now = ee_time_.load(std::memory_order_relaxed);
+        return now > at ? now - at : 0;
+    }
+    // Play: PS2RNA's counter holds `queued` samples of what was pushed to the slot.
+    void stream_queued(u32 slot, u32 queued);
 
     // The two calls the rest of the program needs:
     //  - pull(out, frames): the next frames stereo frames, interleaved 32-bit float at 48 kHz, as an audio device or a
@@ -180,7 +201,7 @@ public:
     void stop_owner(u64 at, u32 owner);
     void pitch_slide(u64 at, u32 owner, u32 tone, s32 cents, u64 frames);
     void midi_control(u64 at, u32 owner, u32 channel, MidiControls controls);
-    void kill_bank(u64 at, u32 bank);
+    void kill_range(u64 at, u32 from, u32 to);
     void kill_voices(u64 at);
     void master(u64 at, float left, float right);
     void reverb(u64 at, bool enabled, float left, float right, bool clear);
@@ -223,6 +244,8 @@ public:
 private:
     void apply(const Command& c);
     void collect_commands(u64 now);
+    void keep_time(u32 frames);
+    void keep_streams(u32 frames, u64 gap);
     void mix_streams(float* l, float* r, u32 frames);
     void measure(const float* l, const float* r, u32 frames);
 
@@ -235,6 +258,13 @@ private:
     std::atomic<u64> applied_{0};
     std::unique_ptr<Synth> synth_;
     std::atomic<u64> position_{0};
+    // Play's clock (go_live); all but ee_time_ belong to the audio thread.
+    bool live_ = false;
+    std::atomic<u64> ee_time_{0};
+    u64 played_ = 0;                         // frames given to the device
+    s64 lead_ = 0, lead_peak_ = 0;           // the EE's time less the frames played: the last window's peak, this one's
+    s64 slack_ = INT64_MAX;                  // the least room between a pull's end and the EE's time in this window
+    u32 window_ = 0, hurry_ = 0;             // frames into the window, and frames the time line still has to gain
     float master_l_ = 1, master_r_ = 1;
     bool virtual_ = false;
     bool capture_on_ = false;
@@ -264,9 +294,6 @@ private:
     std::atomic<bool> stop_{false};
     std::thread thread_;
 };
-
-// The resampler's kernel, exposed for the self-test: the value of tap `tap` (0..15) for the phase `phase` in [0, 1).
-float resampler_tap(u32 tap, float phase);
 
 // A 16-bit PCM WAV file of interleaved stereo.
 void write_wav16(const fs::path& path, const std::vector<s16>& interleaved, u32 rate);

@@ -178,7 +178,8 @@ bool load_settings(const fs::path& path, Settings& settings, std::string& error)
 bool save_settings(const fs::path& path, const Settings& settings, std::string& error) {
     try {
         fs::create_directories(path.parent_path());
-        const fs::path temporary = path.string() + ".tmp";
+        fs::path temporary = path;
+        temporary += ".tmp";
         write_text(temporary, settings_to_json(settings));
         std::error_code ec;
         fs::rename(temporary, path, ec);
@@ -191,6 +192,18 @@ bool save_settings(const fs::path& path, const Settings& settings, std::string& 
         error = e.what();
         return false;
     }
+}
+
+bool set_aside_settings(const fs::path& path, std::string& error) {
+    fs::path aside = path;
+    aside += ".bad";
+    std::error_code ec, ignored;
+    fs::rename(path, aside, ec);
+    if (ec && fs::exists(path, ignored)) {
+        error = ec.message();
+        return false;
+    }
+    return true;
 }
 
 int host_time_zone_minutes() {

@@ -98,10 +98,17 @@ constexpr std::string_view kCountPaths[] = {"counts.draws.median",          "cou
 constexpr std::string_view kRunPaths[] = {"window.warmup_host_seconds", "window.host_seconds", "memory.peak_private_bytes",
                                           "memory.vram_bytes", "memory.peak_working_set_bytes"};
 
-// What differs between two fingerprints (empty: they are the same, or one side has none).
+} // namespace
+
 std::vector<std::string> fingerprint_differences(const JsonValue* a, const JsonValue* b) {
     std::vector<std::string> out;
-    if (!a || !b || !a->is_object() || !b->is_object()) return out;
+    const bool has_a = a && a->is_object(), has_b = b && b->is_object();
+    if (!has_a || !has_b) {
+        out.emplace_back(has_a   ? "the other capture has no fingerprint"
+                         : has_b ? "this capture has no fingerprint"
+                                 : "neither capture has a fingerprint");
+        return out;
+    }
     std::map<u64, std::string> images_a, images_b;
     const auto collect = [](const JsonValue& f, std::map<u64, std::string>& into) {
         if (const JsonValue* images = f.find("images"); images && images->is_array())
@@ -113,14 +120,20 @@ std::vector<std::string> fingerprint_differences(const JsonValue* a, const JsonV
     for (const auto& [present, hash] : images_a) {
         const auto it = images_b.find(present);
         if (it == images_b.end()) out.push_back(std::format("image at present {} is not in the other fingerprint", present));
+        else if (hash == "unavailable") out.push_back(std::format("image at present {} could not be read back", present));
         else if (it->second != hash) out.push_back(std::format("image at present {} differs ({} against {})", present, hash.substr(0, 12), it->second.substr(0, 12)));
     }
+    for (const auto& [present, hash] : images_b)
+        if (!images_a.contains(present)) out.push_back(std::format("image at present {} is missing", present));
     const std::string audio_a = a->find("audio") ? a->find("audio")->string_or("sha256") : "";
     const std::string audio_b = b->find("audio") ? b->find("audio")->string_or("sha256") : "";
-    if (!audio_a.empty() && !audio_b.empty() && audio_a != audio_b)
+    if (audio_a.empty() || audio_b.empty()) out.emplace_back("the audio of one of them has no hash");
+    else if (audio_a != audio_b)
         out.push_back(std::format("audio differs ({} against {})", audio_a.substr(0, 12), audio_b.substr(0, 12)));
     return out;
 }
+
+namespace {
 
 const JsonValue* thread_profile(const JsonValue& capture, std::string_view thread) {
     const JsonValue* threads = json_path(capture, "profile.threads");
@@ -186,9 +199,13 @@ bool compare_captures(JsonWriter& j, const JsonValue& current, const JsonValue& 
             write_function_deltas(j, "native_functions", ee, base_ee, "native", false, top);
             write_function_deltas(j, "guest_inclusive", ee, base_ee, "guest_inclusive", true, top);
         }
-    const std::vector<std::string> differences =
-        fingerprint_differences(current.find("fingerprint"), baseline.find("fingerprint"));
-    j.key("fingerprint").begin_object().field("same", differences.empty());
+    // F10's captures have no fingerprint: two of those are compared by their times alone.
+    const JsonValue *ours = current.find("fingerprint"), *theirs = baseline.find("fingerprint");
+    const bool compared = ours || theirs;
+    const auto differences = compared ? fingerprint_differences(ours, theirs) : std::vector<std::string>{};
+    j.key("fingerprint").begin_object().field("compared", compared).key("same");
+    if (compared) j.value(differences.empty());
+    else j.null();
     j.key("differences").begin_array();
     for (const std::string& d : differences) j.value(d);
     j.end_array().end_object();
@@ -205,7 +222,7 @@ bool compare_captures(JsonWriter& j, const JsonValue& current, const JsonValue& 
 int perf_command(const Paths& paths, const std::map<std::string, std::string>& options, JsonWriter& out) {
     (void)paths;
     const auto file = options.find("file");
-    if (file == options.end()) fail("perf wants --file <a capture's JSON> (F10's, or run --perf-capture's data/local/reports/perf_<name>.json)");
+    if (file == options.end()) usage_error("perf wants --file <a capture's JSON> (F10's, or run --perf-capture's data/local/reports/perf_<name>.json)");
     const size_t top = options.contains("top") ? std::stoull(options.at("top")) : 15;
     const JsonValue capture = load_json(utf8_path(file->second));
     if (capture.string_or("schema") != "p3fes-perf") fail("{} is not a performance capture (no schema p3fes-perf)", file->second);
@@ -386,6 +403,7 @@ RunOutcome run_scenario_once(const Paths& paths, const Scenario& s, const std::s
         args.push_back("--card-seed");
         args.push_back(display(card));
     }
+    if (!paths.iso.empty()) args.insert(args.end(), {"--iso", display(paths.iso)});
     if (warp) args.push_back("--warp");
     if (scale != 1) {
         args.push_back("--scale");
@@ -406,8 +424,10 @@ RunOutcome run_scenario_once(const Paths& paths, const Scenario& s, const std::s
         return r;
     }
     r.data = load_json(r.file);
-    if (c.exit_code != 0 || !r.data.find("window") || !r.data.find("window")->bool_or("complete", false)) {
-        r.error = std::format("the run ended with exit code {} before its window was complete (data/local/bench/logs/{}.log)", c.exit_code, perf_name);
+    const bool complete = r.data.find("window") && r.data.find("window")->bool_or("complete", false);
+    if (c.exit_code != 0 || !complete) {
+        r.error = std::format("the run ended with exit code {}{} (data/local/bench/logs/{}.log)", c.exit_code,
+                              complete ? "" : " before its window was complete", perf_name);
         return r;
     }
     r.ok = true;
@@ -433,10 +453,8 @@ void write_fingerprint(JsonWriter& j, const std::vector<const JsonValue*>& runs,
     const JsonValue* reference = nullptr;
     for (const JsonValue* run : runs) {
         const JsonValue* f = run->find("fingerprint");
-        if (!f) continue;
         if (!reference) reference = f;
-        else
-            for (const std::string& d : fingerprint_differences(reference, f)) differences.push_back(d);
+        for (const std::string& d : fingerprint_differences(reference, f)) differences.push_back(d);
     }
     stable = differences.empty();
     j.key("fingerprint").begin_object();
@@ -608,8 +626,9 @@ bool compare_bench(JsonWriter& j, const JsonValue& current, const JsonValue& bas
                 for (const JsonValue& b : bs->array)
                     if (b.string_or("name") == name) match = &b;
             j.begin_object().field("name", name);
-            if (!match) {
+            if (!match) { // nothing to compare is not a passed comparison
                 j.field("baseline", "none").end_object();
+                ok = false;
                 continue;
             }
             const JsonValue* cr = c.find("result");
@@ -653,7 +672,7 @@ int bench_command(const Paths& paths, const std::map<std::string, std::string>& 
         if (chosen.empty()) {
             std::string names;
             for (const Scenario& s : all) names += (names.empty() ? "" : ", ") + s.name;
-            fail("bench has no scenario '{}' (knowledge/bench_scenarios.tsv: {})", it->second, names);
+            usage_error("bench has no scenario '{}' (knowledge/bench_scenarios.tsv: {})", it->second, names);
         }
     } else {
         for (const Scenario& s : all)
@@ -663,15 +682,13 @@ int bench_command(const Paths& paths, const std::map<std::string, std::string>& 
     const bool profile = !options.contains("no-profile");
     const bool warp = options.contains("warp");
     const std::string hz = options.contains("profile-hz") ? options.at("profile-hz") : "1000";
+    (void)parse_profile_hz(hz);
     // The internal resolution scale (an enhancement, R-SCALE): its fingerprints compare only with a baseline at the same scale.
     u32 scale = 1;
     if (const auto it = options.find("scale"); it != options.end()) {
-        try {
-            scale = static_cast<u32>(std::stoul(it->second));
-        } catch (const std::exception&) {
-            scale = 0;
-        }
-        if (scale < 1 || scale > 8) fail("bench --scale wants a whole number from 1 to 8, not '{}'", it->second);
+        const u64 wanted = whole_number(it->second, "--scale");
+        if (wanted < 1 || wanted > 8) usage_error("bench --scale wants a whole number from 1 to 8, not '{}'", it->second);
+        scale = static_cast<u32>(wanted);
     }
     // Widescreen (R-WIDE) likewise.
     const bool widescreen = options.contains("widescreen");

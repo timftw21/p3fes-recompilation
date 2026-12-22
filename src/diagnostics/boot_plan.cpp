@@ -206,7 +206,7 @@ int boot_command(const Paths& paths, const std::map<std::string, std::string>& o
     std::ranges::sort(call_order, [](const auto& a, const auto& b) { return a.second->rank < b.second->rank; });
     std::map<std::string, u32> call_status_counts;
     out.begin_object();
-    out.field("ok", true).field("command", "boot --plan");
+    out.field("command", "boot --plan");
     std::vector<std::string> problems;
 
     out.key("kernel_calls").begin_array();
@@ -504,6 +504,7 @@ int boot_command(const Paths& paths, const std::map<std::string, std::string>& o
     out.key("problems").begin_array();
     for (const std::string& p : problems) out.value(p);
     out.end_array();
+    out.field("ok", problems.empty());
     out.end_object();
     return problems.empty() ? 0 : 1;
 }

@@ -258,6 +258,7 @@ s32 mc2_wait(Context& c, s32* command = nullptr) {
     if (command) *command = cmd;
     return result;
 }
+fs::path g_card_folder;
 void memory_card(Context& c) {
     call(c, 0x005130E8, 0);
     wr32(kB, 2), wr32(kB + 4, 2), wr32(kB + 8, 0), wr32(kB + 12, 0);
@@ -318,6 +319,8 @@ void memory_card(Context& c) {
     call32(c, 0x005136F8, static_cast<u32>(sock), info);
     mc2_wait(c);
     expect(formatted == 0 && rd32(info + 8) == 8000, "Format erases the card: every cluster but the root's is free again");
+    g_card_folder = services().options.card_directory;
+    expect(fs::exists(g_card_folder / "slot1"), "the scratch card is a folder while the run lasts");
     // Slot 2 holds no card.
     wr32(kB, 2), wr32(kB + 4, 3), wr32(kB + 8, 0), wr32(kB + 12, 0);
     const s32 sock2 = call32(c, 0x00513368, kB, 0);
@@ -364,18 +367,28 @@ void sound(Context& c) {
     };
     empty_file(0, "IECSdaeH", 0x50);
     empty_file(0x100, "IECSuqeS", 0x30);
+    // One set of one sequence that only waits a second: a player takes sound-effect data alone, and a stop needs one
+    // that plays.
+    const u8 effects[0x50] = {'I', 'E', 'C', 'S', 'q', 's', 'e', 'S', 0x50, 0, 0, 0, 0, 0, 0, 0,
+                              0x10, 0, 0, 0, 0x7F, 0x40, 0xE8, 3, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                              0x24, 0, 0, 0, 0, 0, 0, 0, 0x0C, 0, 0, 0, 0x7F, 0x40, 0xE8, 3, 0xFF, 0xFF, 0xFF, 0xFF,
+                              0x38, 0, 0, 0, 0x10, 0, 0, 0, 0x7F, 0x40, 0xE8, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0x87, 0x68, 0xFF};
+    const u32 file_size = 0x30 + sizeof(effects), chunk = 0x30;
+    std::memcpy(services().iop.data(iop + 0x130), effects, sizeof(effects));
+    std::memcpy(services().iop.data(iop + 0x11C), &file_size, 4);
+    std::memcpy(services().iop.data(iop + 0x128), &chunk, 4);
     const s32 bank = call32(c, 0x0051DC70, 3, static_cast<u64>(-1), iop, 0x100, 0x5010, 0x1000);
     const s32 entry = call32(c, 0x0051DC70, 5, static_cast<u64>(-1), static_cast<u64>(bank), 0, 0);
-    const s32 data = call32(c, 0x0051DDF0, 0, static_cast<u64>(-1), iop + 0x100, 0x30, 0);
+    const s32 data = call32(c, 0x0051DDF0, 0, static_cast<u64>(-1), iop + 0x100, file_size, 0);
     const s32 player = call32(c, 0x0051DDF0, 5, static_cast<u64>(entry), static_cast<u64>(data), 0, 0);
     const s32 started = call32(c, 0x0051DF58, static_cast<u64>(player), 0, 10, 0, 0);
     const s32 bad_bank = call32(c, 0x0051DC70, 5, static_cast<u64>(-1), 7, 0, 0);
     expect(bank == 0 && entry == 0 && data == 0 && player == 0 && started == 0 && bad_bank == -201,
            "the kit creates a bank, an entry, sequence data and a player with ids from 0; an unloaded bank is -201",
            std::format("{} {} {} {} {} {}", bank, entry, data, player, started, bad_bank));
-    expect(call32(c, 0x0051DF58, static_cast<u64>(player), 2, 10, 0, 0) == 0 && call32(c, 0x0051DF58, static_cast<u64>(player), 2, 10, 0, 0) == -102 &&
+    expect(call32(c, 0x0051DF58, static_cast<u64>(player), 2, 10, 0, 0) == -302 && call32(c, 0x0051DF58, static_cast<u64>(player), 2, 10, 0, 0) == -304 &&
                call32(c, 0x0051DDF0, 5, static_cast<u64>(entry), static_cast<u64>(data), 0, 0) == -202,
-           "a sequence stops once; a second stop is -102; a second player on the track is -202");
+           "a sequence stops once (-302); a second stop is -304; a second player on the track is -202");
     expect(call32(c, 0x0051DD48, 1, bank) == 0 && s.banks[bank].flags == 2 &&
                call32(c, 0x0051DC70, 1, bank, iop, 0x100) == bank && s.banks[bank].flags == 3 &&
                call32(c, 0x0051DD48, 2, bank) == 0 && s.banks[bank].flags == 1,
@@ -467,9 +480,9 @@ void timers(Context& c) {
 void timer_compare_interrupt(Context& c) { timer_store(c, 0x0020'0110, 0x1000'0010, 0x0141); } // CMPE
 void timer_overflow_on_t1(Context& c) { timer_store(c, 0x0020'0120, 0x1000'0810, 0x0281); }
 void timer_comp_hold(Context& c) {
-    timer_store(c, 0x0020'0130, 0x1000'0020, 0);
-    timer_store(c, 0x0020'0134, 0x1000'0030, 0);
-    g_timer_trace[7] = timer_load(c, 0x0020'0138, 0x1000'0020);
+    timer_store(c, 0x0020'0130, 0x1000'0020, 0x1234);
+    timer_store(c, 0x0020'0134, 0x1000'0030, 0x5678);
+    g_timer_trace[7] = timer_load(c, 0x0020'0138, 0x1000'0020) << 16 | timer_load(c, 0x0020'013C, 0x1000'0030);
     finish(c);
 }
 
@@ -491,7 +504,7 @@ Outcome run_scenario(const Paths& paths, GuestFn main, bool with_services = true
     Kernel kernel(options);
     ServiceOptions so;
     so.iso = g_iso;
-    so.card_directory = paths.local / "scratch_card_selftest";
+    so.card_directory = scratch_card_directory(paths.local);
     Outcome out;
     {
         std::unique_ptr<Services> keep;
@@ -566,7 +579,7 @@ int services_selftest(const Paths& paths, JsonWriter& out) {
         {
             Outcome o = run_scenario(paths, memory_card);
             expect(o.exited(), "the memory card scenario ends cleanly", o.describe());
-            expect(!fs::exists(paths.local / "scratch_card_selftest"), "the scratch card is removed when the run ends");
+            expect(!g_card_folder.empty() && !fs::exists(g_card_folder), "the scratch card is removed when the run ends");
             flush();
         }
         {
@@ -598,7 +611,8 @@ int services_selftest(const Paths& paths, JsonWriter& out) {
                    "an overflow interrupt on a timer other than 0 stops with HardwareReached naming T1_MODE", t1.describe());
             expect(off.stopped_with(StopReason::HardwareReached), "with the allowance off, timer 0's overflow interrupt stops too", off.describe());
             Outcome ch = run_scenario(paths, timer_comp_hold, false);
-            expect(ch.exited() && g_timer_trace[7] == 0, "COMP and HOLD stores are recorded (the boot path stores zero)", ch.describe());
+            expect(ch.exited() && g_timer_trace[7] == 0x1234'5678, "COMP and HOLD stores are recorded and read back",
+                   std::format("{} {:#x}", ch.describe(), g_timer_trace[7]));
             flush();
         }
         set_function_table(nullptr, 0);

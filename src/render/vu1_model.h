@@ -115,10 +115,10 @@ inline void ps2all_skin(const float* bones, unsigned bone_count, unsigned indice
 }
 
 // The fog value F the PS2All program gives the GS for a camera-space z (V-PS2ALL-FOG): `vertex_fog` (255) when the draw
-// is not fogged, else RenderWare's linear fog from the camera's constants, clamped to the GS's 8 bits.
+// is not fogged, else RenderWare's linear fog from the camera's constants, clamped and truncated to the GS's 8 bits.
 inline float ps2all_fog(const graphics::MeshTransform& t, float camera_z, float vertex_fog = 255.0f) {
     if (t.colour_unit[1] == 0.0f) return vertex_fog;
-    return std::clamp((camera_z - t.colour_unit[2]) * t.colour_unit[3], 0.0f, 255.0f);
+    return std::trunc(std::clamp((camera_z - t.colour_unit[2]) * t.colour_unit[3], 0.0f, 255.0f));
 }
 
 // V-PS2ALL-LOCAL. The VU multiplies the unnormalised dot by (1 / distance - 1 / radius).
@@ -135,8 +135,11 @@ inline float local_diffuse(const graphics::LocalLight& l, const float p[3], floa
     return l.colour[3] < 0 ? radial : radial * cone * l.colour[3];
 }
 
+// The bridges scale every material alpha by 0x3b011b50, 128.1 / 255 / 255 (0x0049cab0), where the vertex alpha is in 1 / 128.
+inline constexpr float kAlphaUnit = 128.1f / 128.0f;
+
 // The colour the PS2All program gives the GS (V-PS2ALL-LIGHTING), the shader's arithmetic in float: `colour` is the
-// draw list's vertex colour (0x80 is 1.0: the prelit colour, white, or 0 for a lit mesh without one) and `nx, ny, nz` its
+// draw list's vertex colour (0x80 is 1.0: the prelit colour, or 0 without one) and `nx, ny, nz` its
 // model-space normal; the result is in the GS's units.
 // The normal is used as it is, not renormalized (V-PS2ALL-NORMALS); `normalize` true gives the earlier rule, for comparison.
 inline void ps2all_colour(const graphics::MeshTransform& t, float nx, float ny, float nz, const float colour[4], float out[4],
@@ -165,7 +168,7 @@ inline void ps2all_colour(const graphics::MeshTransform& t, float nx, float ny, 
     const float env = t.pass == graphics::MeshPass::Environment ? t.env[13] : 1.0f;
     for (int k = 0; k < 3; ++k)
         out[k] = std::trunc(std::clamp(std::min(c[k], 1.0f) * t.colour_scale[k] * t.colour_unit[0] * env, 0.0f, 255.0f));
-    out[3] = std::trunc(std::clamp(colour[3] * t.colour_scale[3], 0.0f, 255.0f)); // FTOI0 truncates
+    out[3] = std::trunc(std::clamp(colour[3] * t.colour_scale[3] * kAlphaUnit, 0.0f, 255.0f)); // FTOI0 truncates
 }
 
 // The texture coordinates of the environment map pass (V-PS2ALL-ENVMAP), before the perspective divisor: the model-space

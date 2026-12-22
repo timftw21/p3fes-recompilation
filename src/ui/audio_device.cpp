@@ -9,27 +9,34 @@
 
 namespace p3fes::ui {
 
+namespace {
+
+// The playback device of this name, or the system default.
+SDL_AudioDeviceID find_device(const std::string& name) {
+    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    if (name.empty()) return id;
+    int count = 0;
+    SDL_AudioDeviceID* list = SDL_GetAudioPlaybackDevices(&count);
+    for (int i = 0; list && i < count; ++i)
+        if (const char* n = SDL_GetAudioDeviceName(list[i]); n && name == n) id = list[i];
+    SDL_free(list);
+    return id;
+}
+
+} // namespace
+
 AudioOutput::~AudioOutput() { close(); }
 
 bool AudioOutput::open(const std::string& device, std::string& error) {
     close();
-    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    name_ = "system default";
-    if (!device.empty()) {
-        int count = 0;
-        SDL_AudioDeviceID* list = SDL_GetAudioPlaybackDevices(&count);
-        for (int i = 0; list && i < count; ++i)
-            if (const char* n = SDL_GetAudioDeviceName(list[i]); n && device == n) {
-                id = list[i];
-                name_ = device;
-            }
-        SDL_free(list);
-    }
+    requested_ = device;
+    device_ = find_device(device);
+    name_ = device_ == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? "system default" : device;
     SDL_AudioSpec spec{};
     spec.format = SDL_AUDIO_F32;
     spec.channels = system::kAudioChannels;
     spec.freq = system::kAudioSampleRate;
-    stream_ = SDL_OpenAudioDeviceStream(id, &spec, &AudioOutput::on_need, this);
+    stream_ = SDL_OpenAudioDeviceStream(device_, &spec, &AudioOutput::on_need, this);
     if (!stream_) {
         error = SDL_GetError();
         name_.clear();
@@ -37,6 +44,10 @@ bool AudioOutput::open(const std::string& device, std::string& error) {
     }
     SDL_PauseAudioStreamDevice(stream_); // started paused: the first resume starts the game's sound
     return true;
+}
+
+bool AudioOutput::outdated(const std::string& device) const {
+    return !stream_ || requested_ != device || device_ != find_device(device);
 }
 
 void AudioOutput::close() {

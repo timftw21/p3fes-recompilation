@@ -191,6 +191,7 @@ u32 sll(u32 rd, u32 rt, u32 sa) { return r_type(0, 0, rt, rd, sa); }
 u32 sltiu(u32 rt, u32 rs, u32 imm) { return i_type(0xB, rs, rt, imm); }
 u32 lui(u32 rt, u32 imm) { return i_type(0xF, 0, rt, imm); }
 u32 lw(u32 rt, u32 base, s32 off) { return i_type(0x23, base, rt, static_cast<u32>(off)); }
+u32 sw(u32 rt, u32 base, s32 off) { return i_type(0x2B, base, rt, static_cast<u32>(off)); }
 u32 j(u32 target) { return 2u << 26 | ((target >> 2) & 0x03FF'FFFF); }
 u32 jal(u32 target) { return 3u << 26 | ((target >> 2) & 0x03FF'FFFF); }
 // Branch offsets count words from the instruction after the branch.
@@ -261,6 +262,7 @@ u32 slot_word(BranchKind kind, u32 variant) {
         case BranchKind::JrTable: return or_(kV0, 0, 0);
         case BranchKind::Bc1f: case BranchKind::Bc1t: case BranchKind::Bc1fl: case BranchKind::Bc1tl:
             return 0x4602'0832;  // c.eq.s $f1, $f2 sets C from the values the check gives $f1 and $f2
+        case BranchKind::Bc0f: case BranchKind::Bc0t: return sw(kA1, kA2, 0);
         default: return addiu(kA0, kA0, 1);
     }
 }
@@ -269,7 +271,7 @@ const char* kind_name(BranchKind k) {
     static constexpr const char* names[] = {"beq", "bne", "blez", "bgtz", "bltz", "bgez", "beql", "bnel", "blezl",
                                             "bgtzl", "bltzl", "bgezl", "bltzal", "bgezal", "bltzall", "bgezall",
                                             "bc1f", "bc1t", "bc1fl", "bc1tl", "j", "jal", "jalr", "jalr (link t4)",
-                                            "jr (register)", "jr (jump table)"};
+                                            "jr (register)", "jr (jump table)", "bc0f", "bc0t", "jalr (built address)"};
     return names[static_cast<u32>(k)];
 }
 
@@ -283,7 +285,8 @@ BranchTestSource make_branch_test(BranchKind kind, u32 variant, u32 index) {
     const u32 slot = slot_word(kind, variant);
     const u32 k = static_cast<u32>(kind);
     const bool plain = k <= static_cast<u32>(BranchKind::Bgezl) ||
-                       (k >= static_cast<u32>(BranchKind::Bc1f) && k <= static_cast<u32>(BranchKind::Bc1tl));
+                       (k >= static_cast<u32>(BranchKind::Bc1f) && k <= static_cast<u32>(BranchKind::Bc1tl)) ||
+                       kind == BranchKind::Bc0f || kind == BranchKind::Bc0t;
     const bool link_branch = k >= static_cast<u32>(BranchKind::Bltzal) && k <= static_cast<u32>(BranchKind::Bgezall);
     if (plain) {
         u32 branch = 0;
@@ -303,6 +306,8 @@ BranchTestSource make_branch_test(BranchKind kind, u32 variant, u32 index) {
             case BranchKind::Bc1f: branch = branch_to(0x11, 8, 0, 1, 6); break;
             case BranchKind::Bc1t: branch = branch_to(0x11, 8, 1, 1, 6); break;
             case BranchKind::Bc1fl: branch = branch_to(0x11, 8, 2, 1, 6); break;
+            case BranchKind::Bc0f: branch = branch_to(0x10, 8, 0, 1, 6); break;
+            case BranchKind::Bc0t: branch = branch_to(0x10, 8, 1, 1, 6); break;
             default: branch = branch_to(0x11, 8, 3, 1, 6); break;
         }
         im.at(0, or_(kS7, kRa, 0));
@@ -392,6 +397,30 @@ BranchTestSource make_branch_test(BranchKind kind, u32 variant, u32 index) {
         im.at(10, 0);
         im.at(12, j(im.address(7)));
         im.at(13, slot);
+    } else if (kind == BranchKind::JalrBuilt) {
+        // The upper half is set in a slot, copied, and completed in the next block. The callee follows a tail jump and
+        // a nop that a data word names, so the analysis has already reached it as part of another function.
+        const u32 callee = im.address(20);
+        im.at(0, or_(kS7, kRa, 0));
+        im.at(1, branch_to(5, 0, 0, 1, 24));
+        im.at(2, lui(kV0, (callee + 0x8000) >> 16));
+        im.at(3, or_(kV1, kV0, 0));
+        im.at(4, addiu(kV1, kV1, static_cast<s16>(callee & 0xFFFF)));
+        im.at(5, jalr(kRa, kV1));
+        im.at(6, slot);
+        im.at(7, or_(kRa, kS7, 0));
+        im.at(8, jr(kRa));
+        im.at(9, 0);
+        im.at(17, j(im.address(7)));
+        im.at(18, 0);
+        im.at(19, 0);
+        im.at(20, addiu(kT1, 0, 2));
+        im.at(21, jr(kRa));
+        im.at(22, 0);
+        im.at(24, j(im.address(7)));
+        im.at(25, 0);
+        im.at(28, im.address(19));
+        t.callee = callee;
     } else {  // a jump table of three entries and a default
         const u32 table = im.address(24);
         const u32 hi = (table + 0x8000) >> 16;
@@ -417,6 +446,25 @@ BranchTestSource make_branch_test(BranchKind kind, u32 variant, u32 index) {
         im.at(22, 0);
     }
     return t;
+}
+
+// A jump into the middle of a function that keeps a local for the display steps (glyph_alpha at 0x003b1360,
+// camp_remaining at 0x0011d6d0), as code patches make. Compiled, not run: every copy of the code needs the local.
+std::string detour_functions(u32 base, std::initializer_list<size_t> uses, u32 use, const EmitOptions& options) {
+    Image im{base, {}};
+    im.at(0, jr(kRa));
+    im.at(1, 0);
+    for (const size_t at : uses) im.at(at, use);
+    im.at(110, jr(kRa));
+    im.at(111, 0);
+    im.at(120, j(im.address(*uses.begin() - 1)));
+    im.at(121, 0);
+    const EeImage fake(make_elf(im, im.address(120)));
+    const u32 start = im.base;
+    const Analysis a(fake, false, {&start, 1});
+    std::string out;
+    for (const GeneratedFunction& f : emit_program(a, options).functions) out += f.text + "\n";
+    return out;
 }
 
 // ---- writing ----
@@ -542,6 +590,9 @@ TestStats write_tests(const Analysis& analysis, const fs::path& dir, const EmitO
                             kind, variant, t.image.base, t.image.base, t.callee, index, t.image.words.size(), index);
             ++index;
         }
+    const u32 leaf = jal(0x003b1360);
+    branches += detour_functions(0x003b1360, {91, 107}, leaf, branch_options);       // 0x003b14cc, 0x003b150c
+    branches += detour_functions(0x0011d6d0, {13}, r_type(0x23, kA0, kA1, kV0), branch_options);  // 0x0011d704
     stats.branch_tests = index;
     branch_table += std::format("}};\nconst unsigned long long kBranchCount = {};\n", index);
 

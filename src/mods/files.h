@@ -44,6 +44,8 @@ u32 narrow_size(u64 size);
 // An Aemulus loose member uses the parent archive's name without its extension.
 using Files = std::map<std::string, Source>;
 bool is_archive(std::string_view path);
+// The member a loose path names, or null when the archive has none.
+Source read_member(const Source& archive, const std::string& name, const std::string& path);
 Source merge_archive(const Source& archive, const std::string& name, const Files& members);
 void apply_table_patch(const fs::path& path, const std::function<Source(const std::string&)>& current, Files& changes);
 

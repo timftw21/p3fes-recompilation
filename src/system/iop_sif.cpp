@@ -143,8 +143,7 @@ void Services::start_live_audio() {
     // Otherwise events posted during boot would play seconds behind the picture.
     if (!options.live_audio) audio->advance(kernel.now());
     options.live_audio = true;
-    audio->mixer.set_virtual(false);
-    audio->mixer.set_position(audio::Mixer::samples_at(kernel.now()));
+    audio->mixer.go_live(audio::Mixer::samples_at(kernel.now()));
     set_audio_source(
         [](void* user, float* out, int frames) {
             static_cast<audio::Mixer*>(user)->pull(out, static_cast<u32>(frames));

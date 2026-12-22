@@ -59,6 +59,26 @@ private:
     s32 sustain_level_ = 0;
 };
 
+// ---- modulation ----
+// A tone's vibrato or tremolo (MODHSYN 0xa068, 0x9a4c): a waveform stepped by the kit's 240 Hz timer from the key on.
+struct Modulation {
+    u8 wave = 0;                    // 0 none, 1 rising saw, 2 falling saw, 3 triangle, 4 square, 6 sine
+    u16 period_ms = 0, fade_ms = 0; // the fade brings the depth in from 0
+    s16 up = 0, down = 0;           // the depth of each half: 1/128 semitones, or 1/128 of the volume
+};
+class Lfo {
+public:
+    void start(const Modulation& m);
+    bool running() const { return step_ != 0; }
+    // The next step: the wave (-0x4000..0x4000) times the depth of its half.
+    s32 tick();
+
+private:
+    Modulation shape_;
+    u32 phase_ = 0, step_ = 0, level_ = 0, fade_ = 0; // all of 0x10000
+};
+inline constexpr u32 kModulationSamples = 200; // 48,000 / 240
+
 // ---- voices ----
 struct MidiControls {
     u8 volume = 100, pan = 64;
@@ -75,7 +95,7 @@ struct MidiVoice {
 
 struct VoiceStart {
     MidiVoice midi;
-    u32 bank = UINT32_MAX;
+    Modulation vibrato, tremolo;
     u32 owner = 0; // who started it (a sequence instance); the owner and the tone find it again for a key off
     u32 tone = 0;
     u32 address = 0;    // byte offset of the first ADPCM block in sound memory
@@ -89,13 +109,17 @@ struct VoiceStart {
 
 struct Voice {
     MidiVoice midi;
-    u32 bank = UINT32_MAX;
+    Lfo vibrato, tremolo;
+    bool modulated = false;
+    u32 modulation_wait = 0;  // samples to the next step of the two
+    double vibrato_ratio = 1; // on the pitch
+    float tremolo_gain = 1;
     double slide_pitch = 0, slide_ratio = 1, slide_end = 0;
     u64 slide_frames = 0;
     bool active = false, released = false;
     u32 owner = 0, tone = 0;
     u8 priority = 0;
-    u64 started = 0;    // start order, for stealing
+    u32 begin = 0;      // the sample's first byte in sound memory (`end` is one past its last)
     u32 next_block = 0; // sound memory offset of the block to decode next
     u32 loop_block = 0, end = 0;
     bool ended_flag = false; // the block being played carries the end flag; stop after it (or loop)
@@ -143,7 +167,7 @@ public:
     void stop_owner(u32 owner);          // key off every voice of an owner
     void pitch_slide(u32 owner, u32 tone, s32 cents, u64 frames);
     void midi_control(u32 owner, u32 channel, MidiControls controls);
-    void kill_bank(u32 bank);
+    void kill_range(u32 from, u32 to); // ends the voices whose sample lies in these bytes of sound memory
     void kill_all();
     void set_reverb(bool enabled, float left, float right, bool clear);
 
@@ -163,7 +187,6 @@ private:
     bool reverb_enabled_ = false;
     float reverb_l_ = 0, reverb_r_ = 0;
     Reverb reverb_;
-    u64 order_ = 0;
 };
 
 } // namespace p3fes::audio

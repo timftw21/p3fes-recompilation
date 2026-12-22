@@ -112,7 +112,10 @@ private:
     bool plausible_function_start(u32 va, bool after_branch = false, bool slot_before = false) const;
     void resolve_jump(u32 jr_pc, const Insn& jr, u32 fn_start, std::vector<u32>& successors);
     void add_seed(u32 va, Seed seed);
+    std::pair<u32, u32> reached_range() const;
+    void add_built_address(u32 va);
     void scan_pointers();
+    bool scan_flow_addresses();
     void build_functions(bool index_image_pointers, const std::set<u32>& original_entries);
     void find_flow_refs();
 

@@ -54,7 +54,8 @@ Thread& calling_thread(Kernel& k, u32 pc) {
 }
 
 // SetupThread(gp, stack, stack_size, args, root): initialises the thread the program starts in and returns its
-// stack pointer (ps2tek 3Ch: stack == -1 puts the stack at the end of RAM, otherwise sp = stack + stack_size).
+// stack pointer, stack + stack_size (ps2tek 3Ch). For stack == -1, which the game does not pass, the stack goes at the
+// end of RAM (K-SETUPTHREAD).
 // The kernel also fills the argument block: argc, then the argv pointers and the strings (K-ARGS, recalled).
 void sys_SetupThread(Kernel& k, Context& c, u32 pc) {
     Thread& t = calling_thread(k, pc);
@@ -97,7 +98,7 @@ void sys_SetupHeap(Kernel& k, Context& c, u32 pc) {
     set_result(c, static_cast<s32>(t.heap_end));
 }
 
-// EndOfHeap returns the end of the program's heap whatever thread asks (K-HEAP, recalled: the kernel keeps one heap per program).
+// EndOfHeap returns the end of the program's heap whatever thread asks (K-HEAP: a thread re-uses its parent's heap).
 // A worker thread's malloc grows the heap through sbrk, which asks for it: a per-thread answer of 0 made every growth fail.
 void sys_EndOfHeap(Kernel& k, Context& c, u32) {
     set_result(c, static_cast<s32>(k.heap_end_global));

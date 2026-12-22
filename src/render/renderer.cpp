@@ -192,6 +192,15 @@ u32 expand16(u32 v) {
     return r | g << 8 | b << 16 | ((v & 0x8000) ? 0x80000000u : 0);
 }
 
+// The counts of a list into a sum (the times are added when they are known).
+void add_stats(FrameStats& t, const FrameStats& f) {
+    t.commands += f.commands, t.draws += f.draws, t.vertices += f.vertices, t.state_changes += f.state_changes;
+    t.texture_uploads += f.texture_uploads, t.texture_cache_hits += f.texture_cache_hits;
+    t.palette_uploads += f.palette_uploads, t.target_switches += f.target_switches, t.clears += f.clears;
+    t.uploads += f.uploads, t.readbacks += f.readbacks, t.targets_made += f.targets_made, t.skipped_draws += f.skipped_draws;
+    t.mesh_draws += f.mesh_draws, t.skinned_draws += f.skinned_draws, t.bone_uploads += f.bone_uploads;
+}
+
 } // namespace
 
 // Each PS2All pass has the same four combinations of camera and bone input.
@@ -227,7 +236,9 @@ static size_t mesh_shader(const graphics::MeshTransform& t, bool skin, bool fill
 struct Renderer::Impl {
     RendererOptions options;
     DeviceInfo info;
-    std::string error;
+    std::string error, first_error; // what the last list came to, and the first failure of the run (under `mutex`)
+    std::string list_error;         // the list being drawn (render thread)
+    std::atomic<bool> lost{false};
 
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -285,6 +296,15 @@ struct Renderer::Impl {
     std::atomic<Filters> requested_filters{};
     Filters filters;
     size_t sample_pattern = 0;
+    // What the current list asks for, and whether the card had no room for its samples or its scale. A refusal holds until
+    // something else is asked for, so that not every list tries again.
+    struct Asked {
+        u8 msaa = 1;
+        u32 scale = 1;
+        bool wide = false;
+        bool operator==(const Asked&) const = default;
+    } asked;
+    bool msaa_refused = false, scale_refused = false;
     Surface fxaa;
     u32 fxaa_w = 0, fxaa_h = 0;
     ID3D11Texture2D* filtered_source = nullptr;
@@ -322,8 +342,14 @@ struct Renderer::Impl {
     bool busy = false, stopping = false;
     Renderer* owner = nullptr; // for the frame sink's calls
 
-    // Results.
+    // Results. Headless runs keep every list's statistics. Play overwrites the oldest of the last kPlayStats: a session has no
+    // end, and growing the vector would stall the render thread.
+    static constexpr size_t kPlayStats = 64;
     std::vector<FrameStats> stats;
+    size_t stats_count = 0; // lists so far
+    FrameStats sum;         // over all of them
+    size_t stats_at(size_t list) const { return options.sink ? list % kPlayStats : list; }
+    size_t begun = 0; // commands of the current list started so far
     std::vector<ScreenshotRecord> shots;
     std::set<u64> shot_frames;
     std::set<u64> hash_frames;
@@ -358,6 +384,37 @@ struct Renderer::Impl {
     }
 
     // ---------------------------------------------------------------------------------------------------------
+    // Errors
+    // ---------------------------------------------------------------------------------------------------------
+
+    void report(std::string what) {
+        if (list_error.empty()) list_error = std::move(what);
+    }
+
+    void publish_error(const std::string& what) {
+        {
+            std::lock_guard lock(mutex);
+            const bool news = !what.empty() && what != error;
+            error = what;
+            if (first_error.empty()) first_error = what;
+            if (!news) return;
+        }
+        if (options.sink && owner) options.sink->failed(*owner, what);
+    }
+
+    static std::string lost_message(HRESULT hr) {
+        return std::format("the graphics device was lost (HRESULT 0x{:08x})", u32(hr));
+    }
+
+    // Drawing on a lost device fails without a word, so it is asked after every list and every failed readback.
+    void check_device() {
+        const HRESULT hr = dev->GetDeviceRemovedReason();
+        if (SUCCEEDED(hr) || lost.exchange(true)) return;
+        list_error = lost_message(hr);
+        publish_error(list_error);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
     // Device
     // ---------------------------------------------------------------------------------------------------------
 
@@ -370,6 +427,10 @@ struct Renderer::Impl {
             // The device of the run before (a restart in play): its immediate context starts from the default state, as
             // a new device's does.
             dev = static_cast<ID3D11Device*>(options.device);
+            if (const HRESULT gone = dev->GetDeviceRemovedReason(); FAILED(gone)) {
+                why = lost_message(gone);
+                return false;
+            }
             dev->GetImmediateContext(&ctx);
             ctx->ClearState();
             got = dev->GetFeatureLevel();
@@ -803,6 +864,8 @@ struct Renderer::Impl {
         return true;
     }
 
+    static constexpr const char* kNoTargetMemory = "Not enough video memory for this internal resolution. Choose a lower one.";
+
     // Makes the target at least w x h of the GS's pixels, preserving each sample when it grows.
     bool allocate_target(Target& t, u32 w, u32 h) {
         if (w > 8192 || h > 8192) return false;
@@ -813,10 +876,16 @@ struct Renderer::Impl {
         if (sized.pw() > kMaxTextureSize || sized.ph() > kMaxTextureSize) return false;
         const UINT zero[4] = {};
         const D3D11_BOX box{0, 0, 0, t.pw(), t.ph(), 1};
-        if (!make_surface(sized, sized.pw(), sized.ph())) return false;
+        if (!make_surface(sized, sized.pw(), sized.ph())) {
+            report(kNoTargetMemory);
+            return false;
+        }
         ctx->ClearUnorderedAccessViewUint(sized.uav.Get(), zero);
         if (t.samples.tex) {
-            if (!make_surface(sized.samples, sized.pw(), sized.ph(), filters.msaa)) return false;
+            if (!make_surface(sized.samples, sized.pw(), sized.ph(), filters.msaa)) {
+                refuse_msaa();
+                return allocate_target(t, w, h);
+            }
             ctx->ClearUnorderedAccessViewUint(sized.samples.uav.Get(), zero);
             for (u32 n = 0; n < filters.msaa; ++n)
                 ctx->CopySubresourceRegion(sized.samples.tex.Get(), n, 0, 0, 0, t.samples.tex.Get(), n, &box);
@@ -831,12 +900,21 @@ struct Renderer::Impl {
 
     // Only targets involved in multisampled drawing need the extra storage. Broadcast the previous contents
     // once so a mesh can be drawn over a background or a partially populated depth buffer.
-    void ensure_samples(Target& t) {
-        if (t.samples.tex) return;
-        if (!make_surface(t.samples, t.pw(), t.ph(), filters.msaa))
-            throw std::runtime_error("MSAA buffer allocation failed. Lower MSAA or the internal resolution.");
+    bool ensure_samples(Target& t) {
+        if (t.samples.tex) return true;
+        if (!make_surface(t.samples, t.pw(), t.ph(), filters.msaa)) return false;
         for (u32 n = 0; n < filters.msaa; ++n)
             ctx->CopySubresourceRegion(t.samples.tex.Get(), n, 0, 0, 0, t.tex.Get(), 0, nullptr);
+        return true;
+    }
+
+    // No room for the samples: what is drawn from here on goes without MSAA.
+    void refuse_msaa() {
+        msaa_refused = true;
+        report("MSAA buffer allocation failed. Lower MSAA or the internal resolution.");
+        Filters without = filters;
+        without.msaa = 1;
+        apply_filters(without);
     }
 
     void dispatch(ID3D11ComputeShader* shader, UINT slot, ID3D11ShaderResourceView* input,
@@ -890,10 +968,10 @@ struct Renderer::Impl {
     // A new internal resolution scale (R-SCALE) or widescreen (R-WIDE), at the start of a list: every target is made again
     // at them and its pixels resampled from the old texture's nearest (from 1 to s each GS pixel is repeated; from s to 1
     // the top left pixel of each block is kept, which is the GS's own sample). The scale is lowered until every target
-    // fits D3D11's limit.
+    // fits D3D11's limit. Without the memory for it the targets stay as they are.
     void apply_scale(const DrawList& list) {
-        const bool want_wide = list.widescreen;
-        u32 want = requested_scale.load(std::memory_order_relaxed);
+        const bool want_wide = asked.wide;
+        u32 want = asked.scale;
         // A target can first appear or grow on any list. At 1x (also 2x in 4:3) even 8192 x 8192 fits.
         if (want > (want_wide ? 1u : 2u)) {
             u32 w = 1, h = 1;
@@ -922,7 +1000,11 @@ struct Renderer::Impl {
             }
             want = std::min({want, kMaxTextureSize / h, want_wide ? kMaxTextureSize * 3 / (4 * w) : kMaxTextureSize / w});
         }
-        if (want == scale && want_wide == wide) return;
+        if (scale_refused || (want == scale && want_wide == wide)) return;
+        const auto refuse = [&] {
+            scale_refused = true;
+            report(kNoTargetMemory);
+        };
         unbind_uavs();
         bound_frame = nullptr;
         scratch_tex.Reset(), scratch_srv.Reset();
@@ -933,11 +1015,11 @@ struct Renderer::Impl {
             if (!t.tex) continue;
             std::vector<u32> old;
             const u32 old_w = t.pw(), old_h = t.ph();
-            if (!read_physical(t, 0, 0, old_w, old_h, old)) throw std::runtime_error("render target resampling readback failed");
+            if (!read_physical(t, 0, 0, old_w, old_h, old)) return refuse();
             Target fresh;
             fresh.s = want, fresh.wide = want_wide;
             fresh.want_w = t.want_w, fresh.want_h = t.want_h, fresh.psm = t.psm, fresh.depth = t.depth;
-            if (!allocate_target(fresh, t.w, t.h)) throw std::runtime_error("a render target could not be made at the new scale");
+            if (!allocate_target(fresh, t.w, t.h)) return refuse();
             // Fractional widescreen blocks can differ by a column. Resample inside each GS pixel so its
             // first column always comes from that same pixel, including when returning to 4:3.
             const u32 nw = fresh.pw(), nh = fresh.ph();
@@ -1518,8 +1600,10 @@ struct Renderer::Impl {
         const bool ms = filters.msaa > 1 && (range.mesh || (fbt && fbt->samples.tex) || (zt && zt->samples.tex));
         if (ms) {
             k.samples = filters.msaa;
-            if (fbt) ensure_samples(*fbt);
-            if (zt) ensure_samples(*zt);
+            if ((fbt && !ensure_samples(*fbt)) || (zt && !ensure_samples(*zt))) {
+                refuse_msaa();
+                return draw(s, range); // from the start: which copy of a target the texture reads depends on its samples
+            }
         }
         // The enhancements' mapping (R-SCALE, R-WIDE); every target is at the renderer's scale and widescreen (apply_scale).
         // In widescreen a 2D element in a display buffer (anchor_elements) that is not a screen effect keeps the GS's
@@ -1853,7 +1937,7 @@ struct Renderer::Impl {
         words.resize(size_t(w) * h);
         ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex, slice, &box);
         D3D11_MAPPED_SUBRESOURCE m{};
-        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return check_device(), false;
         for (u32 r = 0; r < h; ++r)
             std::memcpy(words.data() + size_t(r) * w, static_cast<const u8*>(m.pData) + size_t(r) * m.RowPitch, w * 4);
         ctx->Unmap(staging.Get(), 0);
@@ -1953,7 +2037,7 @@ struct Renderer::Impl {
         ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, out.Get(), 0, &box);
         rgba.resize(size_t(out_w) * out_h * 4);
         D3D11_MAPPED_SUBRESOURCE m{};
-        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return check_device(), false;
         for (u32 r = 0; r < out_h; ++r)
             std::memcpy(rgba.data() + size_t(r) * out_w * 4, static_cast<const u8*>(m.pData) + size_t(r) * m.RowPitch,
                         out_w * 4);
@@ -2075,8 +2159,11 @@ struct Renderer::Impl {
                 if (hr == S_OK && !dj.Disjoint && dj.Frequency) {
                     hr = read(t.begin.Get(), b);
                     if (hr == S_OK) hr = read(t.end.Get(), e);
-                    if (hr == S_OK && e >= b)
-                        stats[t.stats_index].gpu_ms = 1000.0 * double(e - b) / double(dj.Frequency);
+                    if (hr == S_OK && e >= b) {
+                        const double ms = 1000.0 * double(e - b) / double(dj.Frequency);
+                        sum.gpu_ms = std::max(sum.gpu_ms, 0.0) + ms;
+                        if (stats_count - t.stats_index <= stats.size()) stats[stats_at(t.stats_index)].gpu_ms = ms;
+                    }
                 }
                 if (hr == S_FALSE) return; // Keep the whole set until both timestamps are available.
             }
@@ -2084,11 +2171,65 @@ struct Renderer::Impl {
         }
     }
 
+    // The commands that make, fill and drop resources; anything else is ignored.
+    void resource_command(const DrawList& list, const Command& c) {
+        switch (c.op) {
+        case Cmd::CreateTarget: {
+            if (have_presented && presented.target == c.handle) have_presented = false;
+            displays.erase(c.handle);
+            screen_copies.erase(c.handle);
+            Target t;
+            t.want_w = c.a, t.want_h = c.b;
+            t.depth = c.prim == 1;
+            t.psm = t.depth ? depth_psm(c.c) : c.c;
+            targets[c.handle] = std::move(t);
+            break;
+        }
+        case Cmd::CreateTexture: {
+            if (c.a > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || c.b > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+                throw std::runtime_error("texture exceeds the Direct3D dimension limit");
+            TextureRes t;
+            t.w = std::max(c.a, 1u), t.h = std::max(c.b, 1u), t.psm = c.c;
+            t.indexed = psm::indexed(c.c);
+            t.palette4 = c.c == psm::T4 || c.c == psm::T4HL || c.c == psm::T4HH;
+            textures[c.handle] = std::move(t);
+            break;
+        }
+        case Cmd::CreatePalette: {
+            PaletteRes p;
+            p.entries = c.a, p.psm = c.c;
+            palettes[c.handle] = std::move(p);
+            break;
+        }
+        case Cmd::Destroy:
+            switch (static_cast<Kind>(c.prim)) {
+            case Kind::Target:
+                if (have_presented && presented.target == c.handle) have_presented = false;
+                targets.erase(c.handle);
+                displays.erase(c.handle);
+                screen_copies.erase(c.handle);
+                break;
+            case Kind::Texture: textures.erase(c.handle); break;
+            case Kind::Palette: palettes.erase(c.handle); break;
+            }
+            break;
+        case Cmd::Upload:
+            do_upload(list, c);
+            if (replaces_image(c)) screen_copies.erase(c.handle);
+            break;
+        default: break;
+        }
+    }
+
     void execute(DrawList& list, u64& frame_counter, Timing& timing) {
         const auto cpu_started = std::chrono::steady_clock::now();
         cur = FrameStats{};
         cur.commands = list.commands.size();
-        apply_filters(requested_filters.load(std::memory_order_relaxed));
+        Filters next = requested_filters.load(std::memory_order_relaxed);
+        if (const Asked now{next.msaa, requested_scale.load(std::memory_order_relaxed), list.widescreen}; now != asked)
+            asked = now, msaa_refused = scale_refused = false;
+        if (msaa_refused) next.msaa = 1;
+        apply_filters(next);
         apply_scale(list);
 
         // Pass 1: the expanded triangle list of every draw and clear, in command order. The meshes drawn by reference have
@@ -2222,50 +2363,13 @@ struct Renderer::Impl {
         u32 state_index = ~0u;
         for (size_t i = 0; i < list.commands.size(); ++i) {
             const Command& c = list.commands[i];
+            begun = i + 1;
             switch (c.op) {
-            case Cmd::CreateTarget: {
-                if (have_presented && presented.target == c.handle) have_presented = false;
-                displays.erase(c.handle);
-                screen_copies.erase(c.handle);
-                Target t;
-                t.want_w = c.a, t.want_h = c.b;
-                t.depth = c.prim == 1;
-                t.psm = t.depth ? depth_psm(c.c) : c.c;
-                targets[c.handle] = std::move(t);
-                break;
-            }
-            case Cmd::CreateTexture: {
-                if (c.a > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || c.b > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
-                    throw std::runtime_error("texture exceeds the Direct3D dimension limit");
-                TextureRes t;
-                t.w = std::max(c.a, 1u), t.h = std::max(c.b, 1u), t.psm = c.c;
-                t.indexed = psm::indexed(c.c);
-                t.palette4 = c.c == psm::T4 || c.c == psm::T4HL || c.c == psm::T4HH;
-                textures[c.handle] = std::move(t);
-                break;
-            }
-            case Cmd::CreatePalette: {
-                PaletteRes p;
-                p.entries = c.a, p.psm = c.c;
-                palettes[c.handle] = std::move(p);
-                break;
-            }
+            case Cmd::CreateTarget:
+            case Cmd::CreateTexture:
+            case Cmd::CreatePalette:
             case Cmd::Destroy:
-                switch (static_cast<Kind>(c.prim)) {
-                case Kind::Target:
-                    if (have_presented && presented.target == c.handle) have_presented = false;
-                    targets.erase(c.handle);
-                    displays.erase(c.handle);
-                    screen_copies.erase(c.handle);
-                    break;
-                case Kind::Texture: textures.erase(c.handle); break;
-                case Kind::Palette: palettes.erase(c.handle); break;
-                }
-                break;
-            case Cmd::Upload:
-                do_upload(list, c);
-                if (replaces_image(c)) screen_copies.erase(c.handle);
-                break;
+            case Cmd::Upload: resource_command(list, c); break;
             case Cmd::Readback: ++cur.readbacks; break;
             case Cmd::SetState: state_index = c.handle; break;
             case Cmd::Clear:
@@ -2388,12 +2492,17 @@ struct Renderer::Impl {
         finish_timing(timing);
         if (list.offscreen_tick) return; // no displayed frame to associate with these draws
         if (!cur.frame) cur.frame = frame_counter;
-        timing.stats_index = stats.size();
-        stats.push_back(cur);
+        timing.stats_index = stats_count;
+        if (options.sink && stats.size() == kPlayStats) stats[stats_at(stats_count)] = cur;
+        else stats.push_back(cur);
+        ++stats_count;
+        add_stats(sum, cur);
         timings.push_back(std::move(timing));
         resolve_timings(false);
         ctx->Flush();
-        stats.back().cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_started).count();
+        const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_started).count();
+        stats[stats_at(stats_count - 1)].cpu_ms = cpu_ms;
+        sum.cpu_ms = std::max(sum.cpu_ms, 0.0) + cpu_ms;
         // An unusual list does not make its buffers stay for the rest of the run.
         if (expanded.capacity() > (size_t{1} << 21)) std::vector<GpuVertex>().swap(expanded);
     }
@@ -2406,8 +2515,11 @@ struct Renderer::Impl {
 
     void run_list(DrawList& list) {
         std::lock_guard context_lock(context_mutex);
+        if (lost.load(std::memory_order_relaxed)) return;
         FrameSink* const sink = options.sink;
         Timing timing;
+        begun = 0;
+        list_error.clear();
         try {
             if (sink && owner) sink->before_list(*owner, list);
             execute(list, frame_counter, timing);
@@ -2415,9 +2527,18 @@ struct Renderer::Impl {
         } catch (const std::exception& e) {
             finish_timing(timing);
             unbind_uavs();
-            std::lock_guard lock(mutex);
-            error = e.what();
+            report(e.what());
+            // The recorder counts the list's textures as delivered and will not send them again.
+            for (; begun < list.commands.size(); ++begun) {
+                try {
+                    resource_command(list, list.commands[begun]);
+                } catch (const std::exception&) {
+                    // reported above: the first failure names the cause
+                }
+            }
         }
+        check_device();
+        publish_error(list_error);
     }
 
     void thread_main() {
@@ -2437,8 +2558,7 @@ struct Renderer::Impl {
                             std::lock_guard context_lock(context_mutex);
                             options.sink->idle(*owner);
                         } catch (const std::exception& e) {
-                            std::lock_guard error_lock(mutex);
-                            error = e.what();
+                            publish_error(e.what());
                         }
                         lock.lock();
                     }
@@ -2637,12 +2757,15 @@ bool Renderer::capture_presented(std::vector<u8>& rgba, u32& width, u32& height)
 
 FrameStats Renderer::recent_stats(size_t lag) const {
     const Impl& m = *impl_;
-    return lag < m.stats.size() ? m.stats[m.stats.size() - 1 - lag] : FrameStats{};
+    return lag < m.stats.size() ? m.stats[m.stats_at(m.stats_count - 1 - lag)] : FrameStats{};
 }
 
 std::vector<FrameStats> Renderer::frame_stats() const {
-    std::lock_guard context_lock(impl_->context_mutex);
-    return impl_->stats;
+    Impl& m = *impl_;
+    std::lock_guard context_lock(m.context_mutex);
+    std::vector<FrameStats> all = m.stats;
+    std::ranges::rotate(all, all.begin() + std::ptrdiff_t(m.stats_at(m.stats_count))); // the oldest first
+    return all;
 }
 
 std::vector<ScreenshotRecord> Renderer::screenshots() const {
@@ -2674,20 +2797,16 @@ std::string Renderer::last_error() const {
     return impl_->error;
 }
 
+std::string Renderer::first_error() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->first_error;
+}
+
+bool Renderer::device_lost() const { return impl_->lost.load(std::memory_order_relaxed); }
+
 FrameStats Renderer::totals() const {
     std::lock_guard context_lock(impl_->context_mutex);
-    FrameStats t;
-    for (const FrameStats& f : impl_->stats) {
-        t.commands += f.commands, t.draws += f.draws, t.vertices += f.vertices, t.state_changes += f.state_changes;
-        t.texture_uploads += f.texture_uploads, t.texture_cache_hits += f.texture_cache_hits;
-        t.palette_uploads += f.palette_uploads, t.target_switches += f.target_switches, t.clears += f.clears;
-        t.uploads += f.uploads, t.readbacks += f.readbacks, t.targets_made += f.targets_made,
-            t.skipped_draws += f.skipped_draws;
-        t.mesh_draws += f.mesh_draws, t.skinned_draws += f.skinned_draws, t.bone_uploads += f.bone_uploads;
-        if (f.gpu_ms >= 0) t.gpu_ms = std::max(t.gpu_ms, 0.0) + f.gpu_ms;
-        if (f.cpu_ms >= 0) t.cpu_ms = std::max(t.cpu_ms, 0.0) + f.cpu_ms;
-    }
-    return t;
+    return impl_->sum;
 }
 
 } // namespace p3fes::render

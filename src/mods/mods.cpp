@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 #include "install/disc.h"
+#include "recompiler/elf.h"
 #include "setup/compiler.h"
 
 #ifdef _WIN32
@@ -21,10 +22,38 @@ std::string relative_name(const fs::path& path, const fs::path& root) {
 
 bool linked(const fs::directory_entry& entry) {
 #ifdef _WIN32
-    return (GetFileAttributesW(entry.path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    const auto attributes = GetFileAttributesW(entry.path().c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
 #else
     return entry.is_symlink();
 #endif
+}
+
+// Downloads can nest deeper than the 259 characters Windows allows in an ordinary path.
+fs::path long_path(const fs::path& path) {
+#ifdef _WIN32
+    const auto full = fs::absolute(path).native();
+    if (full.starts_with(L"\\\\?\\")) return full;
+    return full.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + full.substr(2) : L"\\\\?\\" + full;
+#else
+    return path;
+#endif
+}
+
+// The lower-case name, or nothing when it is not valid Unicode. Such a name cannot match a game file.
+std::string file_name(const fs::path& path) {
+    try {
+        return lower(display(path.filename()));
+    } catch (const std::system_error&) {
+        return {};
+    }
+}
+
+// The game version in a PNACH name, "94A82AAA" or PCSX2's "SLUS-21621_94A82AAA". Empty when it has none.
+std::string patch_version(std::string_view stem) {
+    if (stem.size() >= 19 && stem[4] == '-' && stem[10] == '_') stem.remove_prefix(11);
+    const auto crc = stem.substr(0, 8);
+    return crc.size() == 8 && parse_hex(crc) ? std::string(crc) : std::string{};
 }
 
 bool volume_name(std::string_view name) {
@@ -51,9 +80,10 @@ void find_packages(const fs::path& root, const fs::path& dir, std::vector<Packag
     fs::path xml;
     bool package = false;
     std::vector<fs::path> children;
-    for (const auto& item : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied)) {
-        const auto name = lower(display(item.path().filename()));
-        if (name.starts_with('.') || linked(item)) continue;
+    std::error_code unreadable;
+    for (const auto& item : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, unreadable)) {
+        const auto name = file_name(item.path());
+        if (name.empty() || name.starts_with('.') || linked(item)) continue;
         if (item.is_directory()) {
             if (volume_name(name) || name == "cheats" || name == "tblpatches" || name == "texture_override" ||
                 name == "replacements") package = true;
@@ -63,6 +93,7 @@ void find_packages(const fs::path& root, const fs::path& dir, std::vector<Packag
                  ((name.ends_with(".dds") || name.ends_with(".png")) && texture_key(display(item.path().stem()))))
             package = true;
     }
+    if (unreadable && depth == 0) fail("Cannot read {}", display(dir));
     if (package || !xml.empty()) {
         auto name = display(dir.filename());
         found.push_back({relative_name(dir, root), package_name(xml, name), dir});
@@ -142,13 +173,27 @@ struct Builder {
         return region(original, volume->file_offset(entry), entry.size);
     }
 
+    bool holds(const std::string& archive, const std::string& member) const {
+        try {
+            return read_member(current(archive), archive, member) != nullptr;
+        } catch (const Failure&) { // not an archive after all, or an ambiguous name
+            return false;
+        }
+    }
+
     std::pair<std::string, std::string> resolve(const std::string& path) const {
         if (entries.contains(path)) return {path, {}};
         for (size_t at = path.rfind('/'); at != path.npos; at = at ? path.rfind('/', at - 1) : path.npos) {
-            const auto parent = path.substr(0, at);
-            if (entries.contains(parent) && is_archive(parent)) return {parent, path.substr(at + 1)};
-            for (const auto ext : {".pak", ".pac", ".bin", ".arc", ".spr"})
-                if (entries.contains(parent + ext)) return {parent + ext, path.substr(at + 1)};
+            const auto parent = path.substr(0, at), member = path.substr(at + 1);
+            if (entries.contains(parent) && is_archive(parent)) return {parent, member};
+            std::vector<std::string> archives;
+            for (const auto ext : {".pak", ".pac", ".bin", ".arc", ".fpc", ".spr"})
+                if (entries.contains(parent + ext)) archives.push_back(parent + ext);
+            // A field's PAC and FPC share a name. Take the one that has the member.
+            if (archives.size() > 1)
+                for (const auto& archive : archives)
+                    if (holds(archive, member)) return {archive, member};
+            if (!archives.empty()) return {archives.front(), member};
         }
         return {};
     }
@@ -158,6 +203,11 @@ struct Builder {
             ++result.conflicts;
             result.files[path] = package.folder;
         }
+    }
+
+    // Patches add up instead of replacing each other, and most share one file name.
+    void record_patch(const std::string& path, const Package& package) {
+        record(package.folder == "." ? path : package.folder + "/" + path, package);
     }
 
     // Aemulus FLOW files import the original BF, other FLOW sources and MSG
@@ -183,10 +233,19 @@ struct Builder {
             if (file.empty()) continue; // imported helper
             const auto output = stage.path / utf8_path(path);
             const auto input = stage.path / utf8_path(name);
-            if (member.empty() && flow) {
-                const auto original = current(file);
-                if (original->size() > 16 * 1024 * 1024) fail("Script too large");
-                write_file(output, read_bytes(original, 0, original->size()));
+            if (flow) {
+                Source base;
+                if (member.empty()) base = current(file);
+                else {
+                    // This package's own copy of the member comes before the one in the archive.
+                    if (const auto it = archives.find(file); it != archives.end())
+                        if (const auto own = it->second.find(member); own != it->second.end()) base = own->second;
+                    if (!base) base = read_member(current(file), file, member);
+                }
+                if (base) {
+                    if (base->size() > 16 * 1024 * 1024) fail("Script too large");
+                    write_file(output, read_bytes(base, 0, base->size()));
+                }
             }
             const auto compiled = output.parent_path() / utf8_path("built_" + display(output.filename()));
             try {
@@ -214,7 +273,9 @@ struct Builder {
         size_t unknown_textures = 0;
         for (auto it = fs::recursive_directory_iterator(package.path, fs::directory_options::skip_permission_denied);
              it != fs::recursive_directory_iterator{}; ++it) {
-            if (linked(*it) || it.depth() > 24 || it->path().filename().native().starts_with('.')) {
+            const bool unnamed = file_name(it->path()).empty();
+            if (unnamed) warn("Skipped a file or folder whose name is not valid Unicode");
+            if (unnamed || linked(*it) || it.depth() > 24 || it->path().filename().native().starts_with('.')) {
                 it.disable_recursion_pending();
                 continue;
             }
@@ -242,29 +303,36 @@ struct Builder {
         std::vector<fs::path> patches;
         for (const auto& [path, host] : inputs) {
             if (path.ends_with(".pnach")) {
-                const auto stem = lower(display(host.stem()));
-                if (stem.size() >= 8 && parse_hex(stem.substr(0, 8)) && !stem.starts_with("94a82aaa")) {
+                const auto version = patch_version(lower(display(host.stem())));
+                if (!version.empty() && version != "94a82aaa") {
                     warn(path + " | Different game version");
                     continue;
                 }
                 try {
                     auto& writes = result.patches.writes;
                     const auto start = writes.size();
-                    result.patches.add(host);
-                    bool conflict = false;
+                    const u32 groups = result.patches.add(host);
+                    bool conflict = false, repeated = false;
                     for (size_t i = start; i < writes.size(); ++i) {
                         if (writes[i].test.width) continue;
                         auto [it, fresh] = patch_owners.emplace(writes[i].address, i);
-                        if (!fresh && it->second < start && writes[it->second].bytes != writes[i].bytes)
-                            conflict = true;
+                        if (!fresh && writes[it->second].bytes != writes[i].bytes)
+                            (it->second < start ? conflict : repeated) = true;
                         it->second = i;
                     }
+                    if (groups)
+                        warn(path + std::format(" | Has {} labelled group{}. All of them are applied.", groups,
+                                                groups == 1 ? "" : "s"));
                     if (conflict) {
                         ++result.conflicts;
                         warn(path + " | Overrides another patch. Keep only one version of each cheat.");
                     }
-                    record(path, package);
-                } catch (const Failure& e) {
+                    if (repeated) {
+                        ++result.conflicts;
+                        warn(path + " | Writes different values to one address. The last one applies.");
+                    }
+                    record_patch(path, package);
+                } catch (const std::exception& e) {
                     warn(path + " | " + e.what());
                 }
                 continue;
@@ -275,7 +343,7 @@ struct Builder {
                     if (!result.textures) result.textures = std::make_shared<Textures>();
                     result.textures->add(host, key);
                     record(std::format("textures/{:016x}-{:016x}-{:08x}", key.hash, key.palette, key.format), package);
-                } catch (const Failure& e) {
+                } catch (const std::exception& e) {
                     warn(path + " | " + e.what());
                 }
                 continue;
@@ -289,7 +357,13 @@ struct Builder {
                 warn("Unknown game path " + path);
                 continue;
             }
-            auto file = std::make_shared<InputFile>(host);
+            std::shared_ptr<InputFile> file;
+            try {
+                file = std::make_shared<InputFile>(host);
+            } catch (const std::exception& e) {
+                warn(path + " | " + e.what());
+                continue;
+            }
             if (file->size() == 0 || file->size() > UINT32_MAX) {
                 warn("Invalid file size for " + path);
                 continue;
@@ -304,7 +378,7 @@ struct Builder {
         if (!sources.empty()) {
             try {
                 scripts(package, sources, archives);
-            } catch (const Failure& e) {
+            } catch (const std::exception& e) {
                 warn(e.what());
             }
         }
@@ -312,15 +386,15 @@ struct Builder {
             try {
                 changes[name] = merge_archive(current(name), name, members);
                 for (const auto& [part, _] : members) record(name + "/" + part, package);
-            } catch (const Failure& e) {
+            } catch (const std::exception& e) {
                 warn(name + " | " + e.what());
             }
         }
         for (const auto& path : patches) {
             try {
                 apply_table_patch(path, [this](const std::string& target) { return current(target); }, changes);
-                record(relative_name(path, package.path), package);
-            } catch (const Failure& e) {
+                record_patch(relative_name(path, package.path), package);
+            } catch (const std::exception& e) {
                 warn(display(path.filename()) + " | " + e.what());
             }
         }
@@ -339,6 +413,13 @@ struct Builder {
                                           cvm.entry.size, prefix, changes, &result.rofs[cvm.name]);
         }
         result.disc = repack(original, disc->root(), 0, original->size(), "", root);
+        // Try the relocation on a copy now, while a failure can still turn the mods off instead of the game.
+        const auto* boot = disc->root().find(supported::kBootFile);
+        if (!boot) fail("The boot executable is missing");
+        const EeImage image(disc->root().read_all(*boot));
+        std::vector<u8> ram(image.end());
+        std::ranges::copy(image.image(), ram.begin() + image.base());
+        result.mount(ram.data());
     }
 };
 
@@ -361,10 +442,11 @@ void Result::mount(u8* ram) const {
             if (count < 2 || next > index.size()) fail("Invalid ROFS directory in {}", volume);
             for (u64 record = at + 24 + 2 * 48; record < next - 8; record += 48) {
                 if (index[record + 12] & 2) continue;
-                const u32 lba = load<u32>(index, record + 8);
-                const auto it = std::ranges::lower_bound(entries, lba, {}, &Extent::original_lba);
+                const u32 size = load<u32>(index, record), lba = load<u32>(index, record + 8);
+                // An empty file shares its LBA with the next one, so the size has to match too.
+                auto it = std::ranges::lower_bound(entries, lba, {}, &Extent::original_lba);
+                while (it != entries.end() && it->original_lba == lba && it->original_size != size) ++it;
                 if (it == entries.end() || it->original_lba != lba) continue;
-                if (load<u32>(index, record) != it->original_size) fail("ROFS file size mismatch in {}", volume);
                 put32(index, record, it->size);
                 put32(index, record + 8, it->lba);
                 ++changed;
@@ -377,7 +459,10 @@ void Result::mount(u8* ram) const {
 
 std::vector<Package> discover(const fs::path& directory) {
     std::vector<Package> packages;
-    if (fs::is_directory(directory)) find_packages(directory, directory, packages, 0);
+    if (fs::is_directory(directory)) {
+        const auto root = long_path(directory);
+        find_packages(root, root, packages, 0);
+    }
     std::ranges::sort(packages, {}, &Package::folder);
     return packages;
 }
@@ -386,14 +471,21 @@ Result load_packages(const fs::path& iso, const fs::path& directory, const std::
     if (selected && selected->empty()) return {};
     const auto packages = discover(directory);
     Builder builder(iso);
+    const auto add = [&](const Package& package) {
+        try {
+            builder.add(package);
+        } catch (const std::exception& e) {
+            builder.result.warnings.push_back(package.name + " | " + e.what());
+        }
+    };
     if (selected) {
         for (const auto& id : *selected) {
             const auto it = std::ranges::find(packages, id, &Package::folder);
             if (it == packages.end()) builder.result.warnings.push_back("Missing package " + id);
-            else builder.add(*it);
+            else add(*it);
         }
     } else {
-        for (const auto& package : packages) builder.add(package);
+        for (const auto& package : packages) add(package);
         if (packages.empty()) fail("No packages in {}", display(directory));
     }
     builder.build();

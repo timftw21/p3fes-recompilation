@@ -16,11 +16,12 @@ public:
     SoundKit kit;
 
     // The sequencer first, so that every event up to `ee_cycles` is posted; then, in virtual mode, the mixer renders up
-    // to it. In play the audio thread renders on its own and only the sequencer runs here.
+    // to it. In play the audio thread renders on its own, never past the time published here (Mixer::go_live).
     void advance(u64 ee_cycles) {
         const u64 samples = Mixer::samples_at(ee_cycles);
         kit.advance(samples);
         if (mixer.virtual_mode()) mixer.advance_to(samples);
+        else mixer.publish(samples);
     }
 };
 

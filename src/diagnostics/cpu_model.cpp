@@ -179,6 +179,17 @@ public:
         }
         return head | low;
     }
+    // Operands whose product is 2^47 or just above it, so that the multiplier's dropped carry takes its top bit: the exponent
+    // changes too. Random operands never give one (9,160 pairs of significands do).
+    void top_bit_pair(u32& a, u32& b) {
+        for (u32 x = 0x80'0001u + rng_.below(0x7F'FFFF);; x = x == 0xFF'FFFFu ? 0x80'0001u : x + 1) {
+            const u32 y = static_cast<u32>(((u64{1} << 47) + x - 1) / x);
+            if (ps2f::significand_product(x, y) >> 47) continue;
+            a = (normal(100, 154) & 0xFF80'0000u) | (x & 0x7F'FFFF);
+            b = (normal(100, 154) & 0xFF80'0000u) | (y & 0x7F'FFFF);
+            return;
+        }
+    }
     // A partner for a sum: exponents 0 to 28 apart (the model drops the smaller operand from 25), equal or
     // opposite sign, or a near cancellation.
     u32 partner(u32 a) {
@@ -222,6 +233,7 @@ struct CheckRow {
     std::string name;
     Rules rules;
     u64 cases = 0, mismatches = 0;
+    std::string reference = "the exact model";  // what the results are compared with
 };
 
 std::string f(u32 v) { return std::format("0x{:08x}", v); }
@@ -264,9 +276,27 @@ std::string vu_difference(const Context& a, const Context& b, bool flags = true)
     for (unsigned r = 0; r < 16; ++r)
         if (a.vi[r] != b.vi[r]) return std::format("vi{}: {} vs {}", r, a.vi[r], b.vi[r]);
     for (unsigned r = 0; r < 32; ++r)
-        if (a.gpr[r].lo != b.gpr[r].lo)
-            return std::format("${}: {} vs {}", ee::gpr_name(r), h64(a.gpr[r].lo), h64(b.gpr[r].lo));
+        if (a.gpr[r].lo != b.gpr[r].lo || a.gpr[r].hi != b.gpr[r].hi)
+            return std::format("${}: {:016x}_{:016x} vs {:016x}_{:016x}", ee::gpr_name(r), a.gpr[r].hi, a.gpr[r].lo, b.gpr[r].hi,
+                               b.gpr[r].lo);
     return {};
+}
+
+// MAX and MIN compare the words as signed integers; between two negative ones that order is the wrong way round.
+u32 max_reference(u32 a, u32 b) {
+    const s32 x = static_cast<s32>(a), y = static_cast<s32>(b);
+    return static_cast<u32>(x < 0 && y < 0 ? std::min(x, y) : std::max(x, y));
+}
+u32 min_reference(u32 a, u32 b) {
+    const s32 x = static_cast<s32>(a), y = static_cast<s32>(b);
+    return static_cast<u32>(x < 0 && y < 0 ? std::max(x, y) : std::min(x, y));
+}
+
+// The value of a float word as a double (exact); exponent field 0 is a zero.
+double numeric(u32 v) {
+    return (v >> 23 & 0xFF) == 0 ? 0.0
+                                 : std::bit_cast<double>((static_cast<u64>(v & 0x8000'0000u) << 32) |
+                                                         (static_cast<u64>(v & 0x7FFF'FFFFu) << 29) + (896ull << 52));
 }
 
 // ---- the scalar functions ----
@@ -357,12 +387,19 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                      fpu::exact::msub_s(c, a, b, st)),
         P3FES_SCALAR("abs.s", rules_for(Op::ABS_S), 1, 3, fpu::abs_s(a, st), fpu::exact::abs_s(a, st)),
         P3FES_SCALAR("neg.s", rules_for(Op::NEG_S), 1, 3, fpu::neg_s(a, st), fpu::exact::neg_s(a, st)),
-        P3FES_SCALAR("max.s", rules_for(Op::MAX_S), 2, 3, fpu::max_s(a, b, st), fpu::exact::max_s(a, b, st)),
-        P3FES_SCALAR("min.s", rules_for(Op::MIN_S), 2, 3, fpu::min_s(a, b, st), fpu::exact::min_s(a, b, st)),
+        P3FES_SCALAR("max.s", rules_for(Op::MAX_S), 2, 3, fpu::max_s(a, b, st),
+                     (st &= ~(fpu::fcr31::O | fpu::fcr31::U), max_reference(a, b))),
+        P3FES_SCALAR("min.s", rules_for(Op::MIN_S), 2, 3, fpu::min_s(a, b, st),
+                     (st &= ~(fpu::fcr31::O | fpu::fcr31::U), min_reference(a, b))),
     };
     for (const ScalarOp& op : scalar_ops) {
         CheckRow row{op.name, op.rules};
         const bool is_division = std::string_view(op.name) == "div.s";
+        const bool is_root = std::string_view(op.name) == "sqrt.s", is_root_division = std::string_view(op.name) == "rsqrt.s";
+        // Generated code calls the model's own functions for these: the host's result is what can show a wrong value.
+        if (is_division || is_root) row.reference = "the same function; the host's quotient or root within one representable value";
+        if (is_root_division) row.reference = "the same function; the host's result within three representable values";
+        if (std::string_view(op.name) == "max.s" || std::string_view(op.name) == "min.s") row.reference = "signed integer order";
         for (u32 i = 0; i < rounds; ++i) {
             u32 a = src.any(), b = gen_operand(src, op.generator, a), c = src.any();
             if (is_division && i % 4 == 0) {
@@ -374,24 +411,30 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                 a = src.normal(100, 154);
                 b = (static_cast<u32>(src.rng().below(2)) << 31) | (static_cast<u32>(100 + src.rng().below(54)) << 23);
             }
-            if (op.arity == 3 && i % 3 == 0) c = src.partner(a);
+            if (op.generator == 1 && i % 64 == 7) src.top_bit_pair(a, b);
+            if (op.arity == 3 && i % 3 == 0) {  // the accumulator close to the product
+                u8 flags = 0;
+                c = src.partner(ps2f::mul(a, b, flags));
+            }
             const u32 status0 = static_cast<u32>(src.rng().next()) & fpu::fcr31::kWritable;
             u32 fast_status = status0, exact_status = status0;
             const u32 fast = op.fast(a, b, c, fast_status);
             const u32 exact = op.exact(a, b, c, exact_status);
             ++row.cases;
-            if (is_division && ((a >> 23) & 0xFF) != 0 && ((b >> 23) & 0xFF) != 0) {
-                // The host quotient provides an independent scale and sign check for FDIV's last digit.
-                const double q = fastf::widen(a) / fastf::widen(b);
+            if ((is_division || is_root || is_root_division) && (is_root || ((a >> 23) & 0xFF) != 0) && ((b >> 23) & 0xFF) != 0) {
+                // The host's result provides an independent scale and sign check for FDIV's last digit. RSQRT adds the
+                // divider's to the root's, whose relative error can be two steps of the quotient.
+                const double root = is_division ? 0 : std::sqrt(numeric(b & 0x7FFF'FFFFu));
+                const double q = is_division ? numeric(a) / numeric(b) : is_root ? root : numeric(a) / root;
+                const int tolerance = is_root_division ? 3 : 1;
                 u8 flags = 0;
                 const u32 truncated = fastf::narrow(q, flags);
                 if (!flags && (truncated & 0x7FFFFFFF) > 0x00800000 && (truncated & 0x7FFFFFFF) < 0x7FFFFFFF) {
-                    ++division_cases;
-                    division_differs += truncated != fast;
-                    if ((truncated ^ fast) >> 31 || std::abs(s64{fast} - truncated) > 1) {
+                    if (is_division) ++division_cases, division_differs += truncated != fast;
+                    if ((truncated ^ fast) >> 31 || std::abs(s64{fast} - truncated) > tolerance) {
                         ++row.mismatches;
                         findings.add({op.name, std::format("a={} b={}", f(a), f(b)), f(fast),
-                                      "within one representable value of " + f(truncated)});
+                                      std::format("within {} representable values of {}", tolerance, f(truncated))});
                     }
                 }
             }
@@ -410,6 +453,8 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
         CheckRow to_int{"cvt.w.s, vftoi0/4/12/15 (to_int)", rules_for(Op::CVT_W_S)};
         CheckRow from_int{"cvt.s.w, vitof (from_int)", rules_for(Op::CVT_S_W)};
         CheckRow compare{"c.eq.s, c.lt.s, c.le.s", rules_for(Op::C_LT_S)};
+        CheckRow clip{"vclipw", rules_for(Op::VCLIPw)};
+        to_int.reference = from_int.reference = compare.reference = clip.reference = "host double arithmetic";
         for (u32 i = 0; i < rounds; ++i) {
             const u32 a = src.any(), b = src.any();
             for (const unsigned bits : {0u, 4u, 12u, 15u}) {
@@ -445,12 +490,6 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                 }
             }
             {
-                const auto numeric = [](u32 v) {
-                    return (v >> 23 & 0xFF) == 0
-                               ? 0.0
-                               : std::bit_cast<double>((static_cast<u64>(v & 0x8000'0000u) << 32) |
-                                                       (static_cast<u64>(v & 0x7FFF'FFFFu) << 29) + (896ull << 52));
-                };
                 const double x = numeric(a), y = numeric(b);
                 ++compare.cases;
                 if (ps2f::equal(a, b) != (x == y) || ps2f::less(a, b) != (x < y) ||
@@ -459,10 +498,30 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                     findings.add({compare.name, std::format("a={} b={}", f(a), f(b)), "model", "double comparison"});
                 }
             }
+            {
+                // x, y and z against +|w| and -|w|: +x is bit 0, -x bit 1, +y bit 2, ...; older results move up six bits.
+                Context c;
+                context_reset(c);
+                const u32 before = static_cast<u32>(src.rng().next()) & 0xFF'FFFF;
+                const u32 v[4] = {a, src.partner(b), src.any(), 0};
+                c.vu_clip = before;
+                vu0::vclip(c, v, b);
+                const double limit = std::abs(numeric(b));
+                u32 want = before << 6 & 0xFF'FFFF;
+                for (unsigned l = 0; l < 3; ++l)
+                    want |= (numeric(v[l]) > limit ? 1u << 2 * l : 0) | (numeric(v[l]) < -limit ? 2u << 2 * l : 0);
+                ++clip.cases;
+                if (c.vu_clip != want) {
+                    ++clip.mismatches;
+                    findings.add({clip.name, std::format("x={} y={} z={} w={} clip={}", f(v[0]), f(v[1]), f(v[2]), f(b), f(before)),
+                                  f(c.vu_clip), f(want)});
+                }
+            }
         }
         rows.push_back(std::move(to_int));
         rows.push_back(std::move(from_int));
         rows.push_back(std::move(compare));
+        rows.push_back(std::move(clip));
     }
 
     // ---- VU0: the AVX2 FMAC against the lane-by-lane model ----
@@ -481,9 +540,13 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                 s[l] = src.any();
                 t[l] = op == vu0::Fmac::Mul ? src.product_partner(s[l]) : src.partner(s[l]);
             }
-            if (i % 3 == 0)  // the accumulator close to the product for the cancellation cases
-                for (unsigned l = 0; l < 4; ++l)
-                    if (!(fast_c.vu_acc_overflow & (vu0::kX >> l))) fast_c.vu_acc[l] = src.partner(s[l]);
+            if (i % 3 == 0)  // the accumulator close to the product (to s for a sum) for the cancellation cases
+                for (unsigned l = 0; l < 4; ++l) {
+                    u8 raised = 0;
+                    const bool product = op == vu0::Fmac::Madd || op == vu0::Fmac::Msub;
+                    if (!(fast_c.vu_acc_overflow & (vu0::kX >> l)))
+                        fast_c.vu_acc[l] = src.partner(product ? ps2f::mul(s[l], t[l], raised) : s[l]);
+                }
             exact_c = fast_c;
             Context value_c = fast_c;   // the same operation through the form without flags
             Context inline_c = fast_c;  // and through the inline form generated code calls
@@ -547,6 +610,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
             for (unsigned l = 0; l < 4; ++l) {
                 a[l] = src.any();
                 b[l] = src.product_partner(a[l]);
+                if ((i + l) % 16 == 0) src.top_bit_pair(a[l], b[l]);
             }
             const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
             const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
@@ -557,18 +621,18 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                 want[l] = ps2f::mul(a[l], b[l], raised);
                 want_over |= (raised & ps2f::kOverflow) ? 1u << l : 0;
                 const bool zero_exponent = !(a[l] & 0x7F80'0000) || !(b[l] & 0x7F80'0000);
-                ++lane_coverage["mul: a zero exponent operand"] += zero_exponent;
+                lane_coverage["mul: a zero exponent operand"] += zero_exponent;
                 if (!zero_exponent) {
                     const u64 plain = static_cast<u64>((a[l] & 0x7F'FFFF) | 0x80'0000) * ((b[l] & 0x7F'FFFF) | 0x80'0000);
                     const u64 modelled = ps2f::significand_product((a[l] & 0x7F'FFFF) | 0x80'0000, (b[l] & 0x7F'FFFF) | 0x80'0000);
-                    ++lane_coverage["mul: the multiplier's precondition holds (low 16 bits, low 23 bits of the product)"] +=
+                    lane_coverage["mul: the multiplier's precondition holds (low 16 bits, low 23 bits of the product)"] +=
                         (b[l] & 0xFFFF) && ((a[l] * b[l]) & 0x7F'FFFF) < 0x8000;
-                    ++lane_coverage["mul: the dropped carry changes the product"] += modelled != plain;
-                    ++lane_coverage["mul: the corrected product loses its top bit (exponent or fraction differ)"] +=
+                    lane_coverage["mul: the dropped carry changes the product"] += modelled != plain;
+                    lane_coverage["mul: the corrected product loses its top bit (exponent or fraction differ)"] +=
                         modelled != plain && (modelled >> 47) != (plain >> 47);
-                    ++lane_coverage["mul: product's top bit set"] += (plain >> 47) != 0;
-                    ++lane_coverage["mul: overflow"] += (raised & ps2f::kOverflow) != 0;
-                    ++lane_coverage["mul: underflow"] += (raised & ps2f::kUnderflow) != 0;
+                    lane_coverage["mul: product's top bit set"] += (plain >> 47) != 0;
+                    lane_coverage["mul: overflow"] += (raised & ps2f::kOverflow) != 0;
+                    lane_coverage["mul: underflow"] += (raised & ps2f::kUnderflow) != 0;
                 }
             }
             const auto compare = [&](CheckRow& row, const char* name, const vu0::Lanes& r, bool over) {
@@ -594,23 +658,28 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                     const u32 bb = subtract ? b[l] ^ 0x8000'0000u : b[l];
                     const int ea = (a[l] >> 23) & 0xFF, eb = (bb >> 23) & 0xFF;
                     const bool opposite = ((a[l] ^ bb) >> 31) != 0;
-                    ++lane_coverage["add: exponents differ by 25 or more (the smaller drops out)"] +=
+                    lane_coverage["add: exponents differ by 25 or more (the smaller drops out)"] +=
                         ea && eb && std::abs(ea - eb) >= 25;
-                    ++lane_coverage["add: exponents differ by 1 to 24"] += ea && eb && std::abs(ea - eb) >= 1 && std::abs(ea - eb) <= 24;
-                    ++lane_coverage["add: equal exponents"] += ea && eb && ea == eb;
-                    ++lane_coverage["add: opposite signs, nonzero result"] += opposite && ea && eb && (want[l] & 0x7FFF'FFFF) != 0;
-                    ++lane_coverage["add: exact cancellation"] += ea && eb && opposite && (want[l] & 0x7FFF'FFFF) == 0 && (a[l] & 0x7FFF'FFFF) == (bb & 0x7FFF'FFFF);
-                    ++lane_coverage["add: both operands zero"] += (ea == 0 && eb == 0);
-                    ++lane_coverage["add: one operand zero (exponent field 0, any fraction)"] += (ea == 0) != (eb == 0);
-                    ++lane_coverage["add: overflow"] += (raised & ps2f::kOverflow) != 0;
-                    ++lane_coverage["add: underflow (a readable fraction below the minimum exponent)"] += (raised & ps2f::kUnderflow) != 0;
-                    ++lane_coverage["add: same signs with a carry out of the larger (25 or 26 bit sum)"] +=
+                    lane_coverage["add: exponents differ by 1 to 24"] += ea && eb && std::abs(ea - eb) >= 1 && std::abs(ea - eb) <= 24;
+                    lane_coverage["add: equal exponents"] += ea && eb && ea == eb;
+                    lane_coverage["add: opposite signs, nonzero result"] += opposite && ea && eb && (want[l] & 0x7FFF'FFFF) != 0;
+                    lane_coverage["add: exact cancellation"] += ea && eb && opposite && (want[l] & 0x7FFF'FFFF) == 0 && (a[l] & 0x7FFF'FFFF) == (bb & 0x7FFF'FFFF);
+                    lane_coverage["add: both operands zero"] += (ea == 0 && eb == 0);
+                    lane_coverage["add: one operand zero (exponent field 0, any fraction)"] += (ea == 0) != (eb == 0);
+                    lane_coverage["add: overflow"] += (raised & ps2f::kOverflow) != 0;
+                    lane_coverage["add: underflow (a readable fraction below the minimum exponent)"] += (raised & ps2f::kUnderflow) != 0;
+                    lane_coverage["add: same signs with a carry out of the larger (25 or 26 bit sum)"] +=
                         !opposite && ea && eb && ea - eb <= 1 && eb - ea <= 1;
                 }
                 compare(add_row, subtract ? "four-lane subtract" : "four-lane add",
                         vu0::detail::add<true>(va, subtract ? _mm_xor_si128(vp, _mm_set1_epi32(INT32_MIN)) : vp), true);
             }
         }
+        for (const auto& [name, count] : lane_coverage)
+            if (!count) {
+                ++(name.starts_with("mul") ? mul_row : add_row).mismatches;
+                findings.add({"four-lane coverage", name, "no case reached it", "at least one"});
+            }
         rows.push_back(std::move(mul_row));
         rows.push_back(std::move(exact_row));
         rows.push_back(std::move(add_row));
@@ -678,6 +747,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
     // ---- the model against the host's SSE unit in round-toward-zero mode ----
     CheckRow host{"host SSE normal results: exact aligned sums and one-ULP product, quotient and root bounds",
                   {"F-RZ", "F-FLUSH-IN", "F-UNF"}};
+    host.reference = "the host";
     {
         const unsigned old_csr = _mm_getcsr();
         _mm_setcsr((old_csr & ~0x6000u) | 0x6000u | 0x8000u | 0x0040u);
@@ -717,6 +787,8 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
     cpu::Arena arena;
     {
         CheckRow forms{"generated FPU and VU0 forms against the model", {}};
+        forms.reference = "the exact model; for C.cond, CVT, VDIV, VSQRT, VRSQRT, VCLIP and the control registers the function "
+                          "generated code calls, so only their operands and destinations are checked here";
         for (u64 index = 0; index < guest_tests::kFormCount; ++index) {
             const guest_tests::FormTest& test = guest_tests::kForms[index];
             const ee::Insn in = ee::decode(test.word);
@@ -733,7 +805,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                 actual.fpu_acc_overflow = src.rng().below(8) == 0;
                 if (actual.fpu_acc_overflow) actual.fpu_acc |= ps2f::kMaxFloat;
                 actual.fcr31 = static_cast<u32>(src.rng().next()) & fpu::fcr31::kWritable;
-                for (unsigned r = 1; r < 32; ++r) actual.gpr[r].lo = src.rng().next();
+                for (unsigned r = 1; r < 32; ++r) actual.gpr[r] = {src.rng().next(), src.rng().next()};
                 if (n % 3 == 0) {  // operands near each other so cancellation and alignment are exercised
                     actual.fpr[ft] = src.partner(actual.fpr[fs]);
                     for (unsigned l = 0; l < 4; ++l) actual.vf[ft][l] = src.partner(actual.vf[fs][l]);
@@ -882,7 +954,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
                         else if (base == "max" || base == "mini") {
                             for (unsigned l = 0; l < 4; ++l)
                                 if (dest & (8 >> l) && out_vec)
-                                    out_vec[l] = base == "max" ? ps2f::max(s[l], t[l]) : ps2f::min(s[l], t[l]);
+                                    out_vec[l] = base == "max" ? max_reference(s[l], t[l]) : min_reference(s[l], t[l]);
                         } else {
                             const vu0::Fmac kind = base == "add"    ? vu0::Fmac::Add
                                                    : base == "sub"  ? vu0::Fmac::Sub
@@ -1021,6 +1093,7 @@ u64 run_model_checks(const Paths& paths, const CpuOptions& options, JsonWriter& 
         total_cases += row.cases;
         total_mismatches += row.mismatches;
         out.begin_object().field("check", row.name).field("cases", row.cases).field("mismatches", row.mismatches);
+        out.field("reference", row.reference);
         out.key("rules").begin_array();
         for (const std::string& r : row.rules) out.value(r);
         out.end_array().end_object();

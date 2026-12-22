@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 
 namespace p3fes {
@@ -115,6 +116,8 @@ struct Parser {
                         if (!hex4(low)) return false;
                         if (low < 0xDC00 || low > 0xDFFF) return fail("a high surrogate without a low one");
                         code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                    } else if (code >= 0xDC00 && code < 0xE000) {
+                        return fail("a low surrogate without a high one");
                     }
                     put_utf8(out, code);
                     break;
@@ -208,7 +211,11 @@ struct Parser {
                                         text[at] == 'E' || text[at] == '+' || text[at] == '-'))
                 ++at;
             double number = 0;
-            const auto [end, ec] = std::from_chars(text.data() + start, text.data() + at, number);
+            auto [end, ec] = std::from_chars(text.data() + start, text.data() + at, number);
+            if (ec == std::errc::result_out_of_range) { // too small becomes 0, too large infinity
+                number = std::strtod(std::string(text.substr(start, at - start)).c_str(), nullptr);
+                ec = {};
+            }
             if (ec != std::errc() || end != text.data() + at || !std::isfinite(number)) {
                 at = start;
                 return fail("a malformed number");
