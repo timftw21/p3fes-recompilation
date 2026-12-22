@@ -628,6 +628,9 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   second with no hitch (154 a second with VSync off, held to the refresh by a timer). The swap chain's wait for a slot
   is bounded by a high-resolution timer: a plain wait follows the 15.6 ms system tick and ended early, skipping frames.
   Restart boots a new run in the same process on the window's device (K-RESTART; `--smoke-restart <seconds>`).
+  Such a test ends with the settings still open, as a player who presses Quit does, and reports how long the game took to
+  stop (`stop_ms`). The render thread lets any other thread that needs the renderer go first (`yield_context`), since the
+  settings leave it no pause of its own.
 - **VSync never holds the game** (2026-12-09): the presenter polls the swap chain's frame latency waitable object
   before each composition; a frame the display is not ready for is skipped (`frames_skipped` in the smoke report) and
   the newest image composed at the next list or idle tick. Before, a slower display would have held the render thread

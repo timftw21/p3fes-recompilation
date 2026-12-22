@@ -178,7 +178,7 @@ private:
         u64 presents = 0;   // the game's presents before it
         double first_frame_ms = -1;
     };
-    void write_smoke_report(int code, const std::string& screenshot, double rate, double seconds,
+    void write_smoke_report(int code, const std::string& screenshot, double rate, double seconds, double stop_ms,
                             const OverlayCheck& overlay, const RestartCheck& restart);
 
     AppOptions options_;

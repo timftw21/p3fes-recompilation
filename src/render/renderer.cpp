@@ -333,6 +333,24 @@ struct Renderer::Impl {
     inline static thread_local Impl* render_thread = nullptr;
     std::mutex mutex;
     std::recursive_mutex context_mutex; // immediate context and results, including calls made by the frame sink
+    std::atomic<u32> context_waiters{0};
+
+    // The context for a call from outside. The render thread lets such a caller go first (yield_context): while the settings
+    // are open it redraws them between lists without a pause, and with the bare mutex a caller could wait for ever.
+    struct ContextAccess {
+        std::recursive_mutex& held;
+        explicit ContextAccess(Impl& m) : held(m.context_mutex) {
+            m.context_waiters.fetch_add(1);
+            held.lock();
+            if (m.context_waiters.fetch_sub(1) == 1) m.context_waiters.notify_all();
+        }
+        ~ContextAccess() { held.unlock(); }
+        ContextAccess(const ContextAccess&) = delete;
+        ContextAccess& operator=(const ContextAccess&) = delete;
+    };
+    void yield_context() const {
+        for (u32 n; (n = context_waiters.load()) != 0;) context_waiters.wait(n);
+    }
     std::condition_variable wake, idle;
     std::deque<DrawList> queue;
     // Lists already drawn and cleared, their vectors' capacity kept, for the recorder to fill again (Renderer::recycle):
@@ -2555,6 +2573,7 @@ struct Renderer::Impl {
                         if (interval ? wake.wait_for(lock, std::chrono::milliseconds(interval), ready) : ready()) break;
                         lock.unlock();
                         try {
+                            yield_context();
                             std::lock_guard context_lock(context_mutex);
                             options.sink->idle(*owner);
                         } catch (const std::exception& e) {
@@ -2571,6 +2590,7 @@ struct Renderer::Impl {
                 busy = true;
             }
             wake.notify_all();
+            yield_context();
             run_list(list);
             // Cleared here, on this thread: the cached meshes the list held are released and the vectors keep their capacity.
             list.clear();
@@ -2616,24 +2636,24 @@ void Renderer::set_filters(Filters filters) {
 }
 
 Filters Renderer::filters() const {
-    std::lock_guard context_lock(impl_->context_mutex);
+    const Impl::ContextAccess context(*impl_);
     return impl_->filters;
 }
 
 u32 Renderer::scale() const {
-    std::lock_guard context_lock(impl_->context_mutex);
+    const Impl::ContextAccess context(*impl_);
     return impl_->scale;
 }
 
 bool Renderer::widescreen() const {
-    std::lock_guard context_lock(impl_->context_mutex);
+    const Impl::ContextAccess context(*impl_);
     return impl_->wide;
 }
 
 bool Renderer::read_target_scaled(Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
     wait_idle();
     Impl& m = *impl_;
-    std::lock_guard context_lock(m.context_mutex);
+    const Impl::ContextAccess context(m);
     const auto it = m.targets.find(target);
     if (it == m.targets.end() || !it->second.tex) return false;
     return m.read_physical(it->second, x, y, w, h, words);
@@ -2669,14 +2689,14 @@ void Renderer::wait_idle() {
         std::unique_lock lock(m.mutex);
         m.idle.wait(lock, [&] { return m.queue.empty() && !m.busy; });
     }
-    std::lock_guard context_lock(m.context_mutex);
+    const Impl::ContextAccess context(m);
     m.resolve_timings(true);
 }
 
 bool Renderer::read_target(Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {
     wait_idle();
     Impl& m = *impl_;
-    std::lock_guard context_lock(m.context_mutex);
+    const Impl::ContextAccess context(m);
     const auto it = m.targets.find(target);
     if (it == m.targets.end() || !it->second.tex) return false;
     return m.read_words(it->second, x, y, w, h, words);
@@ -2685,7 +2705,7 @@ bool Renderer::read_target(Handle target, u32 x, u32 y, u32 w, u32 h, std::vecto
 bool Renderer::present_image(Handle target, u32 x, u32 y, u32 w, u32 h, u32 out_w, u32 out_h, std::vector<u8>& rgba) {
     wait_idle();
     Impl& m = *impl_;
-    std::lock_guard context_lock(m.context_mutex);
+    const Impl::ContextAccess context(m);
     const auto it = m.targets.find(target);
     if (it == m.targets.end() || !it->second.tex) return false;
     return m.present_pass(it->second, x, y, w, h, out_w, out_h, rgba);
@@ -2694,7 +2714,7 @@ bool Renderer::present_image(Handle target, u32 x, u32 y, u32 w, u32 h, u32 out_
 bool Renderer::screenshot_last(const fs::path& path, std::string& error) {
     wait_idle();
     Impl& m = *impl_;
-    std::lock_guard context_lock(m.context_mutex);
+    const Impl::ContextAccess context(m);
     if (!m.have_presented) {
         error = "nothing was presented";
         return false;
@@ -2715,7 +2735,7 @@ bool Renderer::screenshot_last(const fs::path& path, std::string& error) {
 }
 
 bool Renderer::has_presented() const {
-    std::lock_guard context_lock(impl_->context_mutex);
+    const Impl::ContextAccess context(*impl_);
     return impl_->have_presented;
 }
 
@@ -2762,19 +2782,19 @@ FrameStats Renderer::recent_stats(size_t lag) const {
 
 std::vector<FrameStats> Renderer::frame_stats() const {
     Impl& m = *impl_;
-    std::lock_guard context_lock(m.context_mutex);
+    const Impl::ContextAccess context(m);
     std::vector<FrameStats> all = m.stats;
     std::ranges::rotate(all, all.begin() + std::ptrdiff_t(m.stats_at(m.stats_count))); // the oldest first
     return all;
 }
 
 std::vector<ScreenshotRecord> Renderer::screenshots() const {
-    std::lock_guard context_lock(impl_->context_mutex);
+    const Impl::ContextAccess context(*impl_);
     return impl_->shots;
 }
 
 std::vector<std::pair<u64, std::string>> Renderer::image_hashes() const {
-    std::lock_guard context_lock(impl_->context_mutex);
+    const Impl::ContextAccess context(*impl_);
     return impl_->image_hash_list;
 }
 
@@ -2805,7 +2825,7 @@ std::string Renderer::first_error() const {
 bool Renderer::device_lost() const { return impl_->lost.load(std::memory_order_relaxed); }
 
 FrameStats Renderer::totals() const {
-    std::lock_guard context_lock(impl_->context_mutex);
+    const Impl::ContextAccess context(*impl_);
     return impl_->sum;
 }
 

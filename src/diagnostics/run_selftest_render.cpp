@@ -10,8 +10,12 @@
 #undef near
 #undef far
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <print>
+#include <thread>
 
 #include "diagnostics/run.h"
 #include "render/gs.h"
@@ -249,6 +253,42 @@ void check_failed_list(const auto& expect, bool warp) {
                r->totals().commands == 3 + 198, // the good lists
            "with a sink the renderer keeps the last 64 lists' statistics and the totals of all",
            std::format("{} kept, {} commands", stats.size(), r->totals().commands));
+}
+
+// Play: while the settings are open the render thread composes them between lists without a pause. Another thread's call
+// must be next all the same, or quitting waits for the end-of-run report for seconds, or for ever.
+struct BusySink : render::FrameSink {
+    std::atomic<bool> busy{true};
+    std::atomic<u32> compositions{0};
+    void idle(Renderer&) override {
+        // Working, not sleeping, up to the end: only then does a bare mutex mostly go back to the thread that let it go.
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+        while (busy.load() && std::chrono::steady_clock::now() < end) {}
+        ++compositions;
+    }
+    u32 idle_interval_ms() const override { return busy.load() ? 0 : 8; }
+};
+
+void check_busy_sink(const auto& expect, bool warp) {
+    constexpr u32 kCalls = 50;
+    BusySink sink;
+    render::RendererOptions options;
+    options.threaded = true, options.force_warp = warp, options.sink = &sink;
+    std::string error;
+    auto r = Renderer::create(options, error);
+    if (!r) return expect(false, "a threaded renderer with a sink is created", error);
+    while (sink.compositions.load() < 3) std::this_thread::yield();
+    const u32 before = sink.compositions.load();
+    auto calls = std::async(std::launch::async, [&] {
+        for (u32 i = 0; i < kCalls; ++i) (void)r->scale();
+        return sink.compositions.load() - before;
+    });
+    const bool answered = calls.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    if (!answered) sink.busy.store(false); // lets the calls through
+    const u32 waited = calls.get();
+    sink.busy.store(false);
+    expect(answered && waited <= 2 * kCalls, "a call from another thread waits for one composition at most, however busy the sink is",
+           std::format("{} calls, {} compositions", kCalls, waited));
 }
 
 // R-ERRORS: a lost device is noticed, and a new renderer refuses it. Direct3D 11 on the software renderer's Direct3D 12 device
@@ -2219,6 +2259,7 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
     check_interpolation(expect);
     check_depth_without_test(expect);
     check_failed_list(expect, options.force_warp);
+    check_busy_sink(expect, options.force_warp);
     check_lost_device(expect);
     expect(g_unread_scenes == 0 && g_renderer->first_error().empty(), "every scene was drawn and read back",
            std::format("{} unread {}", g_unread_scenes, g_renderer->first_error()));

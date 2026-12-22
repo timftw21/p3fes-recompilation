@@ -822,7 +822,7 @@ void App::start_game() {
     ee_ = std::thread([this] { ee_main(); });
 }
 
-void App::write_smoke_report(int code, const std::string& screenshot, double rate, double seconds,
+void App::write_smoke_report(int code, const std::string& screenshot, double rate, double seconds, double stop_ms,
                              const OverlayCheck& overlay, const RestartCheck& restart) {
     JsonWriter j;
     j.begin_object();
@@ -830,7 +830,8 @@ void App::write_smoke_report(int code, const std::string& screenshot, double rat
         .field("exit_code", code)
         .field("requested_seconds", options_.smoke_seconds)
         .field("first_frame_ms", presenter_.first_frame_ms())
-        .field("host_seconds", seconds);
+        .field("host_seconds", seconds)
+        .field("stop_ms", stop_ms);
     j.field("resolution_scale", render_scale_.load()).field("widescreen", system::widescreen_requested());
     const auto filters = render_filters();
     j.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa);
@@ -1034,19 +1035,21 @@ int App::run_game_loop() {
                 overlay_check.vblanks = pacer_.vblanks() - overlay_check.vblanks;
                 overlay_check.presents = presenter_.game_presents() - overlay_check.presents;
                 overlay_check.composed = presenter_.frames_composed() - overlay_check.composed;
-                set_overlay_open(false);
+                // It stays open: quitting with the settings open is how the player does it.
             }
             quit = true;
         }
     }
 
+    const auto stopping = std::chrono::steady_clock::now();
     stop_game();
+    const double stop_ms = seconds_since(stopping) * 1000;
     int code = stop_.stopped && !stop_.user_quit ? stop_.exit_code : 0;
     if (options_.smoke_seconds > 0) {
         // The game may have stopped on its own in the time (a named stop): that is the exit code. A window that never
         // showed a picture, or could not go on showing them, is a failure too.
         if (!code && (presenter_.first_frame_ms() < 0 || !presenter_.error().empty())) code = 1;
-        write_smoke_report(code, screenshot, rate, smoke_seconds, overlay_check, restart_check);
+        write_smoke_report(code, screenshot, rate, smoke_seconds, stop_ms, overlay_check, restart_check);
     }
     save_settings_if_changed();
     return code;
