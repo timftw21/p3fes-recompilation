@@ -5,6 +5,6 @@
 
 namespace p3fes::ui {
 
-inline constexpr std::wstring_view kVersion = L"0.2.0";
+inline constexpr std::wstring_view kVersion = L"0.3.0";
 
 } // namespace p3fes::ui
