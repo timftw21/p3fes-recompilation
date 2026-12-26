@@ -666,6 +666,7 @@ void App::save_settings_if_changed() {
 }
 
 void App::request_game_stop() {
+    discord_.clear();
     cpu::request_stop();
     pacer_.shutdown();
 }
@@ -915,6 +916,13 @@ int App::run_game_loop() {
         overlay_.toast("The settings could not be read, so the defaults are used. The file is kept as settings.json.bad.");
 
     const auto started = std::chrono::steady_clock::now();
+    const s64 session_start = system::host_unix_seconds();
+    const auto share_activity = [this] {
+        std::lock_guard lock(mutex_);
+        return options_.smoke_seconds <= 0 && settings_.display.discord_rich_presence;
+    };
+    bool sharing = share_activity();
+    auto next_presence = started;
     last_mouse_activity_ms_ = SDL_GetTicks();
     auto last_save_check = started, last_idle = started;
     bool quit = false, stop_shown = false, smoke_done = false;
@@ -975,12 +983,19 @@ int App::run_game_loop() {
             applied_generation_ = settings_generation_.load();
             apply_display();
             apply_audio();
+            sharing = share_activity();
+            if (!sharing) discord_.clear();
+        }
+        if (sharing && ee_running_.load() && !overlay_.restarting() && std::chrono::steady_clock::now() >= next_presence) {
+            next_presence = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            discord_.update(session_start);
         }
         if (seconds_since(last_save_check) > 1.0) {
             last_save_check = std::chrono::steady_clock::now();
             save_settings_if_changed();
         }
         if (ee_done_.load() && !stop_shown) {
+            discord_.clear();
             if (ee_.joinable()) ee_.join();
             live_pad_.store_rumble({}); // a motor the game left on would run on under the stop window
             presenter_.run_ended();

@@ -1133,6 +1133,7 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.display.monitor = 1;
         s.display.vsync = false;
         s.display.stats_overlay = true;
+        s.display.discord_rich_presence = true;
         s.display.window_width = 1600;
         s.system.time_zone_from_host = false;
         s.system.time_zone_minutes = -300;

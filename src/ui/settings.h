@@ -21,6 +21,7 @@ struct DisplaySettings {
     int monitor = 0; // the index SDL lists the displays in
     bool vsync = true;
     bool stats_overlay = false; // the technical overlay over the game (F3)
+    bool discord_rich_presence = false;
     int window_width = 1280, window_height = 960; // the windowed size
     bool operator==(const DisplaySettings&) const = default;
 };

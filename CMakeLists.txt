@@ -463,6 +463,7 @@ if(WIN32)
         src/ui/app_icon.cpp
         src/ui/audio_device.cpp
         src/ui/capture.cpp
+        src/ui/discord.cpp
         src/ui/imgui_host.cpp
         src/ui/input_device.cpp
         src/ui/installer.cpp

@@ -802,6 +802,16 @@ void Overlay::tab_display() {
     }
     row("VSync", "Prevents tearing. Limits the frame rate to the display's refresh rate.");
     toggle("##vsync", &d.vsync);
+
+    section("Discord");
+    const char* presence_tip = "Show the game and elapsed play time on Discord.";
+    row("Rich Presence", presence_tip);
+    toggle("##discord", &d.discord_rich_presence);
+    tooltip(presence_tip);
+    if (d.discord_rich_presence) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", app_.discord_connected() ? "Connected" : "Waiting for Discord");
+    }
 }
 
 void Overlay::tab_system() {

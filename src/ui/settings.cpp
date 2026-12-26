@@ -76,6 +76,7 @@ std::string settings_to_json(const Settings& s) {
     j.field("volume", static_cast<double>(s.audio.volume)).field("device", s.audio.device);
     j.field("mute_on_focus_loss", s.audio.mute_on_focus_loss);
     j.end_object();
+    j.field("discord_rich_presence", s.display.discord_rich_presence);
     j.key("mods").begin_array();
     for (const auto& id : s.mods) j.value(id);
     j.end_array();
@@ -141,6 +142,7 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
         s.audio.device = d->string_or("device");
         s.audio.mute_on_focus_loss = d->bool_or("mute_on_focus_loss", false);
     }
+    s.display.discord_rich_presence = root.bool_or("discord_rich_presence", false);
     if (const auto* list = root.find("mods"); list && list->is_array()) {
         for (const auto& id : list->array)
             if (id.is_string() && !id.string.empty() && std::ranges::find(s.mods, id.string) == s.mods.end())

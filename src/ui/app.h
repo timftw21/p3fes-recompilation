@@ -21,6 +21,7 @@
 #include "ui/achievements.h"
 #include "ui/audio_device.h"
 #include "ui/capture.h"
+#include "ui/discord.h"
 #include "ui/input_device.h"
 #include "ui/overlay.h"
 #include "ui/presenter.h"
@@ -96,6 +97,7 @@ public:
     void settings_changed() { settings_generation_.fetch_add(1); }
     Overlay& overlay() { return overlay_; }
     Achievements& achievements() { return achievements_; }
+    bool discord_connected() const { return discord_.connected(); }
     const std::vector<mods::Package>& packages() const { return packages_; }
     const mods::Result& active_mods() const { return active_mods_; }
     void request_mod_folder() { open_mod_folder_.store(true); }
@@ -215,6 +217,7 @@ private:
     InputDevice input_;
     Captures captures_;
     Achievements achievements_;
+    DiscordPresence discord_;
     Overlay overlay_;
     Presenter presenter_;
 

@@ -158,7 +158,7 @@ New Moon runs the blank part of startup at full speed on both launch and restart
 Save your progress before choosing **Restart**. An animated indicator stays on screen until the first new game frame. If code mods need compiling, the restart screen shows their build progress.
 
 - **Game files** shows what is installed.
-- **Display** lets you choose the window mode, monitor and vertical sync. Drag the edge of the window to resize it. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
+- **Display** lets you choose the window mode, monitor, vertical sync and Discord Rich Presence. Drag the edge of the window to resize it. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
 - **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.
 - Under **Enhancements**, turn off **Original** to change resolution, widescreen, frame rate, texture filtering or anti-aliasing. Turning **Original** back on keeps your choices for later.
   - For frame rate, pick a fixed rate or **Match monitor** to follow the display the window is on. F3 shows the measured rate. Movies keep their recorded speed.
@@ -171,6 +171,8 @@ Save your progress before choosing **Restart**. An animated indicator stays on s
 - Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab lists badges in the website's display order and shows your progress and points. Each unlock plays a short chime as the full-color badge fades in at the top right. The chime follows the volume setting under **Audio**.
 - Under **Mods**, enable mod folders and ZIPs, set their load order and review any problems. See [Using mods](#using-mods).
 - **Advanced** shows frame pacing details, capture buttons and an achievement notification preview. You can try the badge and sound without signing in.
+
+**Discord Rich Presence** is off by default. Open the Discord desktop app and enable **F1 → Display → Discord → Rich Presence** to show **New Moon** with the status **Persona 3 FES Recompilation**, the project icon and elapsed play time. [Discord's activity settings](https://support.discord.com/hc/en-us/articles/7931156448919-Activity-Sharing-on-Discord-FAQ) control who can see it.
 
 RetroAchievements is optional. [Recompilations support casual mode only](https://docs.retroachievements.org/general/recomps-and-decomps). Hardcore mode and leaderboards are disabled. Signing in shares your game activity with RetroAchievements. If the connection drops, keep the game open and stay signed in until pending unlocks sync.
 
