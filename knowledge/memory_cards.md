@@ -96,13 +96,19 @@ The format of uLaunchELF, mymc and the EMS tools: one save in one file.
 
 ## Persona 3 carry-over
 
-- **M-CARRY** FES's carry-over feature reads the original Persona 3's save
-  as `BASLUS-21569Save%d` (`known_release` records the serial). The overlay
-  lists those folders with "(Persona 3 carry-over)"; importing a .psu of
-  one is the same operation as any other import. Nothing else about it is
-  modelled: whether the game accepts the save depends on libmc2's answers
-  and the save's own contents, which the overlay does not touch. observed
-  (the serial), the rest chosen.
+- **M-CARRY** Observed in The Journey's New Game with `journey_text.txt`.
+  The transfer screen reads 56 bytes at offset zero from each
+  `/BASLUS-21569SaveN/BASLUS-21569SaveN` in order, with N from 0 through 15.
+  It polls `GetInfo` afterward. Signalling a card change caused a second
+  scan and selecting an entry read the whole file. Verified with synthetic
+  saves on a scratch card. The transfer of actual progress remains unverified.
+- **M-CARRY-IMPORT** Chosen. After a scan finds no complete header, the
+  F1 hint opens Memory cards. Persona 3 transfer imports only matching
+  save folders with a same-named data file large enough for the header.
+  It accepts a .psu, an 8 MB card image, a save or card folder, or a
+  loose numbered data file. The usual replacement confirmation and staged
+  writes apply to slot 1. The game validates the contents and applies
+  the transfer itself.
 
 ## Raw card images (.ps2)
 

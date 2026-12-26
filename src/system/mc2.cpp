@@ -379,6 +379,18 @@ void mc2_check_async(Context& c) {
     } catch (const Failure&) {
         cmd.result = kIoError;
     }
+    // The Journey probes each original save in order. Let the UI offer an import only after an empty scan.
+    if (s.pad.live && cmd.code == kRead && cmd.b == 0 && cmd.c == memcard::kCarryOverHeader) {
+        const std::string_view path(cmd.path);
+        const int index = memcard::carry_over_index(path.substr(path.rfind('/') + 1));
+        if (index >= 0) {
+            auto& socket = s.mc2.sockets[static_cast<size_t>(cmd.socket)];
+            if (index == 0) socket.found_carry_over = false;
+            if (cmd.result == static_cast<s32>(cmd.c)) socket.found_carry_over = true;
+            if (index == memcard::kCarryOverSlots - 1 && !socket.found_carry_over)
+                s.pad.live->offer_transfer.store(true);
+        }
+    }
     if (result_out) wr32(result_out, static_cast<u32>(cmd.result));
     ++s.mc2.completed;
     cmd = Mc2Command{};

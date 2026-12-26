@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 
@@ -18,6 +19,7 @@ constexpr size_t kEntrySize = 512, kDataAlign = 1024;
 constexpr s64 kFileTimeToUnix = 11644473600;
 // Times on a card are Japan time whatever zone the console is set to (M-PSU-TIME).
 constexpr int kCardTimeZone = 9 * 60;
+constexpr std::string_view kCarryOverPrefix = "BASLUS-21569Save";
 
 system::DateTime from_file_time(FILETIME time, int offset_minutes) {
     const u64 ticks = u64{time.dwHighDateTime} << 32 | time.dwLowDateTime;
@@ -264,6 +266,16 @@ bool valid_name(std::string_view name) {
     return true;
 }
 
+int carry_over_index(std::string_view name) {
+    if (!name.starts_with(kCarryOverPrefix)) return -1;
+    name.remove_prefix(kCarryOverPrefix.size());
+    if (name.empty() || (name.size() > 1 && name.front() == '0')) return -1;
+    unsigned index = 0;
+    const auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), index);
+    if (error != std::errc{} || end != name.data() + name.size() || index >= kCarryOverSlots) return -1;
+    return static_cast<int>(index);
+}
+
 std::vector<SaveInfo> list_saves(const fs::path& card) {
     std::vector<SaveInfo> saves;
     std::error_code ec;
@@ -282,6 +294,8 @@ std::vector<SaveInfo> list_saves(const fs::path& card) {
             if (ec) continue;
             s.bytes += size;
             s.clusters += clusters_for(size);
+            if (size >= kCarryOverHeader && carry_over_index(s.folder) >= 0 && f.path().filename() == e.path().filename())
+                s.carry_over = true;
         }
         s.clusters = (entries + 1) / 2 + (s.clusters - 1);
         const fs::path icon = e.path() / "icon.sys";
@@ -295,7 +309,6 @@ std::vector<SaveInfo> list_saves(const fs::path& card) {
             } catch (const std::exception&) {
             }
         }
-        s.carry_over = s.folder.starts_with("BASLUS-21569Save");
         try { s.modified = entry_times(e.path()).modified; }
         catch (const std::exception&) { continue; }
         saves.push_back(std::move(s));
@@ -553,24 +566,77 @@ bool export_psu(const fs::path& card, std::string_view folder, const fs::path& p
     return true;
 }
 
-bool import_psu(const fs::path& psu, const fs::path& card, bool replace, std::string& imported_folder,
-                std::string& error) {
-    std::vector<u8> bytes;
+bool read_psu(const fs::path& psu, PsuSave& save, std::string& error) {
     try {
-        if (fs::file_size(psu) > kAllocatableClusters * kDataAlign + (kMaxDirectoryEntries + 1) * kEntrySize) {
+        const InputFile file(psu);
+        if (file.size() > kAllocatableClusters * kDataAlign + (kMaxDirectoryEntries + 1) * kEntrySize) {
             error = "the archive is larger than a single memory card save";
             return false;
         }
-        bytes = read_file(psu);
+        std::vector<u8> bytes(file.size());
+        if (!bytes.empty()) file.read(0, bytes);
+        return parse_psu(bytes, save, error);
     } catch (const std::exception& e) {
         error = std::format("the file could not be read: {}", e.what());
         return false;
     }
+}
+
+bool import_psu(const fs::path& psu, const fs::path& card, bool replace, std::string& imported_folder,
+                std::string& error) {
     PsuSave save;
-    if (!parse_psu(bytes, save, error)) return false;
+    if (!read_psu(psu, save, error)) return false;
     if (!write_save(card, save, replace, error)) return false;
     imported_folder = save.folder;
     return true;
+}
+
+bool read_persona3_saves(const fs::path& source, std::vector<PsuSave>& saves, std::string& error) {
+    saves.clear();
+    try {
+        const auto path = source.has_filename() ? source : source.parent_path();
+        const std::string name = display(path.filename());
+        if (fs::is_directory(source)) {
+            if (carry_over_index(name) >= 0) {
+                if (!read_save(path.parent_path(), name, saves.emplace_back(), error)) return false;
+            } else {
+                // A folder-based card can hold other games. Only open the directories FES actually checks.
+                for (int i = 0; i < kCarryOverSlots; ++i) {
+                    const auto folder = std::format("{}{}", kCarryOverPrefix, i);
+                    if (fs::is_directory(source / folder) && !read_save(source, folder, saves.emplace_back(), error))
+                        return false;
+                }
+            }
+        } else if (carry_over_index(name) >= 0) {
+            // A loose data file is sufficient. Never copy unrelated files from its parent directory.
+            const InputFile file(source);
+            if (file.size() > kAllocatableClusters * kDataAlign) {
+                error = "the save is larger than a memory card";
+                return false;
+            }
+            const auto times = entry_times(source, kCardTimeZone);
+            auto& save = saves.emplace_back(name, times.created, times.modified);
+            auto& entry = save.files.emplace_back(name, std::vector<u8>(file.size()), times.created, times.modified);
+            if (!entry.data.empty()) file.read(0, entry.data);
+        } else if (lower(display(source.extension())) == ".psu") {
+            if (!read_psu(source, saves.emplace_back(), error)) return false;
+        } else {
+            CardImageContents image;
+            if (!read_card_image(source, image, error)) return false;
+            saves = std::move(image.saves);
+        }
+    } catch (const std::exception& e) {
+        error = std::format("the Persona 3 saves could not be read: {}", e.what());
+        return false;
+    }
+    std::erase_if(saves, [](const PsuSave& save) {
+        if (carry_over_index(save.folder) < 0) return true;
+        const auto data = std::ranges::find(save.files, save.folder, &PsuFile::name);
+        return data == save.files.end() || data->data.size() < kCarryOverHeader;
+    });
+    if (!saves.empty()) return true;
+    error = "no original US Persona 3 saves were found. Choose a .psu save, an 8 MB card or a folder like BASLUS-21569Save0.";
+    return false;
 }
 
 bool delete_save(const fs::path& card, std::string_view folder, std::string& error) {

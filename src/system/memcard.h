@@ -58,6 +58,11 @@ struct SaveInfo {
 };
 std::vector<SaveInfo> list_saves(const fs::path& card);
 
+// The Journey reads a header from each of the original US game's numbered saves before loading one in full.
+inline constexpr int kCarryOverSlots = 16;
+inline constexpr u32 kCarryOverHeader = 56;
+int carry_over_index(std::string_view name); // 0 to 15, or -1 for a name FES never checks
+
 // icon.sys: "PS2D", the line break position at +6 and 68 bytes of Shift-JIS title at +0xC0. Returns the title with the
 // two lines joined by a space, or an empty string when the file is not an icon.sys.
 std::string icon_sys_title(std::span<const u8> icon_sys);
@@ -79,6 +84,7 @@ struct PsuSave {
 // each file's entry followed by its data padded to 1,024 bytes). Deterministic.
 std::vector<u8> write_psu(const PsuSave& save);
 bool parse_psu(std::span<const u8> bytes, PsuSave& save, std::string& error);
+bool read_psu(const fs::path& psu, PsuSave& save, std::string& error);
 // A name the card may hold: 1 to 31 characters, none of / \ : * ? " < > | or a control character, not "." or "..".
 bool valid_name(std::string_view name);
 
@@ -97,6 +103,9 @@ struct CardImageContents {
     std::vector<std::string> skipped; // root entries that are not saves this build can hold, with the reason
 };
 bool parse_card_image(std::span<const u8> bytes, CardImageContents& contents, std::string& error);
+bool read_card_image(const fs::path& image, CardImageContents& contents, std::string& error);
+// Only the original Persona 3 saves from a .psu, a card image or an extracted save or card folder.
+bool read_persona3_saves(const fs::path& source, std::vector<PsuSave>& saves, std::string& error);
 // A formatted card holding `saves` (with ECC unless `ecc` is false). Empty, with `error`, when they do not fit.
 std::vector<u8> write_card_image(const std::vector<PsuSave>& saves, bool ecc, std::string& error);
 // The 3 ECC bytes of 128 bytes of a page (the card's Hamming code).

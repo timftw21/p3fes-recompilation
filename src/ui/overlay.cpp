@@ -212,11 +212,10 @@ bool confirm(const char* title, const std::string& message, const char* action) 
 
 } // namespace
 
-void Overlay::toast(const std::string& message) {
-    {
-        std::lock_guard lock(toast_mutex_);
-        toast_ = message;
-    }
+void Overlay::toast(const std::string& message, bool open_cards) {
+    std::lock_guard lock(toast_mutex_);
+    toast_ = message;
+    toast_opens_cards_ = open_cards;
     toast_until_ms_.store(SDL_GetTicks() + 6000);
 }
 
@@ -579,8 +578,17 @@ void Overlay::draw_settings() {
     const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2 + 1;
     if (ImGui::BeginTabBar("sections", ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_TabListPopupButton)) {
         const int selected = selected_tab_.exchange(-1);
+        bool open_cards = false;
+        if (current_tab_ == -1) {
+            std::lock_guard lock(toast_mutex_);
+            if (toast_opens_cards_ && SDL_GetTicks() < toast_until_ms_.load()) {
+                open_cards = true;
+                toast_until_ms_.store(0);
+            }
+        }
         for (int i = 0; i < static_cast<int>(std::size(kTabs)); ++i) {
-            const auto flags = kTabs[i].flags | (selected == i ? ImGuiTabItemFlags_SetSelected : 0);
+            const bool select = open_cards ? kTabs[i].body == &Overlay::tab_cards : selected == i;
+            const auto flags = kTabs[i].flags | (select ? ImGuiTabItemFlags_SetSelected : 0);
             if (!ImGui::BeginTabItem(kTabs[i].name, nullptr, flags)) continue;
             if (i != current_tab_) {
                 SecureZeroMemory(password_, sizeof(password_));
@@ -1010,6 +1018,19 @@ void Overlay::tab_cards() {
         ImGui::TextWrapped("%s", app_.card_message().c_str());
         ImGui::PopStyleColor();
     }
+    section("Persona 3 transfer");
+    const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Original US saves for The Journey (slot 1)");
+    ImGui::SameLine();
+    align_right({"Import file...", "Import folder..."}, right);
+    if (ImGui::Button("Import file...")) app_.post_job({CardJob::Kind::ImportPersona3, 0, {}, {}});
+    tooltip("Choose a .psu save or an 8 MB .ps2 card. Select All files to pick a loose BASLUS-21569Save file. "
+            "Only original Persona 3 saves will be copied.");
+    ImGui::SameLine();
+    if (ImGui::Button("Import folder...")) app_.post_job({CardJob::Kind::ImportPersona3Folder, 0, {}, {}});
+    tooltip("Choose a BASLUS-21569Save folder or the memory card folder containing it.");
+
     // Opened from inside a slot's and a save's IDs, shown outside them.
     const ImGuiID delete_popup = ImGui::GetID("Delete this save?");
     for (int slot = 0; slot < static_cast<int>(memcard::kSlots); ++slot) {
@@ -1025,10 +1046,10 @@ void Overlay::tab_cards() {
         ImGui::SameLine();
         align_right({"Import save...", "Import card...", "Export card..."}, right_edge);
         if (ImGui::Button("Import save...")) app_.post_job({CardJob::Kind::Import, slot, {}, {}});
-        tooltip("A .psu save (uLaunchELF, mymc). Import a Persona 3 save here to carry it over to FES.");
+        tooltip("A .psu save (uLaunchELF, mymc).");
         ImGui::SameLine();
         if (ImGui::Button("Import card...")) app_.post_job({CardJob::Kind::ImportImage, slot, {}, {}});
-        tooltip("Adds the saves of a whole 8 MB .ps2 card (PCSX2, mymc). Saves of the same name are replaced.");
+        tooltip("Adds all saves from an 8 MB .ps2 card (PCSX2, mymc). Asks before replacing saves.");
         ImGui::SameLine();
         if (ImGui::Button("Export card...")) app_.post_job({CardJob::Kind::ExportImage, slot, {}, {}});
         tooltip("Writes every save in this slot as an 8 MB .ps2 card.");

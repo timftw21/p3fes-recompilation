@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <future>
+#include <map>
+#include <optional>
 #include <print>
 #include <utility>
 
@@ -39,25 +41,31 @@ double seconds_since(std::chrono::steady_clock::time_point t) {
 
 fs::path path_from_utf8(const char* text) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(text))); }
 
-// The saves of `card` an import would replace, by the names the overlay lists them under. None for a file that cannot be
-// read: the import itself says what is wrong with it.
-std::vector<std::string> saves_replaced(const CardJob& job, const fs::path& card) {
-    std::vector<std::string> names;
-    try {
-        if (fs::file_size(job.file) > memcard::kCardImageBytes) return names;
-        const std::vector<u8> bytes = read_file(job.file);
-        memcard::CardImageContents contents;
-        std::string ignored;
-        if (job.kind == CardJob::Kind::ImportImageFile)
-            memcard::parse_card_image(bytes, contents, ignored);
-        else if (memcard::PsuSave save; memcard::parse_psu(bytes, save, ignored))
-            contents.saves.push_back(std::move(save));
-        for (const memcard::SaveInfo& here : memcard::list_saves(card))
-            if (std::ranges::contains(contents.saves, here.folder, &memcard::PsuSave::folder))
-                names.push_back(here.title.empty() ? here.folder : here.title);
-    } catch (const std::exception&) {
+void choose_import(App& app, const CardJob& job) {
+    struct Dialog {
+        App& app;
+        CardJob job;
+    };
+    const auto chosen = [](void* user, const char* const* list, int) {
+        std::unique_ptr<Dialog> dialog(static_cast<Dialog*>(user));
+        if (list && list[0]) {
+            dialog->job.file = path_from_utf8(list[0]);
+            dialog->app.post_job(std::move(dialog->job));
+        }
+    };
+    auto* dialog = new Dialog{app, job};
+    if (job.kind == CardJob::Kind::ImportPersona3Folder) {
+        SDL_ShowOpenFolderDialog(chosen, dialog, app.window(), nullptr, false);
+        return;
     }
-    return names;
+    static const SDL_DialogFileFilter save[] = {{"PS2 save files (.psu)", "psu"}, {"All files", "*"}};
+    static const SDL_DialogFileFilter image[] = {{"PS2 memory card images (.ps2)", "ps2;mc2;bin"}, {"All files", "*"}};
+    static const SDL_DialogFileFilter original[] = {{"Persona 3 saves and memory cards", "psu;ps2;mc2;bin"},
+                                                     {"All files", "*"}};
+    const auto* filters = original;
+    if (job.kind == CardJob::Kind::Import) filters = save;
+    if (job.kind == CardJob::Kind::ImportImage) filters = image;
+    SDL_ShowOpenFileDialog(chosen, dialog, app.window(), filters, 2, nullptr, false);
 }
 
 std::string replace_question(const std::vector<std::string>& names, int slot) {
@@ -68,6 +76,26 @@ std::string replace_question(const std::vector<std::string>& names, int slot) {
     for (size_t i = 0; i < std::min(names.size(), kShown); ++i) text += "\n" + names[i];
     if (names.size() > kShown) text += std::format("\nand {} more", names.size() - kShown);
     return text;
+}
+
+// Only ask about the saves that passed the import filter. If the source changes while the question is
+// open, a new destination still needs its own approval.
+std::optional<CardQuestion> confirm_replacements(const CardJob& job, const fs::path& card,
+                                                const std::vector<memcard::PsuSave>& incoming) {
+    std::map<std::string, std::string> titles;
+    for (const auto& s : memcard::list_saves(card))
+        titles.emplace(lower(s.folder), s.title.empty() ? s.folder : s.title);
+    CardQuestion question{job, {}};
+    std::vector<std::string> names;
+    for (const auto& save : incoming) {
+        const auto existing = titles.find(lower(save.folder));
+        if (existing == titles.end() || job.replace.contains(save.folder)) continue;
+        question.job.replace.insert(save.folder);
+        names.push_back(existing->second);
+    }
+    if (names.empty()) return std::nullopt;
+    question.text = replace_question(names, job.slot);
+    return question;
 }
 
 // Asks in a box of the system's own: without a graphics device the window can show nothing.
@@ -235,29 +263,56 @@ void App::process_jobs() {
         // The game runs on while the overlay is open: its card commands wait for this job, and it sees the changed card
         // (cards_changed) as a card taken out and put back between two of them (S-MC2-PERSISTENT).
         std::lock_guard cards(live_pad_.cards);
-        if ((job.kind == CardJob::Kind::ImportFile || job.kind == CardJob::Kind::ImportImageFile) && !job.replace) {
-            if (const auto names = saves_replaced(job, card); !names.empty()) {
-                CardQuestion question{job, replace_question(names, job.slot)};
-                question.job.replace = true;
+        switch (job.kind) {
+        case CardJob::Kind::Import:
+        case CardJob::Kind::ImportImage:
+        case CardJob::Kind::ImportPersona3:
+        case CardJob::Kind::ImportPersona3Folder: {
+            if (job.file.empty()) {
+                choose_import(*this, job);
+                continue;
+            }
+            memcard::CardImageContents incoming;
+            const bool single = job.kind == CardJob::Kind::Import;
+            const bool image = job.kind == CardJob::Kind::ImportImage;
+            const bool ok = single ? memcard::read_psu(job.file, incoming.saves.emplace_back(), error)
+                          : image  ? memcard::read_card_image(job.file, incoming, error)
+                                   : memcard::read_persona3_saves(job.file, incoming.saves, error);
+            if (!ok) {
+                message = "The import failed: " + error;
+                break;
+            }
+            if (auto question = confirm_replacements(job, card, incoming.saves)) {
                 std::lock_guard lock(mutex_);
-                card_question_ = std::move(question), card_question_new_ = true;
+                card_question_ = std::move(*question), card_question_new_ = true;
                 card_message_.clear();
                 continue;
             }
-        }
-        switch (job.kind) {
-        case CardJob::Kind::Import: {
-            static const SDL_DialogFileFilter filters[] = {{"PS2 save files (.psu)", "psu"}, {"All files", "*"}};
-            const int slot = job.slot;
-            SDL_ShowOpenFileDialog(
-                [](void* user, const char* const* list, int) {
-                    auto* self = static_cast<std::pair<App*, int>*>(user);
-                    if (list && list[0])
-                        self->first->post_job({CardJob::Kind::ImportFile, self->second, {}, path_from_utf8(list[0])});
-                    delete self;
-                },
-                new std::pair<App*, int>(this, slot), window_, filters, 2, nullptr, false);
-            continue;
+            size_t imported = 0;
+            for (const auto& save : incoming.saves) {
+                if (!memcard::write_save(card, save, job.replace.contains(save.folder), error)) {
+                    message = std::format("Could not import {}. {}", save.folder, error);
+                    if (imported) message += std::format(" Imported {} before the failure.", imported);
+                    break;
+                }
+                ++imported;
+            }
+            if (imported) live_pad_.cards_changed.fetch_or(1u << job.slot);
+            if (message.empty()) {
+                if (single) message = std::format("Imported {} into slot {}.", incoming.saves.front().folder, job.slot + 1);
+                else if (image)
+                    message = std::format("Imported {} save{} from {} into slot {}.", imported, imported == 1 ? "" : "s",
+                                          display(job.file), job.slot + 1);
+                else
+                    message = std::format("Imported {} Persona 3 save{} into slot {}. Select your save in The Journey.",
+                                          imported, imported == 1 ? "" : "s", job.slot + 1);
+            }
+            if (!incoming.skipped.empty()) {
+                message += " Left out:";
+                for (const std::string& s : incoming.skipped) message += " " + s + ";";
+                message.back() = '.';
+            }
+            break;
         }
         case CardJob::Kind::Export: {
             static const SDL_DialogFileFilter filters[] = {{"PS2 save files (.psu)", "psu"}};
@@ -277,20 +332,6 @@ void App::process_jobs() {
                 new Ctx{this, job.slot, job.folder}, window_, filters, 1, suggested.c_str());
             continue;
         }
-        case CardJob::Kind::ImportImage: {
-            static const SDL_DialogFileFilter filters[] = {{"PS2 memory card images (.ps2)", "ps2;mc2;bin"},
-                                                           {"All files", "*"}};
-            SDL_ShowOpenFileDialog(
-                [](void* user, const char* const* list, int) {
-                    auto* self = static_cast<std::pair<App*, int>*>(user);
-                    if (list && list[0])
-                        self->first->post_job(
-                            {CardJob::Kind::ImportImageFile, self->second, {}, path_from_utf8(list[0])});
-                    delete self;
-                },
-                new std::pair<App*, int>(this, job.slot), window_, filters, 2, nullptr, false);
-            continue;
-        }
         case CardJob::Kind::ExportImage: {
             static const SDL_DialogFileFilter filters[] = {{"PS2 memory card images (.ps2)", "ps2"}};
             const std::string suggested = std::format("slot{}.ps2", job.slot + 1);
@@ -305,22 +346,6 @@ void App::process_jobs() {
                 new std::pair<App*, int>(this, job.slot), window_, filters, 1, suggested.c_str());
             continue;
         }
-        case CardJob::Kind::ImportImageFile: {
-            std::vector<std::string> imported, skipped;
-            const bool ok = memcard::import_card_image(job.file, card, imported, skipped, error);
-            if (ok)
-                message = std::format("Imported {} save{} from {} into slot {}.", imported.size(),
-                                      imported.size() == 1 ? "" : "s", display(job.file), job.slot + 1);
-            else
-                message = "The import failed: " + error;
-            if (!skipped.empty()) {
-                message += " Left out:";
-                for (const std::string& s : skipped) message += " " + s + ";";
-                message.back() = '.';
-            }
-            if (!imported.empty()) live_pad_.cards_changed.fetch_or(1u << job.slot);
-            break;
-        }
         case CardJob::Kind::ExportImageFile: {
             fs::path file = job.file;
             if (file.extension().empty()) file += ".ps2";
@@ -328,15 +353,6 @@ void App::process_jobs() {
                 message = std::format("Exported slot {} to {}.", job.slot + 1, display(file));
             else
                 message = "The export failed: " + error;
-            break;
-        }
-        case CardJob::Kind::ImportFile: {
-            std::string folder;
-            if (memcard::import_psu(job.file, card, job.replace, folder, error))
-                message = std::format("Imported {} into slot {}.", folder, job.slot + 1);
-            else
-                message = "The import failed: " + error;
-            if (error.empty()) live_pad_.cards_changed.fetch_or(1u << job.slot);
             break;
         }
         case CardJob::Kind::ExportFile: {
@@ -978,6 +994,8 @@ int App::run_game_loop() {
         update_cursor();
         update_input();
         process_jobs();
+        if (live_pad_.offer_transfer.exchange(false) && !overlay_.is_open() && !overlay_.restarting())
+            overlay_.toast("Press F1 to import your Persona 3 save.", true);
         if (const std::string message = captures_.poll(); !message.empty()) overlay_.toast(message);
         if (settings_generation_.load() != applied_generation_) {
             applied_generation_ = settings_generation_.load();

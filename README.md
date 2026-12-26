@@ -167,7 +167,7 @@ Save your progress before choosing **Restart**. An animated indicator stays on s
   - **FXAA** smooths the final picture and can soften text. You can use it alone or with MSAA.
 - **Audio** controls volume and the output device. Enable **Mute on focus loss** to silence the game when you switch away. Your volume returns when you switch back.
 - **Controls:** rebind keys, controller buttons and triggers, show PlayStation labels or positions, rumble strength and the stick dead zone.
-- **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves and whole cards, or delete saves. An import asks before it replaces a save.
+- **Memory cards:** view, import, export or delete saves, manage whole cards and [transfer original Persona 3 data](#transferring-persona-3-data). An import asks before it replaces a save.
 - Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab lists badges in the website's display order and shows your progress and points. Each unlock plays a short chime as the full-color badge fades in at the top right. The chime follows the volume setting under **Audio**.
 - Under **Mods**, enable mod folders and ZIPs, set their load order and review any problems. See [Using mods](#using-mods).
 - **Advanced** shows frame pacing details, capture buttons and an achievement notification preview. You can try the badge and sound without signing in.
@@ -219,6 +219,15 @@ Controllers are mapped by position: the bottom face button is **Cross** and the 
 | Windowed or borderless fullscreen | F11 or Alt+Enter |
 
 Change bindings in **Controls**.
+
+## Transferring Persona 3 data
+
+Start **The Journey → New Game** and choose to transfer your data. If FES finds no saves, press **F1** while the hint is visible to open **Memory cards**. You can also go to **F1 → Memory cards → Persona 3 transfer** before starting.
+
+- **Import file** accepts a `.psu` save or an 8 MB `.ps2` memory card. Choose **All files** to select a loose save file such as `BASLUS-21569Save0`.
+- **Import folder** accepts an extracted save folder or the card folder containing it.
+
+New Moon copies only original US Persona 3 saves into slot 1. Close Settings and select the save in FES to complete the transfer.
 
 ## Saves and bug reports
 

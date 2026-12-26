@@ -385,23 +385,28 @@ std::vector<u8> write_card_image(const std::vector<PsuSave>& saves, bool ecc, st
     return image;
 }
 
-bool import_card_image(const fs::path& image, const fs::path& card, std::vector<std::string>& imported,
-                       std::vector<std::string>& skipped, std::string& error) {
-    imported.clear(), skipped.clear();
-    std::vector<u8> bytes;
+bool read_card_image(const fs::path& image, CardImageContents& contents, std::string& error) {
     try {
-        const u64 size = fs::file_size(image);
+        const InputFile file(image);
+        const u64 size = file.size();
         if (size != kCardImageBytes && size != kCardImageBytesNoEcc) {
             error = std::format("this file is {} bytes, not an 8 MB memory card image", size);
             return false;
         }
-        bytes = read_file(image);
+        std::vector<u8> bytes(size);
+        file.read(0, bytes);
+        return parse_card_image(bytes, contents, error);
     } catch (const std::exception& e) {
         error = std::format("the file could not be read: {}", e.what());
         return false;
     }
+}
+
+bool import_card_image(const fs::path& image, const fs::path& card, std::vector<std::string>& imported,
+                       std::vector<std::string>& skipped, std::string& error) {
+    imported.clear(), skipped.clear();
     CardImageContents contents;
-    if (!parse_card_image(bytes, contents, error)) return false;
+    if (!read_card_image(image, contents, error)) return false;
     skipped = contents.skipped;
     for (const PsuSave& save : contents.saves) {
         std::string why;

@@ -39,7 +39,7 @@ public:
         selected_tab_.store(index);
     } // the next frame shows this tab (0 Game files ... 9 Advanced)
     // A short message at the top of the window for a few seconds. Any thread.
-    void toast(const std::string& text);
+    void toast(const std::string& text, bool open_cards = false);
     // Something is on screen that needs frames of its own whenever the game shows none (the boot, a load, a stop).
     bool wants_frames() const;
 
@@ -80,6 +80,7 @@ private:
     int current_tab_ = -1; // the tab drawn last, -1 while the settings are closed (render thread)
     std::mutex toast_mutex_;
     std::string toast_;
+    bool toast_opens_cards_ = false;
     std::atomic<unsigned long long> toast_until_ms_{0};
     std::atomic<unsigned long long> achievement_until_ms_{0};
     bool preview_achievement_ = false;

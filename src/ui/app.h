@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -49,14 +50,15 @@ struct GameStatus {
 };
 
 struct CardJob {
-    // Import and Export ask for a file first (the dialog posts ImportFile or ExportFile when one is chosen).
+    // Import jobs ask for a source first, then the dialog posts the same job with its path filled in.
     enum class Kind {
-        Import, Export, ImportFile, ExportFile, ImportImage, ExportImage, ImportImageFile, ExportImageFile, Delete, Refresh
+        Import, ImportImage, ImportPersona3, ImportPersona3Folder, Export, ExportFile, ExportImage, ExportImageFile,
+        Delete, Refresh
     } kind = Kind::Refresh;
     int slot = 0;
     std::string folder;
     fs::path file;
-    bool replace = false; // the player agreed to lose the saves of the same names (ImportFile, ImportImageFile)
+    std::set<std::string> replace = {}; // only the folders the player agreed to replace
 };
 
 // An import that would replace saves: the overlay asks `text`, and posts `job` when the player agrees.

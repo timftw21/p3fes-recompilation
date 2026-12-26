@@ -17,6 +17,7 @@ struct LivePad {
     std::atomic<u32> mode{0x41};               // the pad id the game selected: 0x41 digital, 0x73 analog
     std::atomic<u64> reads{0};
     std::atomic<u32> cards_changed{0}; // bit per changed slot, consumed by libmc2
+    std::atomic<bool> offer_transfer{false}; // FES looked for original Persona 3 saves and found none
     std::mutex cards;                  // a card's folder is the overlay's or a libmc2 command's, never both at once
 
     void store_frame(const input::PadFrame& f) { frame.store(input::pack_frame(f), std::memory_order_relaxed); }

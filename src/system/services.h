@@ -227,6 +227,7 @@ struct Mc2Socket {
     bool valid = false;
     u32 slot = 0;                // the card slot (0: slot 1)
     bool needs_revalidation = true; // the first GetInfo after CreateSocket (or a card change) answers "media changed"
+    bool found_carry_over = false;  // one scan of The Journey's transfer screen
 };
 
 struct Mc2Command {
