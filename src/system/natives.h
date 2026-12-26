@@ -170,6 +170,9 @@ std::span<const NativeEntry> native_table();
 const NativeEntry* find_native(std::string_view name);
 #endif
 
+// Select the title screen instead of the opening sequence on the first startup of this run.
+P3FES_API bool take_skip_opening();
+
 // Additional display steps only (system/frame_rate.cpp). The translated code calls these
 // to evaluate continuous motion without advancing gameplay or input.
 namespace motion {

@@ -102,6 +102,7 @@ commands:
                                              up", "<frame> stick lx 255", "<frame> stick left 128 0"
              --card-seed <folder>            the scratch memory card's slot 1 starts with a copy of the save folders
                                              in <folder> (a copy of data/user/memcards/slot1): load a save headless
+             --skip-opening                  go straight to the title screen after the memory card check
              --vu-usage                      count VU1 uploads, starts and resumes without executing microprograms
              --mods <folder>                 enable mod folders and ZIPs in alphabetical order
              --vu-census                     run every VIF1 transfer through the tool-only VU1 reference machine and
@@ -632,7 +633,7 @@ constexpr CommandOptions kCommands[] = {
     {"boot", "plan", "", "top", "", ""},
     {"mods", "", "dir", "", "", ""},
     {"run",
-     "headless trace-calls stop-on-opaque stop-on-timer-overflow no-render warp d3d-debug widescreen fxaa vu-usage "
+     "headless trace-calls stop-on-opaque stop-on-timer-overflow no-render warp d3d-debug skip-opening widescreen fxaa vu-usage "
      "vu-census vu-check vu-listing vu-dump-constants motion-trace check-timing profile no-profile-render "
      "no-fingerprint no-zones",
      "input card-seed mods selftest audio-capture perf-capture perf-name profile-lines hash-presents",

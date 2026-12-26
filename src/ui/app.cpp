@@ -727,6 +727,7 @@ void App::ee_main() {
         program.services.iso = paths_.iso.empty() ? find_iso(paths_.root) : paths_.iso;
         program.services.packages = &active_mods_;
         program.services.knowledge = paths_.knowledge;
+        program.services.skip_opening = effective_skip_opening(settings.enhancements);
         program.services.render = true;
         program.services.render_sink = &presenter_;
         program.services.render_device = next_device_;

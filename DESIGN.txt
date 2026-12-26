@@ -779,6 +779,9 @@ with every enhancement off, and each enhancement gets scenarios of its own.
 Each one is a native source change, compiled ahead of time and tied to
 verified addresses in knowledge/. Game code is never patched at runtime.
 
+- Skip opening takes the title task directly to its title artwork load
+  after the memory card check on launch and restart. Keep the usual title
+  animation, idle replay and campaign movies. See knowledge/README.md.
 - Widescreen and ultrawide: widen RenderWare's camera view window and the
   game's own culling. Keep each HUD and menu element anchored as designed, to
   the 4:3 area or to the screen edge. Movies and full-screen 2D art stay

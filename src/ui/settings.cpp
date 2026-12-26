@@ -68,6 +68,7 @@ std::string settings_to_json(const Settings& s) {
     j.field("date_format", date_format_name(s.system.date_format)).field("clock_24h", s.system.clock_24h);
     j.end_object();
     j.key("enhancements").begin_object().field("original", s.enhancements.original);
+    j.field("skip_opening", s.enhancements.skip_opening);
     j.field("frame_rate", s.enhancements.frame_rate);
     j.field("resolution_scale", s.enhancements.resolution_scale).field("widescreen", s.enhancements.widescreen);
     const auto filters = s.enhancements.filters;
@@ -127,6 +128,7 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
     }
     if (const JsonValue* d = root.find("enhancements"); d && d->is_object()) {
         s.enhancements.original = d->bool_or("original", true);
+        s.enhancements.skip_opening = d->bool_or("skip_opening", false);
         s.enhancements.resolution_scale = clamp_to(d->number_or("resolution_scale", 1), 1, 8);
         s.enhancements.widescreen = d->bool_or("widescreen", false);
         auto& filters = s.enhancements.filters;

@@ -569,6 +569,7 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
     if (const auto it = options.find("ticks"); it != options.end())
         program.services.tick_limit = std::stoull(it->second);
     program.services.card_directory = system::scratch_card_directory(paths.local);
+    program.services.skip_opening = options.contains("skip-opening");
     // The scratch card starts with a copy of these saves (a folder holding save folders, such as a copy of
     // data/user/memcards/slot1): scripted runs can load a save instead of playing up to it.
     if (const auto it = options.find("card-seed"); it != options.end())

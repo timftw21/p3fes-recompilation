@@ -40,6 +40,7 @@ struct ServiceOptions {
     // A folder of saves (one folder each, as data/user/memcards/slot1 holds them) copied into the scratch card's slot 1
     // when the run starts (run --card-seed): a run can load a save without touching the original.
     fs::path card_seed;
+    bool skip_opening = false; // consumed once, when the title task starts after the memory card check
     // A fixed virtual latency per disc request (headless runs; `run --disc-timing` models the drive later).
     u64 disc_latency_cycles = kEeHz / 1000;
     fs::path knowledge;      // where knowledge/vu_code.tsv is (the microprogram uploads the graphics bindings recognise)

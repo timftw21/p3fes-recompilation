@@ -489,6 +489,17 @@ Bound at the library functions the game calls (`iop_services.md`; rows in `platf
   at the same frame whatever the press length; a press before about frame 620 lands in the logos and restarts them. The
   pad reader 0x00103110 reads the 4-byte digital frame (8 bytes in modes 0x73 and 0x79), buttons from bytes 2 and 3,
   active low. The name entry ignores start until a first-name letter exists (its "End" is enabled then).
+- **Skip opening** (optional, `run --headless --skip-opening`). The game root waits for BootupCheckMemcard
+  (0x00188690) at 0x00266220 before creating the opening task through 0x002663c0. At 0x00265d84 the
+  translator can request OP_TITLE (0x00266a20) in place of OP_LOGO (0x00266cb0) and enter state 6 at
+  0x00265d8c. This is the same request and wait state as 0x00265254–0x00265260 after the opening movie.
+  The game still waits for the artwork, starts the title animation and music, and handles input. The option
+  is consumed once per run. The idle replay calls 0x00266cb0 separately at 0x0026603c.
+  In a headless check both paths ran the card task for 63 ticks and completed two GetInfo commands.
+  With the skip enabled the first title textures appeared at present 72. A full scratch card kept the
+  warning up until the player chose to continue, then the title loaded. The idle replay still ran after
+  1,349 title updates. Both campaigns entered their story movies, and `--fps 60 --check-timing` passed
+  through The Journey menu.
 - **Title menu timeout.** The title task at 0x00265030 compares its idle counter at offset 0x4524 with 450
   at 0x00265318 (Press Any Button), 0x00265838 (campaign selection) and 0x002653e0 (The Journey and
   The Answer menus). The translator changes those comparisons to 1,349 original updates, the first whole

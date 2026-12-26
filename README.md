@@ -160,7 +160,8 @@ Save your progress before choosing **Restart**. An animated indicator stays on s
 - **Game files** shows what is installed.
 - **Display** lets you choose the window mode, monitor, vertical sync and Discord Rich Presence. Drag the edge of the window to resize it. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
 - **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.
-- Under **Enhancements**, turn off **Original** to change resolution, widescreen, frame rate, texture filtering or anti-aliasing. Turning **Original** back on keeps your choices for later.
+- Under **Enhancements**, turn off **Original** to change startup and graphics settings. Turning **Original** back on keeps your choices for later.
+  - **Skip opening** goes straight to the title screen after the memory card check on the next launch or restart. Story movies and the title screen's idle replay are unchanged.
   - For frame rate, pick a fixed rate or **Match monitor** to follow the display the window is on. F3 shows the measured rate. Movies keep their recorded speed.
   - **Anisotropic filtering** (2x to 16x) keeps floors, walls and other textures clearer at an angle.
   - **MSAA** (4x or 8x) smooths the edges of 3D models. Higher settings use more graphics memory, especially at high resolutions.

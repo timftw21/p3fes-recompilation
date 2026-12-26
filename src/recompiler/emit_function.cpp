@@ -285,6 +285,22 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
                 reach(target, pc) == Reach::Unknown
                     ? std::format("unknown_target({}, {});", hex32(pc), hex32(target))
                     : std::format("{}{}(c);{}", kWriteBack, function_name(target), kReload);
+            // After BootupCheckMemcard the opening task normally requests OP_LOGO and enters state 0.
+            // Use the same OP_TITLE request and wait state (6) as the end of the opening movie.
+            // Keep a mod's replacement call or initial state intact.
+            if (pc == 0x00265d84 && target == 0x00266cb0 && in_body(pc + 12)) {
+                constexpr u32 load_title = 0x00266a20;
+                const auto state = insn_at(pc + 8);
+                if (state.op == Op::SW && state.rs == 17 && state.rt == 0 && state.imm == 4 &&
+                    info_.starts.contains(load_title)) {
+                    call = std::format("if (p3fes::system::take_skip_opening()) {{ {}{}(c); {}"
+                                       "sw(ea({}, 4), 6, {}); {} }}\n",
+                                       kWriteBack, function_name(load_title), kReload, spell_.gpr(state.rs),
+                                       hex32(pc + 8), go(pc + 12, pc, false)) + call;
+                    node_.call_targets.push_back(load_title);
+                    callees_.insert(load_title);
+                }
+            }
             // Small steering changes go directly to the matrix setter instead of the turn task.
             if (pc == 0x001e0e30 && target == 0x001ad9e0)
                 call = std::format("{}if (g_frame_fraction > 0 && g_frame_fraction < 1) "

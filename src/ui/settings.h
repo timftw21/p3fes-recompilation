@@ -42,6 +42,7 @@ inline constexpr std::array kFrameRates{0, kMonitorRate, 40, 50, 60, 72, 75, 90,
 // (their own values are kept for when it is turned off again).
 struct EnhancementSettings {
     bool original = true;     // the one switch that turns every enhancement off
+    bool skip_opening = false;
     int resolution_scale = 1; // the internal resolution scale, 1 to 8 (knowledge/render_rules.md R-SCALE); 1 is the reference
     bool widescreen = false;  // 16:9 (render_rules.md R-WIDE, graphics_bindings.md G-WIDE); 4:3 is the reference
     int frame_rate = 0;
@@ -49,6 +50,7 @@ struct EnhancementSettings {
     bool operator==(const EnhancementSettings&) const = default;
 };
 
+inline bool effective_skip_opening(const EnhancementSettings& e) { return !e.original && e.skip_opening; }
 // The internal resolution scale the renderer draws at: 1 while the Original switch is on.
 inline int effective_resolution_scale(const EnhancementSettings& e) { return e.original ? 1 : e.resolution_scale; }
 // Whether the game is drawn at 16:9: never while the Original switch is on.

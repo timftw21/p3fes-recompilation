@@ -860,12 +860,17 @@ void Overlay::tab_system() {
 void Overlay::tab_enhancements() {
     EnhancementSettings& e = app_.settings().enhancements;
     ImGui::Dummy(ImVec2(0, em() * 0.2f));
-    row("Original", "The game as the PS2 draws it. Each enhancement keeps its setting for when this is off.");
+    row("Original", "Turn off all enhancements and keep your settings for later.");
     toggle("##original", &e.original, "Every enhancement off");
     ImGui::Dummy(ImVec2(0, em() * 0.1f));
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0, em() * 0.1f));
     ImGui::BeginDisabled(e.original);
+    const char* opening_tip = "On launch or restart, go straight to the title screen after the memory card check.";
+    row("Skip opening", opening_tip);
+    toggle("##skip_opening", &e.skip_opening);
+    tooltip(opening_tip);
+
     const u32 monitor = app_.monitor_millihz();
     std::vector<std::string> rates;
     int selected = 0;

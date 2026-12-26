@@ -1148,6 +1148,7 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.mods = {"Second", "A folder with spaces"}; // the order is the load order
         s.enhancements.frame_rate = 144;
         s.enhancements.original = false;
+        s.enhancements.skip_opening = true;
         s.enhancements.resolution_scale = 3;
         s.enhancements.widescreen = true;
         s.enhancements.filters = {16, 4, true};

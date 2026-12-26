@@ -11,6 +11,7 @@
 #include <cmath>
 #include <deque>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "system/guest_memory.h"
@@ -18,6 +19,11 @@
 #include "system/services.h"
 
 namespace p3fes::system {
+
+bool take_skip_opening() {
+    Services* s = running_services();
+    return s && std::exchange(s->options.skip_opening, false);
+}
 
 void MovieAudioQueue::submit(const s16* pcm, u32 frames, u32 rate, u32 channels, double time) {
     Block block{time, rate, channels, {pcm, pcm + size_t{frames} * channels}};
