@@ -201,6 +201,14 @@ transform, the colours, a native geometry skipped).
 - A parallel camera (`projectionType` +0x14 = 2: the fields' 128 x 128 shadow
   camera) has no divide: `x = p'.x * raster_w`, `y = p'.y * raster_h`,
   `z_gs = z_scale * p'.z + z_shift`, `q = 1`.
+- The game uses FTOI4 on the position before the GS consumes it. For example,
+  there are 45 such instructions in the skinned perspective upload at
+  `0x006f8b10`. The first is at `0x006f9c60`. Snap projected X and Y to
+  sixteenths, keep integer Z and apply the PC pixel-centre adjustment last.
+  XYOFFSET is already in sixteenths. Removing it first gives the same grid
+  when the absolute coordinates are positive. See the
+  [VU manual, FTOI4](https://www.manuallib.com/download/VU-USER-MANUAL.PDF)
+  and [R-MESH](render_rules.md#step-5-renderware-3d).
 - The colour is the vertex colour (the prelit RwRGBA; without one the instancer
   0x004a1430 writes 0xff000000, black with alpha 1) times the material colour when the geometry has
   `rpGEOMETRYMODULATEMATERIALCOLOR`, lit as below; fog 255 unless V-PS2ALL-FOG.
@@ -214,6 +222,52 @@ bounding-sphere cull allows, and the framing matches the 4/7 references. The
 reference machine confirms the positions, and the depth to within 1 GS unit for
 at least 97% of the vertices (its samples are in the last section). UNVERIFIED:
 that a mesh's texture is its material's raster with MODULATE.
+
+#### Depth at integer boundaries
+
+The equations above give the geometry. Rounding at each step determines the
+last bit. Even a very small change can move a depth across a whole number.
+For the PS2All meshes in the sampled routes the following order comes from
+the NTSC-U executable and the programs it uploads.
+
+1. The object setup calls `RwMatrixMultiply` at `0x004a0abc`. Its VU0 sequence
+   at `0x004c2f58–0x004c2f88` multiplies the view rows by the corresponding
+   object components, in X, Y, Z order. The translation row adds the camera
+   translation last. Each product and each sum rounds separately.
+2. The program takes the camera axis from the W components in VU data rows
+   1008–1011. For a vertex it starts with the translation and accumulates X,
+   Y and Z in order. The fog loop can scale this axis first, as described in
+   [V-PS2ALL-FOG](#v-ps2all-fog).
+3. For perspective, the program puts **one on the left** of its multiply by
+   the depth scale (`0x006b8d58–0x006b8dd0`). It multiplies that result by
+   the quotient in Q, then adds the depth shift. The Q written with ST
+   goes through a separate multiply by one. Using the stored STQ value
+   to compute Z can change the answer.
+4. For the parallel shadow camera, the program scales the four depth
+   coefficients individually (`0x006f59d0–0x006f59e8`). The direct loop
+   adds the shift to the translation **before** transforming a corner
+   (`0x006f69a8–0x006f69f0`). Q stays at one.
+5. FTOI4 produces four fractional bits. In the GIF's packed XYZF2 format
+   the next stage keeps integer Z and F. The game uses a 16-bit depth
+   range within the 24-bit Z field. See the [VU manual, p. 76](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=76)
+   and [EE User's Manual, PACKED XYZF2, p. 154](https://github.com/glampert/ps2docs/blob/main/markdown/EE_Users_Manual.md#L13023-L13026).
+
+The [VU manual, §2.2](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=25)
+describes truncation. Its [multiply-add notes](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=89)
+specifically warn that operand order can matter even for a factor of one.
+[Console measurements](https://fobes.dev/ps2/detecting-emu-vu-floats)
+demonstrate the effect. The manual alone does not specify the lost carry
+or every low bit of division. [F-MUL, F-ADD-ALIGN, F-MADD-STAGES and F-DIV](fp_semantics.md)
+give the arithmetic model, its sources and limits.
+
+[The shared constants](../src/render/vu1_projection.h) use the CPU's
+value operations. [The shader arithmetic](../src/render/shaders/vu_float.hlsli)
+uses integer steps for the products, sums and divisions that feed mesh
+depth and fog. This keeps [Direct3D's floating-point rules](https://learn.microsoft.com/en-us/windows/win32/direct3d11/floating-point-rules)
+from choosing a different last bit. It covers the ordinary finite values
+seen here. The shader does not simulate VU flags or accumulator overflow
+latches. XY positioning, lighting, texture filtering and the rasterizer
+remain separate accuracy questions.
 
 ### V-PS2ALL-LIGHTING (RenderWare's lights, in the same vertex shader)
 
@@ -383,16 +437,43 @@ light paths unused. Degenerate cones remain unverified.
 
 ### V-PS2ALL-FOG
 
-With FOGENABLE (PRIM's FGE) set, a vertex gets fog from the constants the driver's camera
-update 0x004eec20 writes: the end is `RwCamera::farPlane` (+0x84) when the word
-at gp - 0x41dc is set, else the driver's fog distance (the float at gp -
-0x41e0, written by 0x004d7ff8); the scale is `-255 / (end - RwCamera::fogPlane
-(+0x88))` (0x004eee04 to 0x004eee3c; 0xc37f0000 is -255.0). The shader computes
-`F = trunc(clamp((z - end) * scale, 0, 255))` from camera-space z: the programs
-clamp with `max.w` and `mini.w` (0x006b9f38, 0x006b9f58), and FTOI4 with XYZF2's F
-drops the fraction. The pixel shader applies FOGCOL (`render_rules.md` R-FOG). It
-travels in `MeshTransform::colour_unit` y (fogged), z (end), w (scale);
-`vu1_model.h` `ps2all_fog` is the model, `run --selftest render` checks four cases.
+The camera update at `0x004eec20` selects the end distance. When the word at
+`gp - 0x41dc` is set, it uses the camera's far plane (+0x84). Otherwise it
+uses the driver's distance at `gp - 0x41e0` (written by `0x004d7ff8`).
+At `0x004eee04–0x004eee3c` the EE subtracts the fog plane (+0x88) and divides
+−255 by that range. The binding uses the EE arithmetic for both steps.
+`MeshTransform::colour_unit` carries the fog enable, end and scale in Y, Z
+and W. The product of end and scale is the fog origin.
+
+The geometric rule is a linear fade from 255 to zero. Where the operations
+round depends on the loop. The object test at `0x004a064c–0x004a06a8` sets
+bit 1 of the byte at pipeline data +0x28 for clipping. The bridge reads
+this choice at `0x004a10b4–0x004a10d4`.
+
+- **Direct perspective.** At `0x006b9eb0–0x006b9fc0` the program multiplies
+  each W coefficient by the fog scale before the transform, then divides
+  the scale by the resulting W. It clamps W between the origin and the
+  origin plus 255 before subtracting the origin. Replacing this quotient
+  with one divided by camera depth also changes some depth values.
+- **Clipped perspective.** At `0x006baf88–0x006bb010` and
+  `0x006f2890–0x006f2920` the program divides one by unscaled W. It
+  multiplies W by the scale, subtracts the origin and clamps to 0–255.
+  This order applies to the original corners in that loop too.
+- **Direct parallel.** At `0x006f69b0–0x006f6a50` the scaled translation
+  already includes the subtraction of the origin. The three scaled axes
+  contribute afterwards. The result is clamped to 0–255.
+
+The [model](../src/render/vu1_model.h) and [vertex shader](../src/render/shaders/vu1_ps2all.hlsl)
+discard the fractional part of F before interpolation. With the fog bit
+set, the pixel stage then mixes in FOGCOL ([R-FOG](render_rules.md),
+[GS User's Manual, §3.5](https://github.com/glampert/ps2docs/blob/main/markdown/GS_Users_Manual.md)).
+The render selftest uses a triangle at camera depth 3, fog plane 0, end 9,
+depth scale 261 and shift 0. The direct loop gives Z 87 and F 170. The
+clipping loop gives Z 86 and F 169. Both start from the same geometry.
+In the parallel case the two bones translate equally in opposite directions.
+With a camera translation of 6.5, depth scale −17.6 and shift 255, the result
+before conversion is 122.999992. Blending the two transformed positions or
+adding the shift last gives 123. The correct packed depth is 122 and F is 42.
 473,463 of 529,570 meshes are fogged in the Journey run to the lobby.
 
 ### V-PS2ALL-UV
@@ -435,6 +516,11 @@ whose instance callbacks are 0x004718a0 and 0x0046eb90) are deformed by
   the count adds nothing; a vertex with no weight keeps its bind pose
   (UNVERIFIED), as `vu1_model.h` `ps2all_skin` does. `run --selftest render`
   checks the model and the GPU's coverage of a skinned triangle.
+- At `0x006f8de8–0x006f8e80` and `0x006f6748–0x006f67e0` the program blends
+  the matrix entries in weight order, with the weight on the right. It then
+  transforms the vertex once, starting with the blended translation. Moving
+  the corner once per bone and blending the positions changes where the
+  products round. This matters for both a moving character and its shadow.
 
 672,490 meshes are skinned from 154,919 bone sets in the Journey run to the
 lobby; the 4/7 room shows the reference's poses (Yukari's arms down, the
@@ -655,6 +741,14 @@ rectangle per particle (`0x00485750`) or one for the tank (`0x00485ef0`). The
 native bridge reads the clusters with their strides and submits textured quads
 in particle order with the material's blend and test state.
 
+The Journey, presents 31,900–31,904, selected the quad upload `0x005cb8e0`
+via `0x0077b1fc`. Numbering corners in callback order, the emitted strip
+is 0, 1, 3, 2. The first two set ADC to start a new strip without drawing.
+The triangles are 013 and 312, including the original last vertex on each.
+The other sprite paths have different inputs and retain their own topology.
+See the [EE manual, packed XYZF2 and XYZ2](https://github.com/glampert/ps2docs/blob/main/markdown/EE_Users_Manual.md)
+and [GS §§3.2.6–3.2.9](https://github.com/glampert/ps2docs/blob/main/markdown/GS_Users_Manual.md).
+
 The callback selection at 0x0047bf80 and 0x00476030 distinguishes matrices,
 positions, constant and per-particle size and angle, shared or per-vertex
 colours and two or four UVs.
@@ -752,7 +846,13 @@ Candidates must be within one pixel on each axis and 0.5% in q. The score
 uses position, q, colour and UV to distinguish shared corners and MatFX
 passes. Colour and UV counts depend on that pairing. The check compares
 fog only with FGE on and compares UV after dividing ST by q for textured
-STQ vertices. Depth is reported as a histogram in GS units.
+STQ vertices. For otherwise equal perspective candidates the closer Q wins.
+A parallel camera gives every vertex Q = 1. Two successive poses can send
+identical XY, colour and integer Z while their fog differs. The checker
+therefore keeps the four input W coefficients (VU data rows 1008–1011) at
+each kick. Among tied parallel mesh candidates it prefers the one from the
+same view before using the nearest Z to separate layers. This compares
+the camera input independently of the fog result.
 
 It also compares triangles with all three corners in the raster. A program
 leaves a rejected face undrawn (ADC) and the renderer culls it (R-MESH-CULL), so
@@ -760,6 +860,62 @@ a triangle only one of the two draws is a difference. A strip's joint can leave
 undrawn a triangle that another kick draws, and that is not. The other way
 round, each vertex of a triangle the renderer draws in the raster must be at a
 place some kick of its own or the next present was.
+
+The checker identifies the triangle by its three packed corners, colours and
+available texture coordinates before testing size and facing. When more than
+one triangle fits, it checks the neighbouring triangles in the strip, allowing
+for zero-area joints that the native list omits. A new kick can restart the
+strip in either order. Some meshes contain both sides of the same surface.
+If culling is enabled, the last corner is the same and the first two are
+swapped, the two copies cover one visible triangle. This requires the same
+mesh in the same draw and exact agreement in XYZ, Q, UV, RGBA and fog.
+`faces_two_sided` counts these completions. The checker records drawn and
+suppressed completions separately. A visible surface with only suppressed
+completions still fails.
+
+Intact particle strips match one unused four-corner quad each, so three
+overlapping effects in a batch stay separate even when their corners coincide.
+The first two corners of each such strip are excluded from triangle completions.
+Clipped strips still go through the general comparison.
+
+**Depth and fog counters.** `depth_difference` and `fog_difference` include
+all pairs selected by the proximity search, even outside the raster.
+`depth_difference_inside` and `fog_difference_inside` count the pairs whose
+kicked coordinates are inside the target. Each program also reports
+`depth_off_inside` and `fog_off_inside`, including differences of one unit.
+These counters do not measure the final depth test or pixel colour.
+
+**Edges outside the picture.** The game can split a triangle at a boundary
+just beyond the screen, creating a corner which the native vertex stream
+does not contain. If it is within a pixel of the old endpoint, the ordinary
+search can pair the two. `guard_intersections` checks these pairs separately.
+It retains the original histograms and the same matching tolerances.
+
+- The camera setup at `0x004eeef0–0x004eef6c` adds five to each integer
+  half extent and computes its reciprocal. At 640 × 448 the right edge is
+  X = 645. [CLIPw, VU manual p. 73](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=73)
+  tests the scaled coordinates against W. The distance is the game's
+  choice, independent of the instruction.
+- For a perspective mesh using the clipping loop, the checker reconstructs
+  triangle edges from the positions after skinning. It follows the
+  centred transform at `0x006ef168–0x006ef1c0` and `0x006f12b0–0x006f12e8`.
+  Near and far clipping come first, then the two Y planes, then the two X
+  planes. Each cut uses the surviving segment. For endpoints A and B with
+  opposite signed distances to a side plane, the program forms
+  `(A × dB − B × dA) × (1 / (dB − dA))` before projection
+  (`0x006f20b8–0x006f25d8`, also `0x006bb300–0x006bb638`). Products and sums
+  round at each step.
+- Each of the two frames has an index of cuts by packed Q. A nearby
+  original vertex can belong to another triangle or even another frame.
+  For a point with a different Q from its original match, the checker
+  requires the same program, camera axis and exact X, Y and recorded Q.
+  Only then does it calculate depth and fog from the intersection's W and
+  compare them with the packed output. `original_depth_off`,
+  `original_depth_off_by_one` and `original_fog_off` count differences
+  against the nearby vertex. `depth_off` and `fog_off` count differences
+  against the intersection. This covers cuts of native triangle edges.
+  It does not rebuild the whole clipped polygon or verify the Direct3D
+  rasterizer. The extra work runs in `p3fes-tool` only.
 
 The run fails (`vu1check::failures`) when nothing was compared, when a vertex
 in the raster is unmatched or differs in colour or ST, when a triangle or a
@@ -773,6 +929,50 @@ The first present supplies the previous draw list. The reference machine
 also runs during the short lead-in to each sample. `worst_presents` names
 the largest colour and fog differences. `--vu-dump-constants` records
 the constants from a mismatching draw for diagnosis.
+
+#### Strip joins at the clipping boundary
+
+An index is a reference to a mesh vertex. Repeating an index allows the
+game to join triangle strips without drawing a surface between them.
+For example, in `A A B B` both triples have zero area. There is still
+an edge from A to B. Sony describes the shared vertices of a
+[triangle strip](https://github.com/glampert/ps2docs/blob/main/markdown/GS_Users_Manual.md#L2421-L2425)
+and the distinction between [advancing the queue and drawing a face](https://github.com/glampert/ps2docs/blob/main/markdown/GS_Users_Manual.md#L3258-L3266).
+The reason to keep that edge for comparison comes from the game itself.
+
+- In SLUS-21621 the position instancer at `0x004a1430` tests bit 0 of
+  the mesh header at `0x004a14d8`. The strip branch at `0x004a2058`
+  selects a two-vertex overlap. On the indexed path, `0x004a1508–0x004a1514`
+  obtains the index stream. The loop at `0x004a16bc–0x004a16f8` reads a
+  16-bit index and copies the three position components. Repeated indices
+  pass through this loop.
+- The stock perspective program transforms the positions and tests them
+  at `0x006badb0–0x006bae20`. Its clipping code loads successive corners
+  at `0x006bb090–0x006bb0a0`. For a crossing at the top, the signed
+  distances feed [DIV](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=127)
+  at `0x006bb358`, [MULAbc](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=112)
+  at `0x006bb370`, [MSUBbc](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=100)
+  at `0x006bb378` and [MULq](https://www.manuallib.com/download/VU-USER-MANUAL.PDF#page=107)
+  at `0x006bb390`. This gives an edge intersection before the final
+  perspective divide. The same sequence for the other sides ends at
+  `0x006bb478`, `0x006bb560` and `0x006bb650`. The affected texture
+  transform programs end the corresponding calculations at `0x0074d808`,
+  `0x00759818` and `0x00759900`.
+- [The bridge](../src/system/rw_pipelines.cpp) keeps both endpoints of a
+  repeated-index triangle's nonzero edge for the diagnostic observer. It
+  records them at mesh creation, since a later use of the same geometry
+  can require clipping. They carry model positions and any bone inputs.
+  The draw list associates them with the current transform, including
+  the first draw, before a GPU buffer is cached. The GPU receives the
+  same triangle list as before.
+- [The checker](../src/diagnostics/vu1_compare.cpp) applies the draw's bone
+  matrices where needed and runs the same edge calculation as for drawable
+  triangles. Ordinary edges in both candidate frames have priority.
+  `guard_intersections.strip_joins` counts matches available only from
+  joins. `join_original_depth_off` counts those where the nearby vertex had
+  a different depth, and `join_original_depth_off_by_one` the subset off
+  by one. These are subsets of the original counters. Z and fog never
+  select an intersection. See the [replay results](render_accuracy_audit.md#the-218-off-screen-depth-comparisons).
 
 **Samples, 2026-12-22.** Three presents per window, original settings. Vertices
 and triangles are counted individually. No sample reported an unsupported VIF

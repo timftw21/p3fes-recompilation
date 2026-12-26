@@ -119,6 +119,11 @@ struct GraphicsState {
 
     // The renderer the presents hand their draw lists to (null: the lists are dropped, as in the services' selftests).
     std::unique_ptr<render::Renderer> renderer;
+    // The driver's one store-image request, set from libgraph arguments, never from the packet.
+    struct StoreImage {
+        u32 request = 0, block = 0, pitch = 0, format = 0, x = 0, y = 0, w = 0, h = 0;
+    } store_image;
+    std::vector<u32> readback_pixels;
     bool screenshot_last = false;
     fs::path screenshot_dir;
     // Where the opaque transfers came from: the address the game's queue handed over, by the function that sent them.
@@ -136,10 +141,9 @@ struct GraphicsState {
         u32 address = 0;              // the RwRaster in guest memory
         graphics::Handle palette = 0; // the palette made for a PAL8 or PAL4 raster (0 until its first palette unlock)
         bool is_target = false;       // a camera, depth or camera texture raster: a render target handle, not a texture
-        std::array<u64, 7> pixel_hash{}; // last residency upload of each mip level
+        std::array<u64, 7> pixel_hash{}; // last upload of each mip level, including write unlocks
         u64 palette_hash = 0;
         u8 available_levels = 0; // levels supplied to the renderer
-        u8 written_levels = 0; // a write unlock already supplied these levels before the driver converted them in place
     };
     std::map<u32, RasterRecord> rasters;
     graphics::GsState rw_state;

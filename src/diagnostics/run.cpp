@@ -212,7 +212,7 @@ struct FrameAudit {
                 mix(s.alpha_test, s.alpha_method, s.alpha_ref, s.alpha_fail, s.dest_alpha_test, s.dest_alpha_method);
                 mix(s.depth_test, s.depth_method, s.fog, s.fog_colour[0], s.fog_colour[1], s.fog_colour[2]);
                 mix(s.texture != 0, s.palette != 0, s.texture_is_target, s.target_texture_size[0], s.target_texture_size[1]);
-                mix(s.target_texture_psm.value_or(UINT32_MAX), s.textured, s.function, s.tcc, s.wrap_s, s.wrap_t);
+                mix(s.target_texture_psm.value_or(UINT32_MAX), s.target_texture_pitch, s.textured, s.function, s.tcc, s.wrap_s, s.wrap_t);
                 mix(s.region[0], s.region[1], s.region[2], s.region[3], s.bilinear, s.mip_levels, s.mip_filter);
                 mix(std::bit_cast<u32>(s.lod_bias), std::bit_cast<u32>(s.lod_scale), s.ta0, s.ta1, s.aem, s.clut_offset);
                 mix(s.gouraud, s.mesh_cull, s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3], s.offset[0], s.offset[1]);

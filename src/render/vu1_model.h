@@ -1,6 +1,6 @@
 #pragma once
 // The C++ model of the VU1 equivalent in src/render/shaders/vu1_ps2all.hlsl (DESIGN.txt section 4: each HLSL program is
-// checked against a model, tool only). It follows the shader's arithmetic in float, step by step, so that
+// checked against a model, tool only). It uses the CPU's PS2 float operations for depth and fog so that
 // `run --selftest render` can compare the pixels the GPU draws with the position, depth and perspective divisor it gives.
 // knowledge/vu1_programs.md V-PS2ALL-TRANSFORM has the rules and what is UNVERIFIED.
 
@@ -8,7 +8,7 @@
 #include <cmath>
 
 #include "system/draw_list.h"
-#include "render/vu1_programs.h"
+#include "render/vu1_projection.h"
 
 namespace p3fes::render::vu1 {
 
@@ -17,6 +17,7 @@ struct ScreenVertex {
     float z = 0;        // the GS's depth
     float q = 0;        // the perspective divisor (1 / camera-space z)
     float camera_z = 0;
+    float fog = 255;
 };
 
 // 0x77b400..0x77b4e8. Fold the phase to a quarter turn about zero,
@@ -28,9 +29,17 @@ inline float particle_cos(float angle) {
     return 6.2831855f*x + x*correction;
 }
 
+// vf31 * 1, then the three rows times X, Y and Z in that order. Translation
+// comes first both for projection and after blending the skin matrices.
+inline float vu_transform(const float axis[4], float x, float y, float z) {
+    float v = vu_add(axis[3], vu_mul(axis[0], x));
+    v = vu_add(v, vu_mul(axis[1], y));
+    return vu_add(v, vu_mul(axis[2], z));
+}
+
 // One model-space position through the PS2All transform of a mesh.
 inline ScreenVertex ps2all_transform(const graphics::MeshTransform& t, float px, float py, float pz,
-                                     const float* corner = nullptr) {
+                                     const float* corner = nullptr, float vertex_fog = 255) {
     const float* m = t.model_view;
     float x = px * m[0] + py * m[4] + pz * m[8] + m[12];
     float y = px * m[1] + py * m[5] + pz * m[9] + m[13];
@@ -51,10 +60,38 @@ inline ScreenVertex ps2all_transform(const graphics::MeshTransform& t, float px,
     const bool parallel = sprite || path.ps2all() || path.brush() ? path.parallel : t.projection == 2.0f;
     const float zc = parallel ? 1.0f : z;
     if (zc == 0.0f) return o; // no screen projection on the eye plane
-    o.x = x / zc * t.raster_w;
-    o.y = y / zc * t.raster_h;
-    o.z = std::clamp(parallel ? t.z_scale * z + t.z_shift : t.z_scale / zc + t.z_shift, 0.0f, 65535.0f);
-    o.q = 1.0f / zc;
+    const bool fogged = t.colour_unit[1] != 0.0f;
+    o.fog = vertex_fog;
+    float q = 1.0f / zc;
+    if (path.ps2all() || path.path == Path::Unknown) {
+        const auto proj = projection(t);
+        const float w = vu_transform(proj.w, px, py, pz);
+        if (!parallel) q = vu_div(proj.numerator, w);
+        const float depth = parallel ? vu_transform(proj.z, px, py, pz) : vu_mul(proj.depth_scale, q);
+        o.z = vu_add(depth, proj.depth_shift);
+        o.q = vu_mul(1.0f, q); // the third STQ component passes through MULq
+        if (fogged) {
+            if (!parallel && !t.clip) {
+                const float base = proj.fog_origin;
+                const float bounded = std::clamp(w, base, vu_add(255.0f, base));
+                o.fog = std::trunc(vu_add(bounded, -base));
+            } else {
+                const float f = t.clip ? vu_add(vu_mul(w, t.colour_unit[3]), -proj.fog_origin) : w;
+                o.fog = std::trunc(std::clamp(f, 0.0f, 255.0f));
+            }
+        }
+    } else {
+        o.q = q;
+        o.z = t.z_scale * (parallel ? z : q) + t.z_shift;
+        if (fogged) o.fog = std::trunc(std::clamp((z - t.colour_unit[2]) * t.colour_unit[3], 0.0f, 255.0f));
+    }
+    o.x = x * t.raster_w * q;
+    o.y = y * t.raster_h * q;
+    if (z >= t.near_plane && z <= t.far_plane && zc > 0.0f) {
+        o.x = std::floor(o.x * 16.0f) / 16.0f;
+        o.y = std::floor(o.y * 16.0f) / 16.0f;
+        o.z = std::trunc(std::clamp(o.z, 0.0f, 65535.0f));
+    }
     return o;
 }
 
@@ -85,40 +122,27 @@ inline void transform_uv(const graphics::MeshTransform& t, float& u, float& v) {
     u = x;
 }
 
-// One vertex through RenderWare's skin (V-PS2ALL-SKIN), modelled here for comparison with VSMeshSkin: the weighted sum of
-// the bind-pose position (and normal) through up to four bone matrices. `bones` holds each bone's matrix from the skin
-// matrix cache as 12 floats (the right, up, at and pos rows, x y z each: p' = p.x right + p.y up + p.z at + pos);
-// `indices` packs the four bone numbers a byte each (the first in the low byte, RpSkin's vertexBoneIndices) and
-// `weights` are RpSkin's vertexBoneWeights. A weight of 0 or a bone past the count adds nothing; a vertex with no weight
-// at all keeps its bind pose (UNVERIFIED: what the microprogram gives it).
+// The skin loop blends the four bone matrices first (0x006f8de8..0x006f8e60).
+// Applying each matrix to the position first changes which products get rounded.
 inline void ps2all_skin(const float* bones, unsigned bone_count, unsigned indices, const float weights[4], const float p[3],
                         const float* n, float out_p[3], float* out_n) {
-    float sum = 0;
-    out_p[0] = out_p[1] = out_p[2] = 0;
-    if (out_n) out_n[0] = out_n[1] = out_n[2] = 0;
+    float blend[3][4]{};
+    bool weighted = false;
     for (unsigned k = 0; k < 4; ++k) {
         const float w = weights[k];
         const unsigned b = (indices >> (8 * k)) & 255u;
         if (w == 0.0f || b >= bone_count) continue;
         const float* m = bones + 12 * b;
-        sum += w;
-        for (unsigned j = 0; j < 3; ++j) {
-            out_p[j] += w * (p[0] * m[j] + p[1] * m[3 + j] + p[2] * m[6 + j] + m[9 + j]);
-            if (out_n && n) out_n[j] += w * (n[0] * m[j] + n[1] * m[3 + j] + n[2] * m[6 + j]);
-        }
+        for (unsigned j = 0; j < 3; ++j)
+            for (unsigned r = 0; r < 4; ++r)
+                blend[j][r] = vu_add(blend[j][r], vu_mul(m[3 * r + j], w));
+        weighted = true;
     }
-    if (sum == 0.0f) {
-        for (unsigned j = 0; j < 3; ++j) out_p[j] = p[j];
-        if (out_n && n)
-            for (unsigned j = 0; j < 3; ++j) out_n[j] = n[j];
+    for (unsigned j = 0; j < 3; ++j) {
+        const float* m = blend[j];
+        out_p[j] = weighted ? vu_transform(m, p[0], p[1], p[2]) : p[j];
+        if (out_n && n) out_n[j] = weighted ? m[0] * n[0] + m[1] * n[1] + m[2] * n[2] : n[j];
     }
-}
-
-// The fog value F the PS2All program gives the GS for a camera-space z (V-PS2ALL-FOG): `vertex_fog` (255) when the draw
-// is not fogged, else RenderWare's linear fog from the camera's constants, clamped and truncated to the GS's 8 bits.
-inline float ps2all_fog(const graphics::MeshTransform& t, float camera_z, float vertex_fog = 255.0f) {
-    if (t.colour_unit[1] == 0.0f) return vertex_fog;
-    return std::trunc(std::clamp((camera_z - t.colour_unit[2]) * t.colour_unit[3], 0.0f, 255.0f));
 }
 
 // V-PS2ALL-LOCAL. The VU multiplies the unnormalised dot by (1 / distance - 1 / radius).

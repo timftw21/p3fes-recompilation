@@ -53,18 +53,26 @@ private:
         float x16, y16; // window position in 1/16 pixel (XYOFFSET not added)
         float r, g, b, a, fog, q, z;
         float u, v;
+        std::array<float, 3> position; // model space after skinning, before projection
         u32 upload;
         u32 mesh;       // the DrawMesh command's number in its frame
         float camera_z = 0, fog_end = 0, fog_scale = 0;
         bool fogged = false, textured = false;
         bool skinned = false;
+        bool quad_start = false; // first of the six triangle-list vertices of a PTank quad
         mutable bool kicked = false; // a kicked vertex, drawing or not, has been at this place
         mutable bool drawn = false, undrawn = false; // a triangle's first vertex: a kick drew it, or left it undrawn (ADC)
         std::array<std::array<float, 3>, kVariants> variant{}; // lit vertices: the colour under each variant (vu1_compare.cpp)
         bool has_variants = false;
         float world_n[3] = {0, 0, 0}, cos0 = 0, light0[3] = {0, 0, 0}, ambient[3] = {0, 0, 0}; // for the examples
     };
+    struct Crossing {
+        float x, y, w;
+        u32 mesh;
+        bool strip_join;
+    };
     struct Frame {
+        std::unordered_multimap<u32, Crossing> cuts; // projected edge intersections by packed Q
         std::vector<Expected> vertices;                 // triangle lists: three in a row are one triangle
         std::unordered_map<u64, std::vector<u32>> grid; // cell (one pixel) -> vertices
         std::vector<graphics::MeshTransform> transforms; // by Expected::mesh
@@ -73,11 +81,20 @@ private:
         bool was_current = false;                       // the kicks of its own present have been compared
     };
     static u64 cell(s64 x, s64 y) { return (static_cast<u64>(static_cast<u32>(x)) << 32) | static_cast<u32>(y); }
-    const Expected* match(const GifVertex& v, float x, float y, const Frame& f, const Kick& kick, float& best_d) const;
+    struct Match {
+        const Expected* vertex = nullptr;
+        const Frame* frame = nullptr;
+        float distance = 1e30f, depth = 1e30f;
+        bool same_view = false;
+    };
+    void match(const GifVertex& v, float x, float y, const Frame& f, const Kick& kick, Match& best) const;
     template <class Visit> void at_place(const Frame& f, u32 upload, float x, float y, float q, Visit&& visit) const;
     std::optional<bool> face_drawn(const Frame& f, const Expected* t) const;
     static bool in_raster(const Frame& f, const Expected& e);
+    static void index_edges(Frame& frame, u32 mesh, size_t first, const graphics::DrawList& list, const graphics::Command& draw);
+    void check_guard(const Kick& kick, const Expected& original, const GifVertex& v, float ox, float oy);
     void compare_face(const Kick& kick, size_t last, float ox, float oy);
+    const Expected* match_quad(const Kick& kick, size_t first, float ox, float oy, bool& previous);
     void count_unkicked(const Frame& f);
 
     std::deque<Frame> frames_; // the newest last, at most two
@@ -85,7 +102,12 @@ private:
     std::array<u64, 8> colour_hist_{}, alpha_hist_{}, fog_hist_{}; // max channel difference: 0, 1, 2-3, 4-7, ..., 64+
     std::array<u64, 8> position_hist_{}, position_hist_skinned_{}; // larger axis difference in 1/16 pixel
     std::array<u64, 8> colour_trunc_hist_{}; // the colour difference were the shader to truncate as FTOI0 does
-    std::array<u64, 8> depth_hist_{}; // in units of the GS's depth
+    std::array<u64, 8> depth_hist_{}, depth_inside_{}; // in units of the GS's depth
+    std::array<u64, 8> fog_inside_{};
+    struct Guard {
+        u64 source_depth_one = 0, strip_joins = 0, join_depth_off = 0, join_depth_one = 0;
+        u64 matched = 0, fogged = 0, source_depth_off = 0, source_fog_off = 0, depth_off = 0, fog_off = 0;
+    } guard_;
     u64 skipped_no_offset_ = 0;
     u64 matched_current_ = 0, matched_previous_ = 0; // which frame's list the match came from
     u64 q_close_ = 0, q_far_ = 0;
@@ -93,9 +115,10 @@ private:
         u64 matched = 0, unmatched = 0, colour_exact = 0, colour_off = 0;
         u64 uv_checked = 0, uv_off = 0;
         u64 colour_off_inside = 0, uv_off_inside = 0;
+        u64 depth_off_inside = 0, fog_off_inside = 0;
         u64 unmatched_inside = 0, unmatched_near_plane = 0; // of the unmatched: in the raster, there by clipping
         // Triangles in the raster found in the draw list, those left undrawn, and those the renderer rejects but VU1 draws.
-        u64 faces = 0, faces_undrawn = 0, faces_only_vu1 = 0;
+        u64 faces = 0, faces_undrawn = 0, faces_only_vu1 = 0, faces_two_sided = 0;
         std::string face_example;
         u32 examples = 0;
         std::string uv_example;

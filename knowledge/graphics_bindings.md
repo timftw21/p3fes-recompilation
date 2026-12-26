@@ -117,7 +117,10 @@ HardwareReached naming it.
   (MAGH 4) at (636, 50), 640-wide PSMCT32 frame buffers at pages 0 and 140, a
   depth buffer at page 280, and driver variables 640 x 448 at 32 bits. The
   first present comes after 919,648,402 EE cycles (3.118 s, vertical blank
-  187).
+  187). The call at `0x004f94e0` supplies the second read before
+  `0x004d47f0` selects the first. Submit the present with both rectangles
+  from this flip. The second reads 447 rows at Y = 1. See
+  [R-PRESENT](render_rules.md#presentation) for the blend.
 
 ## libgraph and libdma
 
@@ -148,8 +151,21 @@ HardwareReached naming it.
   block's address `sceDmaGetChan` returns from the table at 0x0077f2d0: a
   scratchpad channel copies, VIF1 and the GIF record a transfer, any other
   stops. `sceGsResetPath` and the VU, VIF and GIF reset 0x004d6b10 have no
-  state to reset. `sceGsExecStoreImage` (the GS readback) is unbound and stops
-  naming itself; only a read lock of a RenderWare raster reaches it.
+  state to reset. A wait keeps the command order. The CPU-visible transfer
+  below completes synchronously, before its caller can consume the bytes.
+- **G-STORE-IMAGE** At `0x004de86c` and `0x004dea44`, RasterLock calls
+  `sceGsSetStoreImage` (`0x004f9ce8`) for one row group at a time. Observe
+  the request pointer, base block, row width in units of 64 pixels, format,
+  origin and dimensions. At `0x004de8d8` and `0x004deab0` it calls
+  `sceGsExecStoreImage` (`0x004f9e28`) with that pointer and the destination.
+  Finish earlier draws, read the requested rectangle and pack the rows into
+  guest memory. A CT16 colour recovers its five bits per channel and one alpha
+  bit. CT24 returns three bytes. Depth keeps the integer bits. See
+  [GS §§4.1–4.2.2](https://github.com/glampert/ps2docs/blob/main/markdown/GS_Users_Manual.md).
+  The caller advances by the packed row size times the number of rows.
+  It retries on −1. Success returns zero as at `0x004fa484`. An unknown
+  target, format, pitch or request stops with the call's name. This binding
+  covers the page-aligned requests prepared by the driver. No packet is parsed.
 - **G-PROGRAM** A VIF1 transfer from the header of a microprogram upload in
   `vu_code.tsv` records the program (a Program command and
   `vu1_programs_uploaded`). No microprogram runs.
@@ -262,7 +278,9 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   its width and height; uploads fill its top-left corner. UNVERIFIED for
   textures whose sizes are not powers of two and that the game addresses by
   texel.
-- **G-RW-LOCK** A read lock (mode & 2) records a Readback. A write lock
+- **G-RW-LOCK** A read lock (mode & 2) can return the existing CPU pixels.
+  The translated driver requests a transfer only when needed (G-STORE-IMAGE).
+  A write lock
   (mode & 1) then the unlock copies the raster's pixels (width x height texels
   of its depth, rows packed, from the pointer at +4; the level in mode bits
   8-15) into the list as an Upload in the raster's format. A raw lock
@@ -288,14 +306,14 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
 - **G-RW-RESIDENT** `0x004efa00` (raster, GS address), the driver's upload of
   a raster to GS memory, is native; its callers, the residency functions
   0x004f1780 and 0x004f02e0, stay translated (their page cache is guest
-  state). It records an Upload of each level's pixels and of the palette when
-  they changed since the last one, except levels that reached the renderer at
-  a write unlock (the driver converts those in place afterwards; reading them
-  again gave noise). "Changed" is a wide hash (`common/fast_hash.h`) of the
-  pixels (seeded with whether they are in the GS's order) and of the palette
-  (seeded with the CSM1 layout), taken in guest memory at every call; palette
-  bytes are copied only when the hash changes. UNVERIFIED for rasters filled
-  by direct stores with no lock.
+  state). Calls at `0x004f1a7c` and `0x004f0608` request the raster's current
+  contents. Compare each level with the previous upload, including a write
+  unlock. Track a wide hash (`common/fast_hash.h`) of the pixels and their
+  layout. A plain lock supplies linear pixels before the driver can convert
+  them in place at `0x004dedd4` or `0x004deed8`. A subsequent upload reads
+  the layout the guest now supplies. The palette has its own hash including
+  the CSM1 layout. A CPU change with neither an unlock nor an upload request
+  remains unverified. A CPU store alone does not send pixels to the GS.
 - **G-RW-ADOPT** The Atlus sprite code keeps arrays of 0x90-byte RwRasters
   (one at 0x0157f428 + n * 0x90 in the 4/7 run). The first comes from
   RwRasterCreate (0x004ce0f0, flags 0x4504); the code fills in the others
@@ -581,6 +599,9 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   triangles skipped and odd triangles' winding flipped, else a triangle
   list), the atomic's frame LTM (frame +0x50), and the camera of the last
   `CameraBeginUpdate` for the view matrix, projection constants and raster.
+  When a diagnostic observer is attached, the cache also preserves
+  [strip joins](vu1_programs.md#strip-joins-at-the-clipping-boundary) for
+  the clipping comparison. They never enter the drawable triangle list.
   The state is the draw environment's with the camera's targets and the
   material's texture; lighting, fog, skinning, blend and MatFX follow
   `vu1_programs.md` (V-PS2ALL-*). A geometry flagged native (0x01000000: the
@@ -668,7 +689,7 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
 
 ## Unbound and open
 
-- `sceGsExecStoreImage` (G-DMA) and the development devices' `sceWrite`,
+- The development devices' `sceWrite`,
   `sceSync` and `sceLseek64` are unbound rows that stop naming themselves.
 - The IPU and its DMA channels 3 and 4 are never reached: Sofdec's player is
   bound at its API (`movies.md`), so IPU_CTRL (0x004ffdb8) is never touched.

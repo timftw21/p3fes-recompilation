@@ -33,6 +33,7 @@ recalled, own choice, owner-approved or UNVERIFIED).
 | `iop_services.md` | **hand-written:** the native IOP services: SIF, heap, module loads, fileio, cdvd, pad, memory cards, the sound kit, PS2RNA (S-…) |
 | `graphics_bindings.md` | **hand-written:** the virtual display, the registers the services answer, libgraph, libdma, the driver's queue, rasters and render states, the draw list (G-…) |
 | `render_rules.md` | **hand-written:** the renderer: formats, the GS pixel pipeline in the pixel shader, sampling, presentation, reinterpretations (R-…) |
+| [`render_accuracy_audit.md`](render_accuracy_audit.md) | Renderer audit at `477a3d7`, with [subsequent fixes and verification](render_accuracy_audit.md#follow-up) |
 | `vu1_programs.md` | Shader selection for the 118 VU1 uploads, offline checks and comparisons with the reference machine (V-…) |
 | `audio_rules.md` | **hand-written:** the mixer, the sound kit's files, sequences and voices, PS2RNA's output (A-…; F-… for the kit's files) |
 | `movies.md`, `memory_cards.md` | **hand-written:** the Sofdec player binding and movie draw; the host card model, .psu and raw images (M-…) |
@@ -407,7 +408,7 @@ Bound at the library functions the game calls (`iop_services.md`; rows in `platf
 - **What is bound:** the RenderWare driver's DMA queue (runner 0x004d4350, vertical blank handler 0x004d47f0, the
   reset 0x004d6b10), the game's scratchpad copy wrappers (0x00580f10, 0x00580fe8, 0x00581070), libdma (`sceDmaReset`,
   `sceDmaSend`, `sceDmaSendN`, `sceDmaRecvN`, `sceDmaSync`), libgraph (`sceGsPutDrawEnv`, `sceGsSyncPath` native,
-  `sceGsResetPath` empty, `sceGsExecStoreImage` unbound: the read lock's GS readback), the IPU reset 0x00500a20 empty.
+  `sceGsResetPath` empty, `sceGsSetStoreImage` observed and `sceGsExecStoreImage` native for read locks), the IPU reset 0x00500a20 empty.
 - **The RenderWare driver** (`renderware.tsv`): the device is at 0x0077f0f0 (gamma 1.0, `fpSystem` 0x004e2b70,
   `fpRenderStateSet` 0x004d6b90, `fpRenderStateGet` 0x004d78b0, Im2D and Im3D slots filled at run time); its 28
   standard functions are the table at 0x0077f010 in RenderWare 3's id order. The queue and packet buffer (0x004d4000 to
@@ -523,9 +524,10 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   it with the atomic's frame, the camera's view matrix and projection and the GS depth `zScale / z + zShift`; D3D11
   clips at the camera's near and far planes. No VIF code or packet is read. The list's mesh count is 32 bits
   (`Command::d`).
-- **Projection** (UNVERIFIED: the y sign, the depth formula): RenderWare's view matrix already maps the view window to
-  0 to 1 and flips y. Applying the window again had magnified the 3D about 2.4 x 3.2 times (116 of 209 meshes off the
-  right edge; 6 of 77 after). The shadow camera's parallel projection has no divide.
+- **Projection.** RenderWare's view matrix already maps the view window to 0 to 1 and flips y. Applying the window
+  again had magnified the 3D about 2.4 x 3.2 times (116 of 209 meshes off the right edge, 6 of 77 after). The
+  [projection loops](vu1_programs.md#depth-at-integer-boundaries) round each operation that contributes to depth.
+  The shadow camera has no divide and incorporates the depth shift in the translation on its direct path.
 - **Lighting** (V-PS2ALL-LIGHTING): RenderWare's lights in the current world, reached through the world at 0x00960074
   (an earlier memory scan for RpLight objects found none and was wrong). Ambient and directional lights add to the prelit colour of lit
   geometry (575,736 of 591,514 meshes in the Journey run). The material colour is scaled by 128 / 255 / 255 for a
@@ -533,9 +535,9 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   light is capped at 255 before it (the school entrance note). The binding collects point and spot lights
   from the intersecting sectors, counting a shared light once per mesh. The shaders apply distance falloff
   and the hard or soft cone in model space after skinning.
-- **Textures and fog:** `rpGEOMETRYTEXTURED2` without `rpGEOMETRYTEXTURED` is textured (V-PS2ALL-UV). Fog is
-  RenderWare's linear fog from the constants the camera update 0x004eec20 gives the program (V-PS2ALL-FOG; UNVERIFIED:
-  the clamp and the distance).
+- **Textures and fog.** `rpGEOMETRYTEXTURED2` without `rpGEOMETRYTEXTURED` is textured (V-PS2ALL-UV).
+  The camera update at 0x004eec20 supplies the fog constants. The [fog loops](vu1_programs.md#v-ps2all-fog)
+  apply the scale and limit the range at different steps depending on projection and clipping.
 - **MatFX** (V-PS2ALL-MATFX): the six bridges of the table at 0x006b4ee4 (0x00472970, 0x00472270, 0x0046e170,
   0x0046c5b0, 0x0046cd90, 0x0046d6f0), first bound as an experiment, are MatFX's PS2 bridges by effect type (0 none, 1
   bump, 2 environment, 3 bump and environment, 4 dual, 5 UV transform, 6 dual with UV transform); each effect slot
@@ -552,7 +554,7 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
 - **Skinning** (V-PS2ALL-SKIN, vertices with no weight unverified) uses `skin_vertex` and the matrix cache
   RenderWare's skin set-up 0x0046b510 (observed) fills, uploaded once per set-up. The five skin stubs (0x00472130 to
   0x00472230) upload a bone palette with 0x0046b8e0 and call the stock bridge. 672,490 meshes are skinned in the
-  Journey run.
+  Journey run. The shader blends the bone matrices before applying them to each vertex.
 - **The protagonist's field shadow** (`vu1_programs.md` "the field shadow"; G-RW-IM3D, G-RW-CAMTEX, G-RW-DATE): each
   frame a parallel 128 x 128 shadow camera renders the protagonist into a camera texture raster; three Im2D quads mask
   it (the legs get an alpha gradient through the destination alpha test); one Im3D draw, projected by the game, lays it

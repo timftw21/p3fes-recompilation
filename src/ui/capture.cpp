@@ -63,6 +63,8 @@ void write_state(JsonWriter& j, const graphics::GsState& s) {
         .field("texture", s.texture)
         .field("palette", s.palette)
         .field("texture_is_target", s.texture_is_target);
+    if (s.texture_is_target)
+        j.field("target_texture_psm", s.target_texture_psm.value_or(UINT32_MAX)).field("target_texture_pitch", s.target_texture_pitch);
     j.field("textured", s.textured).field("function", s.function).field("tcc", s.tcc).field("wrap_s", s.wrap_s);
     j.field("wrap_t", s.wrap_t).field("bilinear", s.bilinear).field("mip_levels", s.mip_levels).field("aem", s.aem);
     j.field("clut_offset", s.clut_offset).field("gouraud", s.gouraud).field("colour_clamp", s.colour_clamp);

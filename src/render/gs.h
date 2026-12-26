@@ -21,6 +21,9 @@ namespace psm {
 constexpr u32 CT32 = 0x00, CT24 = 0x01, CT16 = 0x02, CT16S = 0x0A, T8 = 0x13, T4 = 0x14, T8H = 0x1B, T4HL = 0x24,
               T4HH = 0x2C, Z32 = 0x30, Z24 = 0x31, Z16 = 0x32, Z16S = 0x3A;
 constexpr bool indexed(u32 p) { return p == T8 || p == T4 || p == T8H || p == T4HL || p == T4HH; }
+constexpr bool surface(u32 p) {
+    return p == CT32 || p == CT24 || p == CT16 || p == CT16S || p == Z32 || p == Z24 || p == Z16 || p == Z16S;
+}
 // The code the shader uses for the frame buffer's format and for a texel's alpha rule: 0 PSMCT32, 1 PSMCT24, 2 PSMCT16.
 constexpr u32 class_of(u32 p) {
     return p == CT24 || p == Z24 ? 1 : (p == CT16 || p == CT16S || p == Z16 || p == Z16S) ? 2 : 0;
@@ -34,7 +37,8 @@ constexpr u32 Textured = 1u << 0, Tcc = 1u << 1, Bilinear = 1u << 2, Blend = 1u 
               DestAlphaTest = 1u << 5, DestAlphaOne = 1u << 6, DepthTest = 1u << 7, DepthWrite = 1u << 8,
               Clamp = 1u << 9, PerPixelAlpha = 1u << 10, ForceAlpha = 1u << 11, HasDepth = 1u << 12, Indexed = 1u << 13,
               Palette4 = 1u << 14, Fog = 1u << 15, ExactDepth = 1u << 16,
-              FlatMesh = 1u << 17, Packed16 = 1u << 18, PixelGrid = 1u << 19, Replacement = 1u << 20;
+              FlatMesh = 1u << 17, Packed16 = 1u << 18, PixelGrid = 1u << 19, Replacement = 1u << 20,
+              Sprite = 1u << 21;
 }
 
 // The constant buffer of a draw (cbuffer Draw in both vertex shaders and the pixel shader).

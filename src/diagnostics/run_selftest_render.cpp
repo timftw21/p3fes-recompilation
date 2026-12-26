@@ -168,6 +168,13 @@ void check_interpolation(const auto& expect) {
             wrong += std::format(" row {} {} not {}", y, at(f, 16, 0, y) & 255, want);
     expect(fog_drawn && wrong.empty(), "the interpolated fog value is truncated, not rounded", wrong);
 
+    Scene ramp(2, 128);
+    ramp.set(ramp.base());
+    Vertex slope[3]{};
+    slope[1].x = 128, slope[2].y = 128, slope[2].a = 1;
+    ramp.list.draw(Prim::Triangle, slope, 3);
+    expect(run_scene(ramp, f) && (at(f, 2, 0, 127) >> 24) == 0, "alpha 127/128 stays below the first integer");
+
     Scene constant(640, 448);
     constant.set(constant.base());
     const u32 colour = word(1, 77, 254, 129);
@@ -666,6 +673,15 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
         s.texture = 3, s.palette = 3;
         sc.set(s);
         sc.sprite(0, 2, 2, 3, 0x80, 0x80, 0x80, 0x80);
+        const u16 upper[2] = {0x03e0, 0xffff};
+        sc.upload(Kind::Palette, 3, 240, 0, 2, 1, psm::CT16, colours16, sizeof(colours16));
+        sc.upload(Kind::Palette, 3, 496, 0, 2, 1, psm::CT16, upper, sizeof(upper));
+        s.texture = 2, s.clut_offset = 31 * 16;
+        sc.set(s);
+        sc.sprite(0, 3, 4, 4, 128, 128, 128, 128);
+        s.clut_offset = 15 * 16;
+        sc.set(s);
+        sc.sprite(4, 3, 8, 4, 128, 128, 128, 128);
         std::vector<u32> f;
         run_scene(sc, f);
         expect(at(f, 16, 0, 0) == palette[0] && at(f, 16, 1, 0) == palette[1] && at(f, 16, 2, 0) == palette[2] &&
@@ -677,6 +693,9 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
         expect(at(f, 16, 0, 2) == word(0, 0, 248, 0x60) && at(f, 16, 1, 2) == word(248, 0, 0, 0x10),
                "a PSMCT16 palette entry's alpha bit chooses TEXA's TA1 or TA0 and the 5-bit colours expand by 3 bits",
                std::format("{} {}", hex8(at(f, 16, 0, 2)), hex8(at(f, 16, 1, 2))));
+        expect(at(f, 16, 0, 3) == word(0, 248, 0, 0x10) && at(f, 16, 1, 3) == word(248, 248, 248, 0x60) &&
+               at(f, 16, 4, 3) == at(f, 16, 0, 2) && at(f, 16, 5, 3) == at(f, 16, 1, 2),
+               "CSA 31 and CSA 15 select independent banks of a CT16 palette");
     }
 
     // ---- a 256-entry palette in CSM1 order (entries 8..15 and 16..23 swapped in each group of 32) ----
@@ -922,6 +941,36 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
         std::vector<u32> f;
         expect(run_scene(sc, f) && f[0] == 0xab && f[1] == 0xb && f[2] == 0xa,
                "target feedback looks up high-byte and high-nibble indexes in the palette");
+    }
+
+    {
+        Scene sc(64, 32);
+        std::vector<u32> words(64 * 32), pal(256), f;
+        for (u32 i = 0; i < pal.size(); ++i) pal[i] = i;
+        sc.palette(1, 256, psm::CT32, pal.data(), pal.size() * 4);
+        words[16 * 64 + 32] = 0x80402010;
+        words[16 * 64 + 36] = 0xb0000000;
+        words[16 * 64] = 0xfc000000;
+        sc.upload(Kind::Target, 2, 0, 0, 64, 32, psm::CT32, words.data(), words.size() * 4);
+        s = sc.base();
+        s.depth = 0, s.textured = true, s.texture = 2, s.texture_is_target = true, s.function = 1;
+        s.target_texture_psm = psm::CT32;
+        sc.set(s);
+        sc.sprite(0, 0, 1, 1, 128, 128, 128, 128);
+        s.palette = 1, s.target_texture_psm = psm::T8;
+        s.target_texture_size[0] = 128, s.target_texture_size[1] = 64;
+        sc.set(s);
+        sc.sprite(1, 0, 2, 1, 128, 128, 128, 128, 0, 8.0f / 128, 0);
+        s.target_texture_psm = psm::T4, s.target_texture_size[1] = 128;
+        sc.set(s);
+        sc.sprite(2, 0, 3, 1, 128, 128, 128, 128, 0, 24.0f / 128, 2.0f / 128);
+        // CT16S (40,0) is the upper half of the first word of block 16, Z32 (0,16).
+        s.target_texture_psm = psm::CT16S, s.ta1 = 0x80;
+        s.target_texture_size[0] = s.target_texture_size[1] = 64;
+        sc.set(s);
+        sc.sprite(3, 0, 4, 1, 128, 128, 128, 128, 0, 40.0f / 64, 0);
+        expect(run_scene(sc, f) && f[0] == 0x80402010 && f[1] == 0x40 && f[2] == 11 && f[3] == word(0, 0, 248, 0x80),
+               "CT32, T8, T4 and CT16S views find the right words of a live Z32 page");
     }
 
     {
@@ -1271,8 +1320,18 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
         sc.list.draw(Prim::Triangle, t2, 3);
         std::vector<u32> f;
         const bool ok = run_scene(sc, f);
-        expect(ok && at(f, 640, 5, 5) != at(f, 640, 5, 440) && model::unpack(at(f, 640, 36, 36)).r == 60,
-               "the test card: a gradient, textures, blends, fog and depth render (checked at three pixels)");
+        // The tint spans 16 texels in 96 by 128 pixels. The truncated 1/6
+        // step stays just below each X boundary. The 1/8 Y step is exact.
+        u32 errors = 0;
+        if (ok) for (u32 y = 0; y < 128; ++y)
+            for (u32 x = 0; x < 96; ++x) {
+                const u32 column = x ? (x - 1) / 6 : 0;
+                const int expected = ((column + y / 8) & 1) ? 115 : 30;
+                errors += model::unpack(at(f, 640, 512 + x, 32 + y)).b != expected;
+            }
+        expect(ok && !errors && at(f, 640, 5, 5) != at(f, 640, 5, 440) && model::unpack(at(f, 640, 36, 36)).r == 60,
+               "the test card draws a gradient and samples the repeated sprite consistently across both triangles",
+               std::format("{} wrong sprite pixels", errors));
         std::vector<u8> rgba;
         if (ok && g_renderer->present_image(1, 0, 0, 640, 448, 640, 480, rgba)) {
             std::error_code ec;
@@ -1330,10 +1389,29 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
                    "the GS depth is z_scale / z + z_shift of the camera-space z (1000 / 10 - 50 = 50)",
                    std::format("{}", at(d, 16, 8, 10)));
             const auto n = render::vu1::ps2all_transform(t2, 0, 0, 0);
-            expect(std::abs(n.camera_z - 10) < 1e-4f && std::abs(n.x - 4.0f / 10.0f * 16.0f) < 1e-3f,
-                   "the model_view translation moves the vertex in camera space before the perspective divide",
+            expect(std::abs(n.camera_z - 10) < 1e-4f && n.x == 102.0f / 16.0f,
+                   "the model_view translation precedes projection and FTOI4 truncates 6.4 to 102 sixteenths",
                    std::format("z {} x {}", n.camera_z, n.x));
         }
+    }
+    {
+        Scene sc(16, 16);
+        std::array<u32, 256> pixels{};
+        pixels[159] = 0xff101010, pixels[160] = 0xff202020;
+        sc.texture(1, 256, 1, psm::CT32, pixels.data(), sizeof(pixels));
+        s = sc.base();
+        s.textured = true, s.texture = 1, s.function = 1, s.depth_test = true, s.depth_mask = false;
+        sc.set(s);
+        graphics::MeshTransform t;
+        t.raster_w = t.raster_h = 16, t.near_plane = 1, t.far_plane = 500, t.z_scale = 40300;
+        Vertex tri[3]{};
+        for (Vertex& v : tri) v.z = 400, v.u = 0.625f;
+        tri[0].x = tri[2].x = 250.78125f; // 10.03125 projects to 10 after FTOI4
+        tri[1].x = tri[2].y = 400;
+        sc.list.draw_mesh(tri, 3, t);
+        std::vector<u32> f, d;
+        expect(run_scene(sc, f, &d) && at(f, 16, 10, 1) == pixels[159] && at(d, 16, 10, 1) == 100,
+               "mesh sampling uses masked STQ and integer vertex depth at a sixteenth-grid edge");
     }
     // Screen-facing tanks expand the centre before the perspective divide.
     // A quarter turn exchanges the long and short axes of the rectangle.
@@ -1352,8 +1430,8 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
         sc.list.draw_mesh(vertices, 6, t, corners);
         const auto corner = render::vu1::ps2all_transform(t, 2, 2, 4, corners);
         std::vector<u32> frame;
-        // The original polynomial gives about 1.0000036 at pi/2. Check to one GS subpixel.
-        expect(std::abs(corner.x - (rotated ? 10 : 4)) < 1.0f/16 && std::abs(corner.y - (rotated ? 4 : 6)) < 1.0f/16 &&
+        // The polynomial gives about 1.0000036 at pi/2. FTOI4 puts the top just below 4.
+        expect(corner.x == (rotated ? 10 : 4) && corner.y == (rotated ? 63.0f / 16 : 6) &&
                run_scene(sc, frame) && at(frame, 16, rotated ? 8 : 11, rotated ? 11 : 8) == word(128,0,0,128) &&
                at(frame, 16, rotated ? 11 : 8, rotated ? 8 : 11) == 0,
                std::format("particle {} projects its signed corner sizes", hex8(header)));
@@ -1528,9 +1606,10 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
         const bool ok = run_scene(sc, f, nullptr);
         expect(ok, "a fogged DrawMesh renders");
         if (ok) {
-            const float fog_model = render::vu1::ps2all_fog(t, 10.0f);
-            expect(std::abs(fog_model - 170.0f) < 1e-3f && render::vu1::ps2all_fog(t, 30.0f) == 0.0f &&
-                       render::vu1::ps2all_fog(t, 2.0f) == 255.0f && render::vu1::ps2all_fog(graphics::MeshTransform{}, 50.0f, 7.0f) == 7.0f,
+            const auto fog_at = [&](float z) { return render::vu1::ps2all_transform(t, 0, 0, z).fog; };
+            const float fog_model = fog_at(10.0f);
+            expect(fog_model == 170.0f && fog_at(30.0f) == 0.0f && fog_at(2.0f) == 255.0f &&
+                       render::vu1::ps2all_transform(graphics::MeshTransform{}, 0, 0, 50, nullptr, 7).fog == 7.0f,
                    "the model's fog: 170 at z 10, 0 past the end, 255 before the plane, the vertex's F when not fogged",
                    std::format("{}", fog_model));
             model::Rgba c{128, 128, 128, 128};
@@ -1544,6 +1623,55 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
             expect(near(far_px & 255, 200) && near((far_px >> 8) & 255, 100) && (far_px >> 16 & 255) <= 1,
                    "past the fog's end a mesh is the fog colour", std::format("pixel {}", hex8(far_px)));
         }
+    }
+    // The two fog loops reach opposite sides of integer thresholds on the
+    // very same point. This checks the actual pixel and depth, independently
+    // of the shader model. White over black yields F - 1 for nonzero F.
+    struct Boundary { u32 program, clip, z, fog; };
+    for (const auto test : {Boundary{0x006b8d40, 0, 87, 170}, Boundary{0x006b8d40, 1, 86, 169},
+                            Boundary{0x006f5980, 0, 122, 42}}) {
+        Scene sc(16, 16);
+        GsState st = sc.base();
+        st.fog = true, st.depth_test = true, st.depth_mask = false;
+        sc.set(st);
+        graphics::MeshTransform t;
+        t.program = test.program, t.clip = test.clip;
+        t.raster_w = t.raster_h = 16;
+        t.z_scale = 261, t.near_plane = 1, t.far_plane = 9;
+        t.model_view[8] = t.model_view[9] = 0.5f;
+        t.colour_unit[0] = 255; // untextured white
+        t.colour_unit[1] = 1, t.colour_unit[2] = 9, t.colour_unit[3] = -28.333332f; // EE -255 / 9
+        Vertex v[3]{};
+        v[0].x = -1, v[1].x = 1;
+        v[0].y = v[1].y = -1, v[2].y = 1;
+        for (auto& p : v) p.z = 3, p.r = p.g = p.b = 255, p.a = 128;
+        float p[3] = {0, 0, 3};
+        if (render::vu1::program(test.program).skin) {
+            // The two translations cancel before the position is transformed.
+            // Blending positions or adding the parallel depth shift last gives
+            // Z 123 instead of 122.999992 truncated to 122.
+            const float bones[24] = {1,0,0, 0,1,0, 0,0,1, 0,0,0.1f, 1,0,0, 0,1,0, 0,0,1, 0,0,-0.1f};
+            graphics::SkinVertex sk[3]{};
+            for (auto& b : sk) b.bones = 1u << 8, b.weights[0] = b.weights[1] = 0.5f;
+            t.projection = 2, t.z_scale = -17.6f, t.z_shift = 255;
+            t.model_view[0] = t.model_view[5] = 0.25f;
+            t.model_view[8] = t.model_view[9] = 0;
+            t.model_view[12] = t.model_view[13] = 0.5f, t.model_view[14] = 6.5f;
+            for (auto& corner : v) corner.z = 1;
+            const float bind[3] = {0, 0, 1};
+            render::vu1::ps2all_skin(bones, 2, sk[0].bones, sk[0].weights, bind, nullptr, p, nullptr);
+            const u32 first = sc.list.add_bones(bones, 2);
+            sc.list.draw_mesh(v, 3, t, nullptr, sk, first, 2);
+        } else {
+            sc.list.draw_mesh(v, 3, t);
+        }
+        std::vector<u32> f, d;
+        const bool ok = run_scene(sc, f, &d);
+        const auto expected = render::vu1::ps2all_transform(t, p[0], p[1], p[2]);
+        const u32 z = ok ? at(d, 16, 8, 8) : 0, red = ok ? at(f, 16, 8, 8) & 255 : 0;
+        expect(ok && z == test.z && red + 1 == test.fog && expected.z == z && expected.fog == red + 1,
+               "the perspective and parallel loops preserve the VU's distinct depth and fog steps",
+               std::format("program {:x}, clip {}, depth {}, red {}, model Z {} F {}", test.program, test.clip, z, red, expected.z, expected.fog));
     }
     // ---- step 5: RenderWare's skin (V-PS2ALL-SKIN), the CPU function the bridge recording uses ----
     {
@@ -1758,8 +1886,8 @@ int render_selftest(const Paths& paths, bool warp, JsonWriter& out) {
                 const auto s2 = render::vu1::ps2all_transform(t, q[0], q[1], q[2]);
                 win[k][0] = s2.x, win[k][1] = s2.y;
             }
-            // (-1,-5,10), (9,-5,10), (0,5,10): window (7.2, 4), (15.2, 4), (8, 12).
-            const bool model_ok = std::abs(win[0][0] - 7.2f) < 1e-3f && std::abs(win[1][0] - 15.2f) < 1e-3f &&
+            // The projected base (7.2, 4) to (15.2, 4) truncates to the sixteenth grid.
+            const bool model_ok = win[0][0] == 115.0f / 16 && win[1][0] == 243.0f / 16 &&
                                   std::abs(win[2][0] - 8.0f) < 1e-3f && std::abs(win[2][1] - 12.0f) < 1e-3f;
             expect(model_ok, "the model skins the base right by 4 and leaves the half-and-half apex where it was",
                    std::format("({} {}) ({} {}) ({} {})", win[0][0], win[0][1], win[1][0], win[1][1], win[2][0], win[2][1]));

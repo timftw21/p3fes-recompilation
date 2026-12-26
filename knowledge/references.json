@@ -29,7 +29,7 @@
       "timestamp": "13:03",
       "scene": "4/7 Early Morning, school entrance: Yukari ends the tour and offers a two-way choice",
       "shows": "the shoe lockers on the left, the glass doors, the floor, Yukari's portrait on the right; our yukari_tour_choice frame is the same moment",
-      "reach": "data/local/input/journey_to_lobby.txt, present 35,500: the same moment and camera"
+      "reach": "data/local/input/journey_to_lobby.txt reaches this choice and camera at presents 31,299–31,302. Use 31,301 for the whole picture and 30,974 for the earlier floor sample."
     },
     {
       "image": "screenshots/references/ewa_1349_school_bulletin_board_class_rosters.png",

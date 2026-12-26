@@ -30,6 +30,6 @@ struct Textures {
 std::optional<TextureKey> texture_key(std::string_view stem);
 u32 texture_format(u32 psm, u32 w, u32 h);
 u64 texture_hash(u32 psm, u32 w, u32 h, std::span<const u8> pixels);
-u64 palette_hash(const std::array<u32, 256>& words, u32 offset, bool four_bit);
+u64 palette_hash(std::span<const u32> words, u32 offset, bool four_bit);
 
 } // namespace p3fes::mods

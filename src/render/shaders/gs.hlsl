@@ -30,6 +30,7 @@
 #define F_PACKED16  (1u << 18)
 #define F_PIXEL_GRID (1u << 19)
 #define F_REPLACEMENT (1u << 20)
+#define F_SPRITE   (1u << 21)
 
 cbuffer Draw : register(b0)
 {
@@ -64,7 +65,8 @@ struct VSIn
     float2 st : TEXCOORD0;   // s, t (multiplied by q for a perspective texture)
     float4 col : COLOR0;     // r, g, b, a in the GS's units (0 to 255, alpha 0x80 = 1.0)
     float fog : TEXCOORD1;   // 0 to 255
-    float zconst : TEXCOORD2; // 1: all three vertices of the triangle have this depth
+    float zconst : TEXCOORD2; // 1 for a constant depth, or the texture unit for a sprite
+    float4 sprite : NORMAL;   // starting X/Y in sixteenths and S/T steps per pixel
 };
 
 struct PSIn
@@ -73,9 +75,9 @@ struct PSIn
     noperspective float4 zqf : TEXCOORD0; // z, q, fog
     noperspective float2 st : TEXCOORD1;
     noperspective float4 col : COLOR0;
-    float3 mesh_uvz : TEXCOORD3; // perspective-correct UV and camera depth
+    nointerpolation float4 sprite : TEXCOORD3;
     nointerpolation float4 flat_col : COLOR1;
-    nointerpolation float3 zflat : TEXCOORD2; // the first vertex's depth, and whether it holds for the triangle
+    nointerpolation float4 zflat : TEXCOORD2; // first Z, flat depth flag or sprite unit, sprite's first S/T
 };
 
 float2 grid_origin()
@@ -99,11 +101,11 @@ PSIn VSMain(VSIn v)
     }
     o.pos = float4(xy.x * 2.0 / float(g_pw) - 1.0, 1.0 - xy.y * 2.0 / float(g_ph), 0.5, 1.0);
     // The GS discards the low eight mantissa bits of each STQ input before interpolation.
-    o.zqf = float4(v.pos.z, asfloat(asuint(v.pos.w) & 0xffffff00u), v.fog, 0.0);
+    o.zqf = float4(trunc(v.pos.z), asfloat(asuint(v.pos.w) & 0xffffff00u), v.fog, 0.0);
     o.st = asfloat(asuint(v.st) & 0xffffff00u);
     o.col = v.col;
-    o.zflat = float3(v.pos.z, v.zconst, 0.0);
-    o.mesh_uvz = 0.0;
+    o.zflat = float4(o.zqf.x, v.zconst, v.st);
+    o.sprite = v.sprite;
     o.flat_col = v.col;
     return o;
 }
@@ -191,7 +193,8 @@ int4 fetch(int x, int y, uint level, bool scaled)
     }
     if ((g_flags & F_INDEXED) != 0u) {
         uint index = (raw >> g_index_shift) & (((g_flags & F_PAL4) != 0u) ? 15u : 255u);
-        raw = pal.Load(int3(int((index + g_cluto) & 255u), 0, 0)).x;
+        uint clut_mask = g_palfmt == 2u ? 511u : 255u;
+        raw = pal.Load(int3(int((index + g_cluto) & clut_mask), 0, 0)).x;
         format = g_palfmt;
     }
     int4 c = unpack(raw);
@@ -291,14 +294,15 @@ int3 limit3(int3 v)
     return ((g_flags & F_CLAMP) != 0u) ? clamp(v, 0, 255) : (v & 255);
 }
 
-// The GS keeps the integer part of an interpolated colour, alpha or fog value (R-COLOUR-ROUND). The 64th only absorbs the
-// GPU's interpolation error, so that a constant stays what it is.
-int4 interpolated(float4 v) { return int4(clamp(v + 1.0 / 64.0, 0.0, 255.0)); }
+// Recover the GS interpolator's ten fractional bits before dropping them.
+// In particular a D3D interpolation just below an exactly representable step
+// must not lose a whole colour or fog unit. A 1/128 ramp keeps all its steps.
+int4 interpolated(float4 v) { return int4(round(clamp(v, 0.0, 255.0) * 1024.0)) >> 10; }
 
 int4 shade_pixel(PSIn i, bool scaled, bool enhanced)
 {
     uint2 p = uint2(i.pos.xy);
-    float4 shade = ((g_flags & F_FLAT_MESH) != 0u) ? i.flat_col : i.col;
+    float4 shade = ((g_flags & (F_FLAT_MESH | F_SPRITE)) != 0u) ? i.flat_col : i.col;
     int4 cf = interpolated(shade);
     int4 c = cf;
 
@@ -308,7 +312,14 @@ int4 shade_pixel(PSIn i, bool scaled, bool enhanced)
         float3 stq = float3(i.st, i.zqf.y);
         // Nearest-filtered 2D art uses the native pixel's texel throughout its enlarged block.
         // Sampling between native pixels can expose a tile's transparent border when it is flipped.
-        if ((g_flags & F_PIXEL_GRID) != 0u) {
+        if ((g_flags & F_SPRITE) != 0u) {
+            float2 xy = (float2(p) - float2(g_ox, g_oy)) / float2(g_sx, g_sy);
+            if (scaled && g_sy > 1.0 && g_tsy == 1u && (g_flags & F_BILINEAR) == 0u) xy = floor(xy);
+            // Deltas are relative to the same corner on both triangles. The GS passes
+            // two of the slope accumulator's ten fractional bits on to the divider.
+            float2 delta = xy * 16.0 - i.sprite.xy;
+            stq.xy = (i.zflat.zw + floor(delta * i.sprite.zw / 4096.0) * 0.25) * i.zflat.y;
+        } else if ((g_flags & F_PIXEL_GRID) != 0u) {
             // Reconstruct from the same corner on both triangles. A derivative of an interpolated ST
             // can round across a texel boundary when a tile moves by one output pixel.
             int2 cell = (int2(p) - int2(grid_origin())) / int(g_sy);
@@ -323,8 +334,7 @@ int4 shade_pixel(PSIn i, bool scaled, bool enhanced)
         // The texture divider multiplies by a reciprocal with a 16-bit significand.
         float inv_q = q != 0.0 ? asfloat(asuint(rcp(q)) & 0xffffff00u) : 0.0;
         float2 st = stq.xy * inv_q;
-        float texture_q = i.zflat.y == -1.0 ? rcp(i.mesh_uvz.z) : q;
-        int4 ct = sample_texture(mesh ? i.mesh_uvz.xy : st, texture_q, scaled, enhanced);
+        int4 ct = sample_texture(st, q, scaled, enhanced);
         bool tcc = (g_flags & F_TCC) != 0u;
         if (g_tfx == 0u) {         // MODULATE
             c.xyz = min((ct.xyz * cf.xyz) >> 7, 255);
@@ -377,7 +387,7 @@ void write_sample(uint2 p, float zf, int4 c, uint writes, bool scaled, bool ms, 
     [branch] if (has_z && (!ms || g_zbits == 24u || ((g_flags & F_ZTEST) && g_zmethod >= 2u)))
         old_z = ms ? ms_zb[location] : zb[p];
     uint z = (g_flags & F_EXACT_Z) != 0u ? g_constant_depth :
-             zf >= 4294967296.0 ? 0xffffffffu : uint(round(max(zf, 0.0)));
+             zf >= 4294967296.0 ? 0xffffffffu : uint(max(zf, 0.0));
     uint zmask = g_zbits == 32u ? ~0u : ((1u << g_zbits) - 1u);
     z = min(z, zmask);
 
@@ -438,11 +448,9 @@ void write_sample(uint2 p, float zf, int4 c, uint writes, bool scaled, bool ms, 
     }
 }
 
-float depth(float3 zflat, float z, float camera_z)
+float depth(float4 zflat, float z)
 {
-    float zf = zflat.y > 0.0 ? zflat.x : z;
-    if (zflat.y == -1.0) zf = zflat.x / camera_z + zflat.z;
-    return zflat.y < 0.0 ? clamp(zf, 0.0, 65535.0) : zf;
+    return zflat.y > 0.0 ? zflat.x : z;
 }
 
 void pixel(PSIn i, bool scaled, bool anisotropic)
@@ -450,7 +458,7 @@ void pixel(PSIn i, bool scaled, bool anisotropic)
     // Anisotropic draws only sample ordinary mesh textures, even at a higher internal resolution.
     int4 c = shade_pixel(i, scaled && !anisotropic, anisotropic);
     uint writes = alpha_test(c.a);
-    if (writes) write_sample(uint2(i.pos.xy), depth(i.zflat, i.zqf.x, i.mesh_uvz.z), c, writes, scaled, false, 0);
+    if (writes) write_sample(uint2(i.pos.xy), depth(i.zflat, i.zqf.x), c, writes, scaled, false, 0);
 }
 
 void PSMain(PSIn i) { pixel(i, false, false); }
@@ -468,12 +476,9 @@ void multisample(PSIn i, uint coverage, bool scaled_fetch)
     uint mask = mesh ? coverage : (1u << g_samples) - 1u;
     [unroll] for (uint index = 0; index < 8; ++index) {
         if (!(mask & (1u << index))) continue;
-        float z = i.zqf.x, camera_z = i.mesh_uvz.z;
-        [branch] if (mesh) {
-            z = EvaluateAttributeAtSample(i.zqf.x, index);
-            camera_z = EvaluateAttributeAtSample(i.mesh_uvz.z, index);
-        }
-        write_sample(uint2(i.pos.xy), depth(i.zflat, z, camera_z), c, writes, true, true, index);
+        float z = i.zqf.x;
+        [branch] if (mesh) z = EvaluateAttributeAtSample(i.zqf.x, index);
+        write_sample(uint2(i.pos.xy), depth(i.zflat, z), c, writes, true, true, index);
     }
 }
 
@@ -497,20 +502,108 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
     result[id.xy] = pack(int4((sum.rgb + count / 2) / count, alpha));
 }
 
+// A texture view of a live target in another layout (GS §8.3). Map a texel
+// to its page, block and word, then invert the producing surface's layout.
+// This pass runs only for a layout or pitch change, before palette lookup.
+cbuffer TargetView : register(b4)
+{
+    uint source_layout, view_layout, source_pitch, view_pitch; // pitches in pages
+    uint source_num, source_den, source_scale, view_pad;
+};
+
+uint block16(uint2 b, bool alternate)
+{
+    uint block = (b.y & 1) | ((b.x & 1) << 1);
+    if (alternate) return block | (b.y & 4) | ((b.y & 2) << 2) | ((b.x & 2) << 3);
+    return block | ((b.y & 2) << 1) | ((b.x & 2) << 2) | ((b.y & 4) << 2);
+}
+
+uint2 unpack_block16(uint block, bool alternate)
+{
+    uint x = (block >> 1) & 1, y = block & 1;
+    if (alternate) return uint2(x | ((block >> 3) & 2), y | ((block >> 2) & 2) | (block & 4));
+    return uint2(x | ((block >> 2) & 2), y | ((block >> 1) & 2) | ((block >> 2) & 4));
+}
+
+uint2 unpack_block32(uint block)
+{
+    return uint2((block & 1) | ((block >> 1) & 2) | ((block >> 2) & 4),
+                 ((block >> 1) & 1) | ((block >> 2) & 2));
+}
+
+uint source_pixel(uint2 pixel)
+{
+    uint2 p = uint2((pixel.x * source_num + source_den - 1) / source_den, pixel.y * source_scale);
+    uint v = tex.Load(int3(p, 0));
+    if (source_layout == 2 || source_layout == 10) // expanded CT16 colour, unlike packed Z16
+        v = ((v >> 3) & 31) | ((v >> 6) & 0x3e0) | ((v >> 9) & 0x7c00) | ((v >> 16) & 0x8000);
+    return v;
+}
+
+[numthreads(8, 8, 1)]
+void CSTargetView(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    result.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h) return;
+
+    bool four = view_layout == 0x14, eight = view_layout == 0x13;
+    bool indexed = four || eight;
+    bool half_view = !indexed && (view_layout & 2) != 0;
+    bool tall = half_view || four;
+    uint2 xy = indexed ? id.xy >> 1 : id.xy;
+    uint page = (xy.y / (tall ? 64u : 32u)) * view_pitch + xy.x / 64;
+    uint2 b = uint2((xy.x & 63) / (tall ? 16u : 8u), (xy.y & (tall ? 63u : 31u)) / 8);
+    uint block = tall ? block16(b, (view_layout & 8) != 0) :
+        (b.x & 1) | ((b.y & 1) << 1) | ((b.x & 2) << 1) | ((b.y & 2) << 2) | ((b.x & 4) << 2);
+    if ((view_layout >= 0x30) != (source_layout >= 0x30)) block ^= 24;
+
+    // Position in the 8 x 8 array of words of a block. Indexed formats
+    // alternate the halves of successive columns and select a byte or nibble.
+    uint wx = id.x & 7, wy = xy.y & 7;
+    uint shift = half_view ? ((id.x & 8) << 1) : 0;
+    if (indexed) {
+        wx ^= ((id.y << 1) ^ id.y) & 4;
+        wy = (wy & 6) | (id.y & 1);
+        shift = four ? (id.x & 24) | ((id.y & 2) << 1) : ((id.x & 8) << 1) | ((id.y & 2) << 2);
+    }
+    bool half_source = (source_layout & 2) != 0;
+    uint2 base = uint2(page % source_pitch, page / source_pitch) * uint2(64, half_source ? 64 : 32);
+    uint word;
+    if (half_source) {
+        uint2 p = base + unpack_block16(block, (source_layout & 8) != 0) * uint2(16, 8) + uint2(wx, wy);
+        word = source_pixel(p) | (source_pixel(p + uint2(8, 0)) << 16);
+    } else {
+        word = source_pixel(base + unpack_block32(block) * 8 + uint2(wx, wy));
+    }
+    result[id.xy] = (word >> shift) & (four ? 15u : eight ? 255u : half_view ? 65535u : ~0u);
+}
+
 // ---- the presentation pass: a display buffer to an RGBA8 image, stretched to the output size ----
 
 cbuffer Present : register(b1)
 {
     uint4 p_source;  // x, y: where the display area starts in the buffer; z, w: its width and height
     float4 p_output; // output width, output height, the buffer's width and height
+    uint4 p_mix;     // second read's x, y, height (zero for a single read), background RGB and first weight
 };
+
+// Keep the display numerator intact across filtering. The mixer has unity at
+// 255, unlike the drawing blend. Outside the second rectangle it uses BGCOLOR.
+uint3 display_rgb(uint2 offset)
+{
+    uint3 rgb = uint3(unpack(tex.Load(int3(p_source.xy + offset, 0))).rgb);
+    if (p_mix.z == 0u) return rgb * 255u;
+    uint other = offset.y < p_mix.z ? tex.Load(int3(p_mix.xy + offset, 0)) : p_mix.w;
+    uint a = p_mix.w >> 24;
+    return rgb * a + uint3(unpack(other).rgb) * (255u - a);
+}
 
 float4 PresentFetch(int x, int y)
 {
     x = clamp(x, int(p_source.x), int(p_source.x + p_source.z) - 1);
     y = clamp(y, int(p_source.y), int(p_source.y + p_source.w) - 1);
-    uint raw = tex.Load(int3(x, y, 0)).x;
-    return float4(float(raw & 255u), float((raw >> 8) & 255u), float((raw >> 16) & 255u), 255.0) / 255.0;
+    return float4(display_rgb(uint2(x, y) - p_source.xy) / 65025.0, 1.0);
 }
 
 void VSFull(uint id : SV_VertexID, out float4 pos : SV_Position)
@@ -560,6 +653,20 @@ void CSFXAA(uint3 id : SV_DispatchThreadID)
 
 float4 PSPresent(float4 pos : SV_Position) : SV_Target0
 {
+    // With no horizontal resize the aspect correction needs at most two
+    // adjacent rows. Use exact centre-to-centre weights and round once to
+    // bytes, so a half-step cannot land on opposite sides on different GPUs.
+    uint height = uint(p_output.y);
+    if (uint(p_output.x) == p_source.z && height >= p_source.w) {
+        uint span = 2u * height;
+        uint y = uint(max(0, int((2u * uint(pos.y) + 1u) * p_source.w) - int(height)));
+        uint2 p = uint2(uint(pos.x), y / span);
+        uint f = y % span;
+        uint3 a = display_rgb(p);
+        uint3 b = display_rgb(uint2(p.x, min(p.y + 1, p_source.w - 1)));
+        uint3 rgb = (a * (span - f) + b * f + span * 127u + height) / (255u * span);
+        return float4(rgb / 255.0, 1.0);
+    }
     float2 scale = float2(float(p_source.z), float(p_source.w)) / p_output.xy;
     float2 origin = float2(float(p_source.x), float(p_source.y));
     if (scale.x <= 1.0 && scale.y <= 1.0) {

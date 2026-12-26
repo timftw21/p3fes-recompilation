@@ -9,8 +9,9 @@ record the list, `vu1_programs.md` the microprograms' place.
 
 ## What was read
 
-- Sony's GS User's Manual v6.0, sections 2.4.4 and 3.3 through 3.9, documents pixel centres,
-  texture functions, alpha expansion, pixel tests and write masks. [GS User's Manual](https://www.scribd.com/document/784545197/GS-Users-Manual)
+- Sony's [GS User's Manual v6.0](https://github.com/glampert/ps2docs/blob/main/markdown/GS_Users_Manual.md)
+  covers pixel centres, primitive setup and pixel operations in §§2.4 and 3.2–3.9,
+  image transfers in §4.2, display mixing in §5.2 and memory layouts in §§8.3–8.6.
 - James Lee's sprite measurements distinguish integer pixel centres from half-integer texel centres.
   [How to draw pixel perfect sprites on the PS2](https://lukasz.dk/files/gs-perfect-sprite.pdf)
 - The verified SLUS-21621 disc supplies the font layout, raster upload dimensions and environment
@@ -20,7 +21,9 @@ record the list, `vu1_programs.md` the microprograms' place.
 
 - **R-ARCH** A frame's draw list (commands, states, vertices and the
   pixels of its uploads) is handed to the renderer at each present and
-  drawn on a render thread with the immediate context. Resources (render
+  drawn on a render thread with the immediate context. An explicit image read
+  submits the work up to the read first, without advancing the display.
+  Resources (render
   targets, textures, palettes) are handles that persist across lists.
   Headless runs render offscreen on the GPU (WARP when there is none; the
   device must have rasterizer-ordered views, see R-ROV).
@@ -38,19 +41,20 @@ record the list, `vu1_programs.md` the microprograms' place.
   readback. Once it says the device is gone, `device_lost()` is set, nothing more is drawn, and a new renderer refuses
   that device: drawing needs a [new
   one](https://learn.microsoft.com/en-us/windows/uwp/gaming/handling-device-lost-scenarios). With a sink the renderer
-  keeps the statistics of the last 64 lists only.
+  keeps the statistics of the last 64 lists only. A missing texture, palette or target
+  now identifies the command and handle, including a textured draw with no texture selected.
 - **R-FORMATS** The renderer keeps a frame buffer and a depth buffer as `R32_UINT` textures
   holding the GS's own 32-bit words (R in the low byte, A in the high byte;
   Z as the integer the GS keeps) and does the whole pixel pipeline in the
   pixel shader on rasterizer-ordered views. Every operation is then the GS's
   integer arithmetic (a blend factor of 2.0 is just an 8-bit 0xFF), a frame
-  buffer read as a texture needs no conversion, and depth read as colour is
-  the same word. Fixed-function mapping of the common cases (opaque draws,
+  buffer read in its own format needs no conversion, and other views map
+  each texel to the word that supplied it. Fixed-function mapping of the common cases (opaque draws,
   source-alpha blends) is an optimisation for step 6 and has to match this
   path bit for bit (`run --selftest render` is the proof it is checked
   against). Textures are `R32_UINT` (one RGBA8 word per texel) or `R8_UINT`
-  (a palette index per texel, 4-bit indexes unpacked); a palette is a 256 x 1
-  `R32_UINT` texture, looked up in the pixel shader.
+  (a palette index per texel, 4-bit indexes unpacked). A palette is a one-row
+  `R32_UINT` texture of 256 or 512 expanded entries, looked up in the pixel shader.
   Word textures and targets share the same partial transfer masks. A 24-bit transfer keeps
   the high byte. T8H replaces that byte and T4HL or T4HH replaces just the selected nibble.
   Packed Z16 and Z16S words expand on sampling, including when uploaded as standalone textures.
@@ -65,15 +69,22 @@ record the list, `vu1_programs.md` the microprograms' place.
   space (`noperspective`). When the three vertices of a triangle share one
   depth it is passed flat, because interpolating three equal floats is not
   exact (found by the sweep against the model: a depth above 2^23 came out
-  one too high). The depth is rounded, never offset by 0.5: adding 0.5 to a
-  float above 2^23 rounds half the time up.
+  one too high). The vertex depth is truncated to the integer in XYZ/XYZF.
+  The pixel shader discards the remaining fraction after interpolation.
 - **R-COVERAGE** GS pixel centres are integers. The 2D vertex shader snaps positions to sixteenths
-  of a pixel and offsets them by half a D3D pixel. The mesh projection uses the same centre convention.
-  Sprites and triangles include top and left edges and exclude bottom and right edges. Section 3.3
+  of a pixel and offsets them by half a D3D pixel. Meshes use the same grid and centre convention.
+  Sprites and triangles include top and left edges and exclude bottom and right edges. Section 3.2.9
   of the GS manual gives the coverage rules. Mesh edge precision still depends on the D3D rasterizer.
-- **R-SPRITE** A sprite is two vertices, opposite corners; the colour,
-  depth and fog of the second vertex hold for the whole sprite and the
-  texture coordinates interpolate linearly (affine) across it.
+- **R-SPRITE** The two opposite corners define a rectangle. The second supplies colour,
+  depth, fog and Q. S changes along X and T along Y. Both triangles use the same origin
+  and steps. Following the [reconstructed setup](https://github.com/aap/libgpu2/blob/master/src/pre1.c#L289-L339)
+  and [sprite calculation](https://github.com/aap/libgpu2/blob/master/src/pcalc.c#L1529-L1675),
+  the endpoints share an exponent with 14 fractional bits. The step has ten more
+  fractional bits, of which [two reach the divider](https://github.com/aap/libgpu2/blob/master/include/txm.h#L384-L424).
+  For example, a change of 2 over 96 pixels gives 174762 whole step units. Both
+  triangles therefore take the same side of the repeated checkerboard's boundaries.
+  The setup uses division followed by truncation. The low bits of the original
+  reciprocal unit remain unverified.
 - **R-FLAT** A flat-shaded triangle takes the colour of its last vertex
   (the GS's provoking vertex), so the renderer copies it into the other two.
 - **R-POINT-LINE** A point covers the nearest pixel centre. Lines use D3D's aliased line
@@ -83,9 +94,11 @@ record the list, `vu1_programs.md` the microprograms' place.
   ([setup](https://github.com/aap/libgpu2/blob/master/src/pcalc.c)) and the texture stage drops the fraction
   ([ClampC](https://github.com/aap/libgpu2/blob/master/src/txm.c)). A [comparison with a
   devkit](https://github.com/aap/libgpu2/blob/master/doc/HARDWARE.md) found 51 of 85 frames identical and the rest
-  different in the lowest bits. The shader adds a 64th before truncating, which only absorbs the GPU's interpolation
-  error on a constant. The GS also truncates the slopes, so a gradient can still end one level apart. `run --selftest
-  render` checks rising and falling gradients.
+  different in the lowest bits. The shader rounds the interpolated value to the nearest
+  1/1024 step, then drops the fraction. This recovers an exact step from small GPU
+  interpolation errors and keeps 127/128 below one. The GS also truncates slopes,
+  so a gradient can still end one level apart. `run --selftest render` checks
+  rising, falling and shallow gradients.
 
 ## The pixel pipeline (src/render/shaders/gs.hlsl; model in src/render/gs.h)
 
@@ -117,11 +130,14 @@ rest.
   swapped with 16 to 23 in every group of 32) carries the flag
   `graphics::kCsm1` and is un-swizzled at upload. PSMT8H, PSMT4HL and PSMT4HH
   use the high byte or its low or high nibble when a 32-bit target supplies palette indexes.
+  The GS palette buffer holds 1 KiB (§3.4.7). The starting entry and lookup wrap
+  at 256 for CT32 and 512 for CT16 or CT16S. A RenderWare palette uploaded
+  as its own resource starts at zero. The upper bank is covered by a controlled draw.
 - **R-SAMPLING** Texel coordinates use four fractional bits. Bilinear filtering subtracts a half texel
   and truncates each horizontal interpolation and the vertical interpolation. Point sampling uses the
   integer part. Each unscaled texture axis truncates signed coordinates toward zero before the
   filter offset, including on an enlarged display. See the [GS coordinate model](https://github.com/aap/libgpu2/blob/master/src/txm.c#L169-L229).
-  For screen-space draws, the vertex shader discards the low eight mantissa bits
+  For both screen-space draws and meshes, the vertex shader discards the low eight mantissa bits
   of S, T and Q before interpolation, as specified in section 3.4.4 of the GS manual. The pixel
   shader multiplies S and T by a reciprocal with a 16-bit significand. For the minimap's Q
   (about 0.01), this gives a reciprocal of 100. The shader approximates the divider's lookup
@@ -193,17 +209,19 @@ rest.
 
 ## Presentation
 
-- **R-PRESENT** A present shows the display area (DISPLAY's width over MAGH +
-  1 and its height; 640 x 448 for the boot) of the frame buffer circuit 1
-  selects (DISPFB's base page, offset and width). The shader stretches it to
-  4:3 by keeping the width and making the height 3/4 of it (640 x 480), with
-  a bilinear filter (a 1:1 pass is exact). `run --screenshots` also writes
-  the area at 1x with no stretch (`_native.png`). The game's second circuit
-  (the same buffer shown a line lower at half alpha, an interlace flicker
-  filter) is not blended and no field combing is reproduced (DESIGN.txt
-  section 4: output is progressive). UNVERIFIED: a reference video will show
-  whether the missing vertical blur is visible. In play the image goes into the largest centred rectangle of the window
-  with its shape, black around it (`src/ui/presenter.cpp`, the swap chain in `src/ui/swapchain.cpp`).
+- **R-PRESENT** At PMODE `0x8067`, the game reads 448 rows starting at row 0
+  and 447 rows starting at row 1 from the same 640-wide buffer. The display mixer
+  uses `(128 × first + 127 × second) / 255` on each channel. Outside the second
+  rectangle it uses BGCOLOR for that input, including on the final row.
+  [GS §§5.2.2–5.2.3](https://github.com/glampert/ps2docs/blob/main/markdown/GS_Users_Manual.md)
+  give the rectangles, background and weights. This covers the aligned reads
+  with fixed alpha observed in this game. The draw target itself stays unchanged.
+  Output is progressive. The window, screenshots and fingerprints use the
+  combined image before optional FXAA and aspect correction. With the width
+  unchanged, the 448 to 480 row resize uses exact centre distances and rounds
+  once at the output. `run --screenshots` also saves the first read before
+  mixing, FXAA and resizing in `_native.png`. In play the picture fits the
+  largest centred rectangle of the window with its shape, black around it.
 
 ## Reinterpretations
 
@@ -211,9 +229,18 @@ rest.
   both are `R32_UINT` textures a draw can sample (the draw state's
   `texture_is_target`); a draw whose texture is its own destination reads a
   copy. Tested.
-- A depth buffer read as colour: the word is the depth itself, so a PSMCT32
-  read of a PSMZ32 buffer sees Z with R as its low byte. Not exercised by a
-  draw the game makes yet.
+- **R-TARGET-VIEW** A different layout or pitch requires a new view of the
+  same source. The renderer maps each requested pixel to its page, block,
+  word and bit position, then reverses the source layout before filtering.
+  For example CT32 (0,0) reads Z32 (32,16) with red in the low byte.
+  Depth toggles block bits 3 and 4. CT16 and CT16S use different block orders.
+  T4 and T8 select nibbles and bytes in their own column order. High-byte
+  indices share CT32 addresses. A converted view uses the original GS pixel
+  grid. A same-layout view retains the producer's resolution. The address
+  calculations for all 34,816 positions in one page each of CT32, CT16, CT16S,
+  T8 and T4 also agreed with [independent layout tables](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/GSTables.cpp#L18-L202).
+  This maps a selected producer. Overlap between independent allocations with
+  different bases remains unverified. No such dependency was found in the samples.
 - **R-REINTERPRET-T4 and R-REINTERPRET-T8** (step 5, text). RenderWare's PS2
   driver uploads a 4-bit raster as a PSMCT16 image and an 8-bit raster as a
   PSMCT32 image, each of half the width and half the height (0x004efa00 when
@@ -422,17 +449,23 @@ individual VU1 program equivalents remain open. The window and swap chain are in
 - **R-MESH** A `DrawMesh` is a triangle list of model-space vertices drawn
   with the pixel pipeline above unchanged. The vertex shader
   (`src/render/shaders/vu1_ps2all.hlsl`, compiled by FXC at build time like
-  the rest) gives the window position, the GS depth (the float the pixel
-  shader rounds and compares), `q` and the colour; `src/render/vu1_model.h` is
+  the rest) gives the window position, integer vertex depth, projected
+  S, T and Q and the colour. `src/render/vu1_model.h` is
   its C++ model and `run --selftest render` compares the pixels' coverage,
-  colour and depth with it. D3D11 clips the homogeneous position (z' as w), so
-  a triangle that crosses the camera plane is clipped in the guard band, as
-  the microprogram's clipper would clip it (UNVERIFIED: the program's own clip
-  and cull are not read). Meshes enable near and far clipping. The pixel shader tests GS depth.
+  colour and depth with it. [Depth at integer boundaries](vu1_programs.md#depth-at-integer-boundaries)
+  and [V-PS2ALL-FOG](vu1_programs.md#v-ps2all-fog) describe the coefficients,
+  the order of the bone and camera operations, and the exposed bits of Z and F.
+  D3D11 clips the homogeneous position (z' as w), including near and far
+  clipping. The game can split a triangle five pixels outside the raster.
+  D3D11 need not create the same extra vertices. The pixel shader tests GS depth.
 - **R-MESH-FLAT** Flat lighting uses the final transformed colour of the last guest vertex.
   The leading vertex of each D3D triangle carries this colour and the matching skin attributes.
-  Mesh UV and camera depth are perspective-correct interpolants. Perspective GS depth is
-  reconstructed after clipping, and parallel cameras use linear depth.
+  For perspective the vertex shader forms S and T by multiplying UV by Q.
+  It masks S, T and Q separately, interpolates in screen space and divides per pixel.
+  Parallel cameras use Q = 1. Projected corners inside the camera's depth range
+  snap to sixteenths before scaling, with integer Z. Outside that range the
+  homogeneous position and depth plane extend to the clip boundary. Exact
+  arithmetic at new clip vertices remains unverified.
 - **R-MESH-CULL** RenderWare state 20 selects which faces a 3D draw rejects. The setter
   at `0x004d75a0` clears the culling bit for mode 1 and sets it for modes 2 and 3. It
   stores the mode at `gp - 0x4244`. Both the PS2All bridge at `0x004a1140` and the

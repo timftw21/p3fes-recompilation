@@ -110,6 +110,8 @@ public:
     // Draws the list (and takes the screenshots it asks for). With a render thread this returns when the list is
     // queued.
     void submit(graphics::DrawList&& list);
+    // Submit a list ending in Readback and return its unscaled pixels before the guest resumes.
+    bool submit_readback(graphics::DrawList&& list, std::vector<u32>& pixels);
     // After submit(std::move(list)): replaces `list` (moved from, with no capacity) by a list already drawn, cleared, whose
     // vectors keep their capacity, so the next frame is recorded without growing every vector again. False when there is no
     // such list (the caller clears its own).

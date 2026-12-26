@@ -1,7 +1,7 @@
 // run --selftest graphics: the graphics bindings (src/system/graphics.cpp) through the thunks of the bound functions
 // and the runtime's hardware hooks, called from a guest thread on the native kernel with prepared arguments. Each case
 // checks the draw-list commands, the presents and the display mode that result, and that anything not bound stops the
-// run naming it. Nothing here decodes guest instructions, interprets a packet or draws a pixel.
+// run naming it. The store-image case reads a prepared render target through the actual libgraph calls.
 
 #include <atomic>
 #include <bit>
@@ -367,10 +367,9 @@ void renderware(Context& c) {
     c.gpr[4].lo = 0, c.gpr[5].lo = texture, c.gpr[6].lo = 0;
     natives::rw_raster_unlock(c);
     g_trace.counters[2] = g.current.uploads;
-    // Lock for reading: a readback.
+    // The lock itself has no destination yet. The driver's libgraph pair supplies it below.
     c.gpr[4].lo = kD, c.gpr[5].lo = camera, c.gpr[6].lo = 2;
     natives::rw_raster_lock(c);
-    g_trace.counters[3] = g.current.readbacks;
     // Render states: the texture raster, clamping, the depth write and blending.
     const auto set_state = [&](u32 state, u32 value) {
         c.gpr[4].lo = state, c.gpr[5].lo = value;
@@ -400,6 +399,29 @@ void renderware(Context& c) {
     c.gpr[4].lo = kD, c.gpr[5].lo = other, c.gpr[6].lo = 1;
     natives::rw_raster_lock(c);
     snapshot(c);
+
+    // A subrectangle spanning two rows must see the preceding upload, be packed
+    // without the source pitch, and leave the rest of the guest buffer untouched.
+    std::string error;
+    g.renderer = render::Renderer::create({}, error);
+    if (!g.renderer) throw std::runtime_error(error);
+    store64(c, 0x1200'0070, dispfb(7, 1, 0, 0, 0));
+    std::array<u32, 64 * 4> pixels;
+    for (u32 i = 0; i < pixels.size(); ++i) pixels[i] = 0x80502000 + i;
+    graphics::Command upload;
+    upload.op = graphics::Cmd::Upload;
+    upload.prim = u8(graphics::Kind::Target);
+    upload.handle = g.targets.back().handle;
+    upload.c = 64, upload.d = 4;
+    upload.address = g.list.add_pixels(pixels.data(), sizeof(pixels));
+    g.list.add(upload);
+    wr32(kC + 128, 0x12345678);
+    c.gpr[8].lo = 8, c.gpr[9].lo = 1, c.gpr[10].lo = 16, c.gpr[11].lo = 2;
+    call(c, 0x004f9ce8, kB, 7 * 32, 1, 0);
+    const bool stored = call32(c, 0x004f9e28, kB, kC) == 0;
+    bool same = stored && rd32(kC + 128) == 0x12345678;
+    for (u32 i = 0; i < 32; ++i) same &= rd32(kC + 4 * i) == pixels[72 + (i / 16) * 64 + i % 16];
+    g_trace.counters[3] = same ? g.current.readbacks : 0;
     finish(c);
 }
 
@@ -802,8 +824,8 @@ void draw2d(Context& c) {
     natives::rw_im2d_render_indexed(c);
     g_trace.values[8] = g.list.commands.back().count == 3 && g.list.vertices[g.list.commands.back().a].x == 640 &&
                         g.list.vertices[g.list.commands.back().a + 1].y == 448 && g.list.vertices[g.list.commands.back().a + 2].x == 640;
-    // The raster upload to GS memory records the pixels once, and again when they changed; a raster unlocked for writing
-    // already uploaded them.
+    // A write unlock supplies the current image. A later driver upload must
+    // still notice a direct change to the pixels, exactly once.
     const u32 tex = kA + 0x1000, pixels = kA + 0x2000, palette = kA + 0x3000;
     wr32(tex + 0x0C, 32), wr32(tex + 0x10, 32), wr32(tex + 0x14, 8), wr32(tex + 0x04, pixels), wr32(tex + 0x08, palette);
     for (u32 i = 0; i < 32 * 32; ++i) wr8(pixels + i, static_cast<u8>(i));
@@ -814,7 +836,17 @@ void draw2d(Context& c) {
     args(c, tex, 0x1000);
     natives::rw_raster_resident(c);
     natives::rw_raster_resident(c);
+    args(c, 0, tex, 1);
+    natives::rw_raster_lock(c);
+    wr8(pixels + 5, 50);
+    args(c, 0, tex, 0);
+    natives::rw_raster_unlock(c);
+    args(c, tex, 0x1000);
+    natives::rw_raster_resident(c);
     wr8(pixels + 5, 99);
+    natives::rw_raster_resident(c);
+    const auto& changed = g.list.commands.back();
+    g_trace.values[14] = changed.op == graphics::Cmd::Upload && g.list.pool[changed.address + 5] == 99;
     natives::rw_raster_resident(c);
     g_trace.counters[2] = g.resident_uploads - uploads0;
     g_trace.counters[3] = g.rasters.at(tex).psm;
@@ -1284,7 +1316,7 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
             expect(has_create_target && has_create_texture,
                    "the commands carry the raster's size and the GS pixel format (PSMCT32 for 8888)");
             expect(t.counters[2] == 1 && t.counters[3] == 1,
-                   "a write lock and unlock is an upload of the raster's pixels, a read lock a readback");
+                   "unlock uploads pixels and libgraph returns the requested packed rows in guest RAM");
             expect(t.values[0] != 0 && t.values[1] == 10 && t.values[2] == 1 && t.values[3] == 1 &&
                        t.values[4] == 101 && t.values[5] == 1 && t.counters[4] == 1,
                    "render states: the texture raster, address modes, the depth write, source alpha over blending and "
@@ -1347,8 +1379,8 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
                                      "alpha test (G-RW-DATE)");
             expect(t.values[6] == 1 && t.values[7] == 1 && t.values[8] == 1,
                    "the Im2D line, triangle and indexed primitive take their vertices by index (stride 0x40, 16-bit indices)");
-            expect(t.counters[2] == 2 && t.counters[3] == 0x13,
-                   "the driver's raster upload records the pixels (and palette) once and again only when they changed",
+            expect(t.counters[2] == 2 && t.counters[3] == 0x13 && t.values[14],
+                   "the driver's raster upload notices new pixels exactly once, including a change after a write unlock",
                    std::format("{} uploads, format {:#x}", t.counters[2], t.counters[3]));
             expect(t.values[12] == 0x54, "the raster filter uses bilinear texels for modes 2, 4 and 6");
             expect(t.values[9] == 1, "the packet helpers record their caller, which says whether the driver runs them");

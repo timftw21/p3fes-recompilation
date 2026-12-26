@@ -239,9 +239,9 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer, bool pa
         std::fprintf(stderr, "HEAP frame=%llu live=%u allocations=%u brk=%08x\n", static_cast<unsigned long long>(f.frame), rd32(kGp - 0x4E44), rd32(kGp - 0x4E38), rd32(0x0077F494));
     f.cycles = k.now();
     f.vblank = k.display().fields;
-    f.draws = g.list.draws;
-    f.vertices = static_cast<u32>(g.list.vertices.size() + g.list.cached_vertices);
-    f.state_changes = g.list.state_changes;
+    f.draws += g.list.draws;
+    f.vertices += static_cast<u32>(g.list.vertices.size() + g.list.cached_vertices);
+    f.state_changes += g.list.state_changes;
     f.buffer = buffer;
     f.circuit = circuit;
     // RenderWare flips the previous picture while drawing the next. Once a partial step has
@@ -265,9 +265,20 @@ void present(GraphicsState& g, u32 circuit, const DisplayBuffer& buffer, bool pa
         cmd.b = static_cast<u32>((((d >> 32) & 0xFFF) + 1) / (((d >> 23) & 0xF) + 1));
         cmd.c = static_cast<u32>((((d >> 44) & 0x7FF) + 1) / (((d >> 27) & 3) + 1));
         cmd.d = buffer.dbx | buffer.dby << 16;
+        // The driver overlays two equally wide reads of the same page (GS §5.2.3). A partial
+        // tick substitutes a different page for both reads without changing their geometry.
+        const DisplayBuffer& second = g.shown[1];
+        const u64 d2 = g.gs.display[1];
+        if (circuit == 0 && (g.gs.pmode & 0xA3) == 0x23 && second.valid &&
+            second.fbp == g.shown[0].fbp && second.fbw == buffer.fbw && second.psm == buffer.psm &&
+            ((d ^ d2) & 0xFFF'1FFF'FFFFull) == 0) { // DX, DY, MAGH, MAGV, DW
+            cmd.count = static_cast<u16>((((d2 >> 44) & 0x7FF) + 1) / (((d2 >> 27) & 3) + 1));
+            cmd.address = second.dbx | second.dby << 16;
+            cmd.reserved = static_cast<u32>((g.gs.bgcolor & 0xFFFFFF) | ((g.gs.pmode >> 8) & 255) << 24);
+        }
     }
     if (visible) add_command(g, cmd);
-    f.commands = g.list.commands.size();
+    f.commands += g.list.commands.size();
     // A diagnostic: P3FES_DUMP_DRAWS_AT=<present> prints that frame's clears, meshes (vertex count, texture, depth state) and
     // draws (texture handle, palette, blend, bounding box, the first vertex's texture coordinates and colour, the target).
     if (static const char* at = std::getenv("P3FES_DUMP_DRAWS_AT"); at && g.presents == std::strtoull(at, nullptr, 10)) {
@@ -1003,16 +1014,12 @@ void rw_raster_destroy(Context& c) {
     }
     if (g.rw_texture_raster == it->first) {
         g.rw_texture_raster = 0;
-        g.rw_state.target_texture_size[0] = g.rw_state.target_texture_size[1] = 0;
-        g.rw_state.textured = false;
-        g.rw_state.texture = g.rw_state.palette = 0;
-        g.rw_state.texture_is_target = false;
+        g.rw_state.clear_texture();
     }
     g.rasters.erase(it);
 }
 
-// RasterLock(&pixels, raster, mode | level << 8) (0x004de0a0, standard 0xf): a read lock fetches the raster's pixels
-// from the GS (sceGsExecStoreImage), a write lock hands out its memory; the data goes back at the unlock.
+// RasterLock(&pixels, raster, mode | level << 8) (0x004de0a0, standard 0xf).
 void rw_raster_lock(Context& c) {
     GraphicsState& g = gfx();
     GraphicsState::RasterRecord* r = device_raster(g, c);
@@ -1024,14 +1031,8 @@ void rw_raster_lock(Context& c) {
     ++g.rw_locks;
     if (!r) return;
     r->lock_mode = arg32(c, 2);
-    if (r->lock_mode & 2) { // rwRASTERLOCKREAD
-        Command cmd;
-        cmd.op = Cmd::Readback;
-        cmd.handle = r->handle;
-        cmd.c = r->width, cmd.d = r->height;
-        add_command(g, cmd);
-        ++g.current.readbacks;
-    }
+    // A CPU-backed texture lock needs no transfer. The translated driver requests
+    // each actual camera read at sceGsSetStoreImage / sceGsExecStoreImage below.
 }
 
 // A diagnostic for whoever binds a texture path: with P3FES_DUMP_UPLOADS=<dir> the first 80 raster uploads are written as
@@ -1144,8 +1145,9 @@ void rw_raster_unlock(Context& c) {
             const u32 ext = r->address + rd32(kRasterExtOffset);
             const auto layout = raster_level(*r, level, !r->is_target && (rd8(ext + 0x36) & 1), ordered);
             if (pixels && guest_ram_range(pixels, layout.bytes)) {
-                upload_raster_level(g, *r, level, layout, pixels, (mode & 8) && ordered);
-                r->written_levels |= static_cast<u8>(1u << level);
+                const bool raw = (mode & 8) && ordered;
+                upload_raster_level(g, *r, level, layout, pixels, raw);
+                if (!r->is_target) r->pixel_hash[level] = hash_wide(guest_ptr(pixels), layout.bytes, raw);
                 dump_upload(std::format("unlock_d{}_f{:x}", r->depth, r->format).c_str(), r->handle,
                             layout.width, layout.height, r->psm, guest_ptr(pixels), layout.bytes);
             }
@@ -1218,15 +1220,15 @@ void record_raster_residency(GraphicsState& g, GraphicsState::RasterRecord& r) {
         const bool padded = (rd8(ext + 0x36) & 1) != 0, swizzled = gs_ordered(r);
         for (u32 level = 0; level < levels; ++level) {
             const auto layout = raster_level(r, level, padded, swizzled);
-            if (!(r.written_levels & (1u << level))) {
-                if (!guest_ram_range(pixels, layout.bytes)) return;
-                const u64 hash = hash_wide(guest_ptr(pixels), layout.bytes, swizzled ? 1 : 0);
-                if (!(r.available_levels & (1u << level)) || hash != r.pixel_hash[level]) {
-                    upload_raster_level(g, r, level, layout, pixels, swizzled);
-                    r.pixel_hash[level] = hash;
-                    ++g.resident_uploads;
-                    dump_upload("resident", r.handle, layout.width, layout.height, r.psm, guest_ptr(pixels), layout.bytes);
-                }
+            // Since the last unlock the guest may have changed the bytes or
+            // converted the level to GS order in place (0x004dedd4, 0x004deed8).
+            if (!guest_ram_range(pixels, layout.bytes)) return;
+            const u64 hash = hash_wide(guest_ptr(pixels), layout.bytes, swizzled);
+            if (!(r.available_levels & (1u << level)) || hash != r.pixel_hash[level]) {
+                upload_raster_level(g, r, level, layout, pixels, swizzled);
+                r.pixel_hash[level] = hash;
+                ++g.resident_uploads;
+                dump_upload("resident", r.handle, layout.width, layout.height, r.psm, guest_ptr(pixels), layout.bytes);
             }
             // RASTERLOCK advances past the aligned texels and the next native level's 0x50-byte header.
             pixels = (pixels + static_cast<u32>(layout.bytes) + 15) & ~15u;
@@ -1265,6 +1267,7 @@ graphics::GsState rw_draw_state(GraphicsState& g) {
     }
     s.textured = r.textured, s.texture = r.texture, s.palette = r.palette, s.texture_is_target = r.texture_is_target;
     s.target_texture_psm = r.target_texture_psm;
+    s.target_texture_pitch = r.target_texture_pitch;
     s.target_texture_size[0] = r.target_texture_size[0], s.target_texture_size[1] = r.target_texture_size[1];
     s.bilinear = r.bilinear;
     s.mip_levels = r.mip_levels, s.mip_filter = r.mip_filter;
@@ -1585,14 +1588,10 @@ void rw_render_state_set(Context& c) {
     switch (state) {
     case 1: // rwRENDERSTATETEXTURERASTER
         g.rw_texture_raster = value;
+        s.clear_texture();
         s.textured = value != 0;
         s.tcc = true, s.function = 0;
         s.mip_levels = 1;
-        s.texture = 0;
-        s.texture_is_target = false;
-        s.target_texture_psm.reset();
-        s.palette = 0;
-        s.target_texture_size[0] = s.target_texture_size[1] = 0;
         if (auto it = g.rasters.find(value); it != g.rasters.end() || adopt_raster(g, value)) {
             if (it == g.rasters.end()) it = g.rasters.find(value);
             bind_raster_texture(g, it->second, s);
@@ -1687,12 +1686,11 @@ Handle raster_render_target(GraphicsState& g, u32 raster, bool depth) {
 // its texture is the raster's own size (at the next powers of two, as TEX0's TW and TH) at the target's top left corner,
 // not the whole target; any other raster is its own handle and size (0).
 void bind_raster_texture(GraphicsState& g, const GraphicsState::RasterRecord& raster, graphics::GsState& state) {
+    state.clear_texture();
     state.textured = true;
     state.texture = raster.handle;
     state.palette = raster.palette;
     state.texture_is_target = raster.is_target;
-    state.target_texture_size[0] = state.target_texture_size[1] = 0;
-    state.target_texture_psm.reset();
 
     // The driver takes TEX0 from the selected raster's extension at 0x004f1250..0x004f1270.
     const u32 ext = raster.address + rd32(kRasterExtOffset);
@@ -1705,10 +1703,22 @@ void bind_raster_texture(GraphicsState& g, const GraphicsState::RasterRecord& ra
     state.lod_bias = (static_cast<int>(lod & 0x7ff) - static_cast<int>(lod & 0x800)) / 16.0f;
     state.lod_scale = (lod & 0x10000) ? 0.0f : static_cast<float>(1u << ((lod >> 12) & 3));
     if ((rd8(raster.address + 0x20) & 7) == 5) {
-        state.texture = raster_render_target(g, raster.address, false);
         const u32 parent = rd32(raster.address);
         const u32 page = rd32((parent ? parent : raster.address) + rd32(kRasterExtOffset) + 8);
-        if (page) state.target_texture_psm = (page >> 20) & 0x3f;
+        // Sampling a page in a new format is a view of the last writer. Only
+        // camera setup can replace that writer's target and its storage format.
+        Handle source = 0;
+        if (page) {
+            state.target_texture_psm = (page >> 20) & 0x3f;
+            state.target_texture_pitch = u16(((page >> 14) & 63) * 64);
+            const bool depth = (*state.target_texture_psm & 0x30) == 0x30;
+            for (const TargetRecord& t : g.targets) {
+                if (t.base != ((page >> 5) & 511)) continue;
+                source = t.handle;
+                if (t.depth == depth) break;
+            }
+        }
+        state.texture = source ? source : raster_render_target(g, raster.address, false);
         state.target_texture_size[0] = static_cast<u16>(std::bit_ceil(std::clamp<u32>(rd32(raster.address + kRasterWidth), 1, 1024)));
         state.target_texture_size[1] = static_cast<u16>(std::bit_ceil(std::clamp<u32>(rd32(raster.address + kRasterHeight), 1, 1024)));
     }
@@ -1934,6 +1944,63 @@ void gs_sync_path(Context& c) {
     set_result(c, 0);
 }
 
+// RasterLock prepares one request at a time, in row groups (0x004de86c, 0x004dea44).
+// The target and rectangle are arguments here. Let the translated setup keep its
+// ordinary memory writes, but never recover the request from the resulting packet.
+void gs_set_store_image(Context& c) {
+    cpu::require_full_tick(0x004f9ce8);
+    gfx().store_image = {arg32(c, 0), arg32(c, 1), arg32(c, 2), arg32(c, 3),
+                         arg32(c, 4), arg32(c, 5), arg32(c, 6), arg32(c, 7)};
+}
+
+void gs_exec_store_image(Context& c) {
+    cpu::require_full_tick(0x004f9e28);
+    GraphicsState& g = gfx();
+    const auto& r = g.store_image;
+    const u32 dst = arg32(c, 1);
+    const bool depth = (r.format & 0x30) == 0x30;
+    const u32 format = depth ? r.format & 15 : r.format;
+    const u32 bytes = format == 0 ? 4 : format == 1 ? 3 : (format == 2 || format == 10) ? 2 : 0;
+    if (!r.request || r.request != arg32(c, 0) || !g.renderer || r.format > 0x3f || !bytes ||
+        (r.block & 31) || !r.pitch || r.pitch > 63 || r.x >= 2048 || r.y >= 2048 || !r.w || !r.h ||
+        r.w > 4096 || r.h > 4096 || !guest_ram_range(dst, u64(r.w) * r.h * bytes))
+        cpu::unbound_function(c, 0x004f9e28, "sceGsExecStoreImage: unsupported request or destination");
+    const auto target = std::ranges::find_if(g.targets, [&](const TargetRecord& t) {
+        return t.base == r.block / 32 && t.depth == depth && (depth ? t.format & 15 : t.format) == format &&
+               (!t.width_blocks || t.width_blocks == r.pitch);
+    });
+    if (target == g.targets.end())
+        cpu::unbound_function(c, 0x004f9e28, "sceGsExecStoreImage: unknown target, pitch or pixel format");
+
+    Command cmd;
+    cmd.op = Cmd::Readback;
+    cmd.handle = target->handle;
+    cmd.a = r.x, cmd.b = r.y, cmd.c = r.w, cmd.d = r.h;
+    add_command(g, cmd);
+    g.current.draws += g.list.draws;
+    g.current.vertices += static_cast<u32>(g.list.vertices.size() + g.list.cached_vertices);
+    g.current.state_changes += g.list.state_changes;
+    g.current.commands += g.list.commands.size();
+    g.list.widescreen = g.widescreen;
+    g.list.offscreen_tick = true;
+    g.list.fps_millihz = services().frame_rate.millihz;
+    const bool ok = g.renderer->submit_readback(std::move(g.list), g.readback_pixels);
+    if (!g.renderer->recycle(g.list)) g.list.clear();
+    if (!ok) return set_result(c, -1); // the driver retries once
+
+    // GS §4.2.2 returns packed rows. CT16 colour is expanded in the renderer,
+    // while depth already holds the original integer.
+    u8* out = guest_ptr(dst);
+    for (u32 pixel : g.readback_pixels) {
+        if (!depth && bytes == 2)
+            pixel = ((pixel >> 3) & 31) | ((pixel >> 6) & 0x3e0) | ((pixel >> 9) & 0x7c00) | ((pixel >> 16) & 0x8000);
+        std::memcpy(out, &pixel, bytes);
+        out += bytes;
+    }
+    ++g.current.readbacks;
+    set_result(c, 0);
+}
+
 // ---- the game's DMA queue (0x004d4350, 0x004d47f0) ----
 
 // The queue runner (0x004d4350): called from the DMAC's channel 1 and 2 interrupts (a0 the channel) and from software
@@ -2035,8 +2102,10 @@ void sky_vsync(Context& c) {
     const u32 disp_env = block + (swap & 1) * 0x28 + (field_bit ? 0x350 : 0);
     call_guest(c, 0x004F'94E0, disp_env); // sceGsPutDispEnv
     const u32 dispfb_at = block + (swap ? (field_bit ? 0x3B0 : 0x340) : (field_bit ? 0x3A0 : 0x330));
-    gs_write(0x70, rd64(dispfb_at));
+    // Apply the pair atomically from the present observer's point of view. DISPFB1
+    // submits the list, so its rectangle must already describe this flip.
     gs_write(0x80, rd64(dispfb_at + 8));
+    gs_write(0x70, rd64(dispfb_at));
     if (rd8(kCompensate)) {
         wr8(kFieldFlag, field_bit ? 0 : 1);
         const u32 patch = (static_cast<u32>(field_bit & 0xFF) ^ 2) << 2;

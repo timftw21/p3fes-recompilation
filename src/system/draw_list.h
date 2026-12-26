@@ -42,11 +42,11 @@ enum class Cmd : u8 {
     CreateTarget,  // handle, prim = 1 for a depth buffer, a = width, b = height (0: as large as the first use needs),
                    // c = GS pixel format (PSMCT32 ...), d = frame buffer base page (kNoBase: none)
     CreateTexture, // handle, a = width, b = height, c = pixel format (PSMCT32/24/16, PSMT8, PSMT4)
-    CreatePalette, // handle, a = entries (16 or 256), c = pixel format of an entry (PSMCT32 or PSMCT16)
+    CreatePalette, // handle, a = entries (up to 256 CT32 or 512 CT16), c = pixel format of an entry
     Destroy,       // handle, prim = Kind: the render target, texture or palette is gone
     Upload,        // handle, prim = Kind, a = x, b = y, c = width, d = height of the rectangle, address = the pixels'
                    // offset in DrawList::pool (rows packed), reserved = the pixel format, count = texture mip level
-    Readback,      // handle (target): the game read these pixels back (the renderer's service answers; counted here)
+    Readback,      // synchronous end of a list: read target handle at (a,b), c x d pixels, for the waiting EE caller
     Clear,    // handle = the frame target (0: none), d = the depth target (0: none), a = RGBA8 colour in the GS's
               // units, b = flags (1 colour, 2 depth), c = depth, address = x | y << 16 and reserved = w | h << 16
               // of the rectangle (0: the whole target)
@@ -56,7 +56,8 @@ enum class Cmd : u8 {
     Program,  // a = the VU1 microprogram's index in knowledge/vu_code.tsv (the program the following draws run)
     Wait,     // a = what the game waits for: 1 the end of drawing, 2 a vertical blank, 3 a transfer
     Present,  // handle = the render target now shown, a = frame number, b = display width, c = display height,
-              // d = x | y << 16 of the display area in the buffer
+              // d = x | y << 16 of the display area in the buffer. For two aligned reads of that buffer,
+              // count = second height, address = second x | y << 16, reserved = background RGB | first weight << 24.
     Opaque,   // a transfer of GS packets whose builder is not bound: a = path, b = quadwords (0 unknown), address
     // step 5 (RenderWare 3D), added at the end:
     DrawMesh, // triangles of a RenderWare mesh through the VU1 equivalent (src/render/shaders/vu1_ps2all.hlsl): d (not count,
@@ -114,16 +115,23 @@ struct CachedMesh {
     // A copy can be edited before recording. It must never share the source's GPU buffers.
     CachedMesh() = default;
     CachedMesh(const CachedMesh& m)
-        : vertices(m.vertices), normals(m.normals), skin(m.skin), source(m.source), uv2(m.uv2) {}
+        : vertices(m.vertices), normals(m.normals), skin(m.skin), source(m.source), uv2(m.uv2), strip_joins(m.strip_joins) {}
     CachedMesh(CachedMesh&& m) noexcept
         : vertices(std::move(m.vertices)), normals(std::move(m.normals)), skin(std::move(m.skin)),
-          source(std::move(m.source)), uv2(std::move(m.uv2)) {}
+          source(std::move(m.source)), uv2(std::move(m.uv2)), strip_joins(std::move(m.strip_joins)) {}
 
     std::vector<Vertex> vertices;           // a triangle list in model space
     std::vector<float> normals;             // three floats a vertex, or empty
     std::vector<SkinVertex> skin;           // a skinned geometry's bones, one a vertex, or empty
     std::vector<u16> source;                // the geometry's vertex each one was made from (for the recorder)
     std::vector<float> uv2;                 // the second texture coordinate set, two floats a vertex, or empty
+    // Only the diagnostic observer needs the edges of zero-area strip
+    // triangles. Keep them separate from all drawable vertex streams.
+    struct Endpoint {
+        std::array<float, 3> position;
+        SkinVertex skin;
+    };
+    std::vector<std::array<Endpoint, 2>> strip_joins;
     inline static std::atomic<u64> next_id{0};
     const u64 id = ++next_id;
 };
@@ -153,6 +161,7 @@ struct GsState {
     // A render target read as a texture: the texture's size (TEX0's TW and TH, a camera texture raster's own size, read
     // from the target's top left corner); 0: the target's whole size.
     u16 target_texture_size[2] = {0, 0};
+    u16 target_texture_pitch = 0; // pixels per row of the requested view, zero for the target's own pitch
     std::optional<u32> target_texture_psm; // absent when sampling the native target format
     bool textured = false;
     u8 function = 0;           // TEX0.TFX: MODULATE 0, DECAL 1, HIGHLIGHT 2, HIGHLIGHT2 3
@@ -168,7 +177,7 @@ struct GsState {
        ta1 = 0x80;       // TEXA.TA0 and TA1: the alpha of a 24-bit texel, and of a 16-bit texel with the bit clear/set
                          // (the values the driver's start-up packet sets: knowledge/graphics_bindings.md G-GS-DEFAULTS)
     bool aem = false;    // TEXA.AEM: a black texel's alpha is 0
-    u8 clut_offset = 0;  // the palette entry a 4-bit texture's index 0 is (CSA * 16)
+    u16 clut_offset = 0; // first entry in the palette buffer (CSA * 16)
     bool gouraud = true; // SHADE: the colour is interpolated (false: the last vertex's colour)
     MeshCull mesh_cull = MeshCull::None; // face rejection by the RenderWare 3D pipeline before the GS
     s32 scissor[4] = {0, -1, 0, -1};    // inclusive x0, x1, y0, y1; negative upper bounds use the whole target
@@ -179,6 +188,15 @@ struct GsState {
     bool dither = false;                // DTHE
     bool alpha_blend_per_pixel = false; // PABE
     bool fba = false;                   // FBA: force the alpha MSB
+
+    // A new texture selection must not inherit the previous camera's view.
+    void clear_texture() {
+        textured = texture_is_target = scene_sample = false;
+        texture = palette = 0;
+        target_texture_size[0] = target_texture_size[1] = target_texture_pitch = 0;
+        target_texture_psm.reset();
+        clut_offset = 0;
+    }
 
     // RenderWare keeps all three tests together in each context's TEST image.
     void set_tests(u64 test) {
@@ -214,8 +232,8 @@ enum class MeshPass : u32 { Base, TransformUV, Environment, Bump };
 // y / z * raster_h; recip_view_window and view_offset are kept for the record only. Lighting (rpGEOMETRYLIGHT,
 // V-PS2ALL-LIGHTING): the atomic's LTM rows turn a model-space normal into world space; the ambient lights times the
 // material's ambient coefficient, and up to four directional lights (the world direction the light travels, its colour
-// times the material's diffuse coefficient) are added to the vertex colour. The layout is the constant buffer of the
-// vertex shader.
+// times the material's diffuse coefficient) are added to the vertex colour. This is the first part of the vertex
+// shader's constant buffer. vu1::projection supplies the remaining coefficients.
 struct MeshTransform {
     float model_view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float recip_view_window[2] = {1, 1}; // RwCamera::recipViewWindow
@@ -243,7 +261,9 @@ struct MeshTransform {
     u32 local_count = 0, local_index = 0;
     u32 program = 0;
     MeshPass pass = MeshPass::Base;
-    float uv[8] = {1, 0, 0, 1, 0, 0, 0, 0}; // right.xy, up.xy, translation.xy
+    float uv[6] = {1, 0, 0, 1, 0, 0}; // right.xy, up.xy, translation.xy
+    u32 clip = 0; // the object bounds require the VU's clipping loop (pipe data +0x28 bit 1)
+    u32 reserved = 0;
 };
 static_assert(sizeof(MeshTransform) == 448);
 
@@ -274,6 +294,9 @@ public:
     // The meshes DrawCached commands draw (Command::a), kept alive by the list; cached_vertices counts what they draw.
     std::vector<std::shared_ptr<const CachedMesh>> cached;
     u64 cached_vertices = 0;
+    // For the observer, indexed by mesh transform. A first draw can use
+    // copied vertices before subsequent draws use the cached GPU buffers.
+    std::vector<std::shared_ptr<const CachedMesh>> strip_sources;
     inline static std::atomic<u64> generations{0};
     u64 generation = ++generations;
     std::vector<u32> upload_ends; // one end offset per copied upload
@@ -422,6 +445,7 @@ public:
 
     void clear_draws() {
         meshes.clear();
+        strip_sources.clear();
         local_lights.clear();
         fills.clear();
         normals.clear();

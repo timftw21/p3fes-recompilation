@@ -100,6 +100,8 @@
     X(dma_sync)                                                                                                        \
     X(gs_put_draw_env)                                                                                                 \
     X(gs_sync_path)                                                                                                    \
+    X(gs_set_store_image)                                                                                              \
+    X(gs_exec_store_image)                                                                                             \
     X(sky_queue_run)                                                                                                  \
     X(sky_vsync)                                                                                                      \
     X(spr_to_memory)                                                                                                   \

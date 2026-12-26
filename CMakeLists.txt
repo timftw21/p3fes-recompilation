@@ -262,7 +262,7 @@ if(WIN32)
         add_custom_command(OUTPUT ${P3FES_SHADER_DIR}/${name}.h
             COMMAND ${P3FES_FXC} /nologo /T ${profile} /E ${entry} /O3 /Fh ${P3FES_SHADER_DIR}/${name}.h /Vn ${variable}
                     ${shader_source}
-            DEPENDS ${shader_source}
+            DEPENDS ${shader_source} ${ARGV5}
             COMMENT "FXC ${profile} ${entry}"
             VERBATIM)
         set(P3FES_SHADER_HEADERS ${P3FES_SHADER_HEADERS} ${P3FES_SHADER_DIR}/${name}.h PARENT_SCOPE)
@@ -274,6 +274,7 @@ if(WIN32)
     p3fes_add_shader(gs_ps_msaa g_ps_msaa ps_5_0 PSMSAA)
     p3fes_add_shader(gs_ps_msaa_scaled g_ps_msaa_scaled ps_5_0 PSMSAAScaled)
     p3fes_add_shader(gs_cs_resolve g_cs_resolve cs_5_0 CSResolve)
+    p3fes_add_shader(gs_cs_target_view g_cs_target_view cs_5_0 CSTargetView)
     p3fes_add_shader(gs_cs_fxaa g_cs_fxaa cs_5_0 CSFXAA)
     p3fes_add_shader(gs_vs_full g_vs_full vs_5_0 VSFull)
     p3fes_add_shader(gs_ps_present g_ps_present ps_5_0 PSPresent)
@@ -283,7 +284,9 @@ if(WIN32)
         list(APPEND vu_entries ${path} ${path}Skin ${path}Parallel ${path}ParallelSkin)
     endforeach()
     foreach(entry IN LISTS vu_entries)
-        p3fes_add_shader(vu1_${entry} g_vs_${entry} vs_5_0 VS${entry} ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl)
+        p3fes_add_shader(vu1_${entry} g_vs_${entry} vs_5_0 VS${entry}
+            ${CMAKE_SOURCE_DIR}/src/render/shaders/vu1_ps2all.hlsl
+            ${CMAKE_SOURCE_DIR}/src/render/shaders/vu_float.hlsli)
     endforeach()
     add_custom_target(p3fes_shaders DEPENDS ${P3FES_SHADER_HEADERS})
     add_dependencies(p3fes_core p3fes_shaders)

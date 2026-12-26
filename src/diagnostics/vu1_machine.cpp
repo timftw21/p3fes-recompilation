@@ -711,6 +711,7 @@ void Machine::xgkick(u32 address) {
         std::memcpy(&v, mem_.data() + size_t{index & 0x3FF} * 16 + 4 * w, 4);
         return v;
     };
+    for (u32 i = 0; i < 4; ++i) kick.view_axis[i] = qword(1008 + i, 3);
     bool first_vertex = true;
     const auto vertex = [&](GifVertex v) {
         v.prim = static_cast<u16>(prim_), v.queued = ++queued_;

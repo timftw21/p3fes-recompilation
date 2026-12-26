@@ -37,6 +37,7 @@ struct Kick {
     u64 run = 0;         // the program run it belongs to (counts MSCALs)
     u64 xyoffset = 0;    // XYOFFSET_1 as the GS held it at the kick (0: no write seen yet), from any path
     u32 prim = 0;        // PRIM's value when the first vertex was kicked
+    std::array<u32, 4> view_axis{}; // PS2All input W axis, before projection or clipping
     std::vector<GifVertex> vertices;
     std::vector<std::pair<u8, u64>> registers; // A+D and PRIM writes, in order
     std::vector<u32> constants; // VU1 data memory from quadword 960 to 1023 at the kick, when capture_constants is on

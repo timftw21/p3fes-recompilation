@@ -152,12 +152,13 @@ u64 texture_hash(u32 psm, u32 w, u32 h, std::span<const u8> pixels) {
     return XXH3_64bits_digest(&state);
 }
 
-u64 palette_hash(const std::array<u32, 256>& words, u32 offset, bool four_bit) {
+u64 palette_hash(std::span<const u32> words, u32 offset, bool four_bit) {
     const u32 count = four_bit ? 16 : 256;
-    offset &= 255;
-    if (offset + count <= 256) return XXH3_64bits(words.data() + offset, count * 4);
+    if (words.empty()) return 0;
+    offset %= static_cast<u32>(words.size());
+    if (offset + count <= words.size()) return XXH3_64bits(words.data() + offset, count * 4);
     std::array<u32, 256> rotated;
-    std::rotate_copy(words.begin(), words.begin() + offset, words.end(), rotated.begin());
+    for (u32 i = 0; i < count; ++i) rotated[i] = words[(offset + i) % words.size()];
     return XXH3_64bits(rotated.data(), count * 4);
 }
 

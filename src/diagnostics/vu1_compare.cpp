@@ -34,6 +34,12 @@ float word_float(u32 w) {
     return f;
 }
 
+bool same_axis(const graphics::MeshTransform& t, const Kick& k) {
+    for (unsigned row = 0; row < 4; ++row)
+        if (t.model_view[4 * row + 2] != word_float(k.view_axis[row])) return false;
+    return true;
+}
+
 } // namespace
 
 void Compare::add_frame(const graphics::DrawList& source) {
@@ -54,6 +60,7 @@ void Compare::add_frame(const graphics::DrawList& source) {
         }
         if ((c.op != graphics::Cmd::DrawMesh && c.op != graphics::Cmd::DrawFill) || c.b >= list.meshes.size()) continue;
         const graphics::MeshTransform& t = list.meshes[c.b];
+        const size_t first = f.vertices.size();
         ++draw_programs_[t.program];
         const auto path = render::vu1::program(t.program).path;
         const auto* lights = t.local_count ? &list.local_lights.at(t.local_index) : nullptr;
@@ -75,17 +82,19 @@ void Compare::add_frame(const graphics::DrawList& source) {
                 render::vu1::ps2all_skin(&list.bones[size_t{c.reserved} * 12], c.handle, s.bones, s.weights, p, n, sp, sn);
                 std::copy_n(sp, 3, p), std::copy_n(sn, 3, n);
             }
-            const render::vu1::ScreenVertex sv = render::vu1::ps2all_transform(t, p[0], p[1], p[2], n);
+            const render::vu1::ScreenVertex sv = render::vu1::ps2all_transform(t, p[0], p[1], p[2], n, v.fog);
             const float colour[4] = {v.r, v.g, v.b, v.a};
             float out[4];
             render::vu1::ps2all_colour(t, n[0], n[1], n[2], colour, out, p, lights);
             Expected e;
             e.upload = t.program;
+            e.position = {p[0], p[1], p[2]};
             e.u = v.u, e.v = v.v;
             if (t.pass == graphics::MeshPass::TransformUV) render::vu1::transform_uv(t, e.u, e.v);
             if (t.pass == graphics::MeshPass::Environment) render::vu1::ps2all_env_st(t, n[0], n[1], n[2], e.u, e.v);
             if (t.pass == graphics::MeshPass::Bump && sv.q != 0) render::vu1::ps2all_bump_uv(t, n[0], n[1], n[2], sv.q, e.u, e.v);
             e.skinned = skinned;
+            e.quad_start = path == render::vu1::Path::Particle && i % 6 == 0 && i + 6 <= c.d;
             if (t.lit != 0.0f) {
                 const float* m = t.normal_matrix;
                 float w[3] = {n[0] * m[0] + n[1] * m[4] + n[2] * m[8], n[0] * m[1] + n[1] * m[5] + n[2] * m[9],
@@ -113,7 +122,7 @@ void Compare::add_frame(const graphics::DrawList& source) {
             e.x16 = sv.x * 16.0f, e.y16 = sv.y * 16.0f; // window position (the kicks are taken back by their XYOFFSET)
             (void)ox, (void)oy;
             e.r = out[0], e.g = out[1], e.b = out[2], e.a = out[3];
-            e.fog = render::vu1::ps2all_fog(t, sv.camera_z, v.fog);
+            e.fog = sv.fog;
             e.q = sv.q, e.z = sv.z;
             e.mesh = mesh_number;
             e.camera_z = sv.camera_z, e.fogged = t.colour_unit[1] != 0.0f, e.fog_end = t.colour_unit[2], e.fog_scale = t.colour_unit[3];
@@ -123,6 +132,7 @@ void Compare::add_frame(const graphics::DrawList& source) {
             f.grid[cell(static_cast<s64>(std::floor(e.x16 / kCell)), static_cast<s64>(std::floor(e.y16 / kCell)))].push_back(index);
         }
         f.transforms.push_back(t);
+        index_edges(f, mesh_number, first, list, c);
         f.culls.push_back(state ? state->mesh_cull : graphics::MeshCull::None);
         auto& raster = f.rasters[t.program];
         raster = {std::max(raster[0], t.raster_w), std::max(raster[1], t.raster_h)};
@@ -133,11 +143,12 @@ void Compare::add_frame(const graphics::DrawList& source) {
     while (frames_.size() > 2) frames_.pop_front();
 }
 
-const Compare::Expected* Compare::match(const GifVertex& v, float x, float y, const Frame& f, const Kick& kick, float& best_d) const {
+void Compare::match(const GifVertex& v, float x, float y, const Frame& f, const Kick& kick, Match& best) const {
     // x and y: the kicked position in window units (1/16 pixel), its XYOFFSET taken off
     const s64 cx = static_cast<s64>(std::floor(x / kCell)), cy = static_cast<s64>(std::floor(y / kCell));
-    const Expected* best = nullptr;
     const float qv = word_float(v.q);
+    const auto path = render::vu1::program(kick.upload);
+    const bool parallel = path.parallel;
     const bool st = (v.prim & 0x110) == 0x10 && qv != 0;
     const float u = st ? word_float(v.s) / qv : 0, t = st ? word_float(v.t) / qv : 0;
     for (s64 dx = -1; dx <= 1; ++dx)
@@ -162,10 +173,17 @@ const Compare::Expected* Compare::match(const GifVertex& v, float x, float y, co
                                     (!st || !e.textured || std::max(std::abs(e.u - u), std::abs(e.v - t)) <= kMatchUv);
                 const float d = std::max(ex - 1.0f, 0.0f) + std::max(ey - 1.0f, 0.0f) + 1000.0f * std::max(dq - 1e-4f, 0.0f) +
                                 (agrees ? 0.0f : 1.0f) + 0.1f * (dr + dg + db + da) + uv;
-                if (d < best_d) best_d = d, best = &e;
+                // A parallel camera gives every corner Q = 1. Adjacent poses
+                // can have the same XY, attributes and packed Z. Prefer the
+                // original view axis from VU rows 1008..1011 on a tie, before
+                // using Z to distinguish layers of the same shadow.
+                const bool same_view = !parallel || !path.ps2all() || same_axis(f.transforms[e.mesh], kick);
+                const float depth = parallel ? std::abs(e.z - float(v.z)) : dq;
+                if (d < best.distance || (d == best.distance &&
+                    (same_view != best.same_view ? same_view : depth < best.depth)))
+                    best = {&e, &f, d, depth, same_view};
             }
         }
-    return best;
 }
 
 // The vertices of `f` drawn by `upload` at the place (x, y, q), window units.
@@ -184,6 +202,130 @@ void Compare::at_place(const Frame& f, u32 upload, float x, float y, float q, Vi
         }
 }
 
+// A clipping loop can create a corner near an unrelated original vertex.
+// Index the cuts independently of the proximity search. The directed side
+// tests use centred, homogeneous coordinates (0x006ef168..0x006ef1c0).
+void Compare::index_edges(Frame& frame, u32 mesh, size_t first, const graphics::DrawList& list, const graphics::Command& draw) {
+    using namespace render::vu1;
+    const auto& t = frame.transforms[mesh];
+    const auto path = program(t.program);
+    if (!t.clip || !path.ps2all() || path.parallel) return;
+
+    const auto proj = projection(t);
+    const float extent[2] = {t.raster_w, t.raster_h};
+    float axes[2][4], factor[2];
+    for (unsigned j = 0; j < 2; ++j) {
+        // 0x004eeef0..0x004eef6c sets the sides five pixels past the raster.
+        factor[j] = vu_div(1.0f, std::trunc(extent[j] * 0.5f) + 5.0f);
+        for (unsigned i = 0; i < 4; ++i)
+            axes[j][i] = vu_mul(vu_add(t.model_view[4 * i + j], -vu_mul(proj.w[i], 0.5f)), extent[j]);
+    }
+    using Point = std::array<float, 3>;
+    const auto point = [&](const Point& position) -> Point {
+        const auto [x, y, z] = position;
+        return {vu_transform(axes[0], x, y, z), vu_transform(axes[1], x, y, z), vu_transform(proj.w, x, y, z)};
+    };
+    const auto distance = [&](const Point& p, unsigned plane) {
+        if (plane == 0) return vu_add(p[2], -t.near_plane);
+        if (plane == 1) return vu_add(t.far_plane, -p[2]);
+        const unsigned axis = plane < 4 ? 1 : 0;
+        const float d = vu_mul(factor[axis], p[axis]);
+        return vu_add(p[2], (plane & 1) ? -d : d);
+    };
+    // The near and far cuts precede the two Y cuts and then the X cuts
+    // (0x006f20b8..0x006f25d8). Each later cut uses the rounded endpoints
+    // of the surviving segment. Do the interpolation before projection.
+    const auto edge = [&](Point a, Point b, bool strip_join = false) {
+        unsigned clipped = 0;
+        for (unsigned plane = 0; plane < 6; ++plane) {
+            const float da = distance(a, plane), db = distance(b, plane);
+            if (da < 0 && db < 0) return;
+            if ((da < 0) == (db < 0)) continue;
+            const float span = plane == 0 ? vu_add(b[2], -a[2]) : plane == 1 ? vu_add(a[2], -b[2]) : vu_add(db, -da);
+            const float inv = vu_div(1.0f, span);
+            Point cut;
+            for (unsigned j = 0; j < 3; ++j)
+                cut[j] = vu_mul(vu_add(vu_mul(a[j], db), -vu_mul(b[j], da)), inv);
+            if (da < 0) a = cut, clipped |= 1;
+            else b = cut, clipped |= 2;
+        }
+        const auto record = [&](const Point& p) {
+            const float q = vu_div(1.0f, p[2]);
+            const u32 packed = std::bit_cast<u32>(vu_mul(1.0f, q));
+            frame.cuts.emplace(packed, Crossing{vu_mul(p[0], q), vu_mul(p[1], q), p[2], mesh, strip_join});
+        };
+        if (clipped & 1) record(a);
+        if (clipped & 2) record(b);
+    };
+    for (size_t i = first; i + 2 < frame.vertices.size(); i += 3) {
+        const Point a = point(frame.vertices[i].position), b = point(frame.vertices[i + 1].position),
+                    c = point(frame.vertices[i + 2].position);
+        edge(a, b);
+        edge(b, c);
+        edge(c, a);
+    }
+
+    // Strip joins have no face in the renderer. The program can still
+    // project an intersection along their one nonzero edge.
+    if (draw.b >= list.strip_sources.size() || !list.strip_sources[draw.b]) return;
+    const auto endpoint = [&](const graphics::CachedMesh::Endpoint& e) {
+        if (!draw.address || !draw.handle) return point(e.position);
+        Point skinned;
+        ps2all_skin(&list.bones.at(size_t{draw.reserved} * 12), draw.handle, e.skin.bones, e.skin.weights,
+                    e.position.data(), nullptr, skinned.data(), nullptr);
+        return point(skinned);
+    };
+    for (const auto& join : list.strip_sources[draw.b]->strip_joins)
+        edge(endpoint(join[0]), endpoint(join[1]), true);
+}
+
+// Require the same upload and view, with exact projected XY and Q. Do not
+// use the target Z or fog for identification. Keep the raw comparison too.
+void Compare::check_guard(const Kick& kick, const Expected& original, const GifVertex& v, float ox, float oy) {
+    using namespace render::vu1;
+    if (original.q == word_float(v.q)) return;
+    // Give ordinary triangle edges priority in both frames. A join is
+    // credited only if the visible geometry supplies no exact match.
+    const Crossing* hit = nullptr;
+    const graphics::MeshTransform* draw = nullptr;
+    for (const auto& frame : frames_) {
+        const auto [first, last] = frame.cuts.equal_range(v.q);
+        for (auto it = first; it != last; ++it) {
+            const auto& candidate = it->second;
+            const auto& t = frame.transforms[candidate.mesh];
+            if (t.program != kick.upload || !same_axis(t, kick)) continue;
+            const auto pixel = [](float x, float offset, float extent) {
+                return std::trunc(vu_add(offset / 16.0f + std::trunc(extent * 0.5f), x) * 16.0f);
+            };
+            if (pixel(candidate.x, ox, t.raster_w) != v.x || pixel(candidate.y, oy, t.raster_h) != v.y) continue;
+            hit = &candidate;
+            draw = &t;
+            if (!hit->strip_join) break;
+        }
+        if (hit && !hit->strip_join) break;
+    }
+    if (!hit) return;
+    ++guard_.matched;
+    const float delta = std::abs(original.z - v.z);
+    if (delta != 0) ++guard_.source_depth_off;
+    if (delta == 1) ++guard_.source_depth_one;
+    if (hit->strip_join) {
+        ++guard_.strip_joins;
+        if (delta != 0) ++guard_.join_depth_off;
+        if (delta == 1) ++guard_.join_depth_one;
+    }
+    // 0x006f2890..0x006f2920. Use the new W for both Z and F.
+    const auto proj = projection(*draw);
+    const float z = vu_add(proj.depth_shift, vu_mul(proj.depth_scale, vu_div(1.0f, hit->w)));
+    if (std::trunc(z) != v.z) ++guard_.depth_off;
+    if (v.prim & 0x20) {
+        ++guard_.fogged;
+        const float f = vu_add(vu_mul(hit->w, draw->colour_unit[3]), -proj.fog_origin);
+        if (original.fog != v.fog) ++guard_.source_fog_off;
+        if (std::trunc(std::clamp(f, 0.0f, 255.0f)) != v.fog) ++guard_.fog_off;
+    }
+}
+
 // Whether the renderer draws the triangle starting at `t` (R-MESH-CULL: front faces wind counterclockwise on the screen);
 // nothing where the side is not certain (behind the camera, or too small).
 std::optional<bool> Compare::face_drawn(const Frame& f, const Expected* t) const {
@@ -200,6 +342,49 @@ bool Compare::in_raster(const Frame& f, const Expected& e) {
     return e.camera_z > 0 && e.x16 >= 0 && e.y16 >= 0 && e.x16 < 16 * t.raster_w && e.y16 < 16 * t.raster_h;
 }
 
+// A particle strip restarts with two ADC vertices. Their positions can also
+// belong to other identical, overlapping particles, even in consecutive lists.
+// Associate an intact four-corner strip with one as-yet unused quad, in order.
+const Compare::Expected* Compare::match_quad(const Kick& kick, size_t first, float ox, float oy, bool& previous) {
+    const GifVertex* v = kick.vertices.data() + first;
+    if (first + 4 > kick.vertices.size() || (v->prim & 7) != 4 || v->queued % 4 != 1 ||
+        v[0].drawing || v[1].drawing || v[3].queued != v[0].queued + 3) return nullptr;
+    const Expected* result = nullptr;
+    float best = 1e30f;
+    for (const Frame& f : frames_) {
+        at_place(f, kick.upload, v->x - ox, v->y - oy, word_float(v->q), [&](u32 i) {
+            const Expected* t = &f.vertices[i];
+            if (!t->quad_start || t->kicked || i + 6 > f.vertices.size()) return;
+            float score = 0;
+            for (u32 k = 0; k < 4; ++k) {
+                const Expected& e = t[k == 3 ? 5 : k];
+                const float dx = std::abs(e.x16 - (v[k].x - ox)), dy = std::abs(e.y16 - (v[k].y - oy));
+                const float q = word_float(v[k].q);
+                if (dx > kPlace || dy > kPlace || !near_in_q(e.q, q, kPlaceQ)) return;
+                score += dx + dy + std::abs(e.r - v[k].r) + std::abs(e.g - v[k].g) +
+                         std::abs(e.b - v[k].b) + std::abs(e.a - v[k].a);
+                if (e.textured && q != 0)
+                    score += std::abs(e.u - word_float(v[k].s) / q) + std::abs(e.v - word_float(v[k].t) / q);
+            }
+            if (score < best) best = score, result = t, previous = &f == &frames_.front();
+        });
+    }
+    if (!result) return nullptr; // a clipped strip still needs the general comparison
+    ProgramResult& pr = programs_[{kick.upload, kick.program}];
+    const Frame& f = previous ? frames_.front() : frames_.back();
+    for (u32 k = 0; k < 6; ++k) result[k].kicked = true;
+    for (u32 j = 0; j < 2; ++j) {
+        const Expected* t = result + j * 3;
+        const auto face = face_drawn(f, t);
+        if (!face || !in_raster(f, t[0]) || !in_raster(f, t[1]) || !in_raster(f, t[2])) continue;
+        ++pr.faces;
+        if (!v[2 + j].drawing) ++pr.faces_undrawn, t->undrawn = *face;
+        else if (*face) t->drawn = true;
+        else ++pr.faces_only_vu1;
+    }
+    return result;
+}
+
 // The triangle the kicked vertex `last` completes, against the same triangle of the draw lists: the program rejects a face by
 // setting ADC, the renderer by the mesh's cull mode. A strip's joints can leave undrawn a triangle that another kick draws, so
 // one the program rejects is only marked here and counted by count_unkicked.
@@ -212,28 +397,100 @@ void Compare::compare_face(const Kick& kick, size_t last, float ox, float oy) {
     float x[3], y[3], q[3];
     for (u32 k = 0; k < 3; ++k)
         x[k] = static_cast<float>(corner[k]->x) - ox, y[k] = static_cast<float>(corner[k]->y) - oy, q[k] = word_float(corner[k]->q);
-    bool agreed = false;
+    // Identify the triangle before testing its size or facing. A tiny skinned
+    // face can coincide with a different material's back face. Rejecting the
+    // small candidate first would assign its drawing kick to the wrong mesh.
+    float best = 1e30f;
+    std::array<unsigned, 3> best_order{};
+    const bool flip = type == 4 && v.queued % 2 == 0;
     const Expected* found = nullptr;
+    const Expected* other_side = nullptr;
+    const Frame* owner = nullptr;
     for (const Frame& f : frames_)
         at_place(f, kick.upload, x[2], y[2], q[2], [&](u32 i) {
             const Expected* t = &f.vertices[i / 3 * 3];
             if (!in_raster(f, t[0]) || !in_raster(f, t[1]) || !in_raster(f, t[2])) return; // the programs' clipping redraws it
-            const auto at = [&](u32 k, u32 c) {
-                return std::abs(t[k].x16 - x[c]) <= kPlace && std::abs(t[k].y16 - y[c]) <= kPlace && near_in_q(t[k].q, q[c], kPlaceQ);
+            const auto distance = [&](u32 k, u32 c) {
+                const Expected& e = t[k];
+                const float dx = std::abs(e.x16 - x[c]), dy = std::abs(e.y16 - y[c]);
+                if (dx > kPlace || dy > kPlace || !near_in_q(e.q, q[c], kPlaceQ)) return 1e30f;
+                // Compare the three packed coordinates. Tiny differences in Q
+                // between coincident sheets must not override the strip order.
+                float d = dx + dy + std::abs(e.z - float(corner[c]->z));
+                d += std::abs(e.r - corner[c]->r) + std::abs(e.g - corner[c]->g) +
+                     std::abs(e.b - corner[c]->b) + std::abs(e.a - corner[c]->a);
+                if (e.textured && (v.prim & 0x110) == 0x10 && q[c] != 0) {
+                    const float du = std::abs(e.u - word_float(corner[c]->s) / q[c]);
+                    const float dv = std::abs(e.v - word_float(corner[c]->t) / q[c]);
+                    d += (du + dv) / kMatchUv;
+                }
+                return d;
             };
             const u32 a = (i + 1) % 3, b = (i + 2) % 3;
-            if (!(at(a, 0) && at(b, 1)) && !(at(a, 1) && at(b, 0))) return;
-            const std::optional<bool> face = face_drawn(f, t);
-            if (!face) return;
-            found = t;
-            if (*face) (v.drawing ? t->drawn : t->undrawn) = true;
-            agreed = agreed || *face == v.drawing;
+            // Two sides can have identical corners, colours and UVs. Match
+            // strip neighbours before falling back to the strip's parity:
+            // a new kick can start part way along the original strip.
+            const float forward = distance(a, flip) + distance(b, !flip);
+            const float reverse = distance(a, !flip) + distance(b, flip);
+            const float d = distance(i % 3, 2) + std::min(forward, reverse);
+            if (d >= 1e30f || d > best) return;
+            const auto same = [&](const Expected& e, const GifVertex& p) {
+                return e.mesh == t->mesh && std::abs(e.x16 - (p.x - ox)) <= kPlace &&
+                       std::abs(e.y16 - (p.y - oy)) <= kPlace && near_in_q(e.q, word_float(p.q), kPlaceQ);
+            };
+            // RenderWare's strip expansion keeps the completing corner last.
+            const auto adjacent = [&](const Expected* triangle, size_t index) {
+                const GifVertex* p = kick.vertices.data() + index;
+                return same(triangle[2], p[2]) &&
+                       ((same(triangle[0], p[0]) && same(triangle[1], p[1])) ||
+                        (same(triangle[0], p[1]) && same(triangle[1], p[0])));
+            };
+            const bool completes = i % 3 == 2;
+            unsigned neighbours = 0;
+            if (type == 4 && completes) {
+                // The native list omits degenerate joints. The adjoining
+                // triangle may be several corners away in the original strip.
+                if (i >= 5 && t[-1].mesh == t->mesh) {
+                    for (size_t j = last; j > 2 && last - j + 3 < v.queued; --j)
+                        if (adjacent(t - 3, j - 3)) { ++neighbours; break; }
+                }
+                if (i + 3 < f.vertices.size() && t[3].mesh == t->mesh) {
+                    for (size_t j = last + 1; j < kick.vertices.size() && kick.vertices[j].queued == v.queued + j - last; ++j)
+                        if (adjacent(t + 3, j - 2)) { ++neighbours; break; }
+                }
+            }
+            const std::array<unsigned, 3> order{neighbours, completes, forward <= reverse};
+            if (d < best || order > best_order) {
+                best = d, found = t, owner = &f, best_order = order;
+            }
         });
     if (!found) return; // not a triangle of the lists
+    const auto face = face_drawn(*owner, found);
+    if (!face) return;
+    // Some meshes contain the same surface twice with opposite winding.
+    // A strip may restart with either parity, so its parity alone cannot
+    // identify the copy. When every attribute is identical and culling
+    // selects exactly one side, compare coverage of the common surface.
+    if (owner->culls[found->mesh] != graphics::MeshCull::None) {
+        const auto identical = [](const Expected& a, const Expected& b) {
+            return a.x16 == b.x16 && a.y16 == b.y16 && a.z == b.z && a.q == b.q &&
+                   a.u == b.u && a.v == b.v && a.r == b.r && a.g == b.g &&
+                   a.b == b.b && a.a == b.a && a.fog == b.fog;
+        };
+        at_place(*owner, kick.upload, found[2].x16, found[2].y16, found[2].q, [&](u32 i) {
+            if (i % 3 != 2 || other_side) return;
+            const Expected* t = &owner->vertices[i - 2];
+            if (t != found && t->mesh == found->mesh && identical(found[2], t[2]) &&
+                identical(found[0], t[1]) && identical(found[1], t[0])) other_side = t;
+        });
+    }
+    const Expected* visible = *face ? found : other_side;
+    if (visible) (v.drawing ? visible->drawn : visible->undrawn) = true;
     ProgramResult& pr = programs_[{kick.upload, kick.program}];
+    if (other_side) ++pr.faces_two_sided;
     ++pr.faces;
     if (!v.drawing) ++pr.faces_undrawn;
-    if (agreed || !v.drawing) return;
+    if (visible || !v.drawing) return;
     if (!pr.faces_only_vu1++)
         pr.face_example = std::format("mesh {} ({:.1f},{:.1f}) ({:.1f},{:.1f}) ({:.1f},{:.1f})", found->mesh, x[0] / 16, y[0] / 16,
                                       x[1] / 16, y[1] / 16, x[2] / 16, y[2] / 16);
@@ -267,22 +524,38 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             continue;
         }
         const float ox = static_cast<float>(k.xyoffset & 0xFFFF), oy = static_cast<float>((k.xyoffset >> 32) & 0xFFFF);
+        const bool particles = render::vu1::program(k.upload).path == render::vu1::Path::Particle;
+        const Expected* quad = nullptr;
+        size_t start = 0;
+        bool previous = false;
         for (size_t index = 0; index < k.vertices.size(); ++index) {
             const GifVertex& v = k.vertices[index];
             const float vx = static_cast<float>(v.x) - ox, vy = static_cast<float>(v.y) - oy;
-            for (const Frame& f : frames_)
-                at_place(f, k.upload, vx, vy, word_float(v.q), [&](u32 i) { f.vertices[i].kicked = true; });
-            compare_face(k, index, ox, oy);
+            if (particles && (!quad || index == start + 4)) {
+                start = index;
+                quad = match_quad(k, start, ox, oy, previous);
+            }
+            if (!quad) {
+                for (const Frame& f : frames_)
+                    at_place(f, k.upload, vx, vy, word_float(v.q), [&](u32 i) { f.vertices[i].kicked = true; });
+                compare_face(k, index, ox, oy);
+            }
             if (!v.drawing) {
                 ++skipped_not_drawing_;
                 continue;
             }
             ++kicked_;
-            float best = 1e30f;
-            const Expected* cur = match(v, vx, vy, frames_.back(), k, best);
-            const Expected* prev = best > 0 ? match(v, vx, vy, frames_.front(), k, best) : nullptr;
-            const Expected* e = prev ? prev : cur;
-            if (e) ++(prev ? matched_previous_ : matched_current_);
+            Match best;
+            if (quad) {
+                best.vertex = &quad[index == start + 2 ? 2 : 5];
+                best.frame = previous ? &frames_.front() : &frames_.back();
+            } else {
+                match(v, vx, vy, frames_.back(), k, best);
+                if (frames_.size() > 1 && (best.distance || best.depth || !best.same_view))
+                    match(v, vx, vy, frames_.front(), k, best);
+            }
+            const Expected* e = best.vertex;
+            if (e) ++(best.frame == &frames_.back() ? matched_current_ : matched_previous_);
             if (!e) {
                 ++unmatched_, ++pr.unmatched;
                 float raster[2] = {0, 0};
@@ -331,7 +604,7 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             ++matched_, ++pr.matched;
             // Vertices created at the guard band can be paired with a nearby
             // original vertex. Keep them in the totals and expose the in-raster subset.
-            const auto& matched_frame = prev ? frames_.front() : frames_.back();
+            const auto& matched_frame = *best.frame;
             const auto& draw = matched_frame.transforms[e->mesh];
             const bool inside = vx >= 0 && vy >= 0 && vx < 16*draw.raster_w && vy < 16*draw.raster_h;
             if (e->textured && (v.prim & 0x110) == 0x10 && word_float(v.q) != 0) {
@@ -357,9 +630,20 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             ++colour_trunc_hist_[bucket(std::max({std::trunc(e->r) - v.r, std::trunc(e->g) - v.g, std::trunc(e->b) - v.b},
                                                   [](float a, float b) { return std::abs(a) < std::abs(b); }))];
             ++alpha_hist_[bucket(e->a - v.a)];
-            ++depth_hist_[bucket(e->z - static_cast<float>(v.z))];
+            const auto depth_bin = bucket(e->z - static_cast<float>(v.z));
+            ++depth_hist_[depth_bin];
+            if (inside) ++depth_inside_[depth_bin];
             const bool fogging = (v.prim & 0x20) != 0; // PRIM.FGE: the GS uses F only then
-            if (fogging) ++fog_hist_[bucket(e->fog - v.fog)];
+            if (inside && depth_bin) ++pr.depth_off_inside;
+            if (!inside) check_guard(k, *e, v, ox, oy);
+            if (fogging) {
+                const auto fog_bin = bucket(e->fog - v.fog);
+                ++fog_hist_[fog_bin];
+                if (inside) {
+                    ++fog_inside_[fog_bin];
+                    if (fog_bin) ++pr.fog_off_inside;
+                }
+            }
             if (fogging && std::abs(e->fog - v.fog) >= 1.5f) {
                 if (!bad) bad = &bad_by_present_[frames_seen_];
                 ++(*bad)[2];
@@ -367,15 +651,15 @@ void Compare::compare(const std::vector<Kick>& kicks) {
             (dc < kMatchColour ? pr.colour_exact : pr.colour_off) += 1;
             if (e->has_variants) {
                 const size_t sk = e->skinned ? 1 : 0;
-                u32 best = 0;
+                u32 variant = 0;
                 float best_d = 1e30f;
                 for (u32 vi = 0; vi < kVariants; ++vi) {
                     const auto& c3 = e->variant[vi];
                     const float d = std::max({std::abs(c3[0] - v.r), std::abs(c3[1] - v.g), std::abs(c3[2] - v.b)});
                     ++variant_hist_[sk][vi][bucket(d)];
-                    if (d + 0.25f < best_d) best_d = d, best = vi;
+                    if (d + 0.25f < best_d) best_d = d, variant = vi;
                 }
-                ++variant_best_[sk][best];
+                ++variant_best_[sk][variant];
             }
             const float q = word_float(v.q);
             const bool q_ok = std::abs(q - e->q) <= 1e-3f * std::max(std::abs(e->q), 1e-6f) + 1e-9f;
@@ -397,7 +681,7 @@ void Compare::compare(const std::vector<Kick>& kicks) {
                     e->ambient[1], e->ambient[2], e->light0[0], e->light0[1], e->light0[2]));
             // With --vu-dump-constants: what the program had in VU1 memory against the shader's lights, for a few such vertices.
             if (dc >= 3.5f && !k.constants.empty() && constant_dumps_.size() < 6 && dump_keys_.insert(entry).second) {
-                const Frame& ef = e == prev ? frames_.front() : frames_.back();
+                const Frame& ef = matched_frame;
                 if (e->mesh < ef.transforms.size()) {
                     const graphics::MeshTransform& t = ef.transforms[e->mesh];
                     std::string s = std::format("upload {:#010x} entry {} mesh {}: shader ambient {:.4f} {:.4f} {:.4f}, {} lights", k.upload, k.program,
@@ -470,7 +754,16 @@ void Compare::report(JsonWriter& out) const {
     hist("colour_difference_if_truncated", colour_trunc_hist_);
     hist("alpha_difference", alpha_hist_);
     hist("fog_difference", fog_hist_);
+    hist("fog_difference_inside", fog_inside_);
     hist("depth_difference", depth_hist_);
+    hist("depth_difference_inside", depth_inside_);
+    out.key("guard_intersections").begin_object()
+        .field("matched", guard_.matched).field("fogged", guard_.fogged)
+        .field("strip_joins", guard_.strip_joins).field("join_original_depth_off", guard_.join_depth_off)
+        .field("join_original_depth_off_by_one", guard_.join_depth_one)
+        .field("original_depth_off_by_one", guard_.source_depth_one)
+        .field("original_depth_off", guard_.source_depth_off).field("original_fog_off", guard_.source_fog_off)
+        .field("depth_off", guard_.depth_off).field("fog_off", guard_.fog_off).end_object();
     hist("position_difference_sixteenths", position_hist_);
     hist("position_difference_sixteenths_skinned", position_hist_skinned_);
     out.field("matched_this_frame", matched_current_).field("matched_previous_frame", matched_previous_);
@@ -513,11 +806,13 @@ void Compare::report(JsonWriter& out) const {
             .field("start", program.second)
             .field("uv_checked", r.uv_checked).field("uv_off", r.uv_off)
             .field("uv_off_inside", r.uv_off_inside).field("colour_off_inside", r.colour_off_inside)
+            .field("depth_off_inside", r.depth_off_inside).field("fog_off_inside", r.fog_off_inside)
             .field("uv_example", r.uv_example)
             .field("matched", r.matched)
             .field("unmatched", r.unmatched).field("unmatched_inside", r.unmatched_inside)
             .field("unmatched_near_plane", r.unmatched_near_plane)
             .field("faces", r.faces).field("faces_undrawn", r.faces_undrawn)
+            .field("faces_two_sided", r.faces_two_sided)
             .field("faces_only_vu1", r.faces_only_vu1)
             .field("face_example", r.face_example)
             .field("colour_within_1", r.colour_exact)
