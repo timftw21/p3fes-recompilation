@@ -13,7 +13,7 @@
 //                            data/local/reports/p3fes_smoke_test.json includes launch to first frame in milliseconds.
 //                            Exit with 0, or 1 if the game stopped or the window did not show its picture.
 //   --user <folder>          keep settings and memory cards there instead of data/user
-//   --smoke-overlay <tab>    with --smoke-test: open the settings at tab 0-9 (display ... mods) for the screenshot
+//   --smoke-overlay <tab>    with --smoke-test: open the settings at tab 0-9 (Game files ... Advanced) for the screenshot
 //   --smoke-captures         with --smoke-test of 8 seconds or more: take the F9 and F10 captures at second 1.
 //                            --smoke-captures-at <seconds> takes them later. Allow 6 more seconds for the captures.
 //   --smoke-restart <seconds> with --smoke-test: restart the game at that second, as the settings' Restart game does

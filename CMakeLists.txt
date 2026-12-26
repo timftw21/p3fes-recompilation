@@ -167,6 +167,7 @@ p3fes_sources(p3fes_core mods
     src/mods/archive.cpp
     src/mods/tables.cpp
     src/mods/patches.cpp
+    src/mods/zip.cpp
     src/mods/mods.cpp
     src/ui/input_map.cpp
     src/ui/settings.cpp
@@ -231,6 +232,15 @@ if(WIN32)
             P3FES_COMPILER_BIN="${compiler_bin}" P3FES_COMPILER_INCLUDE="${resource_dir}/include")
     endif()
 endif()
+
+# miniz 3.1.2. Read ZIP mods through our own file handles, without the writer or zlib API.
+add_library(p3fes_miniz STATIC
+    third_party/miniz/miniz.c
+    third_party/miniz/miniz_tinfl.c
+    third_party/miniz/miniz_zip.c)
+target_include_directories(p3fes_miniz PUBLIC third_party/miniz)
+target_compile_definitions(p3fes_miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_TIME MINIZ_NO_DEFLATE_APIS MINIZ_NO_ZLIB_APIS)
+target_link_libraries(p3fes_core PRIVATE p3fes_miniz)
 
 # FFmpeg 8.1.3 (LGPL, static, third_party/ffmpeg): the movies' demuxer and decoders (src/media/).
 set(P3FES_FFMPEG ${CMAKE_SOURCE_DIR}/third_party/ffmpeg)

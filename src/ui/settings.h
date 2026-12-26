@@ -74,7 +74,7 @@ struct Settings {
     EnhancementSettings enhancements;
     AudioSettings audio;
     ControlSettings controls;
-    std::vector<std::string> mods; // enabled package folders, lowest priority first
+    std::vector<std::string> mods; // enabled folders and ZIP filenames, lowest priority first
     bool operator==(const Settings&) const = default;
 };
 

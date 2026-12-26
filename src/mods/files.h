@@ -8,6 +8,10 @@ namespace p3fes::mods {
 
 using Source = std::shared_ptr<const FileSource>;
 
+// Expand only potential mod inputs into a new, private staging directory.
+bool mod_input(const fs::path& relative);
+void unpack_zip(const fs::path& path, const fs::path& destination);
+
 class Bytes final : public FileSource {
 public:
     explicit Bytes(std::vector<u8> data) : data(std::move(data)) {}

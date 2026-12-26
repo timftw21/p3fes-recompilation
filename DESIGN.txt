@@ -691,6 +691,7 @@ Dependencies:
 - SDL3 and Dear ImGui;
 - rcheevos 12.5.0 for RetroAchievements, with WinHTTP and Windows data protection.
 - xxHash 0.8.3 for compatibility with existing texture replacement filenames.
+- miniz 3.1.2 for reading ZIP mods.
 - Direct3D 11, DXGI and FXC from the Windows SDK;
 - stb_image and stb_image_write;
 - Unicorn, in p3fes-tool only;
@@ -737,7 +738,7 @@ In game, a settings overlay (F1 or a controller shortcut) provides:
   Persona 3 carry-over import;
 - game-file status.
 - optional RetroAchievements sign-in, progress and unlock notifications.
-- optional unpacked mods, with persisted load order and diagnostics.
+- optional mods grouped by folder or ZIP, with persisted load order and diagnostics.
 
 Keep the verified disc, extracted executable and default translation unchanged.
 Prepare the selected package set before boot. Translate code patches ahead

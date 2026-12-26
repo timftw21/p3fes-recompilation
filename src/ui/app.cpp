@@ -190,6 +190,20 @@ void App::refresh_lists() {
         overlay_.toast(std::format("Could not read the memory cards | {}", e.what()));
     }
     std::lock_guard lock(mutex_);
+    // Older settings listed individual subfolders. Merge a complete selection
+    // at its original position without silently enabling unselected siblings.
+    auto& enabled = settings_.mods;
+    for (const auto& package : packages) {
+        if (package.parts.size() == 1 && package.parts.front().id == package.folder) continue;
+        const auto selected = [&](const auto& part) { return std::ranges::contains(enabled, part.id); };
+        if (!std::ranges::contains(enabled, package.folder) && !std::ranges::all_of(package.parts, selected)) continue;
+        const auto belongs = [&](const auto& id) {
+            return id == package.folder || std::ranges::contains(package.parts, id, &mods::Package::Part::id);
+        };
+        const auto first = std::ranges::find_if(enabled, belongs);
+        *first = package.folder;
+        enabled.erase(std::remove_if(first + 1, enabled.end(), belongs), enabled.end());
+    }
     packages_ = std::move(packages);
     monitors_ = std::move(monitors);
     audio_devices_ = std::move(devices);

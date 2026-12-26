@@ -5,6 +5,12 @@ version 3 or (at your option) any later version (LICENSE). DESIGN.txt section
 9 lists the dependencies. Each is pinned to an exact version and listed here
 with its licence.
 
+miniz 3.1.2
+  Pin:      https://github.com/richgel999/miniz/tree/3.1.2
+            commit 77d0dce8627735138c51770d1799a1ef48f2117d
+  Licence:  MIT (third_party/miniz/LICENSE, included in Setup as licenses/miniz.txt)
+  Used by:  p3fes and p3fes-tool to read ZIP mods.
+
 xxHash 0.8.3
   Pin:      https://github.com/Cyan4973/xxHash/tree/v0.8.3
   Licence:  BSD-2-Clause (third_party/xxhash/LICENSE, included in Setup as licenses/xxhash.txt)

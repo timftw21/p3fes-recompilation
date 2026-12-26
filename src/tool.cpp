@@ -85,7 +85,7 @@ commands:
                                              function number) and the hardware frontier by function, each with its
                                              binding status (knowledge/platform-bindings.tsv); --top is the length
                                              of the merged queue of next stops
-  mods       --dir <folder>                  check unpacked mod packages and list replacements in load order
+  mods       --dir <folder>                  check mod folders and ZIPs and list replacements in load order
   run        --headless [--seconds <n>] [--virtual-seconds <n>] [--frames <n>] [--trace-calls]
                                              run the generated code from the entry point on the native kernel and
                                              report how it ended (a named stop), with the threads, interrupt
@@ -103,7 +103,7 @@ commands:
              --card-seed <folder>            the scratch memory card's slot 1 starts with a copy of the save folders
                                              in <folder> (a copy of data/user/memcards/slot1): load a save headless
              --vu-usage                      count VU1 uploads, starts and resumes without executing microprograms
-             --mods <folder>                 enable unpacked packages in alphabetical folder order
+             --mods <folder>                 enable mod folders and ZIPs in alphabetical order
              --vu-census                     run every VIF1 transfer through the tool-only VU1 reference machine and
                                              list the microprograms that ran (knowledge/vu1_programs.md, "Checks")
              --vu-check                      ... and compare each vertex they kicked with the vertex shader's model:

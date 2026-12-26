@@ -60,6 +60,19 @@ bool volume_name(std::string_view name) {
     return name == "data" || name == "bgm" || name == "btl";
 }
 
+bool content_folder(std::string_view name) {
+    return volume_name(name) || name == "cheats" || name == "tblpatches" ||
+           name == "texture_override" || name == "replacements";
+}
+
+bool patch_file(std::string_view name) {
+    return name.ends_with(".pnach") || name.ends_with(".tbp") || name.ends_with(".tblpatch");
+}
+
+bool texture_file(std::string_view name) {
+    return name.ends_with(".dds") || name.ends_with(".png");
+}
+
 std::string package_name(const fs::path& xml, std::string fallback) {
     if (xml.empty() || fs::file_size(xml) > 1024 * 1024) return fallback;
     const auto bytes = read_file(xml);
@@ -73,33 +86,53 @@ std::string package_name(const fs::path& xml, std::string fallback) {
     return name;
 }
 
-// Accept both a built HostFS tree and a collection of unpacked packages. Archives
-// often contain a wrapper directory above Package.xml.
-void find_packages(const fs::path& root, const fs::path& dir, std::vector<Package>& found, int depth) {
+// A download can have several independent roots (for instance, UI and button
+// textures). Keep their relative paths for resolving files, with one owner.
+using Packages = std::map<std::string, Package>;
+
+void find_packages(const fs::path& root, const fs::path& dir, Packages& found, int depth, bool allow_zip) {
     if (depth > 8) return;
+    const auto include = [&](const fs::path& path, const fs::path& xml, bool zip) {
+        const auto id = relative_name(path, root);
+        const auto folder = id.substr(0, id.find('/'));
+        auto& group = found[folder];
+        if (group.parts.empty()) {
+            group.folder = folder;
+            group.name = package_name(xml, folder == "." ? "Loose files" : display(path.filename()));
+        } else if (group.parts.front().id != folder) {
+            group.name = folder;
+        }
+        group.parts.push_back({id, path, zip});
+    };
     fs::path xml;
     bool package = false;
-    std::vector<fs::path> children;
+    std::vector<fs::path> children, zips;
     std::error_code unreadable;
     for (const auto& item : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, unreadable)) {
         const auto name = file_name(item.path());
         if (name.empty() || name.starts_with('.') || linked(item)) continue;
         if (item.is_directory()) {
-            if (volume_name(name) || name == "cheats" || name == "tblpatches" || name == "texture_override" ||
-                name == "replacements") package = true;
+            if (content_folder(name)) package = true;
             else children.push_back(item.path());
         } else if (name == "package.xml") xml = item.path();
-        else if (name.ends_with(".pnach") || name.ends_with(".tbp") || name.ends_with(".tblpatch") ||
-                 ((name.ends_with(".dds") || name.ends_with(".png")) && texture_key(display(item.path().stem()))))
+        else if (allow_zip && name.ends_with(".zip") && item.is_regular_file()) zips.push_back(item.path());
+        else if (patch_file(name) || (texture_file(name) && texture_key(display(item.path().stem()))))
             package = true;
     }
     if (unreadable && depth == 0) fail("Cannot read {}", display(dir));
-    if (package || !xml.empty()) {
-        auto name = display(dir.filename());
-        found.push_back({relative_name(dir, root), package_name(xml, name), dir});
-        if (dir != root || !xml.empty()) return;
+    if (package || !xml.empty()) include(dir, xml, false);
+    for (const auto& zip : zips) include(zip, {}, true);
+    for (const auto& child : children) find_packages(root, child, found, depth + 1, allow_zip);
+}
+
+Packages scan(const fs::path& directory, bool allow_zip) {
+    Packages found;
+    if (fs::is_directory(directory)) {
+        const auto root = long_path(directory);
+        find_packages(root, root, found, 0, allow_zip);
+        for (auto& [_, package] : found) std::ranges::sort(package.parts, {}, &Package::Part::id);
     }
-    for (const auto& child : children) find_packages(root, child, found, depth + 1);
+    return found;
 }
 
 // Rebuild the volume's directory records against a positional view. All directories
@@ -205,11 +238,6 @@ struct Builder {
         }
     }
 
-    // Patches add up instead of replacing each other, and most share one file name.
-    void record_patch(const std::string& path, const Package& package) {
-        record(package.folder == "." ? path : package.folder + "/" + path, package);
-    }
-
     // Aemulus FLOW files import the original BF, other FLOW sources and MSG
     // includes. Work on a private copy, so imports see the previous mod's BF
     // and the compiler cannot overwrite a player's sources or original data.
@@ -266,12 +294,16 @@ struct Builder {
         if (!built) fail("No matching BF or BMD found for the script sources");
     }
 
-    void add(const Package& package) {
-        result.packages.push_back(package.folder);
+    bool add_files(const Package& package, const fs::path& directory, const std::string& id,
+                   const std::shared_ptr<setup::Staging>& staging = {}) {
         auto warn = [&](const std::string& message) { result.warnings.push_back(package.name + " | " + message); };
+        // Patches add up and often have the same basename in different subfolders.
+        const auto record_patch = [&](const std::string& path) {
+            record(id == "." ? path : id + "/" + path, package);
+        };
         std::map<std::string, fs::path> inputs, sources;
         size_t unknown_textures = 0;
-        for (auto it = fs::recursive_directory_iterator(package.path, fs::directory_options::skip_permission_denied);
+        for (auto it = fs::recursive_directory_iterator(directory, fs::directory_options::skip_permission_denied);
              it != fs::recursive_directory_iterator{}; ++it) {
             const bool unnamed = file_name(it->path()).empty();
             if (unnamed) warn("Skipped a file or folder whose name is not valid Unicode");
@@ -279,19 +311,18 @@ struct Builder {
                 it.disable_recursion_pending();
                 continue;
             }
-            const auto path = lower(relative_name(it->path(), package.path));
+            const auto path = lower(relative_name(it->path(), directory));
             const auto first = path.substr(0, path.find('/'));
             if (it->is_directory()) {
-                if (package.folder == "." && it.depth() == 0 && !volume_name(first) &&
-                    first != "cheats" && first != "tblpatches" && first != "texture_override" && first != "replacements")
-                    it.disable_recursion_pending();
+                // Other subdirectories were discovered as separate parts of this package.
+                if (it.depth() == 0 && !content_folder(first)) it.disable_recursion_pending();
                 continue;
             }
             if (!it->is_regular_file()) continue;
             if (path.ends_with(".pnach")) {
                 const auto stem = lower(display(it->path().stem()));
                 if (!stem.starts_with("094a82aaa")) inputs[path] = it->path();
-            } else if (path.ends_with(".dds") || path.ends_with(".png")) {
+            } else if (texture_file(path)) {
                 if (texture_key(display(it->path().stem()))) inputs[path] = it->path();
                 else if (first == "texture_override" || first == "replacements") ++unknown_textures;
             } else if (volume_name(first) && !path.ends_with(".flow") && !path.ends_with(".msg")) inputs[path] = it->path();
@@ -331,13 +362,13 @@ struct Builder {
                         ++result.conflicts;
                         warn(path + " | Writes different values to one address. The last one applies.");
                     }
-                    record_patch(path, package);
+                    record_patch(path);
                 } catch (const std::exception& e) {
                     warn(path + " | " + e.what());
                 }
                 continue;
             }
-            if (path.ends_with(".dds") || path.ends_with(".png")) {
+            if (texture_file(path)) {
                 const auto key = *texture_key(display(host.stem()));
                 try {
                     if (!result.textures) result.textures = std::make_shared<Textures>();
@@ -359,7 +390,10 @@ struct Builder {
             }
             std::shared_ptr<InputFile> file;
             try {
-                file = std::make_shared<InputFile>(host);
+                // The virtual disc can keep reading a replacement throughout play.
+                // Close its last handle before the staging directory is released.
+                if (staging) file.reset(new InputFile(host), [staging](InputFile* f) { delete f; });
+                else file = std::make_shared<InputFile>(host);
             } catch (const std::exception& e) {
                 warn(path + " | " + e.what());
                 continue;
@@ -393,13 +427,38 @@ struct Builder {
         for (const auto& path : patches) {
             try {
                 apply_table_patch(path, [this](const std::string& target) { return current(target); }, changes);
-                record_patch(relative_name(path, package.path), package);
+                record_patch(relative_name(path, directory));
             } catch (const std::exception& e) {
                 warn(display(path.filename()) + " | " + e.what());
             }
         }
         if (unknown_textures) warn(std::format("{} unrecognized texture filenames", unknown_textures));
-        if (inputs.empty() && sources.empty() && !unknown_textures) warn("No game files found");
+        return !inputs.empty() || !sources.empty() || unknown_textures;
+    }
+
+    void add(const Package& package) {
+        result.packages.push_back(package.folder);
+        const auto warnings = result.warnings.size();
+        bool any = false;
+        for (const auto& part : package.parts) {
+            try {
+                if (!part.zip) {
+                    any |= add_files(package, part.path, part.id);
+                    continue;
+                }
+                auto staging = std::make_shared<setup::Staging>(long_path(fs::temp_directory_path()));
+                unpack_zip(part.path, staging->path);
+                for (const auto& [_, group] : scan(staging->path, false)) {
+                    for (const auto& inner : group.parts) {
+                        const auto id = inner.id == "." ? part.id : part.id + "/" + inner.id;
+                        any |= add_files(package, inner.path, id, staging);
+                    }
+                }
+            } catch (const std::exception& e) {
+                result.warnings.push_back(part.id + " | " + e.what());
+            }
+        }
+        if (!any && result.warnings.size() == warnings) result.warnings.push_back(package.name + " | No game files found");
     }
 
     void build() {
@@ -424,6 +483,14 @@ struct Builder {
 };
 
 } // namespace
+
+bool mod_input(const fs::path& relative) {
+    const auto name = file_name(relative);
+    if (name == "package.xml" || patch_file(name) || texture_file(name)) return true;
+    for (const auto& part : relative.parent_path())
+        if (volume_name(file_name(part))) return true;
+    return false;
+}
 
 // The three calls to 0x00566b08 in 0x00198010 register prebuilt ROFS
 // directories. A mount reads the volume descriptor but never fetches its
@@ -459,33 +526,22 @@ void Result::mount(u8* ram) const {
 
 std::vector<Package> discover(const fs::path& directory) {
     std::vector<Package> packages;
-    if (fs::is_directory(directory)) {
-        const auto root = long_path(directory);
-        find_packages(root, root, packages, 0);
-    }
-    std::ranges::sort(packages, {}, &Package::folder);
+    for (auto& [_, package] : scan(directory, true)) packages.push_back(std::move(package));
     return packages;
 }
 
 Result load_packages(const fs::path& iso, const fs::path& directory, const std::vector<std::string>* selected) {
     if (selected && selected->empty()) return {};
-    const auto packages = discover(directory);
+    const auto packages = scan(directory, true);
     Builder builder(iso);
-    const auto add = [&](const Package& package) {
-        try {
-            builder.add(package);
-        } catch (const std::exception& e) {
-            builder.result.warnings.push_back(package.name + " | " + e.what());
-        }
-    };
     if (selected) {
         for (const auto& id : *selected) {
-            const auto it = std::ranges::find(packages, id, &Package::folder);
+            const auto it = packages.find(id);
             if (it == packages.end()) builder.result.warnings.push_back("Missing package " + id);
-            else add(*it);
+            else builder.add(it->second);
         }
     } else {
-        for (const auto& package : packages) add(package);
+        for (const auto& [_, package] : packages) builder.add(package);
         if (packages.empty()) fail("No packages in {}", display(directory));
     }
     builder.build();

@@ -30,8 +30,6 @@ float label_width() { return 10.0f * em(); }
 
 const ImVec4 kGood(0.47f, 0.82f, 0.55f, 1.0f), kBad(0.95f, 0.50f, 0.42f, 1.0f), kNotice(0.95f, 0.82f, 0.45f, 1.0f);
 
-constexpr int kCardsTab = 5;
-
 ImVec4 mix(const ImVec4& a, const ImVec4& b, float t) {
     return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
 }
@@ -566,12 +564,16 @@ void Overlay::draw_settings() {
         ImGuiTabItemFlags flags = 0;
     };
     static constexpr Tab kTabs[] = {
-        {"Display", 1, &Overlay::tab_display},   {"System", 2, &Overlay::tab_system},
-        {"Enhancements", 3, &Overlay::tab_enhancements}, {"Audio", 4, &Overlay::tab_audio},
-        {"Controls", 5, &Overlay::tab_controls}, {"Memory cards", 0, &Overlay::tab_cards},
-        {"Game files", 0, &Overlay::tab_files},  {"Advanced", 0, &Overlay::tab_advanced},
+        {"Game files", 0, &Overlay::tab_files},
+        {"Display", 1, &Overlay::tab_display},
+        {"System", 2, &Overlay::tab_system},
+        {"Enhancements", 3, &Overlay::tab_enhancements},
+        {"Audio", 4, &Overlay::tab_audio},
+        {"Controls", 5, &Overlay::tab_controls},
+        {"Memory cards", 0, &Overlay::tab_cards},
         {"Achievements", 0, &Overlay::tab_achievements, ImGuiTabItemFlags_Trailing},
-        {"Mods", 6, &Overlay::tab_mods, ImGuiTabItemFlags_Trailing}};
+        {"Mods", 6, &Overlay::tab_mods, ImGuiTabItemFlags_Trailing},
+        {"Advanced", 0, &Overlay::tab_advanced, ImGuiTabItemFlags_Trailing}};
 
     // The tabs' contents scroll in a region of their own above the footer, which stays at the bottom.
     const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2 + 1;
@@ -584,7 +586,7 @@ void Overlay::draw_settings() {
                 SecureZeroMemory(password_, sizeof(password_));
                 app_.cancel_rebind(); // its prompt is on the Controls tab
                 current_tab_ = i;
-                if (i == kCardsTab) app_.request_refresh_lists();
+                if (kTabs[i].body == &Overlay::tab_cards) app_.request_refresh_lists();
             }
             ImGui::BeginChild("content", ImVec2(0, -footer), ImGuiChildFlags_None, ImGuiWindowFlags_None);
             ImGui::Dummy(ImVec2(0, em() * 0.1f));
@@ -620,15 +622,15 @@ void Overlay::draw_settings() {
         ImGui::EndPopup();
     }
     ImGui::SameLine();
-    align_right({"Restart", "Quit", "Resume"}, right_edge);
+    align_right({"Resume", "Restart", "Quit"}, right_edge);
+    if (primary_button("Resume")) open = false;
+    tooltip("F1");
+    ImGui::SameLine();
     if (ImGui::Button("Restart")) ImGui::OpenPopup("Restart the game?");
     if (confirm("Restart the game?", "Progress since your last save will be lost.", "Restart")) app_.request_restart();
     ImGui::SameLine();
     if (ImGui::Button("Quit")) ImGui::OpenPopup("Quit the game?");
     if (confirm("Quit the game?", "Progress since your last save will be lost.", "Quit")) app_.request_quit();
-    ImGui::SameLine();
-    if (primary_button("Resume")) open = false;
-    tooltip("F1");
     ImGui::End();
     if (!(before == app_.settings())) app_.settings_changed();
     if (!open) app_.set_overlay_open(false);
@@ -638,21 +640,27 @@ void Overlay::tab_mods() {
     const auto& packages = app_.packages();
     const auto& active = app_.active_mods();
     auto& selected = app_.settings().mods;
-    section("Mod packages");
+    const auto mod_name = [](const mods::Package& package, bool selectable) {
+        const auto& label = package.folder == "." ? package.name : package.folder;
+        bool clicked = false;
+        if (selectable) clicked = ImGui::Selectable(label.c_str());
+        else ImGui::TextWrapped("%s", label.c_str());
+        if (label != package.name) tooltip(package.name.c_str());
+        return clicked;
+    };
     if (ImGui::Button("Open mods folder")) app_.request_mod_folder();
+    tooltip("Add ZIPs or mod folders here, then refresh.");
     ImGui::SameLine();
     if (ImGui::Button("Refresh")) app_.request_refresh_lists();
     if (!selected.empty()) {
         ImGui::SameLine();
         if (ImGui::Button("Disable all")) selected.clear();
     }
-    muted("Extract each mod into its own folder, then refresh. Save your game and restart to apply changes.");
-    muted("Only enable mods you trust. The first launch with a new set of code patches can take several minutes.");
-    if (selected != active.packages) ImGui::TextColored(kGood, "Changes pending restart");
+    if (selected != active.packages) ImGui::TextColored(kNotice, "Restart to apply changes");
     if (!selected.empty()) {
-        section("Load order");
-        muted("Lower entries take priority when two mods replace the same file.");
-        for (size_t i = 0; i < selected.size(); ++i) {
+        section("Priority");
+        // The loader applies the highest-priority mod last. Show it first.
+        for (size_t i = selected.size(); i-- > 0;) {
             const auto& id = selected[i];
             const auto pkg = std::ranges::find(packages, id, &mods::Package::folder);
             ImGui::PushID(id.c_str());
@@ -663,26 +671,26 @@ void Overlay::tab_mods() {
                 ImGui::BeginDisabled(disabled);
                 const bool pressed = ImGui::ArrowButton(label, dir);
                 ImGui::EndDisabled();
+                tooltip(dir == ImGuiDir_Up ? "Higher priority" : "Lower priority");
                 return pressed;
             };
-            const bool up = arrow("up", ImGuiDir_Up, i == 0);
-            const bool down = arrow("down", ImGuiDir_Down, i + 1 == selected.size());
+            const bool up = arrow("up", ImGuiDir_Up, i + 1 == selected.size());
+            const bool down = arrow("down", ImGuiDir_Down, i == 0);
             ImGui::SameLine();
             if (pkg == packages.end()) ImGui::TextColored(kBad, "Missing | %s", id.c_str());
-            else ImGui::TextWrapped("%s", pkg->name.c_str());
-            tooltip(id.c_str());
+            else mod_name(*pkg, false);
             ImGui::PopID();
             if (!enabled) {
                 selected.erase(selected.begin() + i);
                 break;
             }
             if (up || down) {
-                std::swap(selected[i], selected[up ? i - 1 : i + 1]);
+                std::swap(selected[i], selected[up ? i + 1 : i - 1]);
                 break;
             }
         }
     }
-    if (packages.empty()) muted("No packages found.");
+    if (packages.empty() && selected.empty()) muted("No mods found.");
     bool first = true;
     for (const auto& pkg : packages) {
         if (std::ranges::find(selected, pkg.folder) != selected.end()) continue;
@@ -692,13 +700,13 @@ void Overlay::tab_mods() {
         bool enabled = false;
         if (ImGui::Checkbox("##on", &enabled)) selected.push_back(pkg.folder);
         ImGui::SameLine();
-        if (ImGui::Selectable(pkg.name.c_str()) && !enabled) selected.push_back(pkg.folder);
-        tooltip(pkg.folder.c_str());
+        if (mod_name(pkg, true) && !enabled) selected.push_back(pkg.folder);
         ImGui::PopID();
     }
-    if (!active.packages.empty() || !active.warnings.empty()) {
+    if (active.conflicts || !active.warnings.empty()) {
         section("Current session");
-        text(std::format("{} replacements | {} conflicts", active.files.size(), active.conflicts));
+        if (active.conflicts)
+            ImGui::TextColored(kNotice, "%u conflict%s", active.conflicts, active.conflicts == 1 ? "" : "s");
         for (const auto& message : active.warnings) ImGui::TextWrapped("%s", message.c_str());
     }
 }

@@ -37,7 +37,7 @@ public:
     bool restarting() const { return restart_stage() != RestartStage::None; }
     void select_tab(int index) {
         selected_tab_.store(index);
-    } // the next frame shows this tab (0 display ... 9 mods)
+    } // the next frame shows this tab (0 Game files ... 9 Advanced)
     // A short message at the top of the window for a few seconds. Any thread.
     void toast(const std::string& text);
     // Something is on screen that needs frames of its own whenever the game shows none (the boot, a load, a stop).

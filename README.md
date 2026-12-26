@@ -157,6 +157,7 @@ New Moon runs the blank part of startup at full speed on both launch and restart
 
 Save your progress before choosing **Restart**. An animated indicator stays on screen until the first new game frame. If code mods need compiling, the restart screen shows their build progress.
 
+- **Game files** shows what is installed.
 - **Display** lets you choose the window mode, monitor and vertical sync. Drag the edge of the window to resize it. The game uses 4:3 by default. Vertical sync limits higher frame rates to the current display's refresh rate.
 - **System:** the console's system configuration: the time zone (taken from your computer by default) and the date format.
 - Under **Enhancements**, turn off **Original** to change resolution, widescreen, frame rate, texture filtering or anti-aliasing. Turning **Original** back on keeps your choices for later.
@@ -167,10 +168,9 @@ Save your progress before choosing **Restart**. An animated indicator stays on s
 - **Audio:** volume and the output device.
 - **Controls:** rebind keys, controller buttons and triggers, show PlayStation labels or positions, rumble strength and the stick dead zone.
 - **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves and whole cards, or delete saves. An import asks before it replaces a save.
-- **Game files:** what is installed.
-- Under **Mods**, enable unpacked packages, set their load order and review any problems. See [Using mods](#using-mods).
-- **Advanced:** frame pacing details, capture buttons and an achievement notification preview. You can try the badge and sound without signing in.
 - Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab lists badges in the website's display order and shows your progress and points. Each unlock plays a short chime as the full-color badge fades in at the top right. The chime follows the volume setting under **Audio**.
+- Under **Mods**, enable mod folders and ZIPs, set their load order and review any problems. See [Using mods](#using-mods).
+- **Advanced** shows frame pacing details, capture buttons and an achievement notification preview. You can try the badge and sound without signing in.
 
 RetroAchievements is optional. [Recompilations support casual mode only](https://docs.retroachievements.org/general/recomps-and-decomps). Hardcore mode and leaderboards are disabled. Signing in shares your game activity with RetroAchievements. If the connection drops, keep the game open and stay signed in until pending unlocks sync.
 
@@ -181,14 +181,16 @@ Navigate settings by keyboard, mouse or controller. Use the keyboard to enter yo
 ## Using mods
 
 1. Download a mod for [Persona 3 FES (US) on GameBanana](https://gamebanana.com/games/8502). Use mods you trust and back up your saves before changing gameplay.
-2. Open **F1 → Mods → Open mods folder**. Extract each download into its own folder. Keep the internal paths intact. For example, a font replacement might live at `mods\My Font\DATA\FONT\FONT0.FNT`. For a download with several alternative versions, install just the one you want.
-3. Click **Refresh**, check the packages to enable and use the arrows to set their order. The last package takes priority when two replace the same file. Save your game and choose **Restart**. The Mods tab lists any problems with the current session.
+2. Open **F1 → Mods → Open mods folder**. Copy the ZIP straight into `mods` or put the unpacked mod in its own folder. Keep the internal paths intact. For example, a font replacement can be `mods\My Font.zip` with `DATA\FONT\FONT0.FNT` inside it, or `mods\My Font\DATA\FONT\FONT0.FNT`.
+3. Click **Refresh**. Each top-level folder or ZIP has one checkbox for all its contents. Enable the mods you want and use the arrows to set their priority. If two mods replace the same file, the one higher on the list wins. Save your game and choose **Restart**.
+
+New Moon reads standard unencrypted ZIPs and unpacks enabled ones into temporary storage. If a download contains several alternative versions, extract just the version you want into its own folder and keep the ZIP outside `mods`.
 
 All mods start disabled. **Disable all** and restart to return to the original files. New Moon stores the list in your settings and leaves your ISO unchanged.
 
-Check **Current session** after restarting. A warning can mean that only part of a mod loaded. Disable the affected mod before playing if a required file or script is missing.
+If a mod has conflicts or warnings, they appear under **Current session** after restarting. Disable the affected mod before playing if a required file or script is missing.
 
-- **Game files** can come from unpacked Aemulus packages or a built HostFS folder containing `DATA`, `BTL` or `BGM`. Loose replacements can also target files inside Atlus archives and textures inside SPR sprites. New Moon applies Aemulus table patches to the version of each table loaded so far. Files that introduce entirely new disc paths are skipped and listed in the Mods tab.
+- **Game files** can come from Aemulus packages or a built HostFS folder containing `DATA`, `BTL` or `BGM`. Loose replacements can also target files inside Atlus archives and textures inside SPR sprites. New Moon applies Aemulus table patches to the version of each table loaded so far. Files that introduce entirely new disc paths are skipped and listed in the Mods tab.
 - **Texture packs** can use the original PCSX2 hash filenames. Put the DDS or PNG files under `texture_override` or `replacements` inside your mod. Use whole-number multiples of the original dimensions. New Moon matches the base texture and palette. Higher internal resolutions show more detail.
 - **Code patches** use the US game's `94A82AAA` PNACH files. Keep them in the package's `cheats` folder. The first start with a new combination can take several minutes while New Moon compiles a separate game module. Future starts reuse it. Supported formats include EE byte, short, word, double and byte-string writes, extended writes 0–2 and D/E comparisons on data. All labelled groups in a file are applied, so keep only the ones you want. Conditional instruction changes and emulator plugins are unsupported. Disable incompatible patches if the game fails to start or behaves unexpectedly.
 - **Script sources** need [Atlus Script Tools](https://github.com/tge-was-taken/Atlus-Script-Tools/releases/tag/v1.0-1c557a092dd7610829b7215be0f0f5101acf1d72). Put `AtlusScriptCompiler.exe` and its supporting files in `tools\AtlusScriptCompiler` next to the game, or set `P3FES_SCRIPT_COMPILER` to the executable's full path. Mods that add script commands may also need [Aemulus's FES function definitions](https://github.com/TekkaGB/AemulusModManager/blob/master/Libraries/Persona3FES/Modules/Common/Functions.json) in the compiler's matching `Libraries` folder. Precompiled `.bf` and `.bmd` replacements work on their own.
@@ -254,7 +256,7 @@ See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/README.md) and [THI
 | --- | --- |
 | `selftest`, `verify`, `extract`, `census`, `inspect` | Check the tools, verify the disc, unpack and index it, and inspect the executable |
 | `recompile --stage all` | Translate the game's code into `data\local\generated\`. `Build.cmd` then compiles it into the tools and the game |
-| `mods --dir <folder>` | Check unpacked packages, list their replacements and conflicts, and check whether their code patches translate |
+| `mods --dir <folder>` | Check mod folders and ZIPs, list their replacements and conflicts, and check whether their code patches translate |
 | `run --headless --mods <folder> --frames 1800` | Boot the selected folder's packages in alphabetical order, compiling code changes first if necessary. Runs without `--mods` ignore player settings |
 | `run --headless` | Run the translated game offscreen and report how it ended. `--frames N`, `--screenshots 1,100,last`, `--input <script>` and `--audio-capture <file.wav>` stop, picture, drive and record it |
 | `run --headless --fps 120 --ticks 1200 --frame-audit 1100 --check-timing` | Compare [task timing and motion](knowledge/frame_rate.md) against an original-rate run. Use `--no-render` for quick checks. Input scripts count original ticks at every rate. |

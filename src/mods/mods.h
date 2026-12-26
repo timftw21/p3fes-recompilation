@@ -12,11 +12,16 @@ namespace p3fes::mods {
 
 struct Textures;
 
-// A package is identified by its directory relative to the player's mods folder.
-// Only names found by discover() are ever opened, including for hand-edited settings.
+// One load-order entry per top-level folder or ZIP. Only paths returned by
+// discovery are opened, including for hand-edited settings.
 struct Package {
+    struct Part {
+        std::string id;
+        fs::path path;
+        bool zip;
+    };
     std::string folder, name;
-    fs::path path;
+    std::vector<Part> parts;
 };
 
 struct Result {
