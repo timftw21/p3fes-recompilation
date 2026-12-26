@@ -8,13 +8,16 @@
 #include <initializer_list>
 #include <iterator>
 #include <numbers>
+#include <utility>
 
 #include <SDL3/SDL.h>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "install/disc.h"
 #include "system/console_clock.h"
 #include "ui/app.h"
+#include "ui/app_icon.h"
 
 namespace p3fes::ui {
 
@@ -221,8 +224,9 @@ void Overlay::toast(const std::string& message) {
 
 bool Overlay::wants_frames() const {
     const auto now = SDL_GetTicks();
+    // Keep one last frame after expiry to clear the notification even when the game's picture is still.
     return restarting() || open_.load() || stop_visible_.load() || now < toast_until_ms_.load() ||
-           now < achievement_until_ms_.load() || app_.achievements().has_notice();
+           achievement_until_ms_.load() != 0 || app_.achievements().has_notice();
 }
 
 void Overlay::shutdown() {
@@ -282,21 +286,25 @@ void Overlay::render(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11R
 
 // Reserve the same space while a badge loads so the text and scroll position stay put.
 void Overlay::draw_badge(const std::string& url, bool priority) {
-    if (url.empty()) return;
     const float side = badge_size();
     const ImVec2 size(side, side);
     if (ImGui::IsRectVisible(size)) {
         auto& view = badges_[url];
         if (!view) {
-            if (auto image = app_.achievements().take_badge(url, priority))
+            if (url.empty()) {
+                // The preview has no remote artwork. Keep its texture separate from the smaller title bar icon.
+                constexpr u32 pixels = 128;
+                view = host_.texture(pixels, pixels, app_icon_rgba(pixels));
+            } else if (auto image = app_.achievements().take_badge(url, priority)) {
                 view = host_.texture(image->width, image->height, image->rgba);
+            }
         }
         ImDrawList* draw = ImGui::GetWindowDrawList();
         const ImVec2 at = ImGui::GetCursorScreenPos(), end(at.x + side, at.y + side);
         const float radius = std::round(side * 0.08f);
         if (view) {
             draw->AddImageRounded(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(view.Get())), at, end,
-                                  ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, radius);
+                                  ImVec2(0, 0), ImVec2(1, 1), ImGui::GetColorU32(IM_COL32_WHITE), radius);
         } else {
             draw->AddRectFilled(at, end, ImGui::GetColorU32(ImGuiCol_FrameBg), radius);
             const ImVec2 center(at.x + side * 0.5f, at.y + side * 0.5f);
@@ -314,21 +322,37 @@ void Overlay::draw_badge(const std::string& url, bool priority) {
 }
 
 void Overlay::draw_achievement() {
-    const auto now = SDL_GetTicks();
-    if (now >= achievement_until_ms_.load()) {
-        if (!app_.achievements().next_notice(notice_)) return;
-        achievement_until_ms_ = now + 5500;
+    constexpr u64 duration_ms = 5500, fade_ms = 300;
+    const u64 now = SDL_GetTicks();
+    u64 until = achievement_until_ms_.load();
+    if (now >= until) {
+        if (std::exchange(preview_achievement_, false)) {
+            notice_ = {"Achievement unlocked  |  0 points", "Sound Check",
+                       "This is a preview. Your progress is unchanged.", {}, true};
+        } else if (!app_.achievements().next_notice(notice_)) {
+            if (until) achievement_until_ms_ = 0;
+            return;
+        }
+        until = now + duration_ms;
+        achievement_until_ms_ = until;
+        if (notice_.unlock) app_.audio().play_unlock_sound();
     }
+    const u64 remaining = until - now;
+    const float t = static_cast<float>(std::min({remaining, duration_ms - remaining, fade_ms})) / fade_ms;
+    const float alpha = ImGui::GetStyle().Alpha * t * t * (3.0f - 2.0f * t);
     const auto display = ImGui::GetIO().DisplaySize;
     ImGui::SetNextWindowPos(ImVec2(display.x - em(), em()), ImGuiCond_Always, ImVec2(1, 0));
-    const float width = 23.0f * em() + (notice_.badge_url.empty() ? 0.0f : badge_size() + 0.75f * em());
+    const float width = 23.0f * em() + (notice_.unlock ? badge_size() + 0.75f * em() : 0.0f);
     ImGui::SetNextWindowSize(ImVec2(std::min(width, display.x * 0.9f), 0));
-    ImGui::SetNextWindowBgAlpha(0.96f);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    ImGui::SetNextWindowBgAlpha(0.96f * alpha);
     ImGui::PushStyleColor(ImGuiCol_Border, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
     ImGui::Begin("##achievement", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings);
-    draw_badge(notice_.badge_url, true);
+    // Keep the notification above Settings without taking keyboard or controller focus.
+    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+    if (notice_.unlock) draw_badge(notice_.badge_url, true);
     ImGui::BeginGroup();
     ImGui::PushTextWrapPos(0);
     ImGui::TextColored(kNotice, "%s", notice_.heading.c_str());
@@ -341,6 +365,7 @@ void Overlay::draw_achievement() {
     ImGui::EndGroup();
     ImGui::End();
     ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
 }
 
 void Overlay::draw_toast() {
@@ -1061,6 +1086,10 @@ void Overlay::tab_advanced() {
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("F3");
+    ImGui::BeginDisabled(achievement_until_ms_.load() != 0 || app_.achievements().has_notice());
+    if (ImGui::Button("Preview achievement notification")) preview_achievement_ = true;
+    ImGui::EndDisabled();
+    tooltip("Shows a sample badge and plays the unlock sound without changing your progress.");
 
     section("Captures");
     if (ImGui::Button("Capture frame (F9)")) app_.captures().request_frame();

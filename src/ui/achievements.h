@@ -31,6 +31,7 @@ public:
     struct Notice {
         std::string heading, title, detail;
         std::string badge_url{};
+        bool unlock = false;
     };
     struct Badge {
         u32 width, height;

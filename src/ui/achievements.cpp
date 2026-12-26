@@ -17,6 +17,7 @@
 #include <wincrypt.h>
 
 #include <rc_client.h>
+#include <rc_client_internal.h>
 #include <rc_consoles.h>
 
 #define STBI_ONLY_PNG
@@ -136,6 +137,31 @@ std::string badge_url(const rc_client_achievement_t& achievement, bool earned) {
     const int state = earned ? RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED : RC_CLIENT_ACHIEVEMENT_STATE_ACTIVE;
     if (rc_client_achievement_get_image_url(&achievement, state, url, sizeof(url)) != RC_OK) return {};
     return url;
+}
+
+// The server sends each set in website display order. rcheevos 12.5 groups all public lists
+// by state, so copy the original arrays while the caller holds the runtime lock.
+std::shared_ptr<Achievements::Game> game_snapshot(const rc_client_t* client) {
+    const auto* info = client->game;
+    if (!info) return {};
+    auto game = std::make_shared<Achievements::Game>();
+    game->title = info->public_.title;
+    for (const auto* set = info->subsets; set; set = set->next) {
+        if (!set->active) continue;
+        for (u32 i = 0; i < set->public_.num_achievements; ++i) {
+            const auto& a = set->achievements[i].public_;
+            if (!(a.category & RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE)) continue;
+            const bool earned = a.state == RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED;
+            game->entries.push_back({a.title, a.description, a.points, earned,
+                                     a.state == RC_CLIENT_ACHIEVEMENT_STATE_DISABLED, badge_url(a, earned)});
+            game->total_points += a.points;
+            if (earned) {
+                ++game->earned;
+                game->points += a.points;
+            }
+        }
+    }
+    return game;
 }
 
 std::unique_ptr<Achievements::Badge> decode_badge(std::span<const u8> png) {
@@ -477,29 +503,8 @@ struct Achievements::Impl {
     void refresh(bool initial) {
         enqueue([this, initial] {
             std::lock_guard lock(runtime);
-            const auto* info = rc_client_get_game_info(client);
-            if (!info) return;
-            auto game = std::make_shared<Game>();
-            game->title = info->title;
-            auto* list = rc_client_create_achievement_list(client, RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE,
-                                                           RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_LOCK_STATE);
-            if (list) {
-                for (u32 i = 0; i < list->num_buckets; ++i) {
-                    const auto& bucket = list->buckets[i];
-                    for (u32 j = 0; j < bucket.num_achievements; ++j) {
-                        const auto& a = *bucket.achievements[j];
-                        const bool earned = a.state == RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED;
-                        game->entries.push_back({a.title, a.description, a.points, earned,
-                                                a.state == RC_CLIENT_ACHIEVEMENT_STATE_DISABLED, badge_url(a, earned)});
-                        game->total_points += a.points;
-                        if (earned) {
-                            ++game->earned;
-                            game->points += a.points;
-                        }
-                    }
-                }
-                rc_client_destroy_achievement_list(list);
-            }
+            const auto game = game_snapshot(client);
+            if (!game) return;
             {
                 std::lock_guard guard(view);
                 if (status.phase == Phase::SigningOut) return;
@@ -518,7 +523,7 @@ struct Achievements::Impl {
         case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED: {
             const auto& a = *event->achievement;
             app.notify({std::format("Achievement unlocked  |  {} points", a.points), a.title, a.description,
-                        badge_url(a, true)});
+                        badge_url(a, true), true});
             app.refresh(false);
             break;
         }

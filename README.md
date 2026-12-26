@@ -169,8 +169,8 @@ Save your progress before choosing **Restart**. An animated indicator stays on s
 - **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves and whole cards, or delete saves. An import asks before it replaces a save.
 - **Game files:** what is installed.
 - Under **Mods**, enable unpacked packages, set their load order and review any problems. See [Using mods](#using-mods).
-- **Advanced:** frame pacing details and the capture buttons.
-- Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab shows locked and earned badges, progress and points. Each unlock shows its full-color badge in the top right during play.
+- **Advanced:** frame pacing details, capture buttons and an achievement notification preview. You can try the badge and sound without signing in.
+- Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab lists badges in the website's display order and shows your progress and points. Each unlock plays a short chime as the full-color badge fades in at the top right. The chime follows the volume setting under **Audio**.
 
 RetroAchievements is optional. [Recompilations support casual mode only](https://docs.retroachievements.org/general/recomps-and-decomps). Hardcore mode and leaderboards are disabled. Signing in shares your game activity with RetroAchievements. If the connection drops, keep the game open and stay signed in until pending unlocks sync.
 

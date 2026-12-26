@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include <windows.h>
+
 #include <SDL3/SDL.h>
 
 #include "system/audio_source.h"
@@ -21,6 +23,22 @@ SDL_AudioDeviceID find_device(const std::string& name) {
         if (const char* n = SDL_GetAudioDeviceName(list[i]); n && name == n) id = list[i];
     SDL_free(list);
     return id;
+}
+
+// Decode the embedded WAV on the main thread. A missing chime must not prevent game audio.
+u8* load_unlock_sound(const SDL_AudioSpec& output, int& bytes) {
+    const auto resource = FindResourceW(nullptr, L"ACHIEVEMENT_UNLOCK", MAKEINTRESOURCEW(10)); // RT_RCDATA
+    const auto handle = resource ? LoadResource(nullptr, resource) : nullptr;
+    if (!handle) return nullptr;
+    auto* input = SDL_IOFromConstMem(LockResource(handle), SizeofResource(nullptr, resource));
+    SDL_AudioSpec spec{};
+    u8* samples = nullptr;
+    u32 size = 0;
+    if (!input || !SDL_LoadWAV_IO(input, true, &spec, &samples, &size)) return nullptr;
+    u8* converted = nullptr;
+    SDL_ConvertAudioSamples(&spec, samples, static_cast<int>(size), &output, &converted, &bytes);
+    SDL_free(samples);
+    return converted;
 }
 
 } // namespace
@@ -43,6 +61,9 @@ bool AudioOutput::open(const std::string& device, std::string& error) {
         return false;
     }
     SDL_PauseAudioStreamDevice(stream_); // started paused: the first resume starts the game's sound
+    unlock_sound_ = load_unlock_sound(spec, unlock_bytes_);
+    unlock_offset_ = unlock_bytes_;
+    unlock_requested_.store(false, std::memory_order_relaxed);
     return true;
 }
 
@@ -54,6 +75,8 @@ void AudioOutput::close() {
     if (stream_) {
         SDL_DestroyAudioStream(stream_); // also closes the device it opened
         stream_ = nullptr;
+        SDL_free(unlock_sound_);
+        unlock_sound_ = nullptr;
     }
 }
 
@@ -87,16 +110,23 @@ void AudioOutput::on_need(void* self, SDL_AudioStream* stream, int additional, i
 
 void AudioOutput::fill(SDL_AudioStream* stream, int frames) {
     constexpr int channels = 2;
+    const int bytes = frames * static_cast<int>(sizeof(float)) * channels;
     const bool connected = system::audio_source_connected();
     system::pull_audio(buffer_, frames);
+    const float gain = volume_.load(std::memory_order_relaxed);
     if (connected) {
-        const float gain = volume_.load(std::memory_order_relaxed);
         for (int i = 0; i < frames * channels; ++i) buffer_[i] *= gain;
         pulled_.fetch_add(static_cast<u64>(frames), std::memory_order_relaxed);
     } else {
         silent_.fetch_add(static_cast<u64>(frames), std::memory_order_relaxed);
     }
-    SDL_PutAudioStreamData(stream, buffer_, frames * static_cast<int>(sizeof(float)) * channels);
+    if (unlock_requested_.exchange(false, std::memory_order_relaxed)) unlock_offset_ = 0;
+    if (unlock_sound_ && unlock_offset_ < unlock_bytes_) {
+        const int n = std::min(bytes, unlock_bytes_ - unlock_offset_);
+        SDL_MixAudio(reinterpret_cast<u8*>(buffer_), unlock_sound_ + unlock_offset_, SDL_AUDIO_F32, n, gain);
+        unlock_offset_ += n;
+    }
+    SDL_PutAudioStreamData(stream, buffer_, bytes);
 }
 
 } // namespace p3fes::ui

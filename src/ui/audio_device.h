@@ -1,7 +1,7 @@
 #pragma once
 // The audio output (DESIGN.txt section 5 and 10): one SDL3 audio stream at 48 kHz, stereo, 32-bit float, fed by the
-// pull function the native mixer connects with system::set_audio_source() (src/system/audio_source.h); until it does
-// the device plays silence. SDL calls for at most 1,024 frames at a time on its audio thread.
+// pull function the native mixer connects with system::set_audio_source() (src/system/audio_source.h).
+// The audio thread adds the UI chime to the same output in blocks of at most 1,024 frames.
 
 #include <atomic>
 #include <string>
@@ -33,6 +33,7 @@ public:
 
     void set_volume(float volume) { volume_.store(volume); }
     void set_paused(bool paused);
+    void play_unlock_sound() { unlock_requested_.store(true, std::memory_order_relaxed); }
     static std::vector<std::string> devices();
     u64 frames_pulled() const { return pulled_.load(); }
     u64 frames_silent() const { return silent_.load(); }
@@ -44,6 +45,9 @@ private:
     std::string name_, requested_;
     unsigned device_ = 0; // the SDL_AudioDeviceID opened
     std::atomic<float> volume_{1.0f};
+    std::atomic<bool> unlock_requested_{false};
+    u8* unlock_sound_ = nullptr; // converted to the stream format before playback starts
+    int unlock_bytes_ = 0, unlock_offset_ = 0;
     float buffer_[1024 * 2];
     std::atomic<u64> pulled_{0}, silent_{0};
 };

@@ -476,7 +476,8 @@ if(WIN32)
     else()
         target_precompile_headers(p3fes PRIVATE ${P3FES_HOST_HEADERS})
     endif()
-    target_include_directories(p3fes PRIVATE ${P3FES_UI_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/sdl3/include ${CMAKE_SOURCE_DIR}/third_party/stb)
+    target_include_directories(p3fes PRIVATE ${P3FES_UI_SHADER_DIR} ${CMAKE_SOURCE_DIR}/third_party/sdl3/include
+        ${CMAKE_SOURCE_DIR}/third_party/stb ${RC_DIR}/src)
     target_link_libraries(p3fes PRIVATE p3fes_core p3fes_imgui p3fes_rcheevos winhttp crypt32 shell32
         ${CMAKE_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib)
     target_compile_options(p3fes PRIVATE ${P3FES_WARNINGS})
@@ -513,7 +514,9 @@ if(WIN32)
     # window and the taskbar.
     enable_language(RC)
     target_sources(p3fes PRIVATE resources/p3fes.rc)
-    set_property(SOURCE resources/p3fes.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/resources/p3fes.ico") # the resource compiler's scan misses it
+    # The resource compiler's dependency scan misses the files named inside the script.
+    set_property(SOURCE resources/p3fes.rc APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_SOURCE_DIR}/resources/p3fes.ico" "${CMAKE_SOURCE_DIR}/resources/achievement-unlock.wav")
     if(P3FES_PACKAGE)
         include(src/setup/package.cmake)
     endif()

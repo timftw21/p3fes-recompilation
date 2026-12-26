@@ -82,6 +82,7 @@ private:
     std::string toast_;
     std::atomic<unsigned long long> toast_until_ms_{0};
     std::atomic<unsigned long long> achievement_until_ms_{0};
+    bool preview_achievement_ = false;
     Achievements::Notice notice_;
     std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>> badges_;
     std::atomic<bool> typing_{false};

@@ -1,1 +1,5 @@
 1 ICON "p3fes.ico"
+
+#ifdef p3fes_EXPORTS
+ACHIEVEMENT_UNLOCK RCDATA "achievement-unlock.wav"
+#endif
