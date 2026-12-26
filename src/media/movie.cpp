@@ -2,6 +2,8 @@
 
 #include "media/movie.h"
 
+#include <immintrin.h>
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -70,7 +72,33 @@ void yuv420_to_rgba(const u8* y, int y_stride, const u8* u, int u_stride, const 
         const u8* ur = u + ptrdiff_t(row / 2) * u_stride;
         const u8* vr = v + ptrdiff_t(row / 2) * v_stride;
         u8* out = rgba + size_t(row) * width * 4;
-        for (u32 col = 0; col < width; ++col) {
+        u32 col = 0;
+        // Eight luma samples share four chroma pairs. Keep signed products separate through the
+        // six-bit shifts, including negative chroma, before rounding and packing RGBA.
+        for (; col + 8 <= width; col += 8, out += 32) {
+            const auto chroma = [](const u8* p) {
+                const __m128i c = _mm_loadu_si32(p);
+                return _mm256_cvtepi8_epi32(_mm_xor_si128(_mm_unpacklo_epi8(c, c), _mm_set1_epi8(-128)));
+            };
+            const auto product = [](__m256i x, int coefficient) {
+                return _mm256_srai_epi32(_mm256_mullo_epi32(x, _mm256_set1_epi32(coefficient)), 6);
+            };
+            const __m128i y8 = _mm_subs_epu8(_mm_loadu_si64(yr + col), _mm_set1_epi8(16));
+            const __m256i yy = _mm256_add_epi32(product(_mm256_cvtepu8_epi32(y8), 0x95), _mm256_set1_epi32(1));
+            const __m256i cb = chroma(ur + col / 2), cr = chroma(vr + col / 2);
+            const auto channel = [&](__m256i delta) {
+                const __m256i value = _mm256_srai_epi32(_mm256_add_epi32(yy, delta), 1);
+                return _mm256_min_epi32(_mm256_max_epi32(value, _mm256_setzero_si256()), _mm256_set1_epi32(255));
+            };
+            const __m256i red = channel(product(cr, 0xCC));
+            const __m256i green = channel(_mm256_sub_epi32(_mm256_setzero_si256(),
+                                                           _mm256_add_epi32(product(cb, 0x32), product(cr, 0x68))));
+            const __m256i blue = channel(product(cb, 0x102));
+            const __m256i rg = _mm256_or_si256(red, _mm256_slli_epi32(green, 8));
+            const __m256i ba = _mm256_or_si256(_mm256_slli_epi32(blue, 16), _mm256_set1_epi32(INT32_MIN));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_or_si256(rg, ba));
+        }
+        for (; col < width; ++col) {
             const int yy = (0x95 * std::max(0, int(yr[col]) - 16)) >> 6;
             const int cb = int(ur[col / 2]) - 128, cr = int(vr[col / 2]) - 128;
             out[0] = clamp8((yy + ((0xCC * cr) >> 6) + 1) >> 1);

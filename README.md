@@ -84,7 +84,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - Testing the rest of both campaigns.
 - The rest of the renderer, including remaining VU1 effects and native geometry.
 - Visual and audio comparisons against real-hardware footage across the game.
-- Performance across the game, toward the 360 fps benchmark target (2.778 ms a frame). The two benchmarked 3D scenes, the dormitory at night and the school lobby, take 1.5 and 2.7 ms on the reference machine.
+- Performance in battles and deeper Tartarus floors. [All five benchmark scenes](knowledge/README.md#360-hz-benchmarks-2026-12-26) met the 360 fps target at 1× on the reference machine. The school lobby was the slowest at 524–525 fps.
 - Checking higher frame rates and widescreen in more scenes, including battles. See [frame timing and coverage](knowledge/frame_rate.md).
 - Linux through Proton, later. Windows comes first.
 

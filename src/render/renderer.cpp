@@ -48,6 +48,7 @@
 #include "gs_vs_main.h"
 #include "vu1_Mesh.h"
 #include "vu1_MeshSkin.h"
+#include "vu1_Project.h"
 #include "vu1_MeshParallel.h"
 #include "vu1_MeshParallelSkin.h"
 #include "vu1_TransformUV.h"
@@ -179,13 +180,14 @@ struct GpuVertex {
 };
 static_assert(sizeof(GpuVertex) == 64);
 
-// The vertex buffers of one cached mesh (Cmd::DrawCached): the mesh as DrawMesh expands it (each triangle's vertices in the
-// order D3D takes flat attributes from, with the normal), made once and never written again.
+// Immutable buffers of one cached mesh. Both UV sets and the skin stream share the same index order.
 struct MeshBuffers {
     std::weak_ptr<const graphics::CachedMesh> owner; // the buffers go when the mesh does
     ComPtr<ID3D11Buffer> vertices[2];                // the mesh's coordinates; the second coordinate set in place of them
     ComPtr<ID3D11Buffer> skin;                       // stream 1 of a skinned draw
-    u32 count = 0;                                   // vertices (whole triangles)
+    ComPtr<ID3D11Buffer> indices;                    // absent for a mesh with no shared vertices
+    u32 count = 0;                                   // triangle corners
+    u32 vertex_count = 0;                            // distinct input vertices
     u64 bytes = 0;
     u64 last_used = 0; // the number of the last list that drew the mesh
 };
@@ -245,7 +247,16 @@ struct Renderer::Impl {
 
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11DeviceContext3> offscreen_ctx;
+    std::array<HANDLE, 4> completed{};
+    size_t submission = 0;
     ComPtr<ID3D11VertexShader> vs_main, vs_full, vs_mesh[std::size(mesh_code)];
+    ComPtr<ID3D11VertexShader> vs_project;
+    ComPtr<ID3D11GeometryShader> stream_mesh;
+    ComPtr<ID3D11InputLayout> projected_layout;
+    ComPtr<ID3D11Buffer> transformed;
+    static constexpr UINT kTransformedStride = 14 * sizeof(float);
+    UINT transformed_capacity = 0;
     ComPtr<ID3D11PixelShader> ps_main, ps_main_scaled, ps_present; // ps_main_scaled: above 1x (R-SCALE)
     ComPtr<ID3D11PixelShader> ps_anisotropic, ps_msaa, ps_msaa_scaled;
     ComPtr<ID3D11ComputeShader> cs_resolve, cs_fxaa, cs_target_view;
@@ -269,6 +280,9 @@ struct Renderer::Impl {
     static constexpr u64 kMeshBufferLimit = 256ull << 20;
     std::vector<GpuVertex> mesh_scratch;
     std::vector<graphics::SkinVertex> skin_scratch;
+    std::vector<u32> mesh_order;
+    std::vector<u16> mesh_indices;
+    std::array<u16, 65536> mesh_remap{};
     ID3D11Buffer* bound_vertex_buffer = nullptr; // what stream 0 holds during a list
     const float* bones_bound = nullptr;
     u32 bones_bound_count = 0;
@@ -396,7 +410,22 @@ struct Renderer::Impl {
     };
     std::deque<Timing> timings;
 
-    ~Impl() { shutdown(); }
+    bool wait_for_gpu(HANDLE event) const {
+        for (;;) {
+            const DWORD status = WaitForSingleObject(event, 100);
+            if (status != WAIT_TIMEOUT) return status == WAIT_OBJECT_0;
+            if (FAILED(dev->GetDeviceRemovedReason())) return false;
+        }
+    }
+
+    ~Impl() {
+        shutdown();
+        for (HANDLE event : completed) {
+            if (!event) continue;
+            wait_for_gpu(event);
+            CloseHandle(event);
+        }
+    }
 
     void shutdown() {
         {
@@ -530,6 +559,15 @@ struct Renderer::Impl {
                               info.adapter);
             return false;
         }
+        if (!options.sink && options.threaded && SUCCEEDED(ctx.As(&offscreen_ctx))) {
+            for (HANDLE& event : completed) {
+                event = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+                if (!event) {
+                    why = "could not create the GPU completion event";
+                    return false;
+                }
+            }
+        }
         return create_pipeline(why);
     }
 
@@ -584,14 +622,34 @@ struct Renderer::Impl {
         if (!check(dev->CreateInputLayout(skin_elements, 8, g_vs_MeshSkin, sizeof(g_vs_MeshSkin), &layout_skin),
                    "CreateInputLayout(skin)"))
             return false;
-        const auto make_cb = [&](u32 bytes, ComPtr<ID3D11Buffer>& out) {
+        // A pass-through stream-output object made from the vertex shader's output signature. All the mesh
+        // shaders write these same attributes. The flat attributes are duplicates and VSProject restores them.
+        const D3D11_SO_DECLARATION_ENTRY outputs[] = {
+            {0, "SV_Position", 0, 0, 4, 0}, {0, "TEXCOORD", 0, 0, 4, 0},
+            {0, "TEXCOORD", 1, 0, 2, 0}, {0, "COLOR", 0, 0, 4, 0},
+        };
+        const D3D11_INPUT_ELEMENT_DESC inputs[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        if (!check(dev->CreateGeometryShaderWithStreamOutput(g_vs_Mesh, sizeof(g_vs_Mesh), outputs, std::size(outputs),
+                    &kTransformedStride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &stream_mesh), "CreateGeometryShaderWithStreamOutput") ||
+            !check(dev->CreateVertexShader(g_vs_Project, sizeof(g_vs_Project), nullptr, &vs_project), "CreateVertexShader(project)") ||
+            !check(dev->CreateInputLayout(inputs, std::size(inputs), g_vs_Project, sizeof(g_vs_Project), &projected_layout),
+                   "CreateInputLayout(project)"))
+            return false;
+        const auto make_cb = [&](u32 bytes, ComPtr<ID3D11Buffer>& out, bool dynamic = false) {
             D3D11_BUFFER_DESC d{};
             d.ByteWidth = bytes;
-            d.Usage = D3D11_USAGE_DEFAULT;
+            d.Usage = dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
+            if (dynamic) d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
             d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             return check(dev->CreateBuffer(&d, nullptr, &out), "CreateBuffer(constants)");
         };
-        if (!make_cb(sizeof(DrawConstants), cb_draw) || !make_cb(sizeof(PresentConstants), cb_present) || !make_cb(sizeof(vu1::MeshConstants), cb_mesh) ||
+        if (!make_cb(sizeof(DrawConstants), cb_draw, true) || !make_cb(sizeof(PresentConstants), cb_present) ||
+            !make_cb(sizeof(vu1::MeshConstants), cb_mesh, true) ||
             !make_cb(sizeof(graphics::LocalLights), cb_lights) || !make_cb(sizeof(graphics::FillBrush), cb_fill) ||
             !make_cb(8 * sizeof(u32), cb_target_view) ||
             !make_cb(static_cast<u32>(sizeof(bone_constants)), cb_bones))
@@ -783,19 +841,42 @@ struct Renderer::Impl {
         ctx->UpdateSubresource(vertex_buffer.Get(), 0, &box, v, 0, 0);
     }
 
-    ComPtr<ID3D11Buffer> make_immutable_buffer(const void* data, size_t bytes) {
+    ComPtr<ID3D11Buffer> make_immutable_buffer(const void* data, size_t bytes, UINT bind = D3D11_BIND_VERTEX_BUFFER) {
         D3D11_BUFFER_DESC d{};
         d.ByteWidth = UINT(bytes);
         d.Usage = D3D11_USAGE_IMMUTABLE;
-        d.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        d.BindFlags = bind;
         const D3D11_SUBRESOURCE_DATA init{data, 0, 0};
         ComPtr<ID3D11Buffer> buffer;
         if (FAILED(dev->CreateBuffer(&d, &init, &buffer))) buffer.Reset();
         return buffer;
     }
 
-    // The buffers of a cached mesh, made at its first draw: its vertices as a DrawMesh expands them (variant 1 with the second
-    // texture coordinate set in place of the first), and with `skinned` its bones in the same order. Null when they cannot be made.
+    // The recorder keeps expanded triangles for CPU consumers. Recover shared vertices for the GPU so adjacent
+    // triangles can reuse the vertex shader's skinning, projection and lighting. Preserve the triangle order and
+    // rotate each triangle just as DrawMesh does, since D3D takes flat attributes from the leading vertex.
+    void mesh_layout(const graphics::CachedMesh& m, u32 count) {
+        mesh_order.clear();
+        mesh_indices.clear();
+        const bool indexed = m.source.size() == m.vertices.size();
+        for (u32 k = 0; k < count; k += 3) {
+            for (u32 i : {k + 2, k, k + 1}) {
+                if (!indexed) {
+                    mesh_order.push_back(i);
+                    continue;
+                }
+                const u16 source = m.source[i];
+                u16& slot = mesh_remap[source];
+                // Check the inverse mapping so a previous mesh's slots need no clearing.
+                if (slot >= mesh_order.size() || m.source[mesh_order[slot]] != source) {
+                    slot = static_cast<u16>(mesh_order.size());
+                    mesh_order.push_back(i);
+                }
+                mesh_indices.push_back(slot);
+            }
+        }
+    }
+
     MeshBuffers* mesh_buffers_for(const std::shared_ptr<const graphics::CachedMesh>& mesh, u32 variant, bool skinned) {
         const graphics::CachedMesh& m = *mesh;
         const size_t count = m.vertices.size() / 3 * 3;
@@ -804,17 +885,23 @@ struct Renderer::Impl {
         MeshBuffers& b = it->second;
         if (fresh) b.owner = mesh, b.count = static_cast<u32>(count);
         b.last_used = list_number;
+        if (b.vertices[variant] && (!skinned || b.skin)) return &b;
+        mesh_layout(m, b.count);
+        b.vertex_count = static_cast<u32>(mesh_order.size());
+        if (mesh_order.size() < count && !b.indices) {
+            const size_t bytes = mesh_indices.size() * sizeof(u16);
+            b.indices = make_immutable_buffer(mesh_indices.data(), bytes, D3D11_BIND_INDEX_BUFFER);
+            if (!b.indices) return nullptr;
+            b.bytes += bytes, mesh_bytes += bytes;
+        }
         if (!b.vertices[variant]) {
             const bool has_normals = m.normals.size() == m.vertices.size() * 3;
             mesh_scratch.clear();
-            for (size_t k = 0; k + 3 <= count; k += 3) {
-                for (size_t j = 0; j < 3; ++j) {
-                    const size_t index = k + (j + 2) % 3; // D3D takes flat attributes from the leading vertex.
-                    GpuVertex g{m.vertices[index], 0.0f};
-                    if (has_normals) std::copy_n(m.normals.data() + index * 3, 3, g.normal);
-                    if (variant == 1) g.v.u = m.uv2[2 * index], g.v.v = m.uv2[2 * index + 1];
-                    mesh_scratch.push_back(g);
-                }
+            for (size_t index : mesh_order) {
+                GpuVertex g{m.vertices[index], 0.0f};
+                if (has_normals) std::copy_n(m.normals.data() + index * 3, 3, g.normal);
+                if (variant == 1) g.v.u = m.uv2[2 * index], g.v.v = m.uv2[2 * index + 1];
+                mesh_scratch.push_back(g);
             }
             b.vertices[variant] = make_immutable_buffer(mesh_scratch.data(), mesh_scratch.size() * sizeof(GpuVertex));
             if (!b.vertices[variant]) return nullptr;
@@ -822,8 +909,7 @@ struct Renderer::Impl {
         }
         if (skinned && !b.skin) {
             skin_scratch.clear();
-            for (size_t k = 0; k + 3 <= count; k += 3)
-                for (size_t j = 0; j < 3; ++j) skin_scratch.push_back(m.skin[k + (j + 2) % 3]);
+            for (u32 index : mesh_order) skin_scratch.push_back(m.skin[index]);
             b.skin = make_immutable_buffer(skin_scratch.data(), skin_scratch.size() * sizeof(graphics::SkinVertex));
             if (!b.skin) return nullptr;
             b.bytes += skin_scratch.size() * sizeof(graphics::SkinVertex), mesh_bytes += skin_scratch.size() * sizeof(graphics::SkinVertex);
@@ -871,7 +957,12 @@ struct Renderer::Impl {
         ctx->OMSetBlendState(no_blend.Get(), nullptr, 0xFFFFFFFFu);
     }
 
-    void unbind_uavs() { ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr); }
+    std::array<ID3D11UnorderedAccessView*, 4> bound_uavs{};
+
+    void unbind_uavs() {
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr);
+        bound_uavs = {};
+    }
 
     // ---------------------------------------------------------------------------------------------------------
     // Resources
@@ -1523,9 +1614,11 @@ struct Renderer::Impl {
         const graphics::LocalLights* lights = nullptr;
         const float* bones = nullptr;                  // a skinned DrawMesh: its bone matrices (12 floats a bone)
         u32 bone_count = 0;
-        // A cached mesh drawn by reference: its own vertex buffer (stream 0, `first` is 0) and, when skinned, its bones'.
+        // Cached meshes start at zero in their own buffer, or at first in the list's transformed buffer.
         ID3D11Buffer* buffer = nullptr;
         ID3D11Buffer* skin_buffer = nullptr;
+        ID3D11Buffer* index_buffer = nullptr;
+        u32 vertex_count = 0;
     };
     // The expanded vertices and the draw ranges of the list being drawn, kept between lists (their capacity) like the spare lists.
     std::vector<GpuVertex> expanded;
@@ -1598,6 +1691,87 @@ struct Renderer::Impl {
         ctx->CSSetConstantBuffers(4, 1, &cb);
         dispatch(cs_target_view.Get(), 0, src, target_view.uav.Get(), w, h);
         return true;
+    }
+
+    // Give each draw fresh storage while earlier draws are still using their constants.
+    template <class T>
+    void write_constants(ID3D11Buffer* buffer, const T& constants) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            throw std::runtime_error("could not map draw constants");
+        std::memcpy(mapped.pData, &constants, sizeof(T));
+        ctx->Unmap(buffer, 0);
+    }
+
+    void bind_mesh(const DrawRange& range) {
+        const vu1::MeshConstants constants{*range.mesh, vu1::projection(*range.mesh)};
+        write_constants(cb_mesh.Get(), constants);
+        if (range.lights) {
+            ctx->UpdateSubresource(cb_lights.Get(), 0, nullptr, range.lights, 0, 0);
+            ID3D11Buffer* lights = cb_lights.Get();
+            ctx->VSSetConstantBuffers(4, 1, &lights);
+        }
+        ID3D11Buffer* sb = range.skin_buffer ? range.skin_buffer : skin_buffer.Get();
+        const bool skinned = range.bones && range.bone_count && sb;
+        ctx->IASetInputLayout(skinned ? layout_skin.Get() : layout.Get());
+        if (skinned) {
+            bind_bones(range.bones, range.bone_count);
+            ++cur.skinned_draws;
+            const UINT stride = sizeof(graphics::SkinVertex), offset = 0;
+            ctx->IASetVertexBuffers(1, 1, &sb, &stride, &offset);
+        }
+        ID3D11VertexShader* shader = vs_mesh[mesh_shader(*range.mesh, skinned, range.fill != nullptr)].Get();
+        if (range.fill) {
+            ctx->UpdateSubresource(cb_fill.Get(), 0, nullptr, range.fill, 0, 0);
+            ID3D11Buffer* brush_cb = cb_fill.Get();
+            ctx->VSSetConstantBuffers(3, 1, &brush_cb);
+        }
+        ctx->VSSetShader(shader, nullptr, 0);
+        ID3D11Buffer* mesh_cb = cb_mesh.Get();
+        ctx->VSSetConstantBuffers(1, 1, &mesh_cb);
+    }
+
+    // The VU calculations only depend on the mesh and its constants. Run them once per distinct vertex
+    // before the ordered pixel operations, keeping every triangle, texture read and target write in place.
+    void transform_meshes() {
+        size_t count = 0;
+        for (const auto& r : ranges) count += r.vertex_count;
+        if (!count || count > (1u << 20)) return; // use the direct path for unusually large lists
+        if (count > transformed_capacity) {
+            const UINT capacity = std::bit_ceil(static_cast<UINT>(count));
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = capacity * kTransformedStride;
+            desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_STREAM_OUTPUT;
+            ComPtr<ID3D11Buffer> buffer;
+            if (FAILED(dev->CreateBuffer(&desc, nullptr, &buffer))) return;
+            transformed = std::move(buffer);
+            transformed_capacity = capacity;
+        }
+        DrawConstants pre{};
+        pre.pw = 0; // defer viewport conversion until the draw's destination is known
+        write_constants(cb_draw.Get(), pre);
+        const UINT stride = sizeof(GpuVertex), offset = 0;
+        ID3D11Buffer* output = transformed.Get();
+        ctx->SOSetTargets(1, &output, &offset);
+        ctx->GSSetShader(stream_mesh.Get(), nullptr, 0);
+        ctx->PSSetShader(nullptr, nullptr, 0);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+        u32 first = 0;
+        for (auto& r : ranges) {
+            if (!r.vertex_count) continue;
+            ctx->IASetVertexBuffers(0, 1, &r.buffer, &stride, &offset);
+            bind_mesh(r);
+            ctx->Draw(r.vertex_count, 0);
+            ++cur.draws;
+            ++cur.state_changes;
+            r.buffer = output;
+            r.first = first;
+            first += r.vertex_count;
+        }
+        ctx->SOSetTargets(0, nullptr, nullptr);
+        ctx->GSSetShader(nullptr, nullptr, 0);
+        bound_vertex_buffer = nullptr;
+        bind_common();
     }
 
     // Binds what a draw with `s` needs and draws `range` of the expanded vertex buffer. False when it cannot draw.
@@ -1736,7 +1910,7 @@ struct Renderer::Impl {
         if (edges) k.edges = 1, k.edge_lo = 0.0f, k.edge_hi = float(display_w);
         k.pw = viewport.pw(), k.ph = viewport.ph();
         if (texture_target) k.tnum = texture_target->num(), k.tden = texture_target->den(), k.tsy = texture_target->s;
-        ctx->UpdateSubresource(cb_draw.Get(), 0, nullptr, &k, 0, 0);
+        write_constants(cb_draw.Get(), k);
         ID3D11PixelShader* ps = mapped || replacement ? ps_main_scaled.Get() : ps_main.Get();
         if (ms) {
             // Mesh UVs for ordinary textures do not depend on the destination size.
@@ -1751,9 +1925,7 @@ struct Renderer::Impl {
         }
         ++cur.state_changes;
 
-        ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
-        ctx->PSSetShaderResources(0, 2, none);
-        ID3D11UnorderedAccessView* uavs[4] = {};
+        std::array<ID3D11UnorderedAccessView*, 4> uavs{};
         if (ms) {
             uavs[2] = fbt ? fbt->samples.uav.Get() : nullptr;
             uavs[3] = zt ? zt->samples.uav.Get() : nullptr;
@@ -1761,7 +1933,13 @@ struct Renderer::Impl {
             uavs[0] = fbt ? fbt->uav.Get() : nullptr;
             uavs[1] = zt ? zt->uav.Get() : null_z_uav.Get();
         }
-        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, filters.msaa > 1 ? 4 : 2, uavs, nullptr);
+        // A material change usually keeps both outputs. Only break a possible read/write alias on a target switch.
+        if (bound_uavs != uavs) {
+            ID3D11ShaderResourceView* none[2] = {};
+            ctx->PSSetShaderResources(0, 2, none);
+            ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, filters.msaa > 1 ? 4 : 2, uavs.data(), nullptr);
+            bound_uavs = uavs;
+        }
         ID3D11ShaderResourceView* srvs[2] = {tex_srv, pal_srv};
         ctx->PSSetShaderResources(0, 2, srvs);
         if (options.replacements) ctx->PSSetShaderResources(3, 1, &replacement);
@@ -1787,45 +1965,29 @@ struct Renderer::Impl {
         };
         const D3D11_RECT rect{column(x0), y0 * s32(sc), std::min(column(x1), s32(viewport.pw())), y1 * s32(sc)};
         ctx->RSSetScissorRects(1, &rect);
-        // Stream 0: the list's own expanded vertices, or a cached mesh's buffer.
+        const bool projected = range.vertex_count && range.buffer == transformed.Get();
         if (ID3D11Buffer* vb = range.buffer ? range.buffer : vertex_buffer.Get(); vb != bound_vertex_buffer) {
-            const UINT stride = sizeof(GpuVertex), offset = 0;
+            const UINT stride = projected ? kTransformedStride : sizeof(GpuVertex), offset = 0;
             ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
             bound_vertex_buffer = vb;
         }
         if (range.mesh) {
-            const vu1::MeshConstants constants{*range.mesh, vu1::projection(*range.mesh)};
-            ctx->UpdateSubresource(cb_mesh.Get(), 0, nullptr, &constants, 0, 0);
-            if (range.lights) {
-                ctx->UpdateSubresource(cb_lights.Get(), 0, nullptr, range.lights, 0, 0);
-                ID3D11Buffer* lights = cb_lights.Get();
-                ctx->VSSetConstantBuffers(4, 1, &lights);
+            if (projected) {
+                ctx->IASetInputLayout(projected_layout.Get());
+                ctx->VSSetShader(vs_project.Get(), nullptr, 0);
+            } else {
+                bind_mesh(range);
             }
-            ID3D11Buffer* sb = range.skin_buffer ? range.skin_buffer : skin_buffer.Get();
-            const bool skinned = range.bones && range.bone_count && sb;
-            if (skinned) {
-                bind_bones(range.bones, range.bone_count);
-                ctx->IASetInputLayout(layout_skin.Get());
-                const UINT stride = sizeof(graphics::SkinVertex), offset = 0;
-                ctx->IASetVertexBuffers(1, 1, &sb, &stride, &offset);
-            }
-            ID3D11VertexShader* shader = vs_mesh[mesh_shader(*range.mesh, skinned, range.fill != nullptr)].Get();
-            if (range.fill) {
-                ctx->UpdateSubresource(cb_fill.Get(), 0, nullptr, range.fill, 0, 0);
-                ID3D11Buffer* brush_cb = cb_fill.Get();
-                ctx->VSSetConstantBuffers(3, 1, &brush_cb);
-            }
-            ctx->VSSetShader(shader, nullptr, 0);
             ctx->RSSetState(mesh_rasterizers[sample_pattern].at(static_cast<size_t>(s.mesh_cull)).Get());
-            ID3D11Buffer* mesh_cb = cb_mesh.Get();
-            ctx->VSSetConstantBuffers(1, 1, &mesh_cb);
-            ctx->Draw(range.count, range.first);
+            if (range.index_buffer) {
+                ctx->IASetIndexBuffer(range.index_buffer, DXGI_FORMAT_R16_UINT, 0);
+                ctx->DrawIndexed(range.count, 0, static_cast<INT>(range.first));
+            } else {
+                ctx->Draw(range.count, range.first);
+            }
             ctx->VSSetShader(vs_main.Get(), nullptr, 0);
             ctx->RSSetState(rasterizer.Get());
-            if (skinned) {
-                ctx->IASetInputLayout(layout.Get());
-                ++cur.skinned_draws;
-            }
+            ctx->IASetInputLayout(layout.Get());
             ++cur.mesh_draws;
         } else {
             if (range.lines) ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
@@ -2104,7 +2266,7 @@ struct Renderer::Impl {
         if (!rtv) return false;
         bind_common();
         ID3D11ShaderResourceView* srv = display_source(t, p, out_w, out_h, native);
-        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr);
+        unbind_uavs();
         ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
         ctx->PSSetShaderResources(0, 2, none);
         ID3D11RenderTargetView* rtvs[1] = {rtv};
@@ -2127,7 +2289,7 @@ struct Renderer::Impl {
         return true;
     }
 
-    bool present_pass(Target& t, Presented p, u32 out_w, u32 out_h, std::vector<u8>& rgba, bool native = false) {
+    bool stage_present(Target& t, Presented p, u32 out_w, u32 out_h, bool native) {
         if (p.x >= t.w || p.y >= t.h || out_w == 0 || out_h == 0) return false;
         p.w = std::min(p.w, t.w - p.x), p.h = std::min(p.h, t.h - p.y);
         if (p.w == 0 || p.h == 0) return false;
@@ -2147,6 +2309,11 @@ struct Renderer::Impl {
         if (!ensure_staging(out_w, out_h, DXGI_FORMAT_R8G8B8A8_UNORM)) return false;
         const D3D11_BOX box{0, 0, 0, out_w, out_h, 1};
         ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, out.Get(), 0, &box);
+        return true;
+    }
+
+    bool present_pass(Target& t, Presented p, u32 out_w, u32 out_h, std::vector<u8>& rgba, bool native = false) {
+        if (!stage_present(t, p, out_w, out_h, native)) return false;
         rgba.resize(size_t(out_w) * out_h * 4);
         D3D11_MAPPED_SUBRESOURCE m{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return check_device(), false;
@@ -2175,17 +2342,43 @@ struct Renderer::Impl {
         out_h = h;
     }
 
-    // The fingerprint of a present: SHA-256 of the 4:3 image a screenshot would write.
+    // Copy the same pixels as a screenshot at the requested present. Mapping immediately would drain every
+    // outstanding frame on the GPU and hold up unrelated lists. Keep at most three readbacks in flight.
+    struct PendingHash {
+        ComPtr<ID3D11Texture2D> pixels;
+        u32 width, height;
+        size_t result;
+    };
+    std::deque<PendingHash> pending_hashes;
+
     void hash_presented(u64 frame, const Presented& p) {
+        image_hash_list.emplace_back(frame, "unavailable");
         const auto it = targets.find(p.target);
-        std::string text = "unavailable";
         if (p.valid && it != targets.end() && it->second.tex) {
             u32 ow, oh;
             presentation_size(it->second, p.w, p.h, ow, oh);
-            std::vector<u8> rgba;
-            if (present_pass(it->second, p, ow, oh, rgba)) text = hex(Sha256::of(rgba));
+            if (pending_hashes.size() == 3) finish_hash(true);
+            if (stage_present(it->second, p, ow, oh, false))
+                pending_hashes.push_back({std::move(staging), ow, oh, image_hash_list.size() - 1});
         }
-        image_hash_list.emplace_back(frame, std::move(text));
+    }
+
+    void finish_hash(bool block) {
+        const PendingHash& h = pending_hashes.front();
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const HRESULT hr = ctx->Map(h.pixels.Get(), 0, D3D11_MAP_READ, block ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (!block && hr == DXGI_ERROR_WAS_STILL_DRAWING) return;
+        if (SUCCEEDED(hr)) {
+            Sha256 hash;
+            for (u32 y = 0; y < h.height; ++y)
+                hash.update({static_cast<const u8*>(m.pData) + size_t(y) * m.RowPitch, h.width * 4});
+            ctx->Unmap(h.pixels.Get(), 0);
+            image_hash_list[h.result].second = hex(hash.finish());
+        } else {
+            check_device();
+            report("could not read the displayed image for its fingerprint");
+        }
+        pending_hashes.pop_front();
     }
 
     void take_screenshot(u64 frame, const Presented& p) {
@@ -2427,6 +2620,8 @@ struct Renderer::Impl {
                     DrawRange r;
                     r.count = gpu->count;
                     r.buffer = gpu->vertices[variant].Get();
+                    r.index_buffer = gpu->indices.Get();
+                    r.vertex_count = gpu->vertex_count;
                     r.mesh = &list.meshes[c.b];
                     if (r.mesh->local_count) r.lights = &list.local_lights.at(r.mesh->local_index);
                     if (skinned) {
@@ -2475,6 +2670,7 @@ struct Renderer::Impl {
         // Pass 2: the commands.
         scene_copy = 0;
         if (!list.offscreen_tick) start_timing(timing);
+        transform_meshes();
         u32 state_index = ~0u;
         for (size_t i = 0; i < list.commands.size(); ++i) {
             const Command& c = list.commands[i];
@@ -2536,7 +2732,18 @@ struct Renderer::Impl {
                     const GsState& s = list.states[state_index];
                     if (wide && ranges[i].anchor == kNoAnchor && s.frame && displays.contains(s.frame))
                         anchor_elements(list, i, state_index);
-                    if (!draw(s, ranges[i])) ++cur.skipped_draws;
+                    // Adjacent draws with the same state are already contiguous lists of independent primitives.
+                    // Keep individual draws for feedback, pixel-grid alignment and widescreen placement.
+                    DrawRange r = ranges[i];
+                    if (!wide && !r.quad && !s.texture_is_target) {
+                        while (i + 1 < list.commands.size() && list.commands[i + 1].op == Cmd::Draw) {
+                            const DrawRange& next = ranges[i + 1];
+                            if (next.quad || next.lines != r.lines || next.sprite != r.sprite || next.first != r.first + r.count) break;
+                            r.count += next.count;
+                            ++i;
+                        }
+                    }
+                    if (!draw(s, r)) ++cur.skipped_draws;
                     else if (reads_screen(s, displays, screen_copies) && s.frame && !displays.contains(s.frame))
                         screen_copies.insert(s.frame);
                 }
@@ -2628,7 +2835,16 @@ struct Renderer::Impl {
         add_stats(sum, cur);
         timings.push_back(std::move(timing));
         resolve_timings(false);
-        ctx->Flush();
+        if (!pending_hashes.empty()) finish_hash(false);
+        // Without a swap chain there is no presentation queue to bound GPU work in flight. Let the render
+        // thread sleep on completion instead of hitting the driver's resource limit in bursts.
+        if (offscreen_ctx) {
+            HANDLE event = completed[submission++ % completed.size()];
+            if (!wait_for_gpu(event)) throw std::runtime_error("GPU completion wait failed");
+            offscreen_ctx->Flush1(D3D11_CONTEXT_TYPE_ALL, event);
+        } else {
+            ctx->Flush();
+        }
         const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_started).count();
         stats[stats_at(stats_count - 1)].cpu_ms = cpu_ms;
         sum.cpu_ms = std::max(sum.cpu_ms, 0.0) + cpu_ms;
@@ -2655,6 +2871,8 @@ struct Renderer::Impl {
             if (sink && owner) sink->after_list(*owner, list, cur.present);
         } catch (const std::exception& e) {
             finish_timing(timing);
+            ctx->SOSetTargets(0, nullptr, nullptr);
+            ctx->GSSetShader(nullptr, nullptr, 0);
             unbind_uavs();
             report(e.what());
             // The recorder counts the list's textures as delivered and will not send them again.
@@ -2815,6 +3033,7 @@ void Renderer::wait_idle() {
     }
     const Impl::ContextAccess context(m);
     m.resolve_timings(true);
+    while (!m.pending_hashes.empty()) m.finish_hash(true);
 }
 
 bool Renderer::read_target(Handle target, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& words) {

@@ -127,7 +127,6 @@ using NativeEventFn = void (*)(u64 a, u64 b);
 
 struct Event {
     u64 time = 0;
-    u64 sequence = 0;
     EventKind kind = EventKind::None;
     u64 a = 0, b = 0;
     NativeEventFn function = nullptr;
@@ -329,7 +328,6 @@ private:
     void schedule_event(const Event& e);
     void schedule_vblank();
     void fire(const Event& e);
-    std::optional<size_t> earliest_event() const;
     void check_stop_conditions(u32 pc);
     // Nothing can ever run again: every thread waits or is dormant, no alarm or native event is pending, no I/O is
     // in flight and no enabled interrupt cause has a handler.
@@ -365,7 +363,8 @@ private:
     u64 now_ = 0;
     s32 quantum_ = kMaxQuantum;
     u64 event_sequence_ = 0;
-    std::array<Event, 256> events_{};
+    static constexpr size_t kMaxEvents = 256;
+    std::vector<Event> events_; // descending deadlines, earliest event at the back
     DisplayState display_;
     static constexpr u32 kAlarmNodeBase = 0x0096'D3C0;
     static constexpr size_t kAlarmCount = 64;

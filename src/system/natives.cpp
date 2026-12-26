@@ -143,8 +143,7 @@ s32 Kernel::set_alarm(u64 ticks, u32 handler, u32 argument, u32 gp) {
 bool Kernel::release_alarm(s32 id) {
     const size_t index = (static_cast<u32>(id) - (kAlarmNodeBase << 4)) >> 8;
     if (index >= alarms_.size() || !alarms_[index].used || alarms_[index].id != static_cast<u32>(id)) return false;
-    for (Event& e : events_)
-        if (e.kind == EventKind::Alarm && e.a == index) e.kind = EventKind::None;
+    std::erase_if(events_, [index](const Event& e) { return e.kind == EventKind::Alarm && e.a == index; });
     std::erase(pending_alarms_, index);
     alarms_[index].used = alarms_[index].active = false;
     free_alarms_[free_alarm_count_++] = index;

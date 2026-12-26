@@ -440,7 +440,7 @@ void ps2all_record(Context& c) {
 
     // The vertices of the mesh as data: RpGeometry's morph target 0 positions, the first texture coordinate set and the
     // prelit colours (RwRGBA bytes, 0 to 255; the GS's units scale them by 0x80 / 255), as a triangle list. Decoded once
-    // and cached by the complete source arrays, topology and flags so in-place vertex edits take effect.
+    // and cached by their source data, topology and flags so in-place vertex edits take effect.
     constexpr float kScale = 128.0f / 255.0f;
     // rpGEOMETRYTEXTURED (4) or rpGEOMETRYTEXTURED2 (0x80: two coordinate sets; the first is the material texture's, the
     // second a light map's): the dormitory room's walls and floor are TEXTURED2 (V-PS2ALL-UV).
@@ -457,23 +457,31 @@ void ps2all_record(Context& c) {
     const bool has_normals = (flags & 0x10) != 0 && guest_ok(normals);
     const bool lights = (flags & 0x20) != 0; // rpGEOMETRYLIGHT (V-PS2ALL-LIGHTING); missing normals are zeros (V-PS2ALL-NORMALS)
     const bool strip = (rd32(header) & 1) != 0;
-    // The key: the scalars through a short serial mix, each source array through the wide hash of its bytes (the range is
-    // one stretch of RAM whichever mirror the address is in, so it is read in place).
+    // Several material meshes can share one large geometry. Only the vertices between this mesh's first and
+    // last referenced indices can affect it. Include degenerate joins and apply the same bounds as vertex().
+    if (!guest_ram_range(indices, index_count * 2))
+        return void(++g.ps2all_skip_reason[3]), void(++g.ps2all_skipped);
+    const auto index_at = [&](u32 i) { return u32{guest_read<u16>(indices + 2 * i)}; };
+    u32 first = vertex_count - 1, last = 0;
+    for (u32 i = 0; i < index_count; ++i) {
+        const u32 index = index_at(i);
+        first = std::min(first, index);
+        last = std::max(last, index);
+    }
+    last = std::min(last, vertex_count - 1);
     u64 key = 0xCBF29CE484222325ull;
     const auto mix = [&](u64 v) { key = (key ^ v) * 0x100000001B3ull, key ^= key >> 29; };
-    const auto hash_array = [&](u32 address, u32 bytes) {
-        if (!guest_ram_range(address, bytes)) return false;
-        mix(bytes);
-        mix(hash_wide(guest_ptr(address), bytes));
+    const auto hash_array = [&](u32 address, u32 stride) {
+        if (!guest_ram_range(address, vertex_count * stride)) return false;
+        mix(hash_wide(guest_ptr(address + first * stride), (last + 1 - first) * stride));
         return true;
     };
     mix(is_sector), mix(geometry), mix(mesh), mix(flags), mix(strip), mix(vertex_count), mix(index_count);
-    if (!hash_array(positions, vertex_count * 12) || !hash_array(indices, index_count * 2) ||
-        (textured && !hash_array(texcoords, vertex_count * 8)) ||
-        (textured2 && !hash_array(texcoords2, vertex_count * 8)) ||
-        (prelit_ok && !hash_array(prelit, vertex_count * 4)) ||
-        (has_normals && !hash_array(normals, vertex_count * (is_sector ? 4 : 12))) ||
-        (skinned_geometry && (!hash_array(bone_index, vertex_count * 4) || !hash_array(bone_weight, vertex_count * 16))))
+    mix(hash_wide(guest_ptr(indices), index_count * 2));
+    if (!hash_array(positions, 12) || (textured && !hash_array(texcoords, 8)) ||
+        (textured2 && !hash_array(texcoords2, 8)) || (prelit_ok && !hash_array(prelit, 4)) ||
+        (has_normals && !hash_array(normals, is_sector ? 4 : 12)) ||
+        (skinned_geometry && (!hash_array(bone_index, 4) || !hash_array(bone_weight, 16))))
         return void(++g.ps2all_skip_reason[3]), void(++g.ps2all_skipped);
     mix(textured), mix(textured2), mix(prelit_ok), mix(has_normals), mix(skinned_geometry);
     std::shared_ptr<const GraphicsState::Ps2AllMesh> cached;
@@ -541,7 +549,6 @@ void ps2all_record(Context& c) {
                 }
             }
         };
-        const auto index_at = [&](u32 i) { return u32{guest_read<u16>(indices + 2 * i)}; };
         if (strip) {
             const auto endpoint = [&](u32 index) {
                 const auto v = vertex(index);

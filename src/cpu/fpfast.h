@@ -1,12 +1,6 @@
 #pragma once
-// The float operations generated code calls: the exact model's results (ps2float.h) computed with host double
-// arithmetic and bit operations, without touching MXCSR (the runtime and the bindings share the thread, so the
-// host's rounding and flush modes stay what they are).
-//
-// Widening builds a double from the sign, exponent and fraction, including exponent 255.
-// ADD drops low bits below the alignment guard before widening, so the sum is exactly
-// representable. MUL uses the exact double product except when the discarded Booth carry
-// could change the output. DIV, SQRT and RSQRT use the FDIV recurrence in ps2float.cpp.
+// The float operations generated code calls. Keep the significands in integer registers through alignment,
+// arithmetic and truncation. DIV, SQRT and RSQRT use the FDIV recurrence in ps2float.cpp.
 
 #include <immintrin.h>
 
@@ -16,16 +10,8 @@
 
 namespace p3fes::cpu::fastf {
 
-// The double with the value of a float; see the header comment.
-P3FES_FAST double widen(u32 f) {
-    const u64 sign = static_cast<u64>(f & 0x8000'0000u) << 32;
-    const u32 magnitude = f & 0x7FFF'FFFFu;
-    if ((magnitude >> 23) == 0) return __builtin_bit_cast(double, sign);
-    return __builtin_bit_cast(double, sign | ((static_cast<u64>(magnitude) << 29) + (u64{896} << 52)));
-}
-
 // An exact (or already truncated) double as the model's float: truncate, then saturate or flush.
-P3FES_FAST u32 narrow(double d, u8& raised, bool adder = false) {
+P3FES_FAST u32 narrow(double d, u8& raised) {
     const u64 bits = __builtin_bit_cast(u64, d);
     const u32 sign = static_cast<u32>(bits >> 32) & 0x8000'0000u;
     if ((bits << 1) == 0) return sign;
@@ -36,39 +22,62 @@ P3FES_FAST u32 narrow(double d, u8& raised, bool adder = false) {
     }
     if (exponent <= 0) {
         raised |= ps2f::kUnderflow;
-        return sign | (adder ? static_cast<u32>((bits >> 29) & 0x7FFFFF) : 0);
+        return sign;
     }
     return sign | (static_cast<u32>(exponent) << 23) | static_cast<u32>((bits >> 29) & 0x7F'FFFF);
 }
 
 P3FES_FAST u32 add(u32 a, u32 b, u8& raised) {
-    const u32 ea = (a >> 23) & 0xFF, eb = (b >> 23) & 0xFF;
-    if (ea != eb) {
-        const unsigned distance = ea > eb ? ea - eb : eb - ea;
-        u32& smaller = ea > eb ? b : a;
-        if (distance >= 25) smaller &= ps2f::kSignBit;
-        else smaller &= ~((1u << (distance - 1)) - 1);
+    const bool swap = (a << 1) < (b << 1);
+    const u32 big = swap ? b : a, smaller = swap ? a : b;
+    const u32 e = (big >> 23) & 255, low = (smaller >> 23) & 255;
+    if (!low) return e ? big : (a & b & ps2f::kSignBit);
+    // Shift with one guard bit. A gap of 25 or more removes the smaller operand entirely.
+    const u32 distance = e - low;
+    if (distance >= 25) return big;
+    const u32 x = ((big & 0x7FFFFF) | 0x800000) << 1;
+    const u32 y = (((smaller & 0x7FFFFF) | 0x800000) << 1) >> distance;
+    const u32 sum = ((a ^ b) >> 31) ? x - y : x + y;
+    if (!sum) return 0;
+    // Bit 24 means no exponent change. Shift the leading bit to bit 31, then drop it and truncate.
+    const u32 shift = static_cast<u32>(__builtin_clz(sum));
+    const s32 exponent = static_cast<s32>(e + 7) - static_cast<s32>(shift);
+    const u32 sign = big & ps2f::kSignBit;
+    const u32 fraction = ((sum << shift) >> 8) & 0x7FFFFF;
+    if (__builtin_expect(exponent <= 0, 0)) {
+        raised |= ps2f::kUnderflow;
+        return sign | fraction;
     }
-    const double sum = widen(a) + widen(b);
-    if (sum == 0.0) return (a & b) & ps2f::kSignBit;
-    return narrow(sum, raised, true);
+    if (__builtin_expect(exponent > 255, 0)) {
+        raised |= ps2f::kOverflow;
+        return sign | ps2f::kMaxFloat;
+    }
+    return sign | (static_cast<u32>(exponent) << 23) | fraction;
 }
 
 P3FES_FAST u32 sub(u32 a, u32 b, u8& raised) { return add(a, b ^ ps2f::kSignBit, raised); }
 
-// The model's multiplier drops a carry only where the product's low 23 bits are below 0x8000 and the multiplier's
-// low 16 bits are not zero. An operand with exponent field 0 is a zero for the model, which returns the signed zero
-// before the multiplier; widen gives the same zero, and the product of two signed zeros and finite values has the
-// sign the model gives, so those operands skip the model.
-// The products where the multiplier's dropped carry can matter (ps2float.cpp): ps2f::mul, or for a multiplicand whose
-// low 16 bits are zero (1.0, 0.5, a short fraction) the same product with the carry from a table (ps2float.h). Out of
-// line: it is one call on a path that follows a few dozen instructions of tests.
-P3FES_API u32 mul_candidate(u32 a, u32 b, u8& raised);
-
 P3FES_FAST u32 mul(u32 a, u32 b, u8& raised) {
-    if ((b & 0xFFFF) && ((a * b) & 0x7FFFFF) < 0x8000 && (a & 0x7F80'0000) && (b & 0x7F80'0000))
-        return mul_candidate(a, b, raised);
-    return narrow(widen(a) * widen(b), raised);
+    const u32 sign = (a ^ b) & ps2f::kSignBit;
+    const u32 ea = (a >> 23) & 255, eb = (b >> 23) & 255;
+    if (!ea || !eb) return sign;
+    u64 product = u64{(a & 0x7FFFFF) | 0x800000} * ((b & 0x7FFFFF) | 0x800000);
+    if ((product & 0x7FFFFF) < 0x8000 && (b & 0xFFFF)) {
+        // Only a carry out of column 15 can affect the retained bits. Short operands have it tabulated.
+        if (a & 0xFFFF) return ps2f::mul(a, b, raised);
+        if (ps2f::booth_short_drops(b & 0xFFFF)) product -= 0x8000;
+    }
+    const u32 high = static_cast<u32>(product >> 47);
+    const s32 exponent = static_cast<s32>(ea + eb + high) - 127;
+    if (__builtin_expect(exponent <= 0, 0)) {
+        raised |= ps2f::kUnderflow;
+        return sign;
+    }
+    if (__builtin_expect(exponent > 255, 0)) {
+        raised |= ps2f::kOverflow;
+        return sign | ps2f::kMaxFloat;
+    }
+    return sign | (static_cast<u32>(exponent) << 23) | (static_cast<u32>(product >> (23 + high)) & 0x7FFFFF);
 }
 
 template <bool Subtract>
@@ -89,7 +98,7 @@ P3FES_FAST u32 msub(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow = false
     return accumulate<true>(acc, a, b, raised, acc_overflow);
 }
 
-using ps2f::div;
+P3FES_API u32 div(u32 a, u32 b, u8& raised);
 using ps2f::sqrt;
 
 }  // namespace p3fes::cpu::fastf

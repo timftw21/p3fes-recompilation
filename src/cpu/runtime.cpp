@@ -10,6 +10,8 @@ namespace {
 
 const FunctionEntry* g_table = nullptr;
 size_t g_table_size = 0;
+// The EE repeatedly calls the same few callbacks through pointers. Cache only verified table entries.
+std::array<const FunctionEntry*, 512> g_recent{};
 SyscallHandler g_syscall_handler = nullptr;
 SafePointHandler g_safe_point_handler = nullptr;
 CountHandler g_count_handler = nullptr;
@@ -32,6 +34,7 @@ float g_frame_fraction = 0;
 void set_call_trace(CallTraceHandler handler) { g_call_trace = handler; }
 
 void set_function_table(const FunctionEntry* entries, size_t count) {
+    g_recent.fill(nullptr);
     g_table = entries;
     g_table_size = count;
 }
@@ -43,10 +46,14 @@ const FunctionEntry* function_table(size_t& count) {
 
 GuestFn lookup_function(u32 address) {
     if (!g_table_size) return nullptr;
+    auto& recent = g_recent[((address >> 3) ^ (address >> 12)) & (g_recent.size() - 1)];
+    if (recent && recent->address == address) return recent->function;
     const FunctionEntry* end = g_table + g_table_size;
     const FunctionEntry* it = std::lower_bound(g_table, end, address,
                                                [](const FunctionEntry& e, u32 a) { return e.address < a; });
-    return it != end && it->address == address ? it->function : nullptr;
+    if (it == end || it->address != address) return nullptr;
+    recent = it;
+    return it->function;
 }
 
 u32 function_containing(u32 pc) {

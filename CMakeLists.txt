@@ -289,7 +289,7 @@ if(WIN32)
     p3fes_add_shader(gs_vs_full g_vs_full vs_5_0 VSFull)
     p3fes_add_shader(gs_ps_present g_ps_present ps_5_0 PSPresent)
     # Step 5 (RenderWare 3D): the VU1 equivalents (vertex shaders that feed gs.hlsl's pixel shader).
-    set(vu_entries Fill FillParallel Stroke StrokeParallel Font FontParallel Particle ParticleSprite ParticleRotated)
+    set(vu_entries Fill FillParallel Stroke StrokeParallel Font FontParallel Particle ParticleSprite ParticleRotated Project)
     foreach(path Mesh TransformUV Environment Bump)
         list(APPEND vu_entries ${path} ${path}Skin ${path}Parallel ${path}ParallelSkin)
     endforeach()
@@ -476,7 +476,8 @@ if(WIN32)
         set_target_properties(p3fes p3fes-tool PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
         set_target_properties(p3fes_imgui PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 3)
         set_target_properties(p3fes_rcheevos PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 5)
-        foreach(target p3fes_core p3fes p3fes-tool p3fes_rcheevos p3fes_imgui)
+        # The shared runtime executes on every frame. Keep release optimization on for it and the hot guest code.
+        foreach(target p3fes p3fes-tool p3fes_rcheevos p3fes_imgui)
             target_compile_options(${target} PRIVATE /clang:-O1)
         endforeach()
         # Keep line tables and profile feedback in the player and shared core.

@@ -617,12 +617,14 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   `--stop-on-opaque` stops at them.
 - **G-RW-MESHCACHE** `ps2all_record` decodes a mesh once into an immutable
   `graphics::CachedMesh` (`ps2all_cache`), keyed by its scalars (geometry,
-  mesh, flags, strip, counts) and a wide hash (`hash_wide`) of each source
-  array (positions, indices, texture coordinates, prelit colours, normals,
-  bone numbers and weights), so an in-place edit makes a new key. A first
+  mesh, flags, strip, counts) and a wide hash (`hash_wide`) of the full index
+  list and the range from the lowest to highest vertex it references in each
+  source array (positions, texture coordinates, prelit colours, normals,
+  bone numbers and weights). This catches in-place edits while avoiding
+  repeated reads of unrelated vertices in a geometry shared by many materials. A first
   sighting is copied into the list (`DrawList::draw_mesh`); later ones are
   `Cmd::DrawCached`, which only refers to the mesh. The renderer keeps
-  immutable vertex buffers per mesh id (`Renderer::Impl::mesh_gpu`), so a mesh
+  immutable vertex and index buffers per mesh id (`Renderer::Impl::mesh_gpu`), so a mesh
   whose arrays change every frame never gets a GPU copy; it drops them when
   neither the cache nor a queued list holds the mesh (checked every 16
   lists), and the least recently drawn past 256 MB. Draws that make their own
@@ -630,6 +632,13 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   colour, Im3D, fills) still copy. A DrawCached draw equals the DrawMesh
   `DrawList::resolve_cached` makes of it (`run --selftest render` compares
   them). The key is not stable between builds and nothing stores it.
+  The renderer uses the source vertex numbers to share identical vertices across
+  triangles. The indices retain triangle order and put the GS flat colour first
+  for D3D. A stream-output pass runs the mesh shader once per distinct vertex
+  per draw, including skinning and lighting. Only the viewport conversion needs
+  the target. `VSProject` does that at the original command, keeping the order
+  of texture reads, target writes and blending. Uncached meshes and lists too
+  large for the stream buffer use the same shader with direct projection.
   At 20,000 entries the recorder retires the oldest insertion on each miss. Animated
   meshes during an All-Out Attack filled the old cache twice in 20 ticks at 120 fps.
   Freeing every mesh at once stalled the EE thread and evicted the static stage with

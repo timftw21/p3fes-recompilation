@@ -219,23 +219,24 @@ u32 msub(u32 acc, u32 a, u32 b, u8& raised, bool acc_overflow) {
 
 namespace p3fes::cpu::fastf {
 
-u32 mul_candidate(u32 a, u32 b, u8& raised) {
-    if (a & 0xFFFF) return ps2f::mul(a, b, raised);
-    // Both exponents are not zero. The product and its normalisation are ps2f::mul's, with the carry from the table.
-    u64 product = static_cast<u64>((a & 0x7F'FFFF) | 0x80'0000) * ((b & 0x7F'FFFF) | 0x80'0000);
-    if (ps2f::booth_short_drops(b & 0xFFFF)) product -= 0x8000;
-    const u32 high = static_cast<u32>(product >> 47);
-    const s32 exponent = static_cast<s32>(((a >> 23) & 0xFF) + ((b >> 23) & 0xFF)) - 127 + static_cast<s32>(high);
-    const u32 sign = (a ^ b) & ps2f::kSignBit;
-    if (exponent > 255) {
-        raised |= ps2f::kOverflow;
-        return sign | ps2f::kMaxFloat;
+// Geometry routines repeat divisions with identical operands. Cache both the 25-digit FDIV result and
+// its exceptions. A miss always runs the same integer model, including for signed zeros and exponent 255.
+u32 div(u32 a, u32 b, u8& raised) {
+    struct Entry {
+        u64 operands;
+        u32 result;
+        u8 flags;
+    };
+    static thread_local Entry recent[256]{};
+    const u64 key = (u64{a} << 32) | b;
+    Entry& e = recent[(key * 0x9E37'79B9'7F4A'7C15ull) >> 56];
+    if (!key || e.operands != key) {
+        u8 flags = 0;
+        const u32 result = ps2f::div(a, b, flags);
+        e = {key, result, flags};
     }
-    if (exponent <= 0) {
-        raised |= ps2f::kUnderflow;
-        return sign;
-    }
-    return sign | (static_cast<u32>(exponent) << 23) | (static_cast<u32>(product >> (23 + high)) & 0x7F'FFFF);
+    raised |= e.flags;
+    return e.result;
 }
 
 }  // namespace p3fes::cpu::fastf

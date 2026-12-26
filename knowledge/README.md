@@ -975,7 +975,7 @@ GeForce RTX 5060 Ti, Windows 11, a release build.
 - **Results** (wall per present in ms, median / 99th percentile, unprofiled, three repeats; image fingerprints
   identical to the baseline's through round 3):
 
-  | scenario | baseline 2026-12-08 | round 1 | round 2 | round 3, current |
+  | scenario | baseline 2026-12-08 | round 1 | round 2 | round 3 |
   | --- | --- | --- | --- | --- |
   | title | 1.234 / 1.272 | unchanged | 1.180 | 1.185 |
   | station | 4.845 / 5.551 | 2.121 / 2.254 | 1.589 / 1.848 | 1.524 |
@@ -983,7 +983,7 @@ GeForce RTX 5060 Ti, Windows 11, a release build.
   | lobby | 8.845 / 10.244 | 4.110 / 4.575 | 2.766 (99th not a result) | 2.697 / 3.056 |
   | tartarus | | | | 2.26 / 2.66 |
 
-  All are under the 2.778 ms target at the median; `lobby`'s 99th percentile is not.
+  In round 3 all medians were under 2.778 ms. The lobby still exceeded that budget at the 99th percentile.
 - **At the baseline** the EE thread limited every 3D scene (render thread 80% idle, GPU 16-25% busy), with only 11-13%
   of its samples in translated functions: mesh recording (`ps2all_record` 15-25%, copying vertices, `memcpy` 12-24%),
   VU0 macro float arithmetic (`vu0::run_fmac` 15-20%, `ps2f::mul`, `div`, `sqrt` 6-8%, from the skin set-up 0x0046b510
@@ -1023,10 +1023,54 @@ GeForce RTX 5060 Ti, Windows 11, a release build.
     thread. A texture whose content changes three times after reaching the GPU now streams into one DEFAULT texture of
     its own, updated in place (`sync_streaming`). `movie` 1.474 / 9.129 to 1.183 / 2.366 ms, render thread 1.468 to
     0.223 ms, same fingerprints.
-- **What limits the frame now:** `lobby` and `tartarus` are the EE thread (lobby guest 61%: the skin set-up 0x0046b510
+- **Round 3 limits:** `lobby` and `tartarus` are the EE thread (lobby guest 61%: the skin set-up 0x0046b510
   13%, the scalar FPU code 0x004f7560 and 0x004f7470 12%, the matrix code 0x004c2f30 7.5%; `ps2f::div` 3%, the Booth
   array 2%, the mixer 9% headless; tartarus guest 76%). `movie` waits on the FFmpeg worker (61% of the EE thread, about
   0.7 ms a picture at 640 x 448).
+
+### 360 Hz benchmarks (2026-12-26)
+
+On the Ryzen 5 5600X and RTX 5060 Ti, the slowest of 5,700 recorded frames took **2.213 ms**
+against the 2.778 ms budget. All five scenarios ran three times from separate processes at 1×, 4:3,
+with enhancements and profiling off. The benchmark excludes three image readbacks per run from its
+summary. Checking the individual frame times included those 45 frames. All 45 image hashes and
+15 audio hashes matched the starting build, including the audio sample ranges.
+
+The baseline was one release run of `f84ae0a`. The comparison used `bench --repeat 3 --no-profile
+--baseline <baseline.json>` with the same local guest translation and PGO profile. Local reports
+are `bench_20261226_131638.json` and `bench_20261226_135111.json` in `data/local/bench/`.
+The table gives the range of throughput across runs, the median of the three wall medians, the
+highest 99th percentile and the slowest single frame. Times are in milliseconds.
+
+| Scene | Baseline Hz | Final Hz | Median | Highest p99 | Slowest frame | Median EE | Median GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Title | 775 | 1,244–1,288 | 0.775 | 1.124 | 1.285 | 0.772 | 0.617 |
+| Dormitory (`station`) | 565 | 930–958 | 1.035 | 1.396 | 1.588 | 1.032 | 1.069 |
+| Movie | 728 | 2,298–2,350 | 0.391 | 0.953 | 1.153 | 0.388 | 0.247 |
+| Lobby | 349 | 524–525 | 1.895 | 2.101 | 2.213 | 1.891 | 1.173 |
+| Tartarus entrance | 316 | 627–628 | 1.584 | 1.837 | 1.992 | 1.579 | 1.392 |
+
+- The lobby and Tartarus started at 2.615 and 2.482 ms of median GPU time. The largest GPU saving
+  came from grouping the vertex work before ordered pixel writes. Meshes reuse vertices and the
+  renderer streams their transformed attributes to the original draws (G-RW-MESHCACHE). The extra
+  stream-output draws count in the 448 lobby draws per frame. Adjacent 2D draws can share a submission
+  when state, texture feedback and placement permit. The pixel shader skips unused destination reads.
+- Synchronous image reads could block the render queue and stall a later frame. The renderer copies
+  the selected frame, reads it as soon as the GPU finishes and drains any pending hashes at idle.
+  Headless rendering keeps at most four submitted frames in flight via GPU completion events.
+- In a separate lobby profile, skin setup at 0x0046b510 and matrix multiplication at 0x004c2f30
+  accounted for 26.5% of EE samples. Scalar add and multiply now work on integer significands.
+  The vector paths saturate the exponent in its high halfword. Repeated divisions reuse the exact
+  result and exception flags for the same two input bit patterns. Hot guest functions and the
+  shared runtime get full release optimization. Timer deadlines stay sorted, and indirect calls
+  cache only entries found in the verified table.
+- The movie converter processes eight pixels together, preserving the integer shifts on each
+  colour term. The half-rate reverb filter uses contiguous sample windows and packed integer
+  products. An empty delay line needs only the correct phase until its first nonzero input.
+
+The tool self-test, `run --selftest all`, `cpu --model`, `cpu --unicorn` and `cpu --unicorn-functions`
+passed. These windows cover the five scenarios in `bench_scenarios.tsv`. Battles, other floors and
+enhancement settings need separate measurements.
 
 ## Build time
 
@@ -1054,10 +1098,10 @@ the 300-frame benchmark window, with frame pacing off.
 
 ### Fast Windows release builds
 
-The default Windows release now uses CMake unity groups to share header parsing and optimizes across
-each group. ThinLTO covers the CPU helpers. The player, shared core and frequently used guest functions
-use Clang `-O1`. The diagnostic checks compile separately at `-O0`. The tool's command handlers, translator
-and benchmark runner retain optimization.
+The default Windows release uses CMake unity groups to share header parsing and optimizes across
+each group. ThinLTO covers the CPU helpers. The player front end uses Clang `-O1`. The shared core
+and frequently used guest functions use `/O2` as of 2026-12-26. The diagnostic checks compile separately
+at `-O0`. The tool's command handlers and benchmark runner retain optimization.
 
 The translator puts a selection guard around each complete guest function. With the profile header,
 two complementary builds of the same address-ordered sources contribute to a single native library.

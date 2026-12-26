@@ -505,12 +505,12 @@ void vclip(Context& c, const u32* s, u32 t_w) {
 
 u32 vdiv_value(u32 fs, u32 ft) {
     u8 raised = 0;
-    return ps2f::div(fs, ft, raised);
+    return fastf::div(fs, ft, raised);
 }
 
 u32 vdiv_flags(Context& c, u32 fs, u32 ft) {
     u8 raised = 0;
-    const u32 q = ps2f::div(fs, ft, raised);
+    const u32 q = fastf::div(fs, ft, raised);
     set_division_flags(c, raised);
     return q;
 }

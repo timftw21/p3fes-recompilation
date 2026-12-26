@@ -87,7 +87,8 @@ float vu_div(float a, float b)
     uint2 rem = uint2(((x & 0x7fffffu) | 0x800000u) << 2, 0);
     uint term = ((y & 0x7fffffu) | 0x800000u) << 2, q = 0;
     int digit = 1;
-    [loop] for (int i = 0; i < 25; ++i) {
+    // Only the first 24 digits need a successor. Expose the fixed dependency chain to the GPU.
+    [unroll] for (int i = 0; i < 24; ++i) {
         q = (q << 1) + uint(digit);
         uint2 next = vu_columns(rem.x, rem.y + uint(digit > 0), digit > 0 ? ~term : digit < 0 ? term : 0);
         uint2 r = digit ? next : rem;
@@ -95,8 +96,21 @@ float vu_div(float a, float b)
         rem = next << 1;
         digit = estimate >= (1 << 23) ? 1 : estimate < -(1 << 24) ? -1 : 0;
     }
+    q = (q << 1) + uint(digit);
     bool carry = q >= 0x1000000u;
     return asfloat(vu_pack(s, int(ex) - int(ey) + 126 + int(carry), carry ? q >> 1 : q));
+}
+
+// The GS truncates eight bits from vu_mul(1.0, q). A missing Booth carry lowers this product by
+// one ULP, so it can change the retained bits only on a boundary. With the low byte of q zero
+// and the multiplicand's low 16 bits zero, the eight Booth rows reduce to the sign of digit 4
+// or the XOR of digit 5's sign and the correction for digit 7 (groups 4, 5 and 6).
+float vu_gs_q(float q)
+{
+    uint bits = asuint(q);
+    uint group = (bits >> 13) & 7u;
+    bool drop = (bits & 0x200u) || (((bits & 0x800u) != 0u) != (group >= 4u && group < 7u));
+    return asfloat((bits - uint(drop)) & 0xffffff00u);
 }
 
 // MULA.w starts with the translation. Each following product is rounded

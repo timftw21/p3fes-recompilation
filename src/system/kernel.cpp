@@ -50,6 +50,7 @@ Kernel::Kernel(const KernelOptions& options) : options_(options) {
     for (u32 i = 0; i < kMaxThreads; ++i) threads[i].id = i + 1;
     for (size_t i = 0; i < kAlarmCount; ++i) free_alarms_[i] = kAlarmCount - 1 - i;
     pending_alarms_.reserve(kAlarmCount);
+    events_.reserve(kMaxEvents);
     for (auto& chain : intc_handlers) chain.reserve(4);
     for (auto& chain : dmac_handlers) chain.reserve(4);
     main_gp = options.gp;
@@ -507,21 +508,10 @@ void Kernel::sync_time(cpu::Context& c) {
     c.budget = quantum_;
 }
 
-std::optional<size_t> Kernel::earliest_event() const {
-    std::optional<size_t> best;
-    for (size_t i = 0; i < events_.size(); ++i) {
-        const Event& e = events_[i];
-        if (e.kind == EventKind::None) continue;
-        if (!best || std::pair{e.time, e.sequence} < std::pair{events_[*best].time, events_[*best].sequence}) best = i;
-    }
-    return best;
-}
-
 void Kernel::refill_budget(cpu::Context& c) {
     s64 q = kMaxQuantum;
     u64 horizon = UINT64_MAX;
-    if (const auto e = earliest_event())
-        horizon = events_[*e].time > now_ ? events_[*e].time - now_ : 0;
+    if (!events_.empty()) horizon = events_.back().time > now_ ? events_.back().time - now_ : 0;
     if (options_.time_limit_cycles) {
         const u64 left = options_.time_limit_cycles > now_ ? options_.time_limit_cycles - now_ : 0;
         horizon = std::min(horizon, left);
@@ -534,13 +524,12 @@ void Kernel::refill_budget(cpu::Context& c) {
 }
 
 void Kernel::schedule_event(const Event& e) {
-    for (Event& slot : events_)
-        if (slot.kind == EventKind::None) {
-            slot = e;
-            slot.sequence = event_sequence_++;
-            return;
-        }
-    kernel_error(0, "too many pending timer events");
+    if (events_.size() == kMaxEvents) kernel_error(0, "too many pending timer events");
+    // Every kernel entry checks the next deadline. Order the few live events on insertion instead.
+    // Insert before equal deadlines so popping from the back fires them in scheduling order.
+    const auto at = std::ranges::lower_bound(events_, e.time, std::greater{}, &Event::time);
+    events_.insert(at, e);
+    ++event_sequence_;
 }
 
 void Kernel::schedule_native(u64 time, NativeEventFn function, u64 a, u64 b) {
@@ -558,8 +547,7 @@ void Kernel::schedule_native(u64 time, NativeEventFn function, u64 a, u64 b) {
 }
 
 void Kernel::cancel_native(NativeEventFn function, u64 a) {
-    for (auto& e : events_)
-        if (e.kind == EventKind::Native && e.function == function && e.a == a) e.kind = EventKind::None;
+    std::erase_if(events_, [&](const Event& e) { return e.kind == EventKind::Native && e.function == function && e.a == a; });
 }
 
 void Kernel::schedule_vblank() {
@@ -621,11 +609,9 @@ void Kernel::fire(const Event& e) {
 }
 
 void Kernel::run_due_events() {
-    for (;;) {
-        const auto index = earliest_event();
-        if (!index || events_[*index].time > now_) return;
-        const Event e = events_[*index];
-        events_[*index].kind = EventKind::None;
+    while (!events_.empty() && events_.back().time <= now_) {
+        const Event e = events_.back();
+        events_.pop_back();
         fire(e);
     }
 }
@@ -645,9 +631,8 @@ bool Kernel::deadlocked() const {
 }
 
 bool Kernel::advance_to_next_event() {
-    const auto index = earliest_event();
-    if (!index) return false;
-    u64 next = events_[*index].time;
+    if (events_.empty()) return false;
+    u64 next = events_.back().time;
     if (options_.time_limit_cycles) next = std::min(next, options_.time_limit_cycles);
     now_ = std::max(now_, next);
     return true;

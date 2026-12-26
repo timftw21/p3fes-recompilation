@@ -60,7 +60,8 @@ template <bool Over>
 P3FES_FAST Lanes mul(__m128i a, __m128i b) {
     const __m128i magnitude = _mm_set1_epi32(0x7FFF'FFFF), normal = _mm_set1_epi32(0x0080'0000);
     const __m128i ma = _mm_and_si128(a, magnitude), mb = _mm_and_si128(b, magnitude);
-    const __m128i zero = _mm_or_si128(_mm_cmpgt_epi32(normal, ma), _mm_cmpgt_epi32(normal, mb));
+    const __m128i smaller = _mm_min_epu32(ma, mb);
+    const __m128i zero = _mm_cmpgt_epi32(normal, smaller);
     // The multiplier drops a carry only where the product's low 23 bits are below 0x8000 and the multiplier's
     // low 16 bits are not zero (ps2float.cpp). A zero lane never reaches it.
     const __m128i low = _mm_and_si128(_mm_mullo_epi32(a, b), _mm_set1_epi32(0x7F'FFFF));
@@ -69,16 +70,15 @@ P3FES_FAST Lanes mul(__m128i a, __m128i b) {
         _mm_andnot_si128(_mm_or_si128(zero, no_digits), _mm_cmpgt_epi32(_mm_set1_epi32(0x8000), low));
     if (__builtin_expect(!_mm_testz_si128(candidate, candidate), 0)) return mul_exact(a, b);
     const __m256i product = _mm256_castpd_si256(_mm256_mul_pd(magnitude_double(ma), magnitude_double(mb)));
-    // The result's exponent and fraction in one number: (exponent << 23) | fraction, before range checks.
-    const __m256i r = _mm256_sub_epi64(_mm256_srli_epi64(product, 29), _mm256_set1_epi64x(896ll << 23));
-    const __m256i over = _mm256_cmpgt_epi64(r, _mm256_set1_epi64x(0x7FFF'FFFF));
-    const __m256i under = _mm256_cmpgt_epi64(_mm256_set1_epi64x(0x80'0000), r);
-    __m256i v = _mm256_blendv_epi8(r, _mm256_set1_epi64x(0x7FFF'FFFF), over);
-    v = _mm256_andnot_si256(under, v);
+    // Remove the bias in the high halfword while the exponent is still there. Saturation at zero
+    // leaves 9 exponent bits, so the sign bit of the packed magnitude is the overflow flag.
+    const __m256i unbiased = _mm256_subs_epu16(product, _mm256_set1_epi64x(896ll << 52));
+    const __m128i r = narrow_lanes(_mm256_srli_epi64(unbiased, 29));
+    const __m128i flush = _mm_cmpgt_epi32(normal, _mm_min_epu32(smaller, r));
     const __m128i sign = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi32(INT32_MIN));
     Lanes out;
-    out.bits = _mm_or_si128(_mm_andnot_si128(zero, narrow_lanes(v)), sign);
-    out.over = Over ? static_cast<unsigned>(_mm256_movemask_pd(_mm256_castsi256_pd(over))) : 0;
+    out.bits = _mm_or_si128(_mm_andnot_si128(flush, _mm_min_epu32(r, magnitude)), sign);
+    out.over = Over ? static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(r))) : 0;
     return out;
 }
 
@@ -105,18 +105,18 @@ P3FES_FAST Lanes add(__m128i a, __m128i b) {
     const __m128i high = _mm_srli_epi32(sum, 24);
     const __m128i f = _mm_castps_si128(
         _mm_cvtepi32_ps(_mm_andnot_si128(_mm_or_si128(high, _mm_srli_epi32(high, 1)), sum)));
-    const __m128i e = _mm_add_epi32(_mm_sub_epi32(_mm_srli_epi32(f, 23), _mm_set1_epi32(151)), big_exponent);
+    // The exponent occupies only the high halfword. Saturating subtraction there clamps a negative exponent
+    // to zero without disturbing the underflow fraction (F-UNF). Bit 31 then means exponent 256, i.e. overflow.
+    const __m128i biased = _mm_add_epi32(_mm_andnot_si128(fraction, f), _mm_andnot_si128(fraction, big));
+    const __m128i e = _mm_subs_epu16(biased, _mm_set1_epi32(151 << 23));
+    const __m128i mag = _mm_andnot_si128(nothing, _mm_or_si128(e, _mm_and_si128(f, fraction)));
     const __m128i sign = _mm_and_si128(_mm_blendv_epi8(a, b, _mm_cmpgt_epi32(mb, ma)), sign_bit);
-    const __m128i fr = _mm_and_si128(f, fraction);
-    const __m128i under = _mm_cmpgt_epi32(_mm_set1_epi32(1), e), over = _mm_cmpgt_epi32(e, _mm_set1_epi32(255));
-    __m128i r = _mm_or_si128(sign, _mm_or_si128(_mm_slli_epi32(e, 23), fr));
-    r = _mm_blendv_epi8(r, _mm_or_si128(sign, fr), under);  // an underflowing sum keeps its fraction (F-UNF)
-    r = _mm_blendv_epi8(r, _mm_or_si128(sign, _mm_set1_epi32(0x7FFF'FFFF)), over);
+    __m128i r = _mm_or_si128(sign, _mm_min_epu32(mag, magnitude));
     // Two negative zeros stay negative; every other zero sum, a cancellation too, is +0.
     r = _mm_blendv_epi8(r, _mm_and_si128(_mm_and_si128(a, b), sign_bit), nothing);
     Lanes out;
     out.bits = r;
-    out.over = Over ? static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_andnot_si128(nothing, over)))) : 0;
+    out.over = Over ? static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(mag))) : 0;
     return out;
 }
 

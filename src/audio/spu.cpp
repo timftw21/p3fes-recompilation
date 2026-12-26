@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <immintrin.h>
 #include <numbers>
 #include <tuple>
 
@@ -175,9 +176,20 @@ void Reverb::clear() {
     input_ = {};
     output_ = {};
     cursor_ = phase_ = 0;
+    empty_ = true;
 }
 
 void Reverb::process(float in_l, float in_r, float& out_l, float& out_r) {
+    // Until the first send after a clear, all taps are zero. Keep the half-rate phase aligned.
+    // Never discard a tail once the delay line has been excited.
+    if (empty_) {
+        if (in_l == 0 && in_r == 0) {
+            phase_ = (phase_ + 1) & 63;
+            out_l = out_r = 0;
+            return;
+        }
+        empty_ = false;
+    }
     // Hall coefficients and delay offsets from libsd. Delay offsets are in groups of four samples.
     static constexpr int same[] = {0x15ba, 0x11bb}, same_tap[] = {0x11c0, 0x0dc3};
     static constexpr int diff[] = {0x0dc0, 0x09c1}, diff_tap[] = {0x09c2, 0x05c1};
@@ -185,21 +197,36 @@ void Reverb::process(float in_l, float in_r, float& out_l, float& out_r) {
     static constexpr int gain[] = {0x5000, 0x4c00, -0x4800, -0x4400};
     static constexpr int ap[2][2] = {{0x05c0, 0x041a}, {0x0274, 0x013a}};
     static constexpr int ap_delay[] = {0x01a5, 0x0139}, ap_gain[] = {0x6000, 0x5c00};
-    static constexpr int fir[] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246};
+    // Lay out the symmetric half-band filter in sample order, padded to a whole number of vectors.
+    static constexpr auto fir = [] {
+        constexpr s16 taps[] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246};
+        std::array<s16, 48> weights{};
+        weights[47 - 19] = 0x4000;
+        for (u32 i = 0; i < std::size(taps); ++i)
+            weights[47 - 2 * i] = weights[47 - 38 + 2 * i] = taps[i];
+        return weights;
+    }();
     const auto clip = [](s32 x) { return static_cast<s16>(std::clamp(x, -32768, 32767)); };
     const auto q15 = [](s64 x) { return static_cast<s32>(x >> 15); };
-    const auto filter = [&](const std::array<s16, 64>& samples, int scale) {
-        s64 sum = samples[(phase_ - 19) & 63] * 0x4000;
-        for (u32 i = 0; i < std::size(fir); ++i)
-            sum += fir[i] * (samples[(phase_ - 2 * i) & 63] + samples[(phase_ - 38 + 2 * i) & 63]);
-        return clip(q15(sum * scale));
+    const auto filter = [&](const History& samples, int scale) {
+        const s16* window = samples.data() + phase_ + 65 - fir.size();
+        // The absolute weights sum to less than 65536. Widen before applying the output gain.
+        const auto load = [](const s16* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); };
+        __m256i sums = _mm256_setzero_si256();
+        for (u32 i = 0; i < fir.size(); i += 16)
+            sums = _mm256_add_epi32(sums, _mm256_madd_epi16(load(window + i), load(fir.data() + i)));
+        using EightSums = s32 __attribute__((vector_size(32)));
+        const s32 sum = __builtin_reduce_add(__builtin_bit_cast(EightSums, sums));
+        return clip(q15(s64{sum} * scale));
     };
     const auto tap = [&](int units, int offset = 0) -> s16& {
-        return delay_[(cursor_ + kSamples + units * 4 + offset) % kSamples];
+        // Each tap is less than one delay line ahead, including the previous sample of a reflection.
+        const u32 index = cursor_ + static_cast<u32>(units * 4 + offset);
+        return delay_[index < kSamples ? index : index - kSamples];
     };
     const float in[] = {in_l, in_r};
     for (u32 ch = 0; ch < 2; ++ch) {
-        input_[ch][phase_] = clip(static_cast<s32>(std::clamp(in[ch], -1.0f, 1.0f) * 32768));
+        input_[ch][phase_] = input_[ch][phase_ + 64] = clip(static_cast<s32>(std::clamp(in[ch], -1.0f, 1.0f) * 32768));
         s32 wet = 0;
         if ((phase_ & 1) == 0) {
             const s32 input = -static_cast<s32>(filter(input_[ch], 1));
@@ -219,8 +246,10 @@ void Reverb::process(float in_l, float in_r, float& out_l, float& out_r) {
                 wet = delayed + q15(s64{value} * ap_gain[i]);
             }
         }
-        output_[ch][phase_] = clip(wet);
-        (ch == 0 ? out_l : out_r) = filter(output_[ch], 2) / 32768.0f;
+        output_[ch][phase_] = output_[ch][phase_ + 64] = clip(wet);
+        // Odd samples of the half-rate output are zero. Only the centre tap (0x4000 * 2) survives on odd phases.
+        const s16 sample = (phase_ & 1) ? output_[ch][(phase_ - 19) & 63] : filter(output_[ch], 2);
+        (ch == 0 ? out_l : out_r) = sample / 32768.0f;
     }
     if ((phase_ & 1) == 0) cursor_ = (cursor_ + 1) % kSamples;
     phase_ = (phase_ + 1) & 63;

@@ -138,6 +138,7 @@ bool compare(uint method, int a, int b)
 int address(int v, int size, uint mode, uint mn, uint mx)
 {
     if (mode == 0u) { // REPEAT
+        if ((size & (size - 1)) == 0) return v & (size - 1);
         v = v % size;
         if (v < 0) v += size;
         return v;
@@ -175,16 +176,23 @@ int address_scaled(int v, int size, uint mode, uint mn, uint mx, int num, int de
     return min(ceil_div(t * num, den) + offset, ceil_div((t + 1) * num, den) - 1);
 }
 
-// `scaled` is a compile-time constant: PSMain (1x) leaves every scaled path out, PSMainScaled (R-SCALE) has them.
-int4 fetch(int x, int y, uint level, bool scaled)
+// Address each row and column once, including the neighbours of a bilinear sample.
+int2 texel_address(int2 v, uint level, bool scaled)
 {
+    int2 size = int2(max(1u, g_texw >> level), max(1u, g_texh >> level));
+    int2 result;
     [branch] if (!scaled || (g_tnum == 1u && g_tden == 1u && g_tsy == 1u)) {
-        x = address(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level);
-        y = address(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level);
+        result.x = address(v.x, size.x, g_wms, g_minu >> level, g_maxu >> level);
+        result.y = address(v.y, size.y, g_wmt, g_minv >> level, g_maxv >> level);
     } else {
-        x = address_scaled(x, int(max(1u, g_texw >> level)), g_wms, g_minu >> level, g_maxu >> level, int(g_tnum), int(g_tden));
-        y = address_scaled(y, int(max(1u, g_texh >> level)), g_wmt, g_minv >> level, g_maxv >> level, int(g_tsy), 1);
+        result.x = address_scaled(v.x, size.x, g_wms, g_minu >> level, g_maxu >> level, int(g_tnum), int(g_tden));
+        result.y = address_scaled(v.y, size.y, g_wmt, g_minv >> level, g_maxv >> level, int(g_tsy), 1);
     }
+    return result;
+}
+
+int4 fetch(int x, int y, uint level)
+{
     uint raw = tex.Load(int3(x, y, level)).x;
     uint format = g_texfmt;
     if ((g_flags & F_PACKED16) != 0u) {
@@ -230,11 +238,13 @@ int4 sample_level(float2 st, uint level, bool scaled)
         uv = ts == 1.0 ? uv : mapped;
     }
     int2 i = uv >> 4;
-    int4 colour = fetch(i.x, i.y, level, scaled);
-    if (linear_filter) {
+    int2 a = texel_address(i, level, scaled);
+    int4 colour = fetch(a.x, a.y, level);
+    [branch] if (linear_filter) {
+        int2 b = texel_address(i + 1, level, scaled);
         int2 f = uv & 15;
-        int4 top = (colour * (16 - f.x) + fetch(i.x + 1, i.y, level, scaled) * f.x) >> 4;
-        int4 bottom = (fetch(i.x, i.y + 1, level, scaled) * (16 - f.x) + fetch(i.x + 1, i.y + 1, level, scaled) * f.x) >> 4;
+        int4 top = (colour * (16 - f.x) + fetch(b.x, a.y, level) * f.x) >> 4;
+        int4 bottom = (fetch(a.x, b.y, level) * (16 - f.x) + fetch(b.x, b.y, level) * f.x) >> 4;
         colour = (top * (16 - f.y) + bottom * f.y) >> 4;
     }
     return colour;
@@ -243,7 +253,7 @@ int4 sample_level(float2 st, uint level, bool scaled)
 int4 sample_mips(float2 st, uint level, int fraction, bool scaled)
 {
     int4 colour = sample_level(st, level, scaled);
-    if (fraction != 0) colour = (colour * (16 - fraction) + sample_level(st, level + 1, scaled) * fraction) >> 4;
+    [branch] if (fraction != 0) colour = (colour * (16 - fraction) + sample_level(st, level + 1, scaled) * fraction) >> 4;
     return colour;
 }
 
@@ -381,10 +391,10 @@ void write_sample(uint2 p, float zf, int4 c, uint writes, bool scaled, bool ms, 
     bool write_z = (writes & WRITE_Z) != 0;
     uint mask = g_fbmask | ((!write_a || g_fbfmt == 1u) ? 0xff000000u : 0u);
     uint old_fb = 0, old_z = 0;
-    [branch] if (!ms || mask || (g_flags & (F_DATE | F_BLEND)))
+    [branch] if (mask || (g_flags & (F_DATE | F_BLEND)))
         old_fb = ms ? ms_fb[location] : fb[p];
     bool has_z = (g_flags & F_HASZ) != 0u;
-    [branch] if (has_z && (!ms || g_zbits == 24u || ((g_flags & F_ZTEST) && g_zmethod >= 2u)))
+    [branch] if (has_z && (g_zbits == 24u || ((g_flags & F_ZTEST) && g_zmethod >= 2u)))
         old_z = ms ? ms_zb[location] : zb[p];
     uint z = (g_flags & F_EXACT_Z) != 0u ? g_constant_depth :
              zf >= 4294967296.0 ? 0xffffffffu : uint(max(zf, 0.0));

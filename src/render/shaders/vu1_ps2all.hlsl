@@ -108,6 +108,28 @@ struct PSIn
     nointerpolation float4 zflat : TEXCOORD2;
 };
 
+// Stream output saves the transformed vertices before the destination is known. Apply the same
+// pixel-centre offset and viewport conversion here for streamed and directly drawn meshes.
+float4 project(float4 p)
+{
+    float2 xy = p.xy * float2(g_sx, g_sy) + (float2(g_ox, g_oy) + 0.5) * p.w;
+    float cx = 2.0 * xy.x / float(g_pw) - p.w;
+    float cy = p.w - 2.0 * xy.y / float(g_ph);
+    return float4(cx, cy, p.zw);
+}
+
+PSIn VSProject(float4 pos : POSITION, float4 zqf : TEXCOORD0, float2 st : TEXCOORD1, float4 col : COLOR0)
+{
+    PSIn o;
+    o.pos = project(pos);
+    o.zqf = zqf;
+    o.st = st;
+    o.col = o.flat_col = col;
+    o.sprite = 0.0;
+    o.zflat = float4(zqf.x, -1.0, 0.0, 0.0);
+    return o;
+}
+
 // The bone matrices of a skinned mesh (V-PS2ALL-SKIN): x of the first vector is the count, then three rows a bone, the
 // transposed 3 x 4 matrix (right, up, at, pos as columns), so that a row's dot product with (p, 1) is one coordinate.
 cbuffer Bones : register(b2)
@@ -168,7 +190,7 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v, bool parallel, int 
         if (!parallel && w != 0.0) q = vu_div(m_numerator, denom);
         float depth = parallel ? vu_transform(m_z_axis, model_pos) : vu_mul(m_depth_scale, q);
         zgs = vu_add(depth, m_depth_shift);
-        gs_q = vu_mul(1.0, q);
+        gs_q = vu_gs_q(q);
         if (m_unit.y != 0.0) {
             // 0x006b9f38..0x006b9fa0 bounds the scaled denominator
             // before subtracting the origin. The other loops bound F itself.
@@ -190,12 +212,10 @@ PSIn mesh_vertex(float3 model_pos, float3 model_nrm, VSIn v, bool parallel, int 
     float2 xy = p.xy * m_raster.xy;
     bool inside = p.z >= m_depth.z && p.z <= m_depth.w && w > 0.0;
     if (inside) xy = floor(xy * (16.0 * q)) * (w / 16.0);
-    xy = xy * float2(g_sx, g_sy) + (float2(g_ox, g_oy) + 0.5) * w;
-    float cx = 2.0 * xy.x / float(g_pw) - w;
-    float cy = w - 2.0 * xy.y / float(g_ph);
     float range = max(m_depth.w - m_depth.z, 1.0e-6);
     float cz = parallel ? (p.z - m_depth.z) / range : (p.z - m_depth.z) * m_depth.w / range;
-    o.pos = float4(cx, cy, cz, w);
+    o.pos = float4(xy, cz, w);
+    if (g_pw != 0u) o.pos = project(o.pos);
     // XYZF2 carries integer Z. Interpolate those integers in screen space. A
     // clipped endpoint must still extrapolate the plane, not pin it to near/far.
     if (inside) zgs = trunc(clamp(zgs, 0.0, 65535.0));

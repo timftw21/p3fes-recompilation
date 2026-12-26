@@ -142,8 +142,11 @@ public:
 private:
     static constexpr u32 kSamples = 0xADE * 8;
     std::array<s16, kSamples> delay_{};
-    std::array<std::array<s16, 64>, 2> input_{}, output_{};
+    // Two copies of each 64-sample history keep the filter window contiguous across the wrap.
+    using History = std::array<s16, 128>;
+    std::array<History, 2> input_{}, output_{};
     u32 cursor_ = 0, phase_ = 0;
+    bool empty_ = true;
 };
 
 class Synth {

@@ -20,7 +20,7 @@ struct FunctionEntry {
 // the array; the tool or the game registers it), because the runtime must not depend on the generated library.
 void set_function_table(const FunctionEntry* entries, size_t count);
 const FunctionEntry* function_table(size_t& count);
-// Binary search for a call target; null when the address is not a verified target.
+// Look up a verified target on the EE thread, using binary search on a cache miss.
 P3FES_API GuestFn lookup_function(u32 address);
 // The start of the function or extra entry at or below `pc` (0 when the table is empty or `pc` is below it): the
 // guest function whose code contains `pc`, for stop reports.
