@@ -77,7 +77,8 @@ school lobby with no stop. In order of work:
 10. **Enhancements** (step 7). Done 2026-12-10: internal resolution, 1x to 8x (`render_rules.md` R-SCALE), and
     widescreen 16:9 (`graphics_bindings.md` G-WIDE, `render_rules.md` R-WIDE; HUD elements anchored to the picture's edges by
     element; open: menus and battles unchecked, ultrawide). Higher frame rates and timing audits are described in
-    [frame_rate.md](frame_rate.md). [R-FILTERS](render_rules.md) covers anisotropic filtering, MSAA and FXAA.
+    [frame_rate.md](frame_rate.md), including the [shop background transitions](frame_rate.md#shop-backgrounds).
+    [R-FILTERS](render_rules.md) covers anisotropic filtering, MSAA and FXAA.
     The Proton decision remains open.
 
 ## The disc and the executable

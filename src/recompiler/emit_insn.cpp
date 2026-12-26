@@ -434,6 +434,7 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
                 "g_frame_fraction && {} ? frame_phase({}, {}) : ({})", s.gpr(19), value, step, value));
         }
         case 0x0011fc08: case 0x00120dd0: // Maestro cross-fades
+        case 0x00410fb4: case 0x00411034: // shop Maestro fade-in and fade-out ages
         case 0x00126028: // status icons
         case 0x0013ae7c: case 0x0013aeb8: case 0x0013aef4: case 0x0013af40: // Social Link layers
         case 0x003df568: case 0x003df654: case 0x003df740: case 0x003df8c0: // window opening and closing

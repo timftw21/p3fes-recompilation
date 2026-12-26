@@ -424,6 +424,31 @@ Use the shadow camera's bone matrices to check the pose. Some camera changes, po
 and menu transitions remain discrete. Script logic, controls, AI and events still run at the game rate. Checks cover
 the paths exercised. Other encounters, maps and later story events remain open for further audits.
 
+### Shop backgrounds
+
+The Aohige Pharmacy menu uses separate Maestro clips for its entrance and loop. At the end of the
+entrance, 0x00111c50 returns the clip to state 3. On the next game tick the shop controller
+(0x003e0830, priority 10) calls 0x003efc60, which runs the background timeline at 0x00400e90.
+The timeline activates the next clip through 0x00410e70, 0x00401600 and 0x00111ee0. Only state 4
+draws. Skipping the controller on display steps left both clips inactive for one tick at each handoff.
+
+The first shop background task (0x00401210, priority 6323) has the same timeline at task + 0x3c.
+On display steps it runs that timeline before Maestro draws at priority 6324. The call has its own
+registers and uses the display step's memory journal. Input and purchases stay on the committed tick.
+The two fade ratios use fractional age at 0x00410fb4 and 0x00411034. The branch at 0x00411074
+keeps the outgoing layer until the last fraction of its fade has elapsed.
+
+In a headless diagnostic on 2026-12-26, the game's facility entry 0x003e0700 opened shop 2 after
+tick 4300. Cross at 4480 and 4590 reached the main and Buy menus. At 144 Hz starting after tick
+4460, all five display samples at tick 4504 lost the 16 capsules and all five at 4612 lost the 12
+in Buy. Each capsule has two meshes of 66 and 186 vertices. Both meshes now draw for every capsule
+on all ten samples. The rendered frames also retained the artwork.
+
+Repeated menu changes over ticks 4441–5750 showed no missing capsule frames at 60 or 144 Hz.
+`--check-timing` matched the original game ticks at both rates, including draws, writes and audio.
+Shops 0, 1 and 4 also passed at 60, 120 and 144 Hz respectively. The temporary shop entry and
+mesh counters were removed after verification.
+
 ### Thebel battles and All-Out Attack
 
 Use the 4/20 card and the staircase inputs above through tick 6453. For the left stick

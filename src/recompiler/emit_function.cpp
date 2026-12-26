@@ -381,7 +381,7 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
     if (pc == 0x0041e850 && target == 0x0041e9ec)
         cond.expr = "g_frame_fraction || (" + cond.expr + ")";
     // Keep the outgoing layer alive through the last fraction of a menu cross-fade.
-    if (pc == 0x0011f9b4 || pc == 0x0011fb90 || pc == 0x00120d44)
+    if (pc == 0x0011f9b4 || pc == 0x0011fb90 || pc == 0x00120d44 || pc == 0x00411074)
         cond.expr = "(g_frame_fraction > 0 && g_frame_fraction < 1) || (" + cond.expr + ")";
     if (pc == 0x0011b5c0 || pc == 0x0011b5fc) // The outgoing artwork is still visible for part of the last tick.
         cond.expr = "!(g_frame_fraction > 0 && g_frame_fraction < 1) && (" + cond.expr + ")";
@@ -563,6 +563,14 @@ GeneratedFunction FunctionEmitter::run() {
     if (entry_ == 0x001ef7f0)
         text += std::format("if (g_frame_fraction) {{ {}(c); c.gpr[2].lo = 0; return; }}\n",
                             function_name(0x00236390));
+    // The shop controller starts the next Maestro clip before the background draws. Display steps skip
+    // that controller. Run its visual timeline on the first background task's shared data, before Maestro.
+    if (entry_ == 0x00401210 && info_.starts.contains(0x00400e90))
+        text += std::format("if (g_frame_fraction) {{\n"
+                            "    Context background = c;\n"
+                            "    background.gpr[4].lo = peek<u32>(ea(c.gpr[4].lo, 0x3c));\n"
+                            "    {}(background);\n"
+                            "}}\n", function_name(0x00400e90));
     // The two camp exit paths subtract one (0x11b5b8) or four (0x11b5f4)
     // before calling the same draw routine. Sample the countdown once, while
     // the return address still identifies the caller. A fast step can pass zero.
