@@ -20,17 +20,16 @@ New Moon Setup builds the game offline from your own disc image. The installer c
 
 **Early development.** The game starts, plays its opening and has been played into the first days of The Journey. Most of the game has not been tested yet, so expect bugs, missing effects and stops.
 
-## What's new in v0.3.0
+## What's new in v0.4.0
 
-- **Sound effects** play at their full volume, twice as loud as before. Many battle effects regain their vibrato and tremolo. Effects also stay in step after you change or reconnect an output device.
-- **Graphics** are closer to the console. Light and shadow layers that were missing from some scenes are back, and lighting, fog, sprite edges and screen dissolves are more accurate.
-- **Quit** closes the game when the settings are open. It could hang in v0.2.0.
-- **Memory cards:** importing a save asks before it replaces one of yours, and saves are better protected if the power goes out. A whole-card `.ps2` image exported by an earlier version may be erased when a console or emulator first reads it, so export it again.
-- **Higher frame rates** have smoother movement, menus and battle animations. **Widescreen** places character icons correctly.
-- **Launching is faster.** On the reference PC the first picture appears after about 1.2 seconds instead of 6.4 ([measurements](knowledge/README.md#game-boot-time)).
-- **Settings:** you can rebind the controller's triggers, and the button that closes the settings no longer reaches the game. If your graphics driver resets, New Moon offers to restart.
-- **Mods** can change the size of any file, including portraits and voices, and replace files inside FPC archives. More code patches work.
-- **RetroAchievements** no longer risks a crash on quitting right after you earn the last badge.
+- **The Journey** can start with [save data from the original US Persona 3](#transferring-persona-3-data). Import a save or memory card under **F1 → Memory cards → Persona 3 transfer**.
+- Under **F1 → Enhancements**, turn off **Original** and enable **Skip opening** to go straight to the title screen after the memory card check. Story movies still play.
+- **[Mods](#using-mods)** now load directly from ZIPs. Each ZIP or folder has one checkbox. Higher entries take priority, and your existing load order is preserved.
+- **RetroAchievements** lists badges in the same order as the website. Unlocks fade in with a chime. Try the preview under **F1 → Advanced** without signing in.
+- **Discord Rich Presence** can show your play time. Enable it under **Display**.
+- **Mute on focus loss** under **Audio** silences the game when you switch away.
+- **Graphics** now match the PS2 more closely in scenes with fog, overlapping surfaces and particle effects. The pill shapes in the shop background no longer flash when you switch menus at higher frame rates.
+- **Performance** improved in 3D scenes and movie playback. All five scenes met the 360 fps target in [three benchmark runs](knowledge/README.md#360-hz-benchmarks-2026-12-26) at 1× on the reference PC. The game still defaults to 29.97 fps.
 
 ## Screenshots
 
@@ -84,7 +83,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - Testing the rest of both campaigns.
 - The rest of the renderer, including remaining VU1 effects and native geometry.
 - Visual and audio comparisons against real-hardware footage across the game.
-- Performance in battles and deeper Tartarus floors. [All five benchmark scenes](knowledge/README.md#360-hz-benchmarks-2026-12-26) met the 360 fps target at 1× on the reference machine. The school lobby was the slowest at 524–525 fps.
+- Measuring performance in battles and on deeper Tartarus floors.
 - Checking higher frame rates and widescreen in more scenes, including battles. See [frame timing and coverage](knowledge/frame_rate.md).
 - Linux through Proton, later. Windows comes first.
 
@@ -100,7 +99,11 @@ The installation is portable. To remove it, close the game and delete its folder
 
 ### Updating from an earlier version
 
-Close the game and back up `data\user` from your old installation. In Setup, select **Change** and choose a different parent folder so the new installation has its own `New Moon` folder. Before launching the new version, copy your backed-up `data\user` folder into the new installation at the same path. Check your saves and settings before removing the old installation.
+1. Close the game and back up `data\user` from your old installation. If you use mods, back up the `mods` folder too.
+2. In Setup, select **Change** and choose a different parent folder so the new installation has its own `New Moon` folder.
+3. Before launching the new version, copy the folders you backed up into the new installation at the same paths. Check your saves, settings and mod order before removing the old installation.
+
+If you exported a whole `.ps2` card **before v0.3.0**, export it again from New Moon before using it on a console or emulator. The older export could be erased the first time it is read.
 
 ### Building the installer
 
