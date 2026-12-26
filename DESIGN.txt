@@ -731,7 +731,7 @@ In game, a settings overlay (F1 or a controller shortcut) provides:
   scale, 1x the reference, is an enhancement: section 12);
 - system configuration: time zone and date format;
 - enhancements (section 12), with one Original switch that turns them all off;
-- audio volume and output device;
+- audio volume, output device and optional muting on focus loss.
 - controller and keyboard remapping, with a choice between PlayStation labels
   and positional layout, and rumble strength;
 - memory cards: each slot's saves, import and export (.psu, card images) and

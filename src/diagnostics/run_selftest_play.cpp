@@ -1140,6 +1140,7 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.system.clock_24h = false;
         s.audio.volume = 0.35f;
         s.audio.device = "Speakers (Test)";
+        s.audio.mute_on_focus_loss = true;
         s.controls.playstation_labels = false;
         s.controls.rumble = 0.5f;
         s.controls.dead_zone = 0.35f;

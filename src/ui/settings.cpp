@@ -74,6 +74,7 @@ std::string settings_to_json(const Settings& s) {
     j.field("anisotropy", filters.anisotropy).field("msaa", filters.msaa).field("fxaa", filters.fxaa).end_object();
     j.key("audio").begin_object();
     j.field("volume", static_cast<double>(s.audio.volume)).field("device", s.audio.device);
+    j.field("mute_on_focus_loss", s.audio.mute_on_focus_loss);
     j.end_object();
     j.key("mods").begin_array();
     for (const auto& id : s.mods) j.value(id);
@@ -138,6 +139,7 @@ bool settings_from_json(std::string_view text, Settings& s, std::string& error) 
     if (const JsonValue* d = root.find("audio"); d && d->is_object()) {
         s.audio.volume = clamp_to(d->number_or("volume", 0.8), 0.0f, 1.0f);
         s.audio.device = d->string_or("device");
+        s.audio.mute_on_focus_loss = d->bool_or("mute_on_focus_loss", false);
     }
     if (const auto* list = root.find("mods"); list && list->is_array()) {
         for (const auto& id : list->array)

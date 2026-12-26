@@ -447,13 +447,18 @@ void App::apply_display() {
     presenter_.request_redraw();
 }
 
+void App::apply_volume(const AudioSettings& audio) {
+    const bool muted = options_.mute || (audio.mute_on_focus_loss && SDL_GetKeyboardFocus() != window_);
+    audio_.set_volume(muted ? 0.0f : audio.volume);
+}
+
 void App::apply_audio() {
     AudioSettings a;
     {
         std::lock_guard lock(mutex_);
         a = settings_.audio;
     }
-    audio_.set_volume(options_.mute ? 0.0f : a.volume);
+    apply_volume(a);
     if (audio_.outdated(a.device)) {
         std::string error;
         audio_ok_ = audio_.open(a.device, error);
@@ -633,9 +638,11 @@ void App::handle_event(const SDL_Event& e, bool& quit) {
     // While the settings are closed ImGui still has to hear what ends (a key or button let go, the focus) and which
     // gamepads there are, or it opens again with a key held down or without the pad.
     const bool pads_changed = e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED;
-    if (overlay_.wants_event() || pads_changed || e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
-        e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+    const bool focus_changed = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_WINDOW_FOCUS_LOST;
+    if (overlay_.wants_event() || pads_changed || focus_changed || e.type == SDL_EVENT_KEY_UP ||
+        e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
         std::lock_guard lock(mutex_);
+        if (focus_changed) apply_volume(settings_.audio);
         overlay_.process_event(e);
     }
     std::unique_lock lock(mutex_, std::defer_lock);

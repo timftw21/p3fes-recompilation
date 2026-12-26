@@ -907,6 +907,8 @@ void Overlay::tab_audio() {
     section("Output");
     row("Volume");
     percent_slider("##volume", a.volume, 100);
+    row("Mute on focus loss");
+    toggle("##mute_on_focus_loss", &a.mute_on_focus_loss);
     std::vector<std::string> names{"System default"};
     for (const std::string& n : app_.audio_devices()) names.push_back(n);
     int index = 0;

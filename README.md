@@ -165,7 +165,7 @@ Save your progress before choosing **Restart**. An animated indicator stays on s
   - **Anisotropic filtering** (2x to 16x) keeps floors, walls and other textures clearer at an angle.
   - **MSAA** (4x or 8x) smooths the edges of 3D models. Higher settings use more graphics memory, especially at high resolutions.
   - **FXAA** smooths the final picture and can soften text. You can use it alone or with MSAA.
-- **Audio:** volume and the output device.
+- **Audio** controls volume and the output device. Enable **Mute on focus loss** to silence the game when you switch away. Your volume returns when you switch back.
 - **Controls:** rebind keys, controller buttons and triggers, show PlayStation labels or positions, rumble strength and the stick dead zone.
 - **Memory cards:** each slot's saves with their titles. Import and export `.psu` saves and whole cards, or delete saves. An import asks before it replaces a save.
 - Under **Achievements**, sign in to [RetroAchievements](https://retroachievements.org/) to earn achievements from the [Persona 3 FES set](https://retroachievements.org/game/2657). Wait for the set to load before playing. The tab lists badges in the website's display order and shows your progress and points. Each unlock plays a short chime as the full-color badge fades in at the top right. The chime follows the volume setting under **Audio**.

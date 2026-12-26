@@ -153,6 +153,7 @@ private:
     bool create_window();
     void apply_display();
     void update_frame_rate();
+    void apply_volume(const AudioSettings& audio);
     void apply_audio();
     void refresh_lists();
     void process_jobs();

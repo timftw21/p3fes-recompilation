@@ -57,6 +57,7 @@ inline render::Filters effective_filters(const EnhancementSettings& e) { return 
 struct AudioSettings {
     float volume = 0.8f;
     std::string device; // an output device's name; empty: the system default
+    bool mute_on_focus_loss = false;
     bool operator==(const AudioSettings&) const = default;
 };
 
