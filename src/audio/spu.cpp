@@ -12,28 +12,14 @@ namespace p3fes::audio {
 // PS-ADPCM
 // ---------------------------------------------------------------------------------------------------------
 
-void upload_sound(std::span<SoundBlock> memory, u32 offset, std::span<const u8> bytes) {
-    if (offset > memory.size_bytes() || bytes.size() > memory.size_bytes() - offset)
-        fail("sound upload outside bank memory");
-    while (!bytes.empty()) {
-        SoundBlock& target = memory[offset / kVagBlockBytes];
-        const u32 within = offset % kVagBlockBytes;
-        const size_t n = std::min<size_t>(bytes.size(), kVagBlockBytes - within);
-        SoundBlock block = n == kVagBlockBytes ? 0 : __atomic_load_n(&target, __ATOMIC_RELAXED);
-        std::memcpy(reinterpret_cast<u8*>(&block) + within, bytes.data(), n);
-        __atomic_store_n(&target, block, __ATOMIC_RELAXED);
-        offset += static_cast<u32>(n);
-        bytes = bytes.subspan(n);
-    }
-}
-
 u8 vag_decode_block(const u8* block, AdpcmState& state, s16* out) {
     // The two predictor coefficients of each filter, in 64ths (the same table CD-XA ADPCM uses).
     static constexpr s32 kF0[5] = {0, 60, 115, 98, 122};
     static constexpr s32 kF1[5] = {0, 0, -52, -55, -60};
     u32 shift = block[0] & 0xF;
     u32 filter = (block[0] >> 4) & 0xF;
-    if (shift > 12) shift = 9; // the hardware treats an out-of-range shift as 9
+    // Reserved encodings use the PS1 convention for shifts. Neither fallback is verified on PS2.
+    if (shift > 12) shift = 9;
     if (filter > 4) filter = 4;
     const u8 flags = block[1];
     s32 old = state.old, older = state.older;
@@ -41,7 +27,7 @@ u8 vag_decode_block(const u8* block, AdpcmState& state, s16* out) {
         const u32 byte = block[2 + i / 2];
         const u32 nibble = (i & 1) ? (byte >> 4) : (byte & 0xF);
         s32 sample = static_cast<s16>(static_cast<u16>(nibble << 12)) >> shift;
-        sample += (old * kF0[filter] + older * kF1[filter] + 32) >> 6;
+        sample += (old * kF0[filter] + older * kF1[filter]) >> 6;
         sample = std::clamp(sample, -32768, 32767);
         older = old;
         old = sample;
@@ -62,7 +48,7 @@ void Adsr::set_rate(bool increase, bool exponential, u32 shift, u32 step) {
     increment_ = 0x8000 >> std::max(0, sh - 11);
     step_ = s * (1 << std::max(0, 11 - sh));
     shift_ = shift;
-    // The slowest attack/sustain and release encodings stop the envelope counter.
+    // The slowest attack/sustain and release encodings held throughout the hardware probe.
     hold_ = shift == 31 && (phase_ == Phase::Release || step == 3);
     increase_ = increase;
     exponential_ = exponential;
@@ -104,6 +90,11 @@ void Adsr::key_off() {
 
 void Adsr::tick() {
     if (phase_ == Phase::Off) return;
+    if (level_ < 0) {
+        level_ = 0;
+        phase_ = Phase::Off;
+        return;
+    }
     s32 step = step_, increment = increment_;
     if (increase_ && exponential_ && level_ > 0x6000) {
         if (shift_ <= 10) step >>= shift_ == 10 ? 1 : 2;
@@ -114,6 +105,11 @@ void Adsr::tick() {
     counter_ += hold_ ? 0 : std::max(1, increment);
     if (counter_ < 0x8000) return;
     counter_ = 0;
+    // A fast linear release can read below zero for one sample. A negative level is already silent.
+    if (phase_ == Phase::Release && !exponential_ && level_ + step < 0) {
+        level_ += step;
+        return;
+    }
     level_ = std::clamp(level_ + step, 0, 0x7FFF);
     switch (phase_) {
     case Phase::Attack:
@@ -137,10 +133,19 @@ void Adsr::tick() {
 // Modulation
 // ---------------------------------------------------------------------------------------------------------
 
+// MODHSYN interpolates a 200-point sine before halving it. Build the table off the audio thread.
+static const auto kSine = [] {
+    std::array<s32, 201> wave{};
+    for (u32 i = 0; i < 200; ++i)
+        wave[i] = static_cast<s32>(32767 * std::sin(i * (std::numbers::pi / 100)));
+    return wave;
+}();
+
 void Lfo::start(const Modulation& m) {
     // Times in the kit's units: its timer's 4,167 us are 1,066 of 1/256 ms.
     const auto ticks = [](u32 ms) { return (ms * 256 + 533) / 1066; };
     shape_ = m;
+    delay_ = ticks(m.delay_ms);
     phase_ = 0;
     const u32 period = ticks(m.period_ms), fade = ticks(m.fade_ms);
     step_ = m.wave && period ? 0x10000 / period : 0;
@@ -149,6 +154,10 @@ void Lfo::start(const Modulation& m) {
 }
 
 s32 Lfo::tick() {
+    if (delay_) {
+        --delay_;
+        return 0;
+    }
     phase_ = (phase_ + step_) & 0xFFFF;
     const s32 p = static_cast<s32>(phase_);
     s32 wave = 0;
@@ -157,7 +166,12 @@ s32 Lfo::tick() {
     case 2: wave = (0x7FFF - p) >> 1; break;
     case 3: wave = p > 0xBFFF ? p - 0x10000 : p > 0x4000 ? 0x8000 - p : p; break;
     case 4: wave = p > 0x7FFF ? 0x4000 : -0x4000; break;
-    case 6: wave = static_cast<s32>(0x7FFF * std::sin(p * (std::numbers::pi / 0x8000))) / 2; break;
+    case 6: {
+        const s32 position = p * 200;
+        const u32 i = static_cast<u32>(position >> 16);
+        wave = (kSine[i] + (((kSine[i + 1] - kSine[i]) * (position & 0xFFFF)) >> 16)) / 2;
+        break;
+    }
     default: break;
     }
     if (level_ < 0x10000) {
@@ -175,28 +189,37 @@ void Reverb::clear() {
     delay_.fill(0);
     input_ = {};
     output_ = {};
-    cursor_ = phase_ = 0;
+    cursor_ = 0;
     empty_ = true;
 }
 
-void Reverb::process(float in_l, float in_r, float& out_l, float& out_r) {
+// LIBSD 0x4F38 gives the distances in groups of four samples.
+static constexpr ReverbPreset kHall{
+    .same = {4 * 0x15ba, 4 * 0x11bb},
+    .same_tap = {4 * 0x11c0, 4 * 0x0dc3},
+    .diff = {4 * 0x0dc0, 4 * 0x09c1},
+    .diff_tap = {4 * 0x09c2, 4 * 0x05c1},
+    .comb = {{4 * 0x14c2, 4 * 0x10bd}, {4 * 0x11bc, 4 * 0x0dc1},
+             {4 * 0x0bc4, 4 * 0x07c1}, {4 * 0x0a00, 4 * 0x06cd}},
+    .ap = {{4 * 0x05c0, 4 * 0x041a}, {4 * 0x0274, 4 * 0x013a}},
+    .ap_delay = {4 * 0x01a5, 4 * 0x0139},
+    .input = {-0x8000, -0x8000},
+    .wall = -0x4000,
+    .reflection = 0x6000,
+    .gain = {0x5000, 0x4c00, -0x4800, -0x4400},
+    .ap_gain = {0x6000, 0x5c00},
+};
+
+Stereo Reverb::process(Stereo in, bool write, const ReverbPreset& p) {
     // Until the first send after a clear, all taps are zero. Keep the half-rate phase aligned.
     // Never discard a tail once the delay line has been excited.
     if (empty_) {
-        if (in_l == 0 && in_r == 0) {
+        if (in.l == 0 && in.r == 0) {
             phase_ = (phase_ + 1) & 63;
-            out_l = out_r = 0;
-            return;
+            return {};
         }
         empty_ = false;
     }
-    // Hall coefficients and delay offsets from libsd. Delay offsets are in groups of four samples.
-    static constexpr int same[] = {0x15ba, 0x11bb}, same_tap[] = {0x11c0, 0x0dc3};
-    static constexpr int diff[] = {0x0dc0, 0x09c1}, diff_tap[] = {0x09c2, 0x05c1};
-    static constexpr int comb[4][2] = {{0x14c2, 0x10bd}, {0x11bc, 0x0dc1}, {0x0bc4, 0x07c1}, {0x0a00, 0x06cd}};
-    static constexpr int gain[] = {0x5000, 0x4c00, -0x4800, -0x4400};
-    static constexpr int ap[2][2] = {{0x05c0, 0x041a}, {0x0274, 0x013a}};
-    static constexpr int ap_delay[] = {0x01a5, 0x0139}, ap_gain[] = {0x6000, 0x5c00};
     // Lay out the symmetric half-band filter in sample order, padded to a whole number of vectors.
     static constexpr auto fir = [] {
         constexpr s16 taps[] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246};
@@ -207,52 +230,61 @@ void Reverb::process(float in_l, float in_r, float& out_l, float& out_r) {
         return weights;
     }();
     const auto clip = [](s32 x) { return static_cast<s16>(std::clamp(x, -32768, 32767)); };
-    const auto q15 = [](s64 x) { return static_cast<s32>(x >> 15); };
-    const auto filter = [&](const History& samples, int scale) {
+    // A-REVERB: the SCPH-30001 retains seven fractional bits in each product until the sum is used.
+    const auto product = [](s32 sample, s32 gain) { return static_cast<s32>((s64{sample} * gain) >> 8); };
+    const auto filter = [&](const History& samples, bool output) {
         const s16* window = samples.data() + phase_ + 65 - fir.size();
-        // The absolute weights sum to less than 65536. Widen before applying the output gain.
-        const auto load = [](const s16* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); };
+        const auto load = [](const s16* src) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)); };
         __m256i sums = _mm256_setzero_si256();
-        for (u32 i = 0; i < fir.size(); i += 16)
-            sums = _mm256_add_epi32(sums, _mm256_madd_epi16(load(window + i), load(fir.data() + i)));
+        for (u32 i = 0; i < fir.size(); i += 16) {
+            // Every pair includes either zero or the exact centre product (weight 0x4000).
+            // Shifting each pair therefore rounds each tap separately. Output gain is two.
+            const __m256i pair = _mm256_madd_epi16(load(window + i), load(fir.data() + i));
+            sums = _mm256_add_epi32(sums, output ? _mm256_srai_epi32(pair, 7) : _mm256_srai_epi32(pair, 8));
+        }
         using EightSums = s32 __attribute__((vector_size(32)));
         const s32 sum = __builtin_reduce_add(__builtin_bit_cast(EightSums, sums));
-        return clip(q15(s64{sum} * scale));
+        return clip(sum >> 7);
     };
-    const auto tap = [&](int units, int offset = 0) -> s16& {
-        // Each tap is less than one delay line ahead, including the previous sample of a reflection.
-        const u32 index = cursor_ + static_cast<u32>(units * 4 + offset);
+    const auto tap = [&](u32 offset) -> s16& {
+        const u32 index = cursor_ + offset;
         return delay_[index < kSamples ? index : index - kSamples];
     };
-    const float in[] = {in_l, in_r};
+    Stereo out;
     for (u32 ch = 0; ch < 2; ++ch) {
-        input_[ch][phase_] = input_[ch][phase_ + 64] = clip(static_cast<s32>(std::clamp(in[ch], -1.0f, 1.0f) * 32768));
+        input_[ch][phase_] = input_[ch][phase_ + 64] = clip(ch == 0 ? in.l : in.r);
+        // Right runs on even samples. Advance the shared delay cursor before left runs on odd ones.
+        const bool active = (phase_ & 1) != ch;
         s32 wet = 0;
-        if ((phase_ & 1) == 0) {
-            const s32 input = -static_cast<s32>(filter(input_[ch], 1));
-            const auto reflect = [&](int dest, int src) {
-                const int prev = tap(dest, -1);
-                tap(dest) = clip(prev + q15((input + q15(-0x4000 * tap(src)) - prev) * s64{0x6000}));
-            };
-            reflect(same[ch], same_tap[ch]);
-            reflect(diff[ch], diff_tap[ch ^ 1]);
-            s64 sum = 0;
-            for (u32 i = 0; i < 4; ++i) sum += gain[i] * tap(comb[i][ch]);
-            wet = q15(sum);
-            for (u32 i = 0; i < 2; ++i) {
-                const int delayed = tap(ap[i][ch] - ap_delay[i]);
-                const int value = wet - q15(delayed * ap_gain[i]);
-                tap(ap[i][ch]) = clip(value);
-                wet = delayed + q15(s64{value} * ap_gain[i]);
+        if (active) {
+            if (write) {
+                const s32 input = product(filter(input_[ch], false), p.input[ch]);
+                const auto reflect = [&](u32 dest, u32 src) {
+                    const s32 wall = (input + product(tap(src), p.wall)) >> 7;
+                    const s32 prev = product(tap(dest - 1), 0x8000 - p.reflection);
+                    tap(dest) = clip((product(wall, p.reflection) + prev) >> 7);
+                };
+                reflect(p.same[ch], p.same_tap[ch]);
+                reflect(p.diff[ch], p.diff_tap[ch ^ 1]);
             }
+            // The comb sum feeds the first all-pass directly. Round for delay writes and the final output.
+            s32 sum = 0;
+            for (u32 i = 0; i < 4; ++i) sum += product(tap(p.comb[i][ch]), p.gain[i]);
+            for (u32 i = 0; i < 2; ++i) {
+                const s32 delayed = tap(p.ap[i][ch] - p.ap_delay[i]);
+                const s32 value = (sum - product(delayed, p.ap_gain[i])) >> 7;
+                if (write) tap(p.ap[i][ch]) = clip(value);
+                sum = delayed * 128 + product(value, p.ap_gain[i]);
+            }
+            wet = sum >> 7;
         }
         output_[ch][phase_] = output_[ch][phase_ + 64] = clip(wet);
-        // Odd samples of the half-rate output are zero. Only the centre tap (0x4000 * 2) survives on odd phases.
-        const s16 sample = (phase_ & 1) ? output_[ch][(phase_ - 19) & 63] : filter(output_[ch], 2);
-        (ch == 0 ? out_l : out_r) = sample / 32768.0f;
+        // Zero insertion leaves just the centre tap on the complementary phase.
+        (ch == 0 ? out.l : out.r) = active ? filter(output_[ch], true) : output_[ch][(phase_ - 19) & 63];
     }
     if ((phase_ & 1) == 0) cursor_ = (cursor_ + 1) % kSamples;
     phase_ = (phase_ + 1) & 63;
+    return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -304,8 +336,7 @@ u32 Synth::active_voices() const {
 }
 
 void Synth::begin_block(Voice& v) {
-    if (static_cast<u64>(v.next_block) + kVagBlockBytes > v.end || (!memory_ && !shared_) ||
-        (shared_ && v.next_block % kVagBlockBytes)) {
+    if (!memory_ || static_cast<u64>(v.next_block) + kVagBlockBytes > v.end) {
         v.active = false;
         ++ended;
         return;
@@ -314,10 +345,7 @@ void Synth::begin_block(Voice& v) {
     v.buf[0] = v.buf[kVagBlockSamples];
     v.buf[1] = v.buf[kVagBlockSamples + 1];
     v.buf[2] = v.buf[kVagBlockSamples + 2];
-    SoundBlock block;
-    if (shared_) block = __atomic_load_n(shared_ + v.next_block / kVagBlockBytes, __ATOMIC_RELAXED);
-    else std::memcpy(&block, memory_ + v.next_block, sizeof(block));
-    const u8 flags = vag_decode_block(reinterpret_cast<const u8*>(&block), v.adpcm, v.buf + 3);
+    const u8 flags = vag_decode_block(memory_ + v.next_block, v.adpcm, v.buf + 3);
     if (flags & kVagLoopStart) v.loop_block = v.next_block;
     v.ended_flag = (flags & kVagEnd) != 0;
     v.loop_after = (flags & kVagRepeat) != 0;
@@ -325,21 +353,63 @@ void Synth::begin_block(Voice& v) {
     v.index = 0;
 }
 
-static void apply_controls(Voice& v, MidiControls controls) {
-    const int pan = std::clamp(v.midi.pan_offset + controls.pan, 0, 127);
-    const float gain = v.midi.gain * (controls.volume / 127.0f);
-    v.gain_l = gain * (pan <= 64 ? 1.0f : (127 - pan) / 63.0f);
-    v.gain_r = gain * (pan >= 64 ? 1.0f : pan / 64.0f);
-    const double bend = (controls.bend < 0 ? v.midi.bend_down : v.midi.bend_up) * (controls.bend / (128.0 * 8192));
-    v.pitch = static_cast<u16>(std::lround(std::clamp(v.midi.pitch * std::exp2(bend / 12.0), 1.0, 16383.0)));
+// LIBSD uses separate, truncated coarse and fine ratios. Their product is truncated before octave rounding.
+template <u32 N> static auto pitch_ratios(u32 steps) {
+    std::array<u32, N> ratios{};
+    for (u32 i = 0; i < N; ++i)
+        ratios[i] = static_cast<u32>(32768 * std::exp2(static_cast<double>(i) / steps));
+    return ratios;
+}
+static const auto kNotes = pitch_ratios<12>(12);
+static const auto kFine = pitch_ratios<128>(12 * 128);
+
+u16 kit_pitch(u32 rate, s32 tuning) {
+    const s32 note = tuning >> 7;
+    const s32 octave = note / 12 - (note % 12 < 0);
+    const u32 semitone = static_cast<u32>(note - octave * 12);
+    u32 pitch = (kNotes[semitone] * kFine[tuning & 127]) >> 16;
+    const s32 shift = 2 - octave;
+    if (shift > 16) return 0;
+    if (shift > 0) pitch = (pitch + (1u << (shift - 1))) >> shift;
+    const u64 scale = (u64{rate} << 16) / 48000;
+    return static_cast<u16>(std::min<u64>((pitch * scale) >> 16, 0x3FFF));
 }
 
-// One step of the kit's timer for a modulated voice (MODHSYN 0x4a24 and 0x4c80).
+static void gain(Voice& v) {
+    const s32 volume = static_cast<s32>((s64{v.volume} * std::max(v.tremolo_level, 0)) >> 14);
+    const s32 quiet = std::max(0, 63 - std::abs(v.pan - 64)) * 128 / 63;
+    v.gain_l = std::min(0x3FFF, volume * (v.pan > 64 ? quiet : 128) >> 7);
+    v.gain_r = std::min(0x3FFF, volume * (v.pan < 64 ? quiet : 128) >> 7);
+}
+
+static void apply_controls(Voice& v, MidiControls controls) {
+    v.pan = static_cast<u8>(std::clamp(v.midi.pan_offset + controls.pan, 0, 127));
+    v.volume = static_cast<s32>(v.midi.volume * controls.volume / 127);
+    gain(v);
+    const s32 range = controls.bend < 0 ? v.midi.bend_down : v.midi.bend_up;
+    v.tuning = v.midi.tuning + range * controls.bend / 8192;
+    v.pitch = kit_pitch(v.rate, v.tuning);
+}
+
+// MODHSYN 0x4a24, 0x4c80 and 0xaf78. A slide and vibrato are added in note units before pitch conversion.
 static void modulate(Voice& v) {
-    v.modulation_wait = kModulationSamples;
-    if (v.vibrato.running()) v.vibrato_ratio = std::exp2(v.vibrato.tick() / 0x4000 / (128 * 12.0));
-    if (v.tremolo.running())
-        v.tremolo_gain = static_cast<float>(std::max(0x4000 + v.tremolo.tick() / 128, 0)) / 0x4000;
+    v.modulation_wait = service_duration(v.next_service++);
+    if (v.vibrato.running() || v.slide_ticks) {
+        if (v.slide_ticks) {
+            if (++v.slide_tick >= v.slide_ticks) {
+                v.tuning = v.slide_end;
+                v.slide_ticks = 0;
+            } else {
+                v.tuning = v.slide_start + ((v.slide_step * static_cast<s32>(v.slide_tick)) >> 8);
+            }
+        }
+        if (v.vibrato.running()) v.vibrato_offset = v.vibrato.tick() / 0x4000;
+        v.pitch = kit_pitch(v.rate, v.tuning + v.vibrato_offset);
+    }
+    if (v.tremolo.running()) {
+        v.tremolo_level = 0x4000 + v.tremolo.tick() / 128;
+        gain(v);
+    }
 }
 
 void Synth::midi_control(u32 owner, u32 channel, MidiControls controls) {
@@ -347,60 +417,81 @@ void Synth::midi_control(u32 owner, u32 channel, MidiControls controls) {
         if (v.active && v.owner == owner && v.midi.channel == channel) apply_controls(v, controls);
 }
 
-void Synth::pitch_slide(u32 owner, u32 tone, s32 cents, u64 frames) {
+void Synth::pitch_slide(u32 owner, u32 tone, s32 cents, u32 ms) {
     for (auto& v : voices_) {
         if (!v.active || v.owner != owner || v.tone != tone) continue;
-        v.slide_pitch = v.pitch;
-        v.slide_end = v.pitch * std::exp2(cents / 1200.0);
-        v.slide_frames = frames;
-        if (frames) v.slide_ratio = std::exp2(cents / (1200.0 * frames));
-        else v.pitch = static_cast<u16>(std::lround(std::clamp(v.slide_end, 1.0, 16383.0)));
+        const s32 delta = cents * 128 / 100;
+        v.slide_start = v.tuning;
+        v.slide_end = v.tuning + delta;
+        v.slide_ticks = std::max(2u, ms * 256 / 1066) - 1;
+        v.slide_step = delta * 256 / static_cast<s32>(v.slide_ticks);
+        v.slide_tick = 0;
     }
 }
 
 void Synth::voice_on(const VoiceStart& s) {
+    // MODHSYN 0x725c: the tone can restrict the choice. Otherwise use the core with more free voices.
+    const u32 mask = (s.mix & 0x30) ? s.mix >> 4 & 3 : 3;
     Voice* slot = nullptr;
-    for (Voice& v : voices_)
-        if (!v.active) {
-            slot = &v;
-            break;
+    u32 most_free = 0;
+    for (u32 core = 0; core < 2; ++core) {
+        if (!(mask & (1u << core))) continue;
+        u32 count = 0;
+        Voice* first = nullptr;
+        for (Voice& v : std::span(voices_).subspan(core * 24, 24)) {
+            if (v.active) continue;
+            if (!first) first = &v;
+            ++count;
         }
+        if (count > most_free) {
+            slot = first;
+            most_free = count;
+        }
+    }
     if (!slot) {
-        // Steal (MODHSYN 0x8cf8): a released voice before a held one, then the lowest priority, then the lowest
-        // envelope, never one of a higher priority than the new voice. The kit takes a voice just started as loud.
-        const auto rank = [](const Voice& v) {
-            const Adsr::Phase phase = v.adsr.phase();
-            return std::tuple(phase != Adsr::Phase::Release, v.priority,
-                              phase == Adsr::Phase::Attack ? 0x7FFF : v.adsr.level());
+        // The kit walks the active lists in core 1, core 0 order, oldest first. A newly keyed
+        // voice is treated as loud through its first update. Pending starts are a separate fallback.
+        const auto rank = [&](const Voice& v) {
+            const bool fresh = clock_ <= v.protected_until;
+            const bool core0 = &v < voices_.data() + 24;
+            return std::tuple(v.start_wait != 0, !v.released, v.priority,
+                              fresh && !v.released ? 0x7FFF : v.adsr.level(), core0, v.order);
         };
-        for (Voice& v : voices_)
-            if (v.priority <= s.priority && (!slot || rank(v) < rank(*slot))) slot = &v;
+        for (u32 core = 0; core < 2; ++core) {
+            if (!(mask & (1u << core))) continue;
+            for (Voice& v : std::span(voices_).subspan(core * 24, 24))
+                if (v.priority <= s.priority && (!slot || rank(v) < rank(*slot))) slot = &v;
+        }
         if (!slot) return;
         ++stolen;
     }
     Voice& v = *slot;
     v = Voice{};
     v.active = true;
+    v.order = ++started;
+    v.protected_until = clock_ + service_duration(s.service);
+    // MODHSYN 0x19F8–0x1A0C updates newly keyed voices after all commands for this service.
+    // Leave the wait at zero so a slide at this same timestamp is included in the first step.
+    v.next_service = s.service;
     v.owner = s.owner;
     v.tone = s.tone;
     v.priority = s.priority;
-    v.begin = v.next_block = s.address;
-    v.loop_block = s.address;
+    v.next_block = v.loop_block = s.address;
     v.end = std::min(s.end, memory_size_);
-    v.pitch = std::min<u16>(s.pitch, 0x3FFF);
-    v.gain_l = s.gain_l;
-    v.gain_r = s.gain_r;
-    v.send_l = s.send_l;
-    v.send_r = s.send_r;
+    v.rate = s.rate;
+    v.tuning = s.tuning;
+    v.pitch = kit_pitch(v.rate, v.tuning);
+    v.volume = s.volume;
+    v.pan = s.pan;
+    v.mix = s.mix;
     v.midi = s.midi;
     if (v.midi.channel != 0xFF) apply_controls(v, v.midi.controls);
+    else gain(v);
     v.vibrato.start(s.vibrato);
     v.tremolo.start(s.tremolo);
-    v.modulated = v.vibrato.running() || v.tremolo.running();
-    v.modulation_wait = kModulationSamples;
     v.adsr.key_on(s.adsr1, s.adsr2);
-    begin_block(v);
-    ++started;
+    // Key-on latches at the next even frame. Six preparation frames precede the first envelope step.
+    v.start_wait = 8 - static_cast<u32>(clock_ & 1);
     peak_voices = std::max(peak_voices, active_voices());
 }
 
@@ -408,7 +499,7 @@ void Synth::voice_off(u32 owner, u32 tone) {
     for (Voice& v : voices_)
         if (v.active && !v.released && v.owner == owner && v.tone == tone) {
             v.released = true;
-            v.adsr.key_off();
+            v.off_wait = 2 - static_cast<u32>(clock_ & 1);
         }
 }
 
@@ -416,103 +507,115 @@ void Synth::stop_owner(u32 owner) {
     for (Voice& v : voices_)
         if (v.active && !v.released && v.owner == owner) {
             v.released = true;
-            v.adsr.key_off();
+            v.off_wait = 2 - static_cast<u32>(clock_ & 1);
         }
 }
 
-void Synth::kill_range(u32 from, u32 to) {
-    for (Voice& v : voices_) {
-        if (v.active && v.begin < to && v.end > from) {
-            v.active = false;
-            ++ended;
-        }
-    }
+bool Synth::playing(u32 owner) const {
+    return std::ranges::any_of(voices_, [owner](const Voice& v) { return v.active && v.owner == owner; });
 }
 
 void Synth::kill_all() {
     for (Voice& v : voices_) v.active = false;
-    reverb_.clear();
+    for (auto& core : cores_) core.reverb.clear();
 }
 
-void Synth::set_reverb(bool enabled, float left, float right, bool clear) {
-    if (clear) reverb_.clear();
-    reverb_enabled_ = enabled;
-    reverb_l_ = left;
-    reverb_r_ = right;
+void Synth::set_reverb(u32 core, bool hall, bool enabled, Stereo depth, bool clear) {
+    Core& c = cores_[core];
+    if (clear) c.reverb.clear();
+    c.hall = hall;
+    c.write = enabled;
+    c.depth = depth;
 }
 
-void Synth::render(float* l, float* r, u32 frames) {
+void Synth::render_voice(Voice& v, Bus* bus, u32 frames) {
+    for (u32 i = 0; i < frames; ++i) {
+        if (v.modulation_wait == 0) modulate(v);
+        --v.modulation_wait;
+        if (v.off_wait) --v.off_wait;
+        else if (v.released) v.adsr.key_off();
+        if (v.start_wait) {
+            if (--v.start_wait == 0) {
+                begin_block(v);
+                if (!v.active) return;
+                v.index = 3;
+            }
+            continue;
+        }
+        v.adsr.tick();
+        if (v.adsr.finished()) {
+            v.active = false;
+            ++ended;
+            return;
+        }
+        v.frac += v.pitch;
+        while (v.frac >= 0x1000) {
+            v.frac -= 0x1000;
+            if (++v.index == kVagBlockSamples) {
+                if (v.ended_flag) v.next_block = v.loop_block;
+                begin_block(v);
+                if (!v.active) return;
+            }
+        }
+        const u32 phase = v.frac >> 4;
+        const s16* pcm = v.buf + v.index;
+        // Seven fractional bits per tap reproduce the SCPH-30001 voice readback (A-INTERP).
+        const s32 sample = ((kGaussian[255 - phase] * pcm[0] >> 8) + (kGaussian[511 - phase] * pcm[1] >> 8) +
+                            (kGaussian[256 + phase] * pcm[2] >> 8) + (kGaussian[phase] * pcm[3] >> 8)) >> 7;
+        const s32 scaled = (sample * std::max(0, v.adsr.level())) >> 15;
+        const s32 l = (scaled * v.gain_l) >> 14, r = (scaled * v.gain_r) >> 14;
+        if (v.mix & 1) bus[i].dry.l += l;
+        if (v.mix & 2) bus[i].dry.r += r;
+        if (v.mix & 4) bus[i].wet.l += l;
+        if (v.mix & 8) bus[i].wet.r += r;
+        // The end flag is seen 16 source samples ahead. A non-repeating voice has one output step left.
+        if (v.last_sample) {
+            v.active = false;
+            ++ended;
+            return;
+        }
+        v.last_sample = v.ended_flag && !v.loop_after && v.index >= 3 + kVagBlockSamples - 16;
+    }
+}
+
+void Synth::render(Stereo* mix, u32 frames, bool advance) {
     constexpr u32 kBlock = 256;
-    float send_l[kBlock], send_r[kBlock];
+    const auto clip = [](s32 x) { return std::clamp(x, -32768, 32767); };
     for (u32 base = 0; base < frames; base += kBlock) {
         const u32 n = std::min(kBlock, frames - base);
-        std::fill_n(send_l, n, 0.0f);
-        std::fill_n(send_r, n, 0.0f);
-        for (Voice& v : voices_) {
-            if (!v.active) continue;
-            // The volume registers end at 0x3FFF, the chip's full scale.
-            const auto scaled = [&](float gain) { return std::min(gain * v.tremolo_gain, 1.0f); };
-            float gain_l = scaled(v.gain_l), gain_r = scaled(v.gain_r);
-            float wet_l = scaled(v.send_l), wet_r = scaled(v.send_r);
+        Stereo previous[kBlock]{};
+        for (u32 core = 0; core < 2; ++core) {
+            Core& c = cores_[core];
+            Bus bus[kBlock]{};
+            if (advance) {
+                for (Voice& v : std::span(voices_).subspan(core * 24, 24))
+                    if (v.active) render_voice(v, bus, n);
+            }
             for (u32 i = 0; i < n; ++i) {
-                if (v.modulated && --v.modulation_wait == 0) {
-                    modulate(v);
-                    gain_l = scaled(v.gain_l), gain_r = scaled(v.gain_r);
-                    wet_l = scaled(v.send_l), wet_r = scaled(v.send_r);
+                if (muted_) bus[i] = {};
+                const Stereo dry = bus[i].dry;
+                Stereo wet;
+                if (advance && c.hall) {
+                    const Stereo echo = c.reverb.process(bus[i].wet, c.write, kHall);
+                    wet = {(echo.l * c.depth.l) >> 15, (echo.r * c.depth.r) >> 15};
                 }
-                const u32 phase = v.frac >> 4;
-                const s16* pcm = v.buf + v.index;
-                const s32 sample = ((kGaussian[255 - phase] * pcm[0]) >> 15) +
-                                   ((kGaussian[511 - phase] * pcm[1]) >> 15) +
-                                   ((kGaussian[256 + phase] * pcm[2]) >> 15) +
-                                   ((kGaussian[phase] * pcm[3]) >> 15);
-                const float s = static_cast<float>(sample) * (1.0f / 32768.0f) *
-                                (static_cast<float>(v.adsr.level()) * (1.0f / 32768.0f));
-                l[base + i] += s * gain_l;
-                r[base + i] += s * gain_r;
-                send_l[i] += s * wet_l;
-                send_r[i] += s * wet_r;
-                v.adsr.tick();
-                if (v.adsr.finished()) {
-                    v.active = false;
-                    ++ended;
-                    break;
-                }
-                if (v.modulated)
-                    v.frac += static_cast<u32>(std::lround(std::clamp(v.pitch * v.vibrato_ratio, 1.0, 16383.0)));
-                else
-                    v.frac += v.pitch;
-                if (v.slide_frames) {
-                    v.slide_pitch = --v.slide_frames ? v.slide_pitch * v.slide_ratio : v.slide_end;
-                    v.pitch = static_cast<u16>(std::lround(std::clamp(v.slide_pitch, 1.0, 16383.0)));
-                }
-                while (v.frac >= 0x1000 && v.active) {
-                    v.frac -= 0x1000;
-                    if (++v.index >= kVagBlockSamples) {
-                        if (v.ended_flag) {
-                            if (v.loop_after) {
-                                v.next_block = v.loop_block;
-                            } else {
-                                v.active = false; // the sample is over
-                                ++ended;
-                                break;
-                            }
-                        }
-                        begin_block(v);
-                    }
-                }
-                if (!v.active) break;
+                // LIBSD 0x1858 and CRI_ADXI 0x5bb8 put both direct inputs at 0x7fff. Each multiplication
+                // rounds down independently. The dry voice sum has its own signed 16-bit boundary.
+                const auto input = [](s32 x) { return (x * 0x7FFF) >> 15; };
+                const Stereo stream = core == 1 ? mix[base + i] : Stereo{};
+                const s32 l = clip(dry.l) + wet.l + input(previous[i].l) + input(stream.l);
+                const s32 r = clip(dry.r) + wet.r + input(previous[i].r) + input(stream.r);
+                peak_dry = std::max({peak_dry, std::abs(dry.l), std::abs(dry.r)});
+                peak_wet = std::max({peak_wet, std::abs(wet.l), std::abs(wet.r)});
+                peak_sum = std::max({peak_sum, std::abs(l), std::abs(r)});
+                dry_limited += clip(dry.l) != dry.l || clip(dry.r) != dry.r;
+                limited_frames += clip(l) != l || clip(r) != r;
+                previous[i] = {clip((clip(l) * c.master.l) >> 14), clip((clip(r) * c.master.r) >> 14)};
             }
         }
-        if (reverb_enabled_) {
-            for (u32 i = 0; i < n; ++i) {
-                float wl, wr;
-                reverb_.process(send_l[i], send_r[i], wl, wr);
-                l[base + i] += wl * reverb_l_;
-                r[base + i] += wr * reverb_r_;
-            }
-        }
+        std::copy_n(previous, n, mix + base);
     }
+    if (advance) clock_ += frames;
 }
 
 } // namespace p3fes::audio

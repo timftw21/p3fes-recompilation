@@ -1,5 +1,5 @@
 #pragma once
-// The one native mixer (DESIGN.txt section 5): 48 kHz, stereo, float. Three kinds of input reach it:
+// The one native mixer (DESIGN.txt section 5): 48 kHz, stereo, integer mix with float output. Three kinds of input reach it:
 //   - PCM streams (CRI ADX through PS2RNA and the movies' audio): 16-bit samples at the stream's own rate, with a
 //   volume
 //     and a pan for each channel, converted to 48 kHz as CRI's IOP driver does;
@@ -8,8 +8,8 @@
 // The control side (the EE thread) only posts commands stamped with the mixer sample they apply at and pushes stream
 // samples into lock-free rings. The render side takes them from there: in play on the audio thread (`render`, called
 // by the audio device's callback or by `MixerThread`), in headless runs from the virtual clock (`advance_to`), so
-// two runs produce the same samples. Neither render path allocates, blocks or logs. The output interface is
-// `AudioSink`: the p3fes executable connects it to an SDL3 audio stream; the tool's capture is another.
+// two runs produce the same samples. Live callbacks never allocate, block or log. Virtual capture and its
+// pending queue can grow.
 
 #include <array>
 #include <atomic>
@@ -45,7 +45,7 @@ public:
 };
 
 enum class CommandKind : u8 {
-    StreamConfig, // slot, channels (a), rate (rate), per-channel gain and pan (f)
+    StreamConfig, // slot, channels (a), rate (rate), per-channel left and right gains
     StreamFlush,  // slot: drop what is queued
     StreamClose,  // slot
     StreamPlay,   // slot, a: 1 plays what is queued, 0 holds it (PS2RNA's play switch)
@@ -55,14 +55,16 @@ enum class CommandKind : u8 {
     StopOwner, // owner
     PitchSlide,
     MidiControl,
-    KillRange, // owner, tone: from and to in sound memory
     KillVoices,
-    Master, // f[0] left, f[1] right
-    Reverb, // a: enabled, f[0]: volume
+    Upload,
+    Master,
+    Mute,
+    Reverb,
 };
 
 struct Command {
-    u64 at = 0, order = 0, slide_frames = 0;
+    u64 at = 0, order = 0;
+    u32 slide_ms = 0;
     s32 cents = 0;
     std::array<u64, 2> boundary{}; // producer positions at flush or close
     CommandKind kind = CommandKind::KillVoices;
@@ -70,7 +72,8 @@ struct Command {
     u16 a = 0;
     u32 rate = 0;
     u32 owner = 0, tone = 0;
-    float f[4] = {};
+    Stereo gain[2];
+    bool hall = false, clear = false;
     VoiceStart voice;
 };
 
@@ -104,7 +107,7 @@ struct StreamChannel {
     std::atomic<u64> written{0};
     u64 pos = 0, history_start = 0;
     u32 fraction = 0; // numerator with denominator kSampleRate
-    float gain_l = 0, gain_r = 0;
+    Stereo gain;
 };
 
 // Play: how far the device has fallen behind PS2RNA's consumption counter (positive) or run ahead of it, against what
@@ -140,6 +143,8 @@ struct MixerStats {
     double loud_sum_squares = 0;
     u64 stream_underruns = 0, stream_overruns = 0, commands_late = 0, commands_dropped = 0, samples_pushed = 0;
     u32 peak_voices = 0;
+    s32 stream_peak = 0;
+    u64 stream_limited = 0, unavailable_frames = 0, stale_frames = 0, skipped_samples = 0;
     u64 voices_started = 0, voices_stolen = 0;
 };
 
@@ -152,10 +157,11 @@ public:
 
     // ---- the control side (one thread: the EE thread) ----
     // Binds the sound memory the synthesizer reads (2 MiB, never reallocated).
-    void bind_sound_memory(const u8* memory, u32 size) { synth_->bind_memory(memory, size); }
-    // Posts a command. In virtual mode a full ring renders up to the command's time first; in play a command that does
-    // not fit is dropped and counted.
-    void post(const Command& command);
+    void bind_sound_memory(std::span<u8> memory) {
+        sound_ = memory;
+        synth_->bind_memory(memory.data(), static_cast<u32>(memory.size()));
+    }
+    void upload_sound(u64 at, u32 offset, std::span<const u8> bytes);
     // Pushes `count` samples of one channel of a stream (never blocks: the oldest samples are overwritten).
     void stream_push(u32 slot, u32 channel, const s16* samples, u32 count);
     // Converts an EE cycle count to the mixer's sample count.
@@ -191,7 +197,8 @@ public:
     void end_pcm(u32 slot);
 
     // Stream configuration and the synthesizer's commands, as posted commands at `at` (a sample count).
-    void stream_config(u64 at, u32 slot, u32 channels, u32 rate, const float gain[2], const float pan[2]);
+    static s32 cri_volume(s32 tenths_db);
+    void stream_config(u64 at, u32 slot, u32 channels, u32 rate, const s32 gain[2], const s32 pan[2]);
     void stream_flush(u64 at, u32 slot);
     void stream_close(u64 at, u32 slot);
     // At `at`, starts (true) or holds (false) a stream: what was pushed waits until it plays. A slot plays unless told.
@@ -199,12 +206,12 @@ public:
     void voice_on(u64 at, const VoiceStart& start);
     void voice_off(u64 at, u32 owner, u32 tone);
     void stop_owner(u64 at, u32 owner);
-    void pitch_slide(u64 at, u32 owner, u32 tone, s32 cents, u64 frames);
+    void pitch_slide(u64 at, u32 owner, u32 tone, s32 cents, u32 ms);
     void midi_control(u64 at, u32 owner, u32 channel, MidiControls controls);
-    void kill_range(u64 at, u32 from, u32 to);
     void kill_voices(u64 at);
-    void master(u64 at, float left, float right);
-    void reverb(u64 at, bool enabled, float left, float right, bool clear);
+    void master(u64 at, u32 core, Stereo gain);
+    void mute(u64 at, bool muted);
+    void reverb(u64 at, u32 core, bool hall, bool enabled, Stereo depth, bool clear = false);
 
     // ---- the render side ----
     // Virtual mode (headless runs): renders until the position reaches `target`, keeping the output in the capture and
@@ -242,12 +249,14 @@ public:
     Synth& synth() { return *synth_; }
 
 private:
+    void post(const Command& c);
     void apply(const Command& c);
     void collect_commands(u64 now);
     void keep_time(u32 frames);
-    void keep_streams(u32 frames, u64 gap);
-    void mix_streams(float* l, float* r, u32 frames);
-    void measure(const float* l, const float* r, u32 frames);
+    void keep_streams(u32 frames);
+    void mix_streams(Stereo* mix, u32 frames);
+    void output(const Stereo* mix, float* out, u32 frames);
+    void catch_up(u64 target);
 
     std::array<StreamSlot, kStreamSlots> streams_;
     std::array<u32, kStreamSlots> pcm_channels_{},
@@ -261,11 +270,13 @@ private:
     // Play's clock (go_live); all but ee_time_ belong to the audio thread.
     bool live_ = false;
     std::atomic<u64> ee_time_{0};
-    u64 played_ = 0;                         // frames given to the device
-    s64 lead_ = 0, lead_peak_ = 0;           // the EE's time less the frames played: the last window's peak, this one's
     s64 slack_ = INT64_MAX;                  // the least room between a pull's end and the EE's time in this window
     u32 window_ = 0, hurry_ = 0;             // frames into the window, and frames the time line still has to gain
-    float master_l_ = 1, master_r_ = 1;
+    // Live transfers are published in increasing game time. Only the rendering side modifies the bank.
+    std::span<u8> sound_;
+    std::vector<u8> uploads_;
+    u64 uploaded_ = 0;
+    std::atomic<u64> copied_{0};
     bool virtual_ = false;
     bool capture_on_ = false;
     std::vector<s16> capture_;
@@ -273,7 +284,6 @@ private:
     u64 hash_from_ = 0, hash_to_ = UINT64_MAX;
     Sha256 hash_;
     void hash_block(u64 first, u32 frames);
-    std::vector<float> scratch_l_, scratch_r_;
     AudioSink* sink_ = nullptr;
     MixerStats stats_;
     std::atomic<u64> overruns_{0};

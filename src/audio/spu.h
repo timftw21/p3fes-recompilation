@@ -6,7 +6,6 @@
 // virtual clock in headless runs): nothing allocates, blocks or logs.
 
 #include <array>
-#include <atomic>
 
 #include "common/bytes.h"
 
@@ -21,11 +20,6 @@ inline constexpr u32 kVagBlockBytes = 16, kVagBlockSamples = 28;
 // Block flags (the second byte): bit 0 end of the sample, bit 1 repeat (with bit 0: jump to the loop start, else stop),
 // bit 2 loop start.
 inline constexpr u8 kVagEnd = 1, kVagRepeat = 2, kVagLoopStart = 4;
-
-// A sound transfer and an audio callback can access the same encoded block concurrently in play.
-using SoundBlock = unsigned __int128;
-static_assert(sizeof(SoundBlock) == kVagBlockBytes && __atomic_always_lock_free(sizeof(SoundBlock), nullptr));
-void upload_sound(std::span<SoundBlock> memory, u32 offset, std::span<const u8> bytes);
 
 // Decodes one 16-byte block into 28 samples and returns the block's flags.
 u8 vag_decode_block(const u8* block, AdpcmState& state, s16* out);
@@ -65,6 +59,7 @@ struct Modulation {
     u8 wave = 0;                    // 0 none, 1 rising saw, 2 falling saw, 3 triangle, 4 square, 6 sine
     u16 period_ms = 0, fade_ms = 0; // the fade brings the depth in from 0
     s16 up = 0, down = 0;           // the depth of each half: 1/128 semitones, or 1/128 of the volume
+    u16 delay_ms = 0;
 };
 class Lfo {
 public:
@@ -75,11 +70,25 @@ public:
 
 private:
     Modulation shape_;
+    u32 delay_ = 0;
     u32 phase_ = 0, step_ = 0, level_ = 0, fade_ = 0; // all of 0x10000
 };
-inline constexpr u32 kModulationSamples = 200; // 48,000 / 240
+// SKSOUND requests 4,167 us at 36.864 MHz. The resulting 153,612 ticks are 200 + 1/64
+// output frames. Keep the fractional part across services, including when there are no voices.
+inline constexpr u32 kKitPeriodUs = 4167;
+inline constexpr u32 kModulationSamples = 200;
+constexpr u64 service_frame(u64 tick) { return tick * kModulationSamples + tick / 64; }
+constexpr u32 service_duration(u64 tick) {
+    return static_cast<u32>(service_frame(tick + 1) - service_frame(tick));
+}
+constexpr u64 service_at(u64 frame) {
+    const u64 cycles = frame / service_frame(64);
+    return cycles * 64 + std::min<u64>(63, frame % service_frame(64) / kModulationSamples);
+}
 
 // ---- voices ----
+// LIBSD note conversion followed by the sound kit's sample-rate scale. Tuning is in 1/128 semitones.
+u16 kit_pitch(u32 rate, s32 tuning);
 struct MidiControls {
     u8 volume = 100, pan = 64;
     int bend = 0;
@@ -88,8 +97,8 @@ struct MidiVoice {
     u8 channel = 0xFF;
     int pan_offset = 0;
     u16 bend_down = 256, bend_up = 256; // 1/128 semitones
-    double pitch = 0;
-    float gain = 0;
+    s32 tuning = 0;
+    u32 volume = 0;
     MidiControls controls;
 };
 
@@ -100,26 +109,27 @@ struct VoiceStart {
     u32 tone = 0;
     u32 address = 0;    // byte offset of the first ADPCM block in sound memory
     u32 end = UINT32_MAX; // exclusive extent of this sample in sound memory
-    u16 pitch = 0x1000; // 4.12 fixed point: 0x1000 plays 48,000 samples a second
+    u32 rate = 48000;
+    s32 tuning = 0;
     u16 adsr1 = 0, adsr2 = 0;
-    float gain_l = 0, gain_r = 0; // dry mix
-    float send_l = 0, send_r = 0; // reverb send
+    u16 volume = 0;
+    u32 service = 0;
+    u8 pan = 64, mix = 3; // dry L/R, Hall L/R, core 0/1 restriction
     u8 priority = 0;
 };
 
 struct Voice {
     MidiVoice midi;
     Lfo vibrato, tremolo;
-    bool modulated = false;
-    u32 modulation_wait = 0;  // samples to the next step of the two
-    double vibrato_ratio = 1; // on the pitch
-    float tremolo_gain = 1;
-    double slide_pitch = 0, slide_ratio = 1, slide_end = 0;
-    u64 slide_frames = 0;
-    bool active = false, released = false;
+    u32 next_service = 0, modulation_wait = 0;
+    s32 vibrato_offset = 0, tremolo_level = 0x4000;
+    s32 slide_start = 0, slide_end = 0, slide_step = 0;
+    u32 slide_tick = 0, slide_ticks = 0;
+    bool active = false, released = false, last_sample = false;
+    u32 start_wait = 0, off_wait = 0;
+    u64 order = 0, protected_until = 0;
     u32 owner = 0, tone = 0;
     u8 priority = 0;
-    u32 begin = 0;      // the sample's first byte in sound memory (`end` is one past its last)
     u32 next_block = 0; // sound memory offset of the block to decode next
     u32 loop_block = 0, end = 0;
     bool ended_flag = false; // the block being played carries the end flag; stop after it (or loop)
@@ -129,15 +139,27 @@ struct Voice {
     u32 index = 0; // position inside the block, 0..27
     u32 frac = 0;  // 12-bit fraction
     u16 pitch = 0x1000;
-    float gain_l = 0, gain_r = 0, send_l = 0, send_r = 0;
+    u32 rate = 0;
+    s32 tuning = 0, volume = 0, gain_l = 0, gain_r = 0;
+    u8 pan = 64, mix = 0;
     Adsr adsr;
 };
 
-// The sound kit's hall send, with its documented stereo taps and half-rate delay line.
+struct Stereo {
+    s32 l = 0, r = 0;
+};
+
+// Delay offsets in half-rate samples. The kit uses Hall. The physical probes use shorter delays.
+struct ReverbPreset {
+    u32 same[2], same_tap[2], diff[2], diff_tap[2];
+    u32 comb[4][2], ap[2][2], ap_delay[2];
+    s32 input[2], wall, reflection, gain[4], ap_gain[2];
+};
+
 class Reverb {
 public:
     void clear();
-    void process(float in_l, float in_r, float& out_l, float& out_r);
+    Stereo process(Stereo in, bool write, const ReverbPreset& preset);
 
 private:
     static constexpr u32 kSamples = 0xADE * 8;
@@ -157,39 +179,45 @@ public:
     // Sound memory: the 2 MiB the banks were copied into (never reallocated after this call).
     void bind_memory(const u8* memory, u32 size) {
         memory_ = memory;
-        shared_ = nullptr;
         memory_size_ = size;
-    }
-    void bind_memory(std::span<const SoundBlock> blocks) {
-        shared_ = blocks.data();
-        memory_ = nullptr;
-        memory_size_ = static_cast<u32>(blocks.size_bytes());
     }
     void voice_on(const VoiceStart& start);
     void voice_off(u32 owner, u32 tone); // key off the voices an owner started for a tone
     void stop_owner(u32 owner);          // key off every voice of an owner
-    void pitch_slide(u32 owner, u32 tone, s32 cents, u64 frames);
+    void pitch_slide(u32 owner, u32 tone, s32 cents, u32 ms);
     void midi_control(u32 owner, u32 channel, MidiControls controls);
-    void kill_range(u32 from, u32 to); // ends the voices whose sample lies in these bytes of sound memory
+    bool playing(u32 owner) const;
     void kill_all();
-    void set_reverb(bool enabled, float left, float right, bool clear);
+    void set_reverb(u32 core, bool hall, bool enabled, Stereo gain, bool clear);
+    void set_master(u32 core, Stereo gain) { cores_[core].master = gain; }
+    void mute(bool muted) { muted_ = muted; }
 
-    // Adds `frames` of output to `l` and `r`.
-    void render(float* l, float* r, u32 frames);
+    // Streams enter the second mixer. A stalled game can keep feeding streams with the kit clock held.
+    void render(Stereo* mix, u32 frames, bool advance = true);
 
     u32 active_voices() const;
     u64 started = 0, stolen = 0, ended = 0;
     u32 peak_voices = 0;
+    s32 peak_dry = 0, peak_wet = 0, peak_sum = 0;
+    u64 dry_limited = 0, limited_frames = 0;
 
 private:
     void begin_block(Voice& v);
+    struct Bus {
+        Stereo dry, wet;
+    };
+    void render_voice(Voice& v, Bus* bus, u32 frames);
     const u8* memory_ = nullptr;
-    const SoundBlock* shared_ = nullptr;
     u32 memory_size_ = 0;
     std::array<Voice, kVoices> voices_;
-    bool reverb_enabled_ = false;
-    float reverb_l_ = 0, reverb_r_ = 0;
-    Reverb reverb_;
+    struct Core {
+        Reverb reverb;
+        Stereo master{0x4000, 0x4000}, depth;
+        bool hall = false, write = false;
+    };
+    Core cores_[2];
+    bool muted_ = false;
+    u64 clock_ = 0;
 };
 
 } // namespace p3fes::audio

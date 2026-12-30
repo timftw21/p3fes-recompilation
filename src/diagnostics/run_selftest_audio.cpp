@@ -72,11 +72,9 @@ void adpcm_cases() {
     std::fill_n(block + 2, 14, 0x11); // every nibble 1
     block[0] = 0x1C;                  // filter 1, shift 12
     vag_decode_block(block, st, out);
-    // Hand-computed from s[n] = 1 + ((60 * s[n-1] + 32) >> 6): 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, ...
-    const s16 expected[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9};
-    ok = true;
-    for (size_t i = 0; i < std::size(expected); ++i) ok &= out[i] == expected[i];
-    expect(ok, "PS-ADPCM: filter 1 follows the 60/64 predictor (a hand-computed run 1, 2 ... 9, 9, 9)");
+    // With no predictor bias, floor(60/64) stays at zero.
+    expect(std::ranges::all_of(out, [](s16 x) { return x == 1; }),
+           "PS-ADPCM: filter 1 rounds the predictor down before adding the next residual");
 
     st = {};
     block[0] = 0x0F; // shift 15 acts as 9
@@ -155,8 +153,11 @@ void adsr_cases() {
     ticks_until(a, [](Adsr& x) { return x.phase() == Adsr::Phase::Sustain; });
     for (int i = 0; i < 4; ++i) a.tick(); // the sustain's increase takes the level back to the top
     a.key_off();
-    const u32 lin_rel = ticks_until(a, [](Adsr& x) { return x.finished(); });
-    expect(lin_rel == 4096, "ADSR: a linear release of shift 11 falls 8 a tick and ends after 4,096 ticks",
+    const u32 lin_rel = ticks_until(a, [](Adsr& x) { return x.level() <= 0; });
+    const s32 overshoot = a.level();
+    a.tick();
+    expect(lin_rel == 4096 && overshoot == -1 && a.finished() && a.level() == 0,
+           "ADSR: linear release reaches -1 on step 4,096 and settles at zero one sample later",
            std::format("{}", lin_rel));
     // Exponential release (bit 5): the same step scaled by the level, so the tail is much longer.
     a.key_on(static_cast<u16>(0x00FF), static_cast<u16>(0x0020 | 11));
@@ -201,24 +202,27 @@ void mixer_cases() {
     {
         Mixer mixer;
         const s16 old_samples[] = {100, 200}, samples[] = {10000, 11000, 12000, 13000};
+        mixer.set_virtual(true);
+        // Drain exactly one ring of future events into pending storage before submitting earlier commands.
+        for (u32 i = 0; i < kCommandRing; ++i) mixer.master(1000 + i, 1, {});
         mixer.queue_pcm(0, 1, kSampleRate, old_samples, 2);
         mixer.close_pcm(0);
         mixer.queue_pcm(0, 2, kSampleRate, samples, 2);
-        mixer.master(1, 0, 0);
-        mixer.master(0, 1, 1);
+        mixer.master(1, 1, {});
+        mixer.master(0, 1, {0x4000, 0x4000});
         const auto out = render_stream(mixer, 2);
-        expect(near(out[0], 10000 / 32768.0, 1e-6) && near(out[1], 11000 / 32768.0, 1e-6) &&
+        expect(out[0] == 9999 / 32768.0 && out[1] == 10999 / 32768.0 &&
                out[2] == 0 && out[3] == 0, "a reopened stream starts with its new PCM and commands apply in timestamp order");
     }
     // CRI's driver doubles 24 kHz (A-RESAMPLE): the sample before, then the mean of the two, rounded down.
     {
         Mixer m;
-        const float gain[2] = {1.0f, 1.0f}, pan[2] = {-15.0f, -15.0f};
+        const s32 gain[2] = {256, 256}, pan[2] = {-15, -15};
         m.stream_config(0, 0, 1, 24000, gain, pan);
         const s16 in[] = {100, 203, -50, -51};
         m.stream_push(0, 0, in, 4);
         const std::vector<float> out = render_stream(m, 8);
-        const s32 expected[] = {0, 50, 100, 151, 203, 76, -50, -51};
+        const s32 expected[] = {0, 49, 99, 150, 202, 75, -50, -51}; // after 0x7fff input gain
         bool ok = true;
         for (size_t i = 0; i < std::size(expected); ++i) ok &= near(out[2 * i] * 32768.0, expected[i], 1e-3);
         expect(ok, "resampler: a 24 kHz stream is doubled as CRI's driver does it, in whole numbers");
@@ -227,7 +231,7 @@ void mixer_cases() {
     // at 21 kHz.
     {
         Mixer m;
-        const float gain[2] = {1.0f, 1.0f}, pan[2] = {-15.0f, -15.0f};
+        const s32 gain[2] = {256, 256}, pan[2] = {-15, -15};
         m.stream_config(0, 0, 1, 24000, gain, pan);
         std::vector<s16> sine(24000);
         for (size_t i = 0; i < sine.size(); ++i)
@@ -247,34 +251,33 @@ void mixer_cases() {
     // 48 kHz is a straight copy, with a gain per channel and the pan law.
     {
         Mixer m;
-        const float gain[2] = {1.0f, 1.0f}, pan[2] = {0.0f, 0.0f};
+        const s32 gain[2] = {256, 256}, pan[2] = {0, 0};
         m.stream_config(0, 0, 2, 48000, gain, pan);
         std::vector<s16> half(2000, 16384);
         m.stream_push(0, 0, half.data(), 2000);
         m.stream_push(0, 1, half.data(), 2000);
         const std::vector<float> out = render_stream(m, 1000);
-        // Both channels centred: each is 0.5 * cos(45 degrees) on each side, 0.7071 in all.
-        expect(near(out[1000], 0.5 * std::numbers::sqrt2, 1e-4) && near(out[1001], 0.5 * std::numbers::sqrt2, 1e-4),
-               "mixer: two centred half-scale channels give 0.7071 on each side (constant-power pan)",
+        expect(out[1000] == 23167 / 32768.0 && out[1001] == 23167 / 32768.0,
+               "mixer: CRI combines the two centred half-scale channels at gain 181/256",
                std::format("{} {}", out[1000], out[1001]));
         Mixer m2;
-        const float g2[2] = {0.1f, 0.1f}, hard[2] = {-15.0f, 15.0f};
+        const s32 g2[2] = {Mixer::cri_volume(-200), Mixer::cri_volume(-200)}, hard[2] = {-15, 15};
         m2.stream_config(0, 0, 2, 48000, g2, hard);
         m2.stream_push(0, 0, half.data(), 2000);
         m2.stream_push(0, 1, half.data(), 2000);
         const std::vector<float> o2 = render_stream(m2, 100);
-        expect(near(o2[100], 0.05, 1e-5) && near(o2[101], 0.05, 1e-5),
-               "mixer: a gain of 0.1 (-20 dB) with channel 0 left and channel 1 right gives 0.05 on each side");
+        expect(o2[100] == 1599 / 32768.0 && o2[101] == 1599 / 32768.0,
+               "mixer: -20 dB gives gain 25/256 for hard-panned channels");
         // The command's time: a gain change posted for sample 50 applies from there.
         Mixer m3;
-        const float g3[2] = {1.0f, 1.0f}, c3[2] = {-15.0f, -15.0f};
+        const s32 g3[2] = {256, 256}, c3[2] = {-15, -15};
         m3.stream_config(0, 0, 1, 48000, g3, c3);
         m3.stream_push(0, 0, half.data(), 2000);
-        const float g4[2] = {0.5f, 0.5f};
+        const s32 g4[2] = {128, 128};
         m3.stream_config(50, 0, 1, 48000, g4, c3);
         const std::vector<float> o3 = render_stream(m3, 100);
-        expect(near(o3[2 * 49], 0.5, 1e-5) && near(o3[2 * 50], 0.25, 1e-5),
-               "mixer: a command applies at the sample it is stamped with (49: 0.5, 50: 0.25)");
+        expect(o3[2 * 49] == 16383 / 32768.0 && o3[2 * 50] == 8191 / 32768.0,
+               "mixer: a command applies at the sample it is stamped with");
         // Underrun: a stream with nothing queued plays silence and counts it.
         Mixer m5;
         m5.stream_config(0, 0, 1, 48000, g3, c3);
@@ -294,8 +297,8 @@ void mixer_cases() {
         m7.stream_play(40, 0, true);
         m7.stream_play(90, 0, false);
         const std::vector<float> o7 = render_stream(m7, 120);
-        expect(o7[2 * 39] == 0.0f && near(o7[2 * 40], 100.0 / 32768.0, 1e-6) &&
-                   near(o7[2 * 89], 5000.0 / 32768.0, 1e-6) && o7[2 * 90] == 0.0f && m7.stats().stream_underruns == 0,
+        expect(o7[2 * 39] == 0.0f && o7[2 * 40] == 99 / 32768.0 &&
+                   o7[2 * 89] == 4999 / 32768.0 && o7[2 * 90] == 0.0f && m7.stats().stream_underruns == 0,
                "mixer: a held stream keeps what was pushed and plays it from its first sample when switched on",
                std::format("{} {} {} {}", o7[2 * 39], o7[2 * 40], o7[2 * 89], o7[2 * 90]));
         // The end of a stream: once the producer says everything is queued, running dry is not an underrun.
@@ -332,9 +335,9 @@ void mixer_cases() {
         m6.stream_config(0, 0, 2, 48000, g3, hard);
         m6.stream_push(0, 0, half.data(), 2000);
         m6.stream_push(0, 1, half.data(), 2000);
-        m6.master(0, 0.5f, 0.25f);
+        m6.master(0, 1, {8192, 4096});
         const std::vector<float> o6 = render_stream(m6, 10);
-        expect(near(o6[2], 0.25, 1e-6) && near(o6[3], 0.125, 1e-6),
+        expect(o6[2] == 8191 / 32768.0 && o6[3] == 4095 / 32768.0,
                "mixer: the master volume scales left and right, each by its own",
                std::format("{} {}", o6[2], o6[3]));
     }
@@ -356,9 +359,9 @@ LiveRun live_run(double seconds, double device, double gap_from, double gap_to, 
     Mixer m;
     std::vector<u8> memory(64, 0x77);
     memory[0] = 0, memory[1] = kVagEnd;
-    m.bind_sound_memory(memory.data(), static_cast<u32>(memory.size()));
+    m.bind_sound_memory(memory);
     m.go_live(kSampleRate);
-    const float gain[2] = {1.0f, 1.0f}, pan[2] = {-15.0f, -15.0f};
+    const s32 gain[2] = {256, 256}, pan[2] = {-15, -15};
     m.stream_config(0, 0, 1, kSampleRate, gain, pan);
     m.stream_play(0, 0, false);
     LiveRun out;
@@ -378,7 +381,8 @@ LiveRun live_run(double seconds, double device, double gap_from, double gap_to, 
             for (; posted < posts.size() && posts[posted] <= next_blank; ++posted) {
                 VoiceStart v;
                 v.end = kVagBlockBytes;
-                v.gain_r = 1;
+                v.mix = 2;
+                v.volume = 0x3FFF;
                 m.voice_on(kSampleRate + static_cast<u64>(posts[posted] * kSampleRate), v);
             }
             m.publish(now);
@@ -595,7 +599,7 @@ struct KitRig {
     std::string error;
     KitRig() {
         mixer.set_virtual(true);
-        mixer.bind_sound_memory(memory.data(), static_cast<u32>(memory.size()));
+        mixer.bind_sound_memory(memory);
     }
 };
 
@@ -626,19 +630,19 @@ void kit_cases() {
         r.kit.bank_bd(0, 0x5010, 0x100);
         const bool sq_ok = r.kit.data_created(0, sq, r.error);
         const u64 start = 96000;
+        r.kit.start_timer(start);
         r.kit.start(3, 0, 0, 0, 0, 0, start);
-        r.kit.advance(start + 14399);
-        const u64 t0 = r.kit.triggers;
         r.kit.advance(start + 14400);
+        const u64 t0 = r.kit.triggers;
+        r.kit.advance(start + 14401);
         const u64 t1 = r.kit.triggers;
-        r.kit.advance(start + 28799);
+        r.kit.advance(start + 28801);
         const u64 rel0 = r.kit.releases;
         const bool active_before = r.kit.active(3, 0);
-        r.kit.advance(start + 28800);
+        r.kit.advance(start + 28802);
         expect(hd_ok && sq_ok && t0 == 1 && t1 == 2 && rel0 == 0 && r.kit.releases == 1 && active_before &&
                    !r.kit.active(3, 0) && r.kit.sequences_ended == 1,
-               "sound kit: events happen at their tick (1,000 a second = 48 samples a tick) and the sequence ends with "
-               "its end event",
+               "sound kit: services 72 and 144 dispatch 300 and 600 ms at frames 14,401 and 28,802",
                std::format("{} {} {} {} {} {}", hd_ok, sq_ok, t0, t1, rel0, r.kit.releases));
     }
     // Voices: the sequence starts voices that play, a looped sample goes on, a key off releases it, a sample with the
@@ -655,12 +659,12 @@ void kit_cases() {
         r.kit.bank_bd(0, 0x5010, 0x100);
         r.kit.data_created(0, sq, r.error);
         r.kit.start(0, 0, 0, 0, 0, 0, 0);
-        r.kit.advance(0);
+        r.kit.advance(kModulationSamples);
         r.mixer.advance_to(4800);
         const u32 playing = r.mixer.synth().active_voices();
         r.mixer.advance_to(48000);
         const u32 at_one_second = r.mixer.synth().active_voices();
-        r.kit.advance(48000);
+        r.kit.advance(48003);
         r.mixer.advance_to(48000 + 1000);
         const u32 releasing = r.mixer.synth().active_voices();
         r.mixer.advance_to(48000 + 6000); // a release of shift 11 falls 8 a tick: 4,096 ticks
@@ -675,7 +679,7 @@ void kit_cases() {
         r2.kit.data_created(0, sq, r2.error);
         put_block(r2.memory, 0x5010, 5, kVagLoopStart | kVagEnd | kVagRepeat);
         r2.kit.start(1, 0, 0, 0, 0, 0, 0);
-        r2.kit.advance(100);
+        r2.kit.advance(kModulationSamples);
         r2.mixer.advance_to(1000);
         const u32 before_stop = r2.mixer.synth().active_voices();
         const bool stopped = r2.kit.stop(1, 0, 1000);
@@ -683,7 +687,7 @@ void kit_cases() {
         r2.mixer.advance_to(1000 + 6000);
         expect(before_stop == 1 && stopped && !again && r2.mixer.synth().active_voices() == 0,
                "sound kit: stopping a sequence releases its voices, and stopping it again is refused");
-        // A sample with the end flag and no repeat is over after its 28 samples: the voice ends when the data does.
+        // A single nonrepeating block at unity pitch lasts 13 audible samples after preparation.
         KitRig r3;
         const std::vector<u8> sq3 = make_sq({{0x00, 0x90, 0x00, 0x00, 0x7F, 0x00, 0xFF}});
         r3.kit.bank_hd(0, hd, r3.error);
@@ -691,10 +695,10 @@ void kit_cases() {
         r3.kit.data_created(0, sq3, r3.error);
         put_block(r3.memory, 0x5010, 5, kVagEnd);
         r3.kit.start(0, 0, 0, 0, 0, 0, 0);
-        r3.kit.advance(10);
-        r3.mixer.advance_to(20);
+        r3.kit.advance(kModulationSamples);
+        r3.mixer.advance_to(kModulationSamples + 20);
         const u32 early = r3.mixer.synth().active_voices();
-        r3.mixer.advance_to(200);
+        r3.mixer.advance_to(kModulationSamples + 21);
         expect(early == 1 && r3.mixer.synth().active_voices() == 0,
                "sound kit: a voice whose sample has the end flag and no repeat ends with its data");
     }
@@ -702,12 +706,12 @@ void kit_cases() {
     {
         KitRig rig;
         const auto hd = make_hd(48000, 0xFF, 0);
-        const auto sq = make_sq({{0, 0x90, 0, 0, 127, 1, 0xFF}});
+        const auto sq = make_sq({{0, 0x90, 0, 0, 127, 5, 0xFF}});
         bool ok = rig.kit.bank_hd(0, hd, rig.error) && rig.kit.data_created(0, sq, rig.error);
         rig.kit.start(0, 0, 0, 0, 0, 0, 0);
         ok &= !rig.kit.bank_hd(0, std::span(hd).first(32), rig.error);
         ok &= !rig.kit.data_created(0, std::span(sq).first(sq.size() - 1), rig.error);
-        rig.kit.advance(0);
+        rig.kit.advance(kModulationSamples);
         ok &= rig.kit.active(0, 0) && rig.kit.missing_tones == 1; // BD has not arrived
         rig.kit.data_deleted(0);
         expect(ok && !rig.kit.active(0, 0) && rig.kit.bank(0)->vags.size() == 1,
@@ -728,11 +732,11 @@ void kit_cases() {
             r.kit.bank_bd(0, 0x5010, 0x100);
             r.kit.data_created(0, sq, r.error);
             r.kit.start(0, 0, 0, 0, 0, 0, 0);
-            r.kit.advance(0);
+            r.kit.advance(kModulationSamples);
             const std::vector<float> out = render_stream(r.mixer, 1000);
             const u32 period = rate == 48000 ? 28 : 56;
             bool periodic = true, varies = false;
-            for (u32 n = 100; n + period < 900; ++n) {
+            for (u32 n = kModulationSamples + 100; n + period < 900; ++n) {
                 periodic &= near(out[2 * n], out[2 * (n + period)], 1e-5);
                 varies |= std::abs(out[2 * n] - out[2 * (n + 1)]) > 1e-4;
             }
@@ -741,33 +745,35 @@ void kit_cases() {
                                                    rate, period));
         }
     }
-    // The pan law and the volumes of a trigger: velocity 0x40 is half as loud as 0x7F, and a tone on the right is
-    // silent on the left.
+    // Velocity and pan. At pan 32 the quieter side takes 62/128. A constant 1,280 decodes to
+    // 1,275 through the Gaussian filter, then 1,274 at the maximum envelope, before either gain.
     {
         KitRig r;
         std::vector<u8> hd = make_hd(48000, 0x00FF, 0x0000 | 11);
         put_block(r.memory, 0x5010, 5, kVagLoopStart | kVagEnd | kVagRepeat);
+        r.memory[0x5010] = 4;
+        tone_record(hd, 0)[4] = 32;
         r.kit.bank_hd(0, hd, r.error);
         r.kit.bank_bd(0, 0x5010, 0x100);
         const std::vector<u8> sq =
             make_sq({{0x00, 0x90, 0x00, 0x00, 0x7F, 0x00, 0xFF}, {0x00, 0x90, 0x00, 0x00, 0x40, 0x00, 0xFF}});
         r.kit.data_created(0, sq, r.error);
         r.kit.start(0, 0, 0, 0, 0, 0, 0);
-        r.kit.advance(0);
+        r.kit.advance(kModulationSamples);
         const std::vector<float> loud = render_stream(r.mixer, 600);
         KitRig q;
         put_block(q.memory, 0x5010, 5, kVagLoopStart | kVagEnd | kVagRepeat);
+        q.memory[0x5010] = 4;
         q.kit.bank_hd(0, hd, q.error);
         q.kit.bank_bd(0, 0x5010, 0x100);
         q.kit.data_created(0, sq, q.error);
         q.kit.start(0, 0, 0, 0, 0, 1, 0);
-        q.kit.advance(0);
+        q.kit.advance(kModulationSamples);
         const std::vector<float> soft = render_stream(q.mixer, 600);
-        double a = 0, b = 0;
-        for (u32 n = 300; n < 600; ++n) a += std::abs(loud[2 * n]), b += std::abs(soft[2 * n]);
-        expect(a > 0 && near(b / a, 64.0 / 127.0, 0.01),
-               "synthesizer: a trigger's velocity scales the voice linearly (0x40 against 0x7F)",
-               std::format("{:.4f}", b / a));
+        expect(loud[800] * 32768 == 1253 && loud[801] * 32768 == 606 &&
+                   soft[800] * 32768 == 631 && soft[801] * 32768 == 305,
+               "synthesizer: integer velocity and pan gains at velocities 127 and 64",
+               std::format("{} {} {} {}", loud[800] * 32768, loud[801] * 32768, soft[800] * 32768, soft[801] * 32768));
     }
 }
 
@@ -788,7 +794,8 @@ struct ToneRig : KitRig {
     }
     std::vector<float> play(u32 frames) {
         kit.start(0, 0, 0, 0, 0, 0, 0);
-        kit.advance(frames);
+        kit.advance(kModulationSamples + frames);
+        mixer.advance_to(kModulationSamples); // these checks measure from the first kit service
         return render_stream(mixer, frames);
     }
 };
@@ -815,7 +822,7 @@ void kit_rule_cases() {
                "sound kit: a tone at full volume and velocity plays its samples at 0x3F01 / 0x4000 on both sides",
                std::format("{:.4f}", out[2 * 900]));
     }
-    // A-LFO: a square tremolo of 80 ms and 60/128 steps every 200 frames, low for the first half (9 of 19 steps).
+    // A-LFO: a square tremolo of 80 ms and 60/128 steps once per service, low for 9 of 19 steps.
     {
         const auto tremolo = [](u8 volume) {
             return [volume](u8* tone) {
@@ -823,19 +830,20 @@ void kit_rule_cases() {
             };
         };
         ToneRig r(once, tremolo(64)), loud(once, tremolo(127));
-        const std::vector<float> out = r.play(4000), top = loud.play(4000);
+        // The start at service 1 includes step 1. Step 191 is 190 intervals and two extra frames later.
+        const std::vector<float> out = r.play(38003), top = loud.play(4000);
         const double level = sample * 127 * 64 / 16384, low = level * (1 - 60 / 128.0), high = level * (1 + 60 / 128.0);
-        expect(near(out[2 * 190], level, 0.001) && near(out[2 * 210], low, 0.001) && near(out[2 * 1990], low, 0.001) &&
-                   near(out[2 * 2010], high, 0.001) && near(top[2 * 2010], sample, 0.001),
-               "sound kit: a tone's tremolo steps with the kit's 240 Hz timer and ends at the volume register's top",
-               std::format("{:.4f} {:.4f} {:.4f} {:.4f} {:.4f}", out[2 * 190], out[2 * 210], out[2 * 1990],
-                           out[2 * 2010], top[2 * 2010]));
+        expect(near(out[2 * 60], low, 0.001) && near(out[2 * 1799], low, 0.001) &&
+                   near(out[2 * 1800], high, 0.001) && near(top[2 * 1800], sample, 0.001) &&
+                   out[2 * 38001] == out[2 * 1800] && out[2 * 38002] == out[2 * 60],
+               "sound kit: tremolo starts with the note, follows the kit timer and respects the gain limit",
+               std::format("{:.4f} {:.4f} {:.4f} {:.4f}", out[2 * 60], out[2 * 1799], out[2 * 1800], top[2 * 1800]));
         // A square vibrato of an octave either way: 100 ms are 24 steps, the first 12 low.
         ToneRig v(once, [](u8* tone) {
             tone[18] = 4, tone[24] = 100, tone[28] = tone[30] = 0x00, tone[29] = tone[31] = 0x06, tone[49] = 0x01;
         }, true);
         const std::vector<float> octave = v.play(4800);
-        expect(repeats(octave, 28, 60, 199) && repeats(octave, 56, 300, 2500) && repeats(octave, 14, 2700, 4700),
+        expect(repeats(octave, 56, 60, 2400) && repeats(octave, 14, 2400, 4800),
                "sound kit: a tone's vibrato of 1,536/128 semitones plays an octave lower, then an octave higher");
         Lfo triangle, faded;
         triangle.start({3, 100, 0, 128, 64});
@@ -852,7 +860,11 @@ void kit_rule_cases() {
         ToneRig r({{0x00, 0x90, 0x00, 0x00, 0x7F, 0x64, 0xB0, 0x00, 0x00, 0x0E, 0x64, 0xB0, 0x04, 0x81, 0x48, 0xB0,
                     0x00, 0x00, 0x0F, 0x64, 0xB0, 0x04, 0x00, 0xFF}}, as_is, true);
         const std::vector<float> out = r.play(24000);
-        expect(repeats(out, 28, 1000, 4700) && repeats(out, 14, 9700, 14300) && repeats(out, 28, 19300, 23900),
+        // Measured from service 1. The changes arrive on services 24 and 72. Each takes 23 steps,
+        // the first on the service handling the event.
+        expect(repeats(out, 28, 1000, 4600) && !repeats(out, 28, 4600, 4800) &&
+                   repeats(out, 14, 9000, 14201) && !repeats(out, 14, 14201, 14401) &&
+                   repeats(out, 28, 18601, 23900),
                "sound kit: a pitch slide goes up by its cents in its time, stays there, and comes down again");
     }
     // A-VAG: a loop that starts in the second of three blocks never plays the first again.
@@ -881,38 +893,88 @@ void kit_rule_cases() {
         std::vector<s32> given;
         for (u32 i = 0; i < 34; ++i) {
             const s32 handle = r.kit.free_handle(0, next);
-            ok &= handle >= 0 && r.kit.start(static_cast<u32>(handle), 0, 0, 0, 0, 1, i);
-            r.kit.advance(i);
+            ok &= handle >= 0 && r.kit.start(static_cast<u32>(handle), 0, 0, 0, 0, 1, i * kModulationSamples);
+            r.kit.advance((i + 1) * kModulationSamples);
             given.push_back(handle);
             next = static_cast<u32>(handle) + 1;
         }
         ok &= given[3] == 4 && given[4] == 6 && given[30] == 0 && given[31] == 1;
         ok &= r.kit.active(5, 0) && r.kit.active(0, 1);
-        ok &= !r.kit.start(5, 0, 0, 0, 0, 1, 40) && !r.kit.start(6, 0, 0, 0, 0, 2, 40) && !r.kit.active(6, 0);
-        for (u32 h = 0; h < 32; ++h) r.kit.start(h, 0, 0, 0, 0, 0, 40);
+        ok &= !r.kit.start(5, 0, 0, 0, 0, 1, 7000) && !r.kit.start(6, 0, 0, 0, 0, 2, 7000) && !r.kit.active(6, 0);
+        for (u32 h = 0; h < 32; ++h) r.kit.start(h, 0, 0, 0, 0, 0, 7000);
+        ok &= r.kit.start(1, 1, 0, 0, 0, 1, 7000, true) && r.kit.status(1, 1) == 3;
+        r.kit.advance(7200);
+        ok &= !r.kit.active(1, 1) && r.kit.status(1, 1) == 5 && r.kit.free_handle(1, 0) == 2;
+        ok &= r.kit.stop(1, 1, 7200) && r.kit.status(1, 1) == -1;
         expect(ok && r.kit.free_handle(0, 7) == -1 && r.kit.free_handle(1, 0) == 1,
                "sound kit: a start takes the player's next free handle and never one a sequence plays under",
                std::format("{} {} {} {}", given[3], given[4], given[30], given[31]));
     }
-    // A-KIT-MEMORY: a voice outlives its player and its bank, and ends when its sample is overwritten.
+    // A-KIT-MEMORY: queue the old start and replacement together. Stalling at the published boundary
+    // must preserve both the sound and its position. The next block read sees the replacement's end flag.
     {
-        ToneRig r({{0x00, 0x90, 0x00, 0x00, 0x7F, 0x87, 0x68, 0xA0, 0x00, 0x00, 0x00, 0x00, 0xFF}}, as_is);
-        r.play(1000);
-        const bool was_active = r.kit.active(0, 0);
+        ToneRig r({{0, 0x90, 0, 0, 127, 0x87, 0x68, 0xFF}}, as_is);
+        r.mixer.go_live(0);
+        r.kit.start(0, 0, 0, 0, 0, 0, 0);
+        r.kit.advance(300);
         r.kit.detach(0);
         r.kit.bank_deleted(0);
-        render_stream(r.mixer, 100);
-        const u32 after_delete = r.mixer.synth().active_voices();
-        r.mixer.kill_range(0, 0, 0x5010);
-        r.mixer.kill_range(0, 0x5110, 0x6000);
-        render_stream(r.mixer, 100);
-        const u32 beside = r.mixer.synth().active_voices();
-        r.mixer.kill_range(0, 0x5000, 0x5011);
-        render_stream(r.mixer, 100);
-        expect(was_active && !r.kit.active(0, 0) && after_delete == 1 && beside == 1 &&
-                   r.mixer.synth().active_voices() == 0,
-               "sound kit: deleting a player and its bank leaves the voice, overwriting its sample ends it",
-               std::format("{} {} {}", after_delete, beside, r.mixer.synth().active_voices()));
+        std::vector<u8> replacement(16);
+        put_block(replacement, 0, 8, kVagEnd);
+        replacement[0] = 0;
+        r.mixer.upload_sound(300, 0x5010, replacement);
+        r.mixer.publish(260);
+        const auto before = render_stream(r.mixer, 512);
+        const bool held = r.mixer.position() == 260 && before[2 * 250] > 0.7f && r.memory[0x5011] == 7;
+        r.mixer.publish(500);
+        const auto after = render_stream(r.mixer, 240);
+        expect(held && after[0] > 0.7f && std::ranges::min(after) < -0.7f && r.memory[0x5011] == kVagEnd &&
+                   !r.mixer.synth().active_voices() && !r.mixer.stats().commands_late,
+               "sound kit: queued upload follows the old start across a stall, then affects the next block");
+    }
+    // The published SCPH-30001 decoding probe (A-INTERP). The reference fingerprints cover every active
+    // value in the measured voice ring after applying the maximum fixed voice gain.
+    {
+        std::array<u8, 80> sample_data{};
+        const u8 shifts[] = {4, 6, 8, 2, 10};
+        u32 seed = 0x1234;
+        for (u32 i = 0; i < 5; ++i) {
+            sample_data[16 * i] = static_cast<u8>((i << 4) | shifts[i]);
+            for (u32 j = 2; j < 16; j += 2) {
+                seed = seed * 1103515245u + 12345;
+                sample_data[16 * i + j] = static_cast<u8>(seed >> 8);
+                sample_data[16 * i + j + 1] = static_cast<u8>(seed >> 16);
+            }
+        }
+        sample_data[65] = kVagEnd;
+        struct Probe { u32 pitch, length; u64 fingerprint; };
+        const Probe probes[] = {{0x1000, 125, 0x794BEA65C3CF2D31ull}, {0x800, 249, 0x5EB8AC1965F7FE53ull},
+                                {0x1555, 95, 0x4017582DE8DBD589ull}, {0xFFF, 126, 0xCA7271D2D4C1D433ull},
+                                {0x2345, 58, 0x37C8A186FCFB281Eull}, {0x3FFF, 33, 0x2F12AC1199E31361ull},
+                                {0x700, 285, 0x7B4C69B8E8BC29E2ull}};
+        bool ok = true;
+        u32 matched = 0;
+        for (const Probe& p : probes) {
+            Synth synth;
+            synth.bind_memory(sample_data.data(), static_cast<u32>(sample_data.size()));
+            VoiceStart voice;
+            voice.rate = (p.pitch * 48000 + 4095) / 4096;
+            voice.volume = 0x3FFF;
+            voice.mix = 0x23; // direct to the second mixer, with no external-input stage
+            voice.adsr1 = 0xF;
+            voice.adsr2 = 0x1FC0;
+            synth.voice_on(voice);
+            Stereo mix[300];
+            synth.render(mix, 8 + p.length - 1);
+            ok &= synth.active_voices() == 1 && mix[7].l == 0;
+            synth.render(mix + 7 + p.length, 2);
+            ok &= synth.active_voices() == 0 && mix[8 + p.length].l == 0;
+            std::vector<s16> dry(p.length);
+            for (u32 i = 0; i < p.length; ++i) dry[i] = static_cast<s16>(mix[8 + i].l);
+            if (fnv(dry) == p.fingerprint) matched += p.length;
+        }
+        expect(ok && matched == 971, "SCPH-30001: all seven active spans and dry output fingerprints match",
+               std::format("boundaries {}, samples in matching spans {}/971", ok, matched));
     }
     // A-VOICES: with 48 voices sounding, the released one goes first, then the lowest priority; a lower one is refused.
     {
@@ -921,38 +983,97 @@ void kit_rule_cases() {
             put_block(memory, at, 7, kVagLoopStart | kVagEnd | kVagRepeat);
         Synth synth;
         synth.bind_memory(memory.data(), static_cast<u32>(memory.size()));
-        const auto play = [&](u32 owner, u8 priority) {
+        const auto play = [&](u32 owner, u8 priority, u8 mix = 3) {
             VoiceStart v;
             v.owner = owner, v.priority = priority, v.address = owner * 16, v.end = v.address + 16;
+            v.mix = mix;
             v.adsr1 = 0x00FF, v.adsr2 = 0x1FC0 | 20;
             synth.voice_on(v);
         };
+        for (u32 i = 0; i < 24; ++i) play(i, 10, 0x13);
+        play(25, 9, 0x13);
+        play(26, 9, 0x23);
+        const bool restricted = !synth.playing(25) && synth.playing(26);
+        synth.kill_all();
         for (u32 i = 0; i < Synth::kVoices; ++i) play(i, i == 7 ? 5 : 10);
-        std::vector<float> l(64), side(64);
-        synth.render(l.data(), side.data(), 64);
+        Stereo mix[64];
+        synth.render(mix, 64);
         synth.stop_owner(30);
-        const auto sounds = [&](u32 owner) {
-            Synth copy = synth;
-            copy.kill_range(owner * 16, owner * 16 + 16);
-            return copy.active_voices() < synth.active_voices();
-        };
+        const auto sounds = [&](u32 owner) { return synth.playing(owner); };
         play(100, 10);
         const bool released_first = !sounds(30) && sounds(7) && sounds(100);
-        synth.render(l.data(), side.data(), 64);
+        synth.render(mix, 64);
         play(101, 10);
         const bool then_lowest = !sounds(7) && sounds(101);
         play(102, 9);
-        expect(released_first && then_lowest && !sounds(102) && synth.stolen == 2,
+        expect(restricted && released_first && then_lowest && !sounds(102) && synth.stolen == 2,
                "synthesizer: a new voice takes a released one, then the lowest priority, and never a higher one",
                std::format("{} {} {}", released_first, then_lowest, synth.stolen));
+    }
+    // A-REVERB: Project Emotion's eight SCPH-30001 reverb reads. Use the measured send and keep each
+    // return channel through its own last recorded sample (see knowledge/audio_accuracy_audit.md).
+    {
+        u32 matched = 0;
+        const auto check = [&](const ReverbPreset& preset, u32 left, u32 right, u64 fingerprint) {
+            constexpr s32 send[] = {-1, 131, 759, 891, 891, 757, 129};
+            const auto output = [](s32 x) { return static_cast<s16>(((x * 0x7FFF >> 15) * 0x3FFF) >> 14); };
+            Reverb effect;
+            std::vector<s16> samples;
+            for (u32 i = 0; i < std::max(left, right); ++i) {
+                const s32 x = i < std::size(send) ? send[i] : 0;
+                const Stereo y = effect.process({x, x}, true, preset);
+                if (i < left) samples.push_back(output(y.l));
+                if (i < right) samples.push_back(output(y.r));
+            }
+            if (fnv(samples) == fingerprint) matched += left + right;
+        };
+        constexpr ReverbPreset delay{
+            .same = {512, 768}, .same_tap = {2560, 2560}, .diff = {2048, 2304}, .diff_tap = {2560, 2560},
+            .comb = {{492, 738}, {2560, 2560}, {2560, 2560}, {2560, 2560}},
+            .ap = {{1024, 1280}, {1536, 1792}}, .ap_delay = {10, 12},
+            .input = {32767, 16384}, .wall = 0, .reflection = 32767, .gain = {32767}, .ap_gain = {}};
+        check(delay, 199, 233, 0xE4771816E8D604C2ull);
+        auto p = delay;
+        p.ap_gain[0] = 0x4000;
+        check(p, 185, 219, 0xEC030B72FBAB6D60ull);
+        p = delay;
+        p.ap_gain[1] = -0x3000;
+        check(p, 213, 247, 0x88567CEA95F59EACull);
+        p = delay;
+        p.same_tap[0] = 497, p.same_tap[1] = 751, p.wall = 0x3000;
+        check(p, 201, 235, 0x8BBF19D1C6B69B3Full);
+        p = delay;
+        p.reflection = 0x6000;
+        check(p, 185, 219, 0x851A3D9E0C22631Aull);
+        p = delay;
+        p.comb[1][0] = 2024, p.comb[1][1] = 2278, p.gain[1] = 0x4000;
+        p.diff_tap[0] = 499, p.diff_tap[1] = 749, p.wall = 0x3000;
+        check(p, 203, 237, 0xD6133C698ADFEE2Eull);
+        p = delay;
+        p.comb[1][0] = 488, p.comb[1][1] = 742, p.gain[1] = -0x3000;
+        p.comb[2][0] = 481, p.comb[2][1] = 735, p.gain[2] = 0x2000;
+        check(p, 185, 219, 0x5416E76776679EFFull);
+        check({.same = {512, 768}, .same_tap = {497, 751}, .diff = {1024, 1280}, .diff_tap = {1011, 1261},
+               .comb = {{492, 746}, {1000, 1254}, {481, 735}, {989, 1243}},
+               .ap = {{1536, 1792}, {2048, 2304}}, .ap_delay = {9, 7},
+               .input = {0x7000, 0x5000}, .wall = 0x3000, .reflection = 0x6000,
+               .gain = {0x4000, -0x3000, 0x2000, -0x1800}, .ap_gain = {0x4000, -0x3000}},
+              205, 238, 0x1D965D078E1B3B83ull);
+        expect(matched == 3423, "SCPH-30001: all eight echo responses match the console",
+               std::format("{} of 3423 channel values in matching responses", matched));
     }
     // A-REVERB: a tone sent only to the effect is silent until the hall's first comb tap (0xF8 * 4 half-rate steps on
     // the left, 0xFE * 4 on the right) and is heard after it; with the effect off it is never heard.
     {
         const auto wet_only = [](u8* tone) { tone[13] = 0x0C; };
         ToneRig on(once, wet_only), off(once, wet_only);
-        on.kit.set_effect(0, true, 15480, 15480);
+        for (u32 core : {0u, 1u}) on.mixer.reverb(0, core, true, true, {15480, 15480});
         const std::vector<float> out = on.play(12000), none = off.play(12000);
+        on.mixer.reverb(12200, 0, true, false, {15480, 15480});
+        on.mixer.reverb(12200, 1, true, false, {}, true);
+        const auto tail = render_stream(on.mixer, 1000);
+        on.mixer.reverb(13200, 0, true, false, {15480, 15480}, true);
+        const auto cleared = render_stream(on.mixer, 1000);
         const auto first = [&](size_t side) {
             size_t n = 0;
             while (n < 12000 && std::abs(out[2 * n + side]) < 1e-3f) ++n;
@@ -961,9 +1082,9 @@ void kit_rule_cases() {
         const auto peak = [](const std::vector<float>& x) {
             return *std::ranges::max_element(x, {}, [](float v) { return std::abs(v); });
         };
-        expect(first(0) >= 0xF8 * 8 && first(0) < 0xF8 * 8 + 80 && first(1) >= 0xFE * 8 && first(1) < 0xFE * 8 + 80 &&
-                   std::abs(peak(out)) > 0.05f && std::abs(peak(out)) < 1.0f && peak(none) == 0.0f,
-               "sound kit: a tone routed to the effect alone comes back from the hall after its delay, and only then",
+        expect(first(0) == 2023 && first(1) == 2074 && std::abs(peak(out)) > 0.05f && std::abs(peak(out)) < 1.0f &&
+                   peak(none) == 0.0f && std::abs(peak(tail)) > 0.01f && peak(cleared) == 0.0f,
+               "sound kit: stereo Hall returns alternate and disabled writes preserve a tail until that core clears",
                std::format("left {} right {} peak {:.3f}", first(0), first(1), peak(out)));
     }
     // F-MIDI: 96 ticks a quarter: one at 0.5 s, then the tempo doubles its length: the end is at 72,000 samples.
@@ -998,6 +1119,66 @@ std::vector<u8> read_cvm(const Disc& disc, const char* cvm, const char* path) {
 
 void game_data_cases(const Paths& paths) {
     const Disc disc(g_iso);
+    // Neither campaign script exercises every pitch, slide and modulation. Run every shipped effect
+    // separately through the same scheduler and mixer, keeping only the current bank and the counters.
+    KitRig effects;
+    bool tails = true;
+    const auto exercise = [&](std::span<const u8> hd, std::span<const u8> bd, std::span<const u8> sq) {
+        auto& mixer = effects.mixer;
+        auto& kit = effects.kit;
+        auto& error = effects.error;
+        mixer.upload_sound(mixer.position(), 0, bd);
+        kit.bank_bd(0, 0, static_cast<u32>(bd.size()));
+        if (!kit.bank_hd(0, hd, error) || !kit.data_created(0, sq, error)) fail("effect bank: {}", error);
+        const auto& sets = kit.data(0)->se_sets;
+        for (u32 set = 0; set < sets.size(); ++set) {
+            for (u32 index = 0; index < sets[set].size(); ++index) {
+                if (!sets[set][index].present) continue;
+                const u64 start = mixer.position();
+                mixer.kill_voices(start);
+                if (!kit.start(0, 0, 0, 0, set, index, start)) fail("could not start effect");
+                if (kit.bank(0)->bd_size != bd.size()) {
+                    // In 19D the two addresses reach the same end flag at BD offset 45,568.
+                    const u64 next = service_frame(service_at(start) + 1);
+                    const u64 stop = next + 8 - (next & 1) + (index == 0 ? 86815 : 49114);
+                    kit.advance(stop);
+                    mixer.advance_to(stop - 1);
+                    tails &= mixer.synth().active_voices() == 1;
+                    mixer.advance_to(stop);
+                    tails &= mixer.synth().active_voices() == 0;
+                } else {
+                    // Include a tail after FF, which often coincides with the last start.
+                    do {
+                        const u64 until = mixer.position() + kSampleRate / 4;
+                        kit.advance(until);
+                        mixer.advance_to(until);
+                    } while (kit.active(0, 0) && mixer.position() - start < 60 * kSampleRate);
+                    if (kit.active(0, 0)) fail("effect did not finish");
+                    mixer.advance_to(mixer.position() + kSampleRate / 4);
+                }
+            }
+        }
+    };
+    for (u32 core : {0u, 1u}) effects.mixer.reverb(0, core, true, true, {15480, 15480});
+    const auto& battle = *disc.cvm("BTL.CVM").volume;
+    u32 skills = 0, conflicting = 0;
+    for (const auto& entry : battle.files()) {
+        if (!entry.path.starts_with("SKILL/") || !entry.path.ends_with(".SE")) continue;
+        const auto file = battle.read_all(entry);
+        u32 offset = 0;
+        const auto member = [&]() {
+            const u32 size = load<u32>(file, offset + 252);
+            const auto data = slice(file, offset + 256, size);
+            offset += 256 + ((size + 63) & ~63u);
+            return data;
+        };
+        const auto hd = member(), bd = member(), sq = member();
+        ++skills;
+        if (load<u32>(hd, 32) != bd.size()) ++conflicting;
+        exercise(hd, bd, sq);
+    }
+    expect(skills == 464 && conflicting == 1 && tails && effects.kit.sequences_ended == 927 &&
+               effects.kit.triggers == 1749, "all skill sequences start, including both complete 19D tails");
     struct Expected {
         const char* name;
         u32 vags, se_sets, sq_sets, sequences;
@@ -1012,6 +1193,8 @@ void game_data_cases(const Paths& paths) {
         SequenceData data;
         std::string error;
         const bool hd_ok = bank.parse(hd, error), sq_ok = data.parse(sq, error);
+        const auto bd = read_cvm(disc, "DATA.CVM", (std::string(e.name) + ".BD").c_str());
+        exercise(hd, bd, sq);
         u32 sequences = 0, clean = 0, triggers = 0;
         u64 tones_missing = 0;
         for (const auto& set : data.se_sets)
@@ -1074,6 +1257,12 @@ void game_data_cases(const Paths& paths) {
                std::format("sound kit: every tone {} triggers exists in its bank ({} triggers)", e.name, triggers),
                std::format("{} missing", tones_missing));
     }
+    const auto& kit = effects.kit;
+    expect(kit.sequences_ended == 1299 && kit.triggers == 2832 && kit.releases == 289 &&
+               effects.mixer.synth().started == kit.triggers && !kit.missing_tones && !kit.unknown_events,
+           "all 1,299 effect sequences render their 2,832 starts including COMSE repeats",
+           std::format("{} triggers, {} started, {} releases, {} missing, {} unknown", kit.triggers,
+                       effects.mixer.synth().started, kit.releases, kit.missing_tones, kit.unknown_events));
     // The first block of every VAG of the TEST bank decodes, and each VAG ends with an end flag before the next one
     // starts.
     {
@@ -1144,7 +1333,10 @@ void game_data_cases(const Paths& paths) {
         all.kit.bank_bd(0, 0, static_cast<u32>(bd.size()));
         all.kit.data_created(0, sq, error);
         for (u32 i = 0; i < data.midi.size(); ++i) all.kit.start(i, 0, 0, 0, 0, i, 0);
+        std::memcpy(all.memory.data(), bd.data(), bd.size());
+        all.mixer.reverb(0, 0, true, true, {15480, 15480});
         all.kit.advance(60 * kSampleRate);
+        all.mixer.advance_to(2 * kSampleRate);
         KitRig timed;
         timed.kit.data_created(0, sq, error);
         for (u32 i = 0; i < data.midi.size(); ++i) timed.kit.start(i, 0, 0, 0, 0, i, 0);
@@ -1154,7 +1346,8 @@ void game_data_cases(const Paths& paths) {
                "the longest of the BSE MIDI sequences (954 ticks of 480 a quarter) ends at sample 47,700",
                std::format("{}", longest));
         expect(all.kit.sequences_ended == 17 && all.kit.midi_notes == 59 && !all.kit.unknown_events &&
-               all.kit.triggers == 59 && !all.kit.missing_tones, "all 17 BSE MIDI sequences end after their 59 notes",
+               all.kit.triggers == 59 && !all.kit.missing_tones && all.mixer.synth().peak_wet > 0,
+               "all 17 BSE MIDI sequences end after 59 notes and the Hall sends return audio",
                std::format("{} notes, {} ended, {} unknown", all.kit.midi_notes, all.kit.sequences_ended, all.kit.unknown_events));
         expect(r.kit.midi_notes > 4 && r.mixer.synth().started > 4 && s.peak > 0.02 && r.kit.missing_tones == 0,
                "sound kit: four of the MIDI bank's sequences play notes through the programs and splits (not silence)",
@@ -1176,7 +1369,7 @@ void game_data_cases(const Paths& paths) {
             r.kit.bank_hd(0, hd, error);
             r.kit.bank_bd(0, 0x5010, static_cast<u32>(bd.size()));
             r.kit.data_created(0, sq, error);
-            r.kit.set_effect(0, true, 15480, 15480);
+            for (u32 core : {0u, 1u}) r.mixer.reverb(0, core, true, true, {15480, 15480});
             r.mixer.enable_capture(true);
             const u32 plan[][2] = {{0, 0}, {0, 3}, {1, 0}, {1, 7}, {2, 2}, {0, 8}, {1, 32}, {2, 20}};
             u32 handle = 0;
@@ -1572,19 +1765,19 @@ int audio_selftest(const Paths& paths, JsonWriter& out) {
                        "sequences with handles 0, 1, 2",
                        std::format("{} {} {} {} handles {} {} {}", k.bank, k.entry, k.data, k.player, k.handle[0],
                                    k.handle[1], k.handle[2]));
-                expect(k.playing == 1 && k.data_ended == 0 && k.after_end == -1,
-                       "sound kit: the queries say a sequence plays and its data has not ended, and -1 once it has",
+                expect(k.playing == 1 && k.data_ended == 0 && k.after_end == -299,
+                       "sound kit: the queries say a sequence plays and its data has not ended, and -299 once it has",
                        std::format("{} {} then {}", k.playing, k.data_ended, k.after_end));
-                expect(k.stop_first == -102 && k.stop_playing == -302 && k.stop_again == -304 && k.playing_late == 1,
+                expect(k.stop_first == -102 && k.stop_playing == -302 && k.stop_again == -304 && k.playing_late == -299,
                        "sound kit: a stop answers -102 before the first start, -302 when it stopped a sequence and "
-                       "-304 when none played",
+                       "-304 when none played. The query still reads the free slot zero",
                        std::format("{} {} {} {}", k.stop_first, k.playing_late, k.stop_playing, k.stop_again));
                 expect(k.absent == -102 && k.after_absent == 4,
                        "sound kit: a sequence the data does not hold answers -102 and still uses up a handle",
                        std::format("{} {}", k.absent, k.after_absent));
                 const std::vector<s16>& cap = g_rna.capture;
-                expect(g_rna.first_nonzero > 0 && rms_of(cap, 0, cap.size()) > 0.003 && k.triggers_early > 3,
-                       "sound kit: the captured output of the wrapper calls is not silence",
+                expect(g_rna.first_nonzero > 0 && rms_of(cap, 0, cap.size()) > 0.003 && k.triggers_early == 3,
+                       "sound kit: two starts in COMSE 0/0, one in 1/7, none for 1/34 stopped before service",
                        std::format("{} triggers, first sound at frame {}, rms {:.4f}", k.triggers_early,
                                    g_rna.first_nonzero, rms_of(cap, 0, cap.size())));
             }

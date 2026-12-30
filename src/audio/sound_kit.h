@@ -16,7 +16,6 @@ namespace p3fes::audio {
 // ---- the bank (HD) ----
 struct VagEntry {
     u32 offset = 0; // byte offset of the VAG in the BD
-    u32 end = 0;    // exclusive BD offset of the next sample or the bank end
     u32 rate = 0;   // sample rate, Hz
     u8 attr = 0;
 };
@@ -44,6 +43,7 @@ struct MidiProgram {
     bool present = false;
     u8 volume = 127, pan = 64;
     s8 transpose = 0, detune = 0;
+    Modulation vibrato, tremolo;
     std::vector<MidiSplit> splits;
 };
 struct MidiSample {
@@ -52,6 +52,8 @@ struct MidiSample {
     u8 volume = 127, pan = 64, root = 60;
     s8 fine = 0;
     u16 adsr1 = 0, adsr2 = 0;
+    u16 vibrato_delay = 0, vibrato_fade = 0, tremolo_delay = 0, tremolo_fade = 0;
+    u8 lfo = 0, mix = 0;
 };
 
 struct ToneBank {
@@ -87,7 +89,7 @@ struct SequenceData {
     bool parse(std::span<const u8> sq, std::string& error);
 };
 
-// One decoded sound-effect event (the grammar the 372 sequences of the game's three SE banks parse under).
+// One decoded effect event. The loose banks and the packed skill banks use the same grammar.
 struct SeEvent {
     enum Kind : u8 { Trigger, Release, Ramp, Mode, End } kind = End;
     u32 tone = 0;   // set * 128 + index
@@ -104,14 +106,15 @@ u32 read_vlq(const u8*& p, const u8* end);
 
 // ---- the sequencer ----
 struct SequenceInstance {
-    bool active = false;
+    bool active = false, retained = false;
     u32 handle = 0, track = 0, serial = 0;
     bool midi = false;
     u8 running = 0;          // MIDI running status
     u32 data = 0, bank = 0;  // sequence data and bank ids
     u32 header = 0, offset = 0, end = 0; // record and events, in the data's bytes
     u32 position = 0;        // the next byte
-    u64 start = 0;           // mixer sample the sequence began at
+    u64 start = 0;           // MIDI origin or kit timer origin
+    u64 service = 0;         // last kit service before the start
     u64 tick = 0;            // the tick of the next event
     u32 ticks_per_second = 1000;
     struct Loop { u8 id = 0xFF, remaining = 0; u64 tick = 0; };
@@ -128,6 +131,7 @@ struct SequenceInstance {
 class SoundKit {
 public:
     explicit SoundKit(Mixer& mixer);
+    void start_timer(u64 now) { timer_origin_ = now; }
 
     // Banks and sequence data, by the kit's ids (the bindings allocate them).
     // The HD (the tone headers) and the BD (where the VAG bodies are in sound memory) arrive separately or together.
@@ -141,8 +145,9 @@ public:
     s32 free_handle(u32 track, u32 from) const;
     // Starts a sequence of the data on a track whose entry plays the bank, under a free handle of the track. False when
     // the data does not hold it.
-    bool start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 index, u64 now);
-    // Stops a sequence (its voices are released). False when the handle is not active.
+    bool start(u32 handle, u32 track, u32 bank, u32 data, u32 set, u32 index, u64 now, bool retain = false);
+    s32 status(u32 handle, u32 track) const;
+    // Stop an active sequence and free its handle, or free a previously retained handle.
     bool stop(u32 handle, u32 track, u64 now);
     void detach(u32 track); // the track's player is gone: its sequences end, their voices play on
     bool active(u32 handle, u32 track) const {
@@ -151,16 +156,11 @@ public:
     // Runs every sequence to the mixer sample `now`.
     void advance(u64 now);
 
-    // The effect and master settings the kit's SKSOUND operations make.
-    void set_master(u64 now, u32 left7, u32 right7);
-    void set_muted(u64 now, bool muted);
-    void set_effect(u64 now, bool enabled, s32 left, s32 right, bool clear = false);
-
     const ToneBank* bank(u32 id) const { return id < banks_.size() && banks_[id] ? banks_[id].get() : nullptr; }
     const SequenceData* data(u32 id) const { return id < data_.size() && data_[id] ? data_[id].get() : nullptr; }
 
-    u64 triggers = 0, releases = 0, missing_tones = 0, sequences_started = 0, sequences_ended = 0, unknown_events = 0,
-        midi_notes = 0;
+    u64 triggers = 0, releases = 0, missing_tones = 0, sequences_started = 0, sequences_ended = 0,
+        stopped_before_first_event = 0, unknown_events = 0, midi_notes = 0;
 
 private:
     static constexpr u32 kTracks = 8, kHandles = 32;
@@ -177,10 +177,9 @@ private:
     std::array<std::unique_ptr<SequenceData>, 16> data_;
     std::array<u32, 8> bank_address_{}, bank_size_{};
     std::vector<SequenceInstance> instances_ = std::vector<SequenceInstance>(kTracks * kHandles); // by track
-    std::array<u32, kTracks> playing_{}; // a bit for each handle a sequence plays under
+    std::array<u32, kTracks> allocated_{}, playing_{}; // retained handles can remain allocated after playback
     u32 next_serial_ = 1;
-    bool muted_ = false;
-    u32 master_left_ = 127, master_right_ = 127;
+    u64 timer_origin_ = 0;
 };
 
 } // namespace p3fes::audio

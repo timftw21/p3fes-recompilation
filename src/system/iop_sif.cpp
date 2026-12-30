@@ -124,8 +124,8 @@ Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
     }
     pad.live = options.live_pad;
     audio = std::make_unique<audio::AudioSystem>();
-    sound.spu2_ram.resize((2u << 20) / audio::kVagBlockBytes);
-    audio->mixer.synth().bind_memory(sound.spu2_ram);
+    sound.spu2_ram.resize(2u << 20);
+    audio->mixer.bind_sound_memory(sound.spu2_ram);
     if (!options.audio_capture.empty()) audio->mixer.enable_capture(true);
     try {
         mc2_open_cards(*this);
@@ -234,6 +234,7 @@ void Services::write_report(JsonWriter& out) const {
     audio->mixer.write_report(out);
     const audio::SoundKit& kit = audio->kit;
     out.field("sequences_started", kit.sequences_started).field("sequences_ended", kit.sequences_ended);
+    out.field("stopped_before_first_event", kit.stopped_before_first_event);
     out.field("voice_triggers", kit.triggers).field("voice_releases", kit.releases);
     out.field("tones_missing", kit.missing_tones).field("events_unknown", kit.unknown_events);
     out.field("midi_notes", kit.midi_notes);
@@ -360,6 +361,7 @@ void sif_load_module(Context& c) {
         }
         while (!m.args.empty() && m.args.back() == ' ') m.args.pop_back();
     }
+    if (name == "SKSOUND") s.audio->kit.start_timer(audio::Mixer::samples_at(s.kernel.now()));
     s.modules.push_back(m);
     set_result(c, static_cast<s32>(m.id));
 }

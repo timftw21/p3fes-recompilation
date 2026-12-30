@@ -54,7 +54,7 @@ its table.
   (`movie_start_observe`, `platform-bindings.tsv`) and the native opens the
   wrapper's path on the selected device. A bare name must identify one file
   on that device. An ambiguous name puts the player in the error state. The directory
-  matters: DATA.CVM holds two P3CT003.SFD, `SFD/` (640 x 368, four ADX streams,
+  matters: DATA.CVM holds two P3CT003.SFD, `SFD/` (640 x 368, [one stereo ADX stream](movies.tsv),
   the walk to school on 4/7) and `SOUND/` (512 x 448, no audio). The name alone
   opened the second, whose pictures did not fit the 640 x 368 player the game
   made, so the movie never showed and the console printed the misfit at every

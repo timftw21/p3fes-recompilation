@@ -175,13 +175,15 @@ UNVERIFIED marks work as in `kernel_semantics.md`. Hand-written; the generators 
 - **S-SOUND-PARAMS** The core state is what the game sets: master volume (MVOL), the mixer (MMIX 0x0fc0 and 0x0fcc),
   effect mode 0x105 (hall plus clear), effect volume 60 of 127 as 15,480, effect enable, SPDIF mode 0 and core 1's
   master volume 127 as 0x3fff (re-sent every frame). The 7-bit to 15-bit conversions are `x * 129` and
-  `x * 32767 / 127`. Source: iop code (SKSOUND 0x0a64). UNVERIFIED: the MMIX bit names.
+  `x * 32767 / 127`. See SKSOUND 0x0A64 and [A-MIX](audio_rules.md#the-mixer) for the routing.
 - **S-SOUND-TRANSFER** `sk_voice_trans` copies bytes from the IOP address space to a 2 MiB sound memory and returns the
   size; the six bank slots get the fixed regions the spu2mem allocator (translated, pure) computes: 0x5010, 0x9b010,
-  0x14a010, 0x163010, 0x17c010, 0x195010. Source: observed.
+  0x14a010, 0x163010, 0x17c010, 0x195010. In live play the EE stages the bytes and the mixer applies each transfer
+  at the recorded game time. See [A-KIT-MEMORY](audio_rules.md#the-kits-calls).
 - **S-KIT-OBJECTS** SKHSYNTH banks (eight, created from a HD, a BD or both) and entries (eight tracks), SKSESQ sequence
   data (sixteen) and players, with the kit's ids (the lowest free index for -1) and error codes: -101 no free slot,
-  -102 bad parameter, -201 object not loaded, -202 in use, -302 and -304 from a stop (A-KIT-STOP), -310 unknown command,
+  -102 bad parameter, -201 object not loaded, -202 in use, -299 failed status query (SKSESQ 0x10DC–0x10E8),
+  -302 and -304 from a stop (A-KIT-STOP), -310 unknown command,
   -402 a player on data without sound-effect sequences. Creating a bank from a BD alone answers 0, not its id. Each
   player has 32 sequence handles (A-KIT-START). Source: iop code (SKHSYNTH 0x0820, SKSESQ 0x0770 and 0x0cfc).
 - **S-KIT-PLAYS** (step 5) A started sequence plays: `src/audio/sound_kit.cpp` parses and sequences the banks, tones

@@ -36,6 +36,7 @@ recalled, own choice, owner-approved or UNVERIFIED).
 | [`render_accuracy_audit.md`](render_accuracy_audit.md) | Renderer audit at `477a3d7`, with [subsequent fixes and verification](render_accuracy_audit.md#follow-up) |
 | `vu1_programs.md` | Shader selection for the 118 VU1 uploads, offline checks and comparisons with the reference machine (V-…) |
 | `audio_rules.md` | **hand-written:** the mixer, the sound kit's files, sequences and voices, PS2RNA's output (A-…; F-… for the kit's files) |
+| [`audio_accuracy_audit.md`](audio_accuracy_audit.md) | Audio audit at `c142d0d`, with [fixes and verification](audio_accuracy_audit.md#results-after-the-fixes) |
 | `movies.md`, `memory_cards.md` | **hand-written:** the Sofdec player binding and movie draw; the host card model, .psu and raw images (M-…) |
 | `fp_semantics.md` | **hand-written:** R5900 and VU0 float, flag, integer and MMI results (F-…) |
 | `bench_scenarios.tsv` | **hand-written:** the benchmark's scenarios |
@@ -585,27 +586,30 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
 
 ## Audio and movies
 
-- **The mixer** (`src/audio/mixer.cpp`; `audio_rules.md` A-RATE, A-DRIVE, A-STREAM-PCM, A-CAPTURE): one 48 kHz
-  stereo float mixer that converts 24 kHz as CRI's driver does. `Mixer::pull` never allocates, blocks or logs (the audio device's
-  thread calls it in play); `queue_pcm` and `close_pcm` feed stream slots (the movie's is `kMovieSlot`, four more are
-  free). Headless runs drive it from the virtual clock, so two `run --audio-capture` runs give identical files. The
-  audit (2026-12-07) keeps both channels on one source sample during starvation, resets resampling history at stream
-  boundaries and orders commands by their scheduled sample.
-- **ADX through PS2RNA:** the PCM the translated decoder leaves in the SJRBF rings reaches the mixer as it is
-  transferred and plays from the play switch (A-RNA-PCM), at the stream's rate with the handle's volume and each
-  channel's pan; the consumption counter stays the game's source of truth. The boot's first sound is the opening
-  movie's audio, 8.66 s of virtual time in.
-- **The sound kit** (`src/audio/sound_kit.cpp`, `spu.cpp`) is a synthesizer, not an SPU2: the HD, BD and SQ files the
-  game loads (COMSE, BSE, the MIDI bank) are parsed when it creates its banks and sequence data; `sesq_ctl` starts a
-  sequence, the sequencer turns it into timed voice commands on the virtual clock, and 48 voices (PS-ADPCM, ADSR, a
-  cubic interpolator, stealing, a small reverb) play them; status queries answer from the sequencer. Transfers publish
-  complete ADPCM blocks; a voice stops at the end of its VAG or when its bank is retired; a replaced bank or sequence is
-  validated first. It plays in the dormitory scene with `tones_missing` and `events_unknown` at 0.
-- **The kit's files** (`audio_rules.md`): "SCEI" chunks stored byte-reversed (`IECSsreV` is Vers); tones are 50-byte
-  records, 128 in a set, ADSR at +18 and +20 (F-SETB); `90 hi lo velocity` triggers tone hi * 128 + lo, `A0` releases
-  it, delta times in 1/1000 s (F-SE-EVENTS). The four HD/SQ pairs hold 372 SE sequences, all parsing to their ends, and
-  17 Sony MIDI sequences with 59 notes (F-MIDI); the MIDI bank has one program of 29 splits (F-PROG-SMPL-SSET). COMSE
-  set 0, sequence 10 plays two notes 23 times through a counted jump.
+- **The mixer** runs at 48 kHz. It combines the streams, voices and two Hall returns in whole numbers,
+  then converts the result to floats for the audio device. Recording and live playback use the same levels
+  before user volume. The [audio audit](audio_accuracy_audit.md#verification-on-the-rebuilt-release) records
+  the old and new levels in both stories and Tartarus, including a loud passage in The Answer.
+  The [first pitch and volume update](audio_accuracy_audit.md#the-first-pitch-and-volume-update) now runs when the
+  note starts, including any slide due at the same time. The [echo calculation](audio_accuracy_audit.md#echo-arithmetic-on-two-consoles)
+  matches all 3,423 recorded values in eight short SCPH-30001 tests. A full Hall decay still needs a console recording.
+  The check of [all movie audio timestamps](audio_accuracy_audit.md#every-movie-audio-timestamp)
+  found no gaps across the 41 soundtracks.
+  `Mixer::pull` runs without allocating, blocking or logging. The movie players use slots 16–19.
+  The [mixer rules](audio_rules.md#the-mixer) cover the clock, command order, bank transfers and stream gaps.
+- **ADX through PS2RNA** uses the translated decoder's samples as they reach the output ring. The play switch
+  starts playback at the stream's rate. The driver converts 24 kHz to 48 kHz and applies the handle's
+  volume and each channel's pan. The game reads the consumption counter. See [A-RNA-PCM](audio_rules.md#adx-through-ps2rna).
+- **The sound kit** turns effect sequences into voice commands at the periodic kit update. Its two groups of
+  24 voices decode PS-ADPCM, interpolate with four Gaussian weights and apply the envelope, pitch and volume.
+  The kit respects the requested core and separates direct sound from echoes. Retiring the headers ends the
+  sequence while sounding voices can play on. A recording's end and loop flags control playback within the
+  uploaded bank. See [the voice rules](audio_rules.md#voices-ps-adpcm-and-envelopes).
+- **The kit's files** use SCEI chunks. Each 50-byte Setb tone stores its envelope at +14 and +16.
+  `90 hi lo velocity` triggers tone `hi * 128 + lo`. `A0` releases it. Effect times are in milliseconds.
+  `run --selftest audio` plays the 372 loose and 927 packed effect sequences. COMSE 0/10 plays its pair of
+  triggers 23 times. The separate MIDI bank has 29 splits and 17 sequences with 59 notes. See
+  [the bank and sequence formats](audio_rules.md#the-bank-and-sequence-files).
 - **Movies** (`movies.md`): Sofdec's player is bound at the ten mwPly functions the game calls (`mwply_*`,
   `src/system/movie.cpp`), so CRI's decoder, the IPU and DMA channels 3 and 4 are never reached. FFmpeg 8.1.3 decodes
   (`src/media/movie.cpp`: the mpeg demuxer over the disc image through the CVM volume, the MPEG video parser and
@@ -620,9 +624,10 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   its indexed size and MPEG version; the 41 audio tracks match their ADX header lengths exactly (packet boundaries
   explained the former multi-track counts; `census --movies`). Playback follows the selected archive and advances on
   status-only polling.
-- **UNVERIFIED** (`audio_rules.md`, `movies.md`): A-ADSR, A-REVERB, F-PROG-SMPL-SSET, F-SE-EVENTS (the pitch slide's
-  update interval); M-CLOCK (the 100 ms preparation, skipped
-  late frames), M-PIXELS (rounding, chroma placement, alpha 0x80), M-STATUS beyond what the game reads, M-FIT.
+- **UNVERIFIED** The [remaining audio questions](audio_accuracy_audit.md#what-still-needs-a-recording)
+  include overload, the absolute timer phase and late echoes. Movie uncertainties
+  include M-CLOCK (100 ms preparation and late frames), M-PIXELS (rounding, chroma placement and alpha),
+  M-STATUS beyond what the game reads and M-FIT.
 
 ## Play: window, input, settings and cards
 

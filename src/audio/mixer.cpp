@@ -28,38 +28,48 @@ constexpr float kSilence = 0.001f; // -60 dBFS: the level below which a frame do
 
 Mixer::Mixer() : synth_(std::make_unique<Synth>()) {
     pending_.reserve(kCommandRing);
-    scratch_l_.assign(kChunk, 0.0f);
-    scratch_r_.assign(kChunk, 0.0f);
     interleaved_.assign(size_t{2} * 4096, 0.0f);
 }
 
 Mixer::~Mixer() = default;
 
 void Mixer::post(const Command& c) {
-    if ((c.kind == CommandKind::StreamConfig || c.kind == CommandKind::StreamFlush ||
-         c.kind == CommandKind::StreamClose) && c.slot >= kStreamSlots) return;
-    // On the device every accepted event must fit in the render-side heap, even if it arrives out of time order.
-    if (!virtual_ && next_order_ - applied_.load(std::memory_order_acquire) >= kCommandRing) {
-        ++stats_.commands_dropped;
-        return;
-    }
+    if (c.kind <= CommandKind::StreamEnd && c.slot >= kStreamSlots) fail("invalid audio stream slot");
+    // An accepted live command must fit in the preallocated heap. Never silently lose a stop or a transfer.
+    if (!virtual_ && next_order_ - applied_.load(std::memory_order_acquire) >= kCommandRing)
+        fail("audio command capacity exhausted");
     Command command = c;
     command.order = next_order_;
-    // In play the voices follow the time line; a stream and an overwritten sample change as soon as the audio thread
-    // sees the command, so the lead of the time line never delays a stream against its picture.
-    if (live_ && (c.kind <= CommandKind::StreamEnd || c.kind == CommandKind::KillRange)) command.at = 0;
     if (!commands_.push(command)) {
-        if (!virtual_) {
-            ++stats_.commands_dropped;
-            return;
-        }
-        // Headless mode owns both sides. Preserve future events without advancing the clock during submission.
-        if (pending_.capacity() - pending_.size() < kCommandRing)
-            pending_.reserve(std::max(pending_.capacity() * 2, pending_.size() + kCommandRing));
+        if (!virtual_) fail("audio command ring full");
         collect_commands(position());
         if (!commands_.push(command)) fail("could not drain the virtual audio command ring");
     }
     ++next_order_;
+}
+
+void Mixer::upload_sound(u64 at, u32 offset, std::span<const u8> bytes) {
+    if (offset > sound_.size() || bytes.size() > sound_.size() - offset) fail("sound upload outside bank memory");
+    if (bytes.empty()) return;
+    if (!live_) {
+        advance_to(at);
+        std::memcpy(sound_.data() + offset, bytes.data(), bytes.size());
+        return;
+    }
+    // The game can reuse its source immediately. Keep the bytes until this transfer's place in the time line.
+    if (uploaded_ - copied_.load(std::memory_order_acquire) + bytes.size() > uploads_.size())
+        fail("live sound transfer capacity exhausted");
+    const size_t start = uploaded_ % uploads_.size();
+    const size_t first = std::min(bytes.size(), uploads_.size() - start);
+    std::memcpy(uploads_.data() + start, bytes.data(), first);
+    std::memcpy(uploads_.data(), bytes.data() + first, bytes.size() - first);
+    Command command;
+    command.kind = CommandKind::Upload;
+    command.at = at;
+    command.owner = offset;
+    command.boundary = {uploaded_, uploaded_ + bytes.size()};
+    post(command);
+    uploaded_ += bytes.size();
 }
 
 void Mixer::stream_push(u32 slot, u32 channel, const s16* samples, u32 count) {
@@ -75,8 +85,18 @@ void Mixer::stream_push(u32 slot, u32 channel, const s16* samples, u32 count) {
     stats_.samples_pushed += count;
 }
 
-void Mixer::stream_config(u64 at, u32 slot, u32 channels, u32 rate, const float gain[2], const float pan[2]) {
-    // The pans are -15 (left) to +15 (right), 0 the centre; a constant-power law (knowledge/audio_rules.md A-PAN).
+s32 Mixer::cri_volume(s32 tenths_db) {
+    return static_cast<s32>(256 * std::pow(10.0, std::clamp(tenths_db, -999, 0) / 200.0));
+}
+
+void Mixer::stream_config(u64 at, u32 slot, u32 channels, u32 rate, const s32 gain[2], const s32 pan[2]) {
+    // CRI_ADXI 0x27e4: truncate the pan table, round the combined gain and cap it at the unity code.
+    static const auto balance = [] {
+        std::array<s32, 31> table{};
+        for (u32 i = 0; i <= 30; ++i)
+            table[i] = static_cast<s32>(255 * std::cos(i * (std::numbers::pi / 60)));
+        return table;
+    }();
     if (slot >= kStreamSlots) return;
     Command c;
     c.at = at;
@@ -85,9 +105,11 @@ void Mixer::stream_config(u64 at, u32 slot, u32 channels, u32 rate, const float 
     c.a = static_cast<u16>(channels);
     c.rate = rate;
     for (u32 ch = 0; ch < 2; ++ch) {
-        const float angle = (std::clamp(pan[ch], -15.0f, 15.0f) + 15.0f) / 30.0f * (std::numbers::pi_v<float> / 2);
-        c.f[ch * 2] = gain[ch] * std::cos(angle);
-        c.f[ch * 2 + 1] = gain[ch] * std::sin(angle);
+        const s32 p = std::clamp(pan[ch], -15, 15);
+        const auto side = [&](int angle) {
+            return std::min(255, (std::clamp(gain[ch], 0, 256) * balance[angle] + 127) / 255);
+        };
+        c.gain[ch] = {side(15 + p), side(15 - p)};
     }
     post(c);
 }
@@ -96,8 +118,8 @@ void Mixer::queue_pcm(u32 slot, u32 channels, u32 rate, const s16* interleaved, 
     if (slot >= kStreamSlots || channels < 1 || channels > 2 || !rate || !interleaved || !frames) return;
     if (pcm_channels_[slot] != channels || pcm_rate_[slot] != rate) {
         if (pcm_channels_[slot]) stream_flush(position(), slot);
-        const float gain[2] = {1.0f, 1.0f};
-        const float pan[2] = {channels == 1 ? 0.0f : -15.0f, channels == 1 ? 0.0f : 15.0f};
+        const s32 gain[2] = {256, 256};
+        const s32 pan[2] = {channels == 1 ? 0 : -15, channels == 1 ? 0 : 15};
         stream_config(position(), slot, channels, rate, gain, pan);
         pcm_channels_[slot] = channels;
         pcm_rate_[slot] = rate;
@@ -191,14 +213,14 @@ void Mixer::stop_owner(u64 at, u32 owner) {
     post(c);
 }
 
-void Mixer::pitch_slide(u64 at, u32 owner, u32 tone, s32 cents, u64 frames) {
+void Mixer::pitch_slide(u64 at, u32 owner, u32 tone, s32 cents, u32 ms) {
     Command c;
     c.at = at;
     c.kind = CommandKind::PitchSlide;
     c.owner = owner;
     c.tone = tone;
     c.cents = cents;
-    c.slide_frames = frames;
+    c.slide_ms = ms;
     post(c);
 }
 
@@ -212,15 +234,6 @@ void Mixer::midi_control(u64 at, u32 owner, u32 channel, MidiControls controls) 
     post(c);
 }
 
-void Mixer::kill_range(u64 at, u32 from, u32 to) {
-    Command c;
-    c.at = at;
-    c.kind = CommandKind::KillRange;
-    c.owner = from;
-    c.tone = to;
-    post(c);
-}
-
 void Mixer::kill_voices(u64 at) {
     Command c;
     c.at = at;
@@ -228,23 +241,32 @@ void Mixer::kill_voices(u64 at) {
     post(c);
 }
 
-void Mixer::master(u64 at, float left, float right) {
+void Mixer::master(u64 at, u32 core, Stereo gain) {
     Command c;
     c.at = at;
     c.kind = CommandKind::Master;
-    c.f[0] = left;
-    c.f[1] = right;
+    c.slot = static_cast<u8>(core);
+    c.gain[0] = gain;
     post(c);
 }
 
-void Mixer::reverb(u64 at, bool enabled, float left, float right, bool clear) {
+void Mixer::mute(u64 at, bool muted) {
+    Command c;
+    c.at = at;
+    c.kind = CommandKind::Mute;
+    c.a = muted;
+    post(c);
+}
+
+void Mixer::reverb(u64 at, u32 core, bool hall, bool enabled, Stereo depth, bool clear) {
     Command c;
     c.at = at;
     c.kind = CommandKind::Reverb;
+    c.slot = static_cast<u8>(core);
+    c.hall = hall;
     c.a = enabled;
-    c.f[0] = left;
-    c.f[1] = right;
-    c.tone = clear;
+    c.gain[0] = depth;
+    c.clear = clear;
     post(c);
 }
 
@@ -256,10 +278,7 @@ void Mixer::apply(const Command& c) {
         s.ended = false;
         s.channels = std::clamp<u32>(c.a, 1, 2);
         s.rate = c.rate ? c.rate : kSampleRate;
-        for (u32 ch = 0; ch < 2; ++ch) {
-            s.channel[ch].gain_l = c.f[ch * 2];
-            s.channel[ch].gain_r = c.f[ch * 2 + 1];
-        }
+        for (u32 ch = 0; ch < 2; ++ch) s.channel[ch].gain = c.gain[ch];
         break;
     }
     case CommandKind::StreamPlay:
@@ -293,28 +312,36 @@ void Mixer::apply(const Command& c) {
         synth_->stop_owner(c.owner);
         break;
     case CommandKind::PitchSlide:
-        synth_->pitch_slide(c.owner, c.tone, c.cents, c.slide_frames);
+        synth_->pitch_slide(c.owner, c.tone, c.cents, c.slide_ms);
         break;
     case CommandKind::MidiControl:
         synth_->midi_control(c.owner, c.tone, c.voice.midi.controls);
         break;
-    case CommandKind::KillRange:
-        synth_->kill_range(c.owner, c.tone);
-        break;
     case CommandKind::KillVoices:
         synth_->kill_all();
         break;
+    case CommandKind::Upload: {
+        const size_t start = c.boundary[0] % uploads_.size();
+        const size_t count = c.boundary[1] - c.boundary[0];
+        const size_t first = std::min(count, uploads_.size() - start);
+        std::memcpy(sound_.data() + c.owner, uploads_.data() + start, first);
+        std::memcpy(sound_.data() + c.owner + first, uploads_.data(), count - first);
+        copied_.store(c.boundary[1], std::memory_order_release);
+        break;
+    }
     case CommandKind::Master:
-        master_l_ = c.f[0];
-        master_r_ = c.f[1];
+        synth_->set_master(c.slot, c.gain[0]);
+        break;
+    case CommandKind::Mute:
+        synth_->mute(c.a != 0);
         break;
     case CommandKind::Reverb:
-        synth_->set_reverb(c.a != 0, c.f[0], c.f[1], c.tone != 0);
+        synth_->set_reverb(c.slot, c.hall, c.a != 0, c.gain[0], c.clear);
         break;
     }
 }
 
-void Mixer::mix_streams(float* l, float* r, u32 frames) {
+void Mixer::mix_streams(Stereo* mix, u32 frames) {
     for (StreamSlot& s : streams_) {
         if (!s.open || !s.playing) continue;
         StreamDrift& drift = s.drift;
@@ -328,12 +355,14 @@ void Mixer::mix_streams(float* l, float* r, u32 frames) {
         }
         if (skip) {
             for (u32 ch = 0; ch < s.channels; ++ch) s.channel[ch].pos += skip;
+            stats_.skipped_samples += skip;
             overruns_.fetch_add(1, std::memory_order_relaxed);
         }
         for (u32 i = 0; i < frames; ++i) {
             u32 step = s.rate;
             if (drift.steps) step += drift.owed > 0 ? kSampleRate / kGlide : 0u - kSampleRate / kGlide;
-            float sample[2]{};
+            s32 sample[2]{};
+            bool stale = false;
             bool available = true;
             for (u32 ch = 0; ch < s.channels; ++ch) {
                 StreamChannel& sc = s.channel[ch];
@@ -345,7 +374,7 @@ void Mixer::mix_streams(float* l, float* r, u32 frames) {
                 }
                 const auto read = [&](u64 index) -> s32 {
                     const u64 cell = sc.ring[index & (kStreamRing - 1)].load(std::memory_order_relaxed);
-                    if ((cell ^ (index << 16)) >> 16) available = false;
+                    if ((cell ^ (index << 16)) >> 16) stale = true;
                     return static_cast<s16>(cell);
                 };
                 // 48 kHz is copied. Another rate goes from the sample before to this one in a straight line, in whole
@@ -353,14 +382,19 @@ void Mixer::mix_streams(float* l, float* r, u32 frames) {
                 s32 from = read(sc.pos), to = from;
                 if (s.rate != kSampleRate) from = sc.pos > sc.history_start ? read(sc.pos - 1) : 0;
                 else if (sc.fraction && sc.pos + 1 < written[ch]) to = read(sc.pos + 1);
-                sample[ch] = static_cast<float>(from + ((to - from) * static_cast<s32>(sc.fraction * 256 / 375) >> 15));
+                sample[ch] = from + ((to - from) * static_cast<s32>(sc.fraction * 256 / 375) >> 15);
             }
-            if (!available) continue; // starved stereo channels resume on the same sample
+            if (!available || stale) {
+                stats_.stale_frames += stale;
+                if (!s.ended) ++stats_.unavailable_frames;
+                continue; // both stereo channels resume on the same sample
+            }
             for (u32 ch = 0; ch < s.channels; ++ch) {
                 StreamChannel& sc = s.channel[ch];
                 s.starved[ch] = false;
-                l[i] += sample[ch] * (sc.gain_l / 32768.0f);
-                r[i] += sample[ch] * (sc.gain_r / 32768.0f);
+                const auto scaled = [&](s32 volume) { return volume == 255 ? sample[ch] : (sample[ch] * volume) >> 8; };
+                mix[i].l += scaled(sc.gain.l);
+                mix[i].r += scaled(sc.gain.r);
                 const u64 next = u64{sc.fraction} + step;
                 sc.pos += next / kSampleRate;
                 sc.fraction = static_cast<u32>(next % kSampleRate);
@@ -373,13 +407,24 @@ void Mixer::mix_streams(float* l, float* r, u32 frames) {
             }
         }
     }
+    // CRI_ADXI 0x4a5c limits the combined stream before it meets the kit's voices.
+    for (u32 i = 0; i < frames; ++i) {
+        const s32 peak = std::max(std::abs(mix[i].l), std::abs(mix[i].r));
+        stats_.stream_peak = std::max(stats_.stream_peak, peak);
+        stats_.stream_limited += peak > 32767;
+        mix[i].l = std::clamp(mix[i].l, -32767, 32767);
+        mix[i].r = std::clamp(mix[i].r, -32767, 32767);
+    }
 }
 
-void Mixer::measure(const float* l, const float* r, u32 frames) {
+void Mixer::output(const Stereo* mix, float* out, u32 frames) {
     for (u32 i = 0; i < frames; ++i) {
-        const double a = std::max(std::abs(l[i]), std::abs(r[i]));
+        const float l = mix[i].l / 32768.0f, r = mix[i].r / 32768.0f;
+        out[2 * i] = l;
+        out[2 * i + 1] = r;
+        const double a = std::max(std::abs(l), std::abs(r));
         stats_.peak = std::max(stats_.peak, a);
-        const double e = static_cast<double>(l[i]) * l[i] + static_cast<double>(r[i]) * r[i];
+        const double e = static_cast<double>(l) * l + static_cast<double>(r) * r;
         stats_.sum_squares += e;
         if (a > kSilence) {
             if (stats_.first_sound_frame < 0) stats_.first_sound_frame = static_cast<s64>(stats_.frames + i);
@@ -395,7 +440,7 @@ void Mixer::collect_commands(u64 now) {
         return a.at != b.at ? a.at > b.at : a.order > b.order;
     };
     for (;;) {
-        while (pending_.size() < pending_.capacity()) {
+        while (virtual_ || pending_.size() < pending_.capacity()) {
             const Command* next = commands_.peek();
             if (!next) break;
             pending_.push_back(*next);
@@ -418,11 +463,10 @@ void Mixer::collect_commands(u64 now) {
 
 void Mixer::go_live(u64 now) {
     virtual_ = false;
+    uploads_.resize(sound_.size());
     live_ = true;
     position_.store(now, std::memory_order_release);
     publish(now);
-    played_ = 0;
-    lead_ = lead_peak_ = static_cast<s64>(now);
     slack_ = INT64_MAX;
     window_ = hurry_ = 0;
 }
@@ -431,42 +475,25 @@ void Mixer::go_live(u64 now) {
 // needs and to notice a device that stopped pulling.
 void Mixer::keep_time(u32 frames) {
     const u64 now = ee_time_.load(std::memory_order_acquire), at = position_.load(std::memory_order_relaxed);
-    const s64 room = static_cast<s64>(now - at) - frames, lead = static_cast<s64>(now - played_);
-    const s64 lost = lead - std::max(lead_, lead_peak_);
-    played_ += frames;
-    keep_streams(frames, lost > kGap ? static_cast<u64>(lost) : 0);
-    lead_peak_ = std::max(lead_peak_, lead);
+    const s64 room = static_cast<s64>(now - at) - frames;
+    keep_streams(frames);
     slack_ = std::min(slack_, room);
     if (room > kBlank + kGap) {
-        position_.store(now - frames - kBlank, std::memory_order_release);
+        catch_up(now - frames - kBlank);
         slack_ = INT64_MAX;
         window_ = hurry_ = 0;
-        lead_ = lead_peak_ = lead;
     } else if ((window_ += frames) >= kWindow) {
         hurry_ = slack_ > kSpare ? static_cast<u32>(slack_ - kSpare / 2) : 0;
         slack_ = INT64_MAX;
         window_ = 0;
-        lead_ = std::exchange(lead_peak_, lead);
     }
 }
 
-// The streams play on by themselves. `gap` is what the device just lost; a clock that is only slow or fast against the
-// EE's is made up a sample at a time.
-void Mixer::keep_streams(u32 frames, u64 gap) {
+// Small clock differences are made up a sample at a time.
+void Mixer::keep_streams(u32 frames) {
     for (StreamSlot& s : streams_) {
         if (!s.open || !s.playing) continue;
         StreamDrift& drift = s.drift;
-        if (gap) {
-            u64 skip = gap * s.rate / kSampleRate;
-            for (u32 ch = 0; ch < s.channels; ++ch) {
-                const StreamChannel& sc = s.channel[ch];
-                const u64 written = sc.written.load(std::memory_order_acquire);
-                skip = std::min(skip, written > sc.pos ? written - sc.pos : 0);
-            }
-            for (u32 ch = 0; ch < s.channels; ++ch) s.channel[ch].pos += skip;
-            drift.sum = 0;
-            drift.pulls = drift.frames = 0;
-        }
         const u64 consumed = s.consumed.load(std::memory_order_relaxed);
         if (consumed == kUntracked) continue;
         drift.sum += static_cast<s64>(consumed - s.channel[0].pos);
@@ -483,41 +510,45 @@ void Mixer::keep_streams(u32 frames, u64 gap) {
     }
 }
 
+// Account for a missed device interval in timestamp order. This also advances a stream that started
+// during the gap, and respects a pause, flush or close partway through it.
+void Mixer::catch_up(u64 target) {
+    u64 pos = position_.load(std::memory_order_relaxed);
+    for (auto& stream : streams_) stream.drift = {};
+    while (pos < target) {
+        collect_commands(pos);
+        const u64 end = pending_.empty() ? target : std::min(target, pending_.front().at);
+        const u32 n = static_cast<u32>(std::min<u64>(end - pos, kChunk));
+        Stereo discard[kChunk]{};
+        mix_streams(discard, n);
+        synth_->render(discard, n);
+        pos += n;
+    }
+    position_.store(pos, std::memory_order_release);
+}
+
 void Mixer::render(float* out, u32 frames) {
     if (live_) keep_time(frames);
-    u32 done = 0;
-    while (done < frames) {
-        u32 n = std::min(frames - done, kChunk);
+    for (u32 done = 0; done < frames;) {
         const u64 pos = position_.load(std::memory_order_relaxed);
+        // Acquire the producer's time before collecting the events it guarantees are visible.
+        const u64 now = live_ ? ee_time_.load(std::memory_order_acquire) : UINT64_MAX;
         collect_commands(pos);
-        u64 ahead = UINT64_MAX, next = pos;
-        if (!pending_.empty()) ahead = pending_.front().at - pos;
-        if (live_) {
-            // The time line stops where the EE has got to: what happens after that has not been posted yet.
-            const u64 now = ee_time_.load(std::memory_order_acquire), room = now > pos ? now - pos : 0;
-            if (ahead <= room) n = static_cast<u32>(std::min<u64>(n, ahead));
-            const u32 extra = hurry_ ? 1 : 0;
-            const u64 advance = std::min({u64{n} + extra, room, ahead});
-            if (advance > n) --hurry_;
-            next += advance;
-        } else {
-            n = static_cast<u32>(std::min<u64>(n, ahead));
-            next += n;
-        }
-        float* l = scratch_l_.data();
-        float* r = scratch_r_.data();
-        std::fill_n(l, n, 0.0f);
-        std::fill_n(r, n, 0.0f);
-        mix_streams(l, r, n);
-        synth_->render(l, r, n);
-        for (u32 i = 0; i < n; ++i) {
-            l[i] *= master_l_;
-            r[i] *= master_r_;
-        }
-        measure(l, r, n);
-        for (u32 i = 0; i < n; ++i) {
-            out[size_t{2} * (done + i)] = l[i];
-            out[size_t{2} * (done + i) + 1] = r[i];
+        const u64 end = pending_.empty() ? now : std::min(now, pending_.front().at);
+        const u64 room = end > pos ? end - pos : 0;
+        u32 n = std::min(frames - done, kChunk);
+        if (room) n = static_cast<u32>(std::min<u64>(room, n));
+
+        Stereo mix[kChunk]{};
+        mix_streams(mix, n);
+        synth_->render(mix, n, room != 0);
+        output(mix, out + 2 * done, n);
+        u64 next = pos + (room ? n : 0);
+        if (hurry_ && room > n) {
+            Stereo discard;
+            synth_->render(&discard, 1);
+            ++next;
+            --hurry_;
         }
         position_.store(next, std::memory_order_release);
         done += n;
@@ -584,6 +615,12 @@ void Mixer::write_report(JsonWriter& out) const {
     out.begin_object();
     out.field("frames", s.frames).field("seconds", seconds);
     out.field("peak", s.peak);
+    out.field("stream_peak_before_limit", s.stream_peak).field("stream_frames_limited", s.stream_limited);
+    out.field("dry_peak", synth_->peak_dry).field("dry_frames_limited", synth_->dry_limited);
+    out.field("hall_peak", synth_->peak_wet);
+    out.field("core_peak_before_limit", synth_->peak_sum).field("core_frames_limited", synth_->limited_frames);
+    out.field("unavailable_stream_frames", s.unavailable_frames).field("stale_stream_frames", s.stale_frames);
+    out.field("skipped_stream_samples", s.skipped_samples);
     out.field("rms", s.frames ? std::sqrt(s.sum_squares / (2.0 * static_cast<double>(s.frames))) : 0.0);
     out.field("first_sound_seconds",
               s.first_sound_frame < 0 ? -1.0 : static_cast<double>(s.first_sound_frame) / kSampleRate);

@@ -298,9 +298,9 @@ void ps2rna_exec_server(Context&) {
         // loudest) and each channel's pan (-15 left to +15 right).
         if (h.sfreq != 0 && (h.sfreq != h.posted_rate || active != h.posted_channels || h.volume != h.posted_volume ||
                              h.pan[0] != h.posted_pan0 || h.pan[1] != h.posted_pan1)) {
-            const float gain = std::pow(10.0f, static_cast<float>(std::min(h.volume, 0)) / 200.0f);
-            const float gains[2] = {gain, gain}, pans[2] = {static_cast<float>(h.pan[0]), static_cast<float>(h.pan[1])};
-            s.audio->mixer.stream_config(audio::Mixer::samples_at(now), slot_of(cri, h), active, h.sfreq, gains, pans);
+            const s32 gain = audio::Mixer::cri_volume(h.volume);
+            const s32 gains[2] = {gain, gain};
+            s.audio->mixer.stream_config(audio::Mixer::samples_at(now), slot_of(cri, h), active, h.sfreq, gains, h.pan);
             h.posted_rate = h.sfreq;
             h.posted_channels = active;
             h.posted_volume = h.volume;

@@ -38,14 +38,23 @@ u64 now_samples() { return audio::Mixer::samples_at(services().kernel.now()); }
 // The sequencer and the mixer follow the virtual clock to the time of a kit call.
 void tick() { audio().advance(services().kernel.now()); }
 
-// The effect the kit's mode, enable and volume operations describe: the hall reverb with the volume the game sets.
+s16 parameter(const SoundState& s, u32 entry) {
+    const auto it = s.params.find(entry);
+    return it == s.params.end() ? 0 : static_cast<s16>(it->second);
+}
+
+void refresh_master(const SoundState& s, u32 core) {
+    // A fixed master gain is a signed 15-bit value.
+    const auto gain = [&](u32 entry) { return static_cast<s16>(parameter(s, entry | core) * 2) >> 1; };
+    audio().mixer.master(now_samples(), core, {gain(0x980), gain(0xA80)});
+}
+
 void refresh_effect(const SoundState& s, bool clear = false) {
-    const bool enabled = s.effect_enable[1] && (s.effect_mode[1] & 0xFF) == 5;
-    const auto volume = [&](u32 entry) -> s16 {
-        const auto it = s.params.find(entry);
-        return it == s.params.end() ? 0 : static_cast<s16>(it->second);
-    };
-    audio().kit.set_effect(now_samples(), enabled, volume(0xB81), volume(0xC81), clear);
+    for (u32 core = 0; core < 2; ++core) {
+        const audio::Stereo depth{parameter(s, 0xB80 | core), parameter(s, 0xC80 | core)};
+        audio().mixer.reverb(now_samples(), core, (s.effect_mode[core] & 0xFF) == 5,
+                             s.effect_enable[core] != 0, depth, clear);
+    }
 }
 
 std::span<const u8> iop_bytes(u32 address, u32 size) {
@@ -77,7 +86,12 @@ void sdr_remote(Context& c) {
     switch (command) {
     case 0x8010: // sceSdSetParam(entry, value)
         s.params[arg32(c, 2)] = arg32(c, 3);
-        if (arg32(c, 2) == 0xB81 || arg32(c, 2) == 0xC81) refresh_effect(s);
+        switch (arg32(c, 2) & ~1u) {
+        case 0x980:
+        case 0xA80: refresh_master(s, arg32(c, 2) & 1); break;
+        case 0xB80:
+        case 0xC80: refresh_effect(s); break;
+        }
         return set_result(c, 0);
     case 0xE620: // the IOP creates its callback thread: nothing here
         return set_result(c, 0);
@@ -106,11 +120,11 @@ void sk_set(Context& c) {
     case 0x80: // master volume of core 1: 7-bit left and right to 15 bits
         s.params[0x981] = (p2 * 129) & 0x7FFF;
         s.params[0xA81] = (p3 * 129) & 0x7FFF;
-        audio().kit.set_master(now_samples(), std::min(p2, 127u), std::min(p3, 127u));
+        refresh_master(s, 1);
         break;
     case 0x81:
         s.mute = {p2 & 0xFFFF, p2 & 0xFFFF};
-        audio().kit.set_muted(now_samples(), !(p2 & 1));
+        audio().mixer.mute(now_samples(), !(p2 & 1));
         break;
     case 0x82:
         s.effect_enable = {p2 & 0xFFFF, p2 & 0xFFFF};
@@ -147,8 +161,7 @@ void sk_voice_trans(Context& c) {
         stop_iop(c, "SKSOUND voice transfer", 0x8000'0701u, 0x90F0,
                  std::format("IOP 0x{:x} to sound memory 0x{:x}, {} bytes: out of range", iop, spu2, size));
     tick(); // render the preceding interval before replacing any samples
-    audio().mixer.kill_range(now_samples(), spu2, spu2 + size);
-    audio::upload_sound(s.spu2_ram, spu2, {services_.iop.data(iop), size});
+    audio().mixer.upload_sound(now_samples(), spu2, {services_.iop.data(iop), size});
     ++s.voice_trans_calls;
     s.voice_trans_bytes += size;
     set_result(c, static_cast<s32>(size));
@@ -290,9 +303,7 @@ void sesq_delete(Context& c) {
     set_result(c, kBadCommand);
 }
 
-// W7 (0x0051df58) SKSESQ control(player, op, kind, p3, p4): op 0 and 7 start a sequence (p3 the set, p4 the
-// sequence in it; the handle comes back and is released when the sequence ends), op 2 stops the sequence whose
-// handle is p3. The kit then frees the handle a second time, so a stop that worked answers -302.
+// W7 (0x0051df58) SKSESQ control: 0 starts with automatic release, 7 retains the handle and 2 stops it.
 void sesq_ctl(Context& c) {
     SoundState& s = sound();
     ++s.kit_calls;
@@ -311,7 +322,7 @@ void sesq_ctl(Context& c) {
         if (handle < 0) return set_result(c, kBadParameter);
         s.sequence_handle_counter = static_cast<u32>(handle) + 1;
         if (!kit.start(static_cast<u32>(handle), player, track.bank, track.data, arg32(c, 3) & 0xFF, arg32(c, 4) & 0xFF,
-                       now_samples()))
+                       now_samples(), op == 7))
             return set_result(c, kBadParameter);
         track.flags |= kTrackStarted;
         ++s.sequences_started;
@@ -319,16 +330,16 @@ void sesq_ctl(Context& c) {
     }
     if (op == 2) {
         if (!(track.flags & kTrackStarted)) return set_result(c, kBadParameter);
+        const s32 status = audio().kit.status(arg32(c, 3), player);
         if (!audio().kit.stop(arg32(c, 3), player, now_samples())) return set_result(c, kNotPlaying);
         ++s.sequences_stopped;
-        return set_result(c, kNotSelected);
+        return set_result(c, status & 0x100 ? kNotSelected : 0);
     }
     set_result(c, kBadCommand);
 }
 
-// W8 (0x0051e028) SKSESQ query(player, selector, kind, handle): the game ignores every result. Selector 0 asks whether
-// the sequence `handle` plays, 1 whether its data has ended, 3 for its status word; -1 is a free handle, which a
-// sequence's becomes when it ends (knowledge/audio_rules.md A-KIT-STOP).
+// W8 (0x0051e028) clears a packet and copies only player, selector and kind. SKSESQ therefore queries
+// handle zero even if the caller supplied another argument. It translates MODSESQ's negative result to -299.
 void sesq_query(Context& c) {
     SoundState& s = sound();
     ++s.kit_calls;
@@ -336,8 +347,10 @@ void sesq_query(Context& c) {
     if (kind != 10) return set_result(c, 0);
     tick();
     if (selector != 0 && selector != 1 && selector != 3) return set_result(c, kBadCommand);
-    if (!audio().kit.active(arg32(c, 3), player)) return set_result(c, -1);
-    set_result(c, selector == 0 ? 1 : selector == 1 ? 0 : 0x103);
+    if (player >= s.tracks.size() || !(s.tracks[player].flags & 1)) return set_result(c, kNoSlot);
+    const s32 status = audio().kit.status(0, player);
+    if (status < 0) return set_result(c, -299);
+    set_result(c, selector == 0 ? (status >> 1) & 1 : selector == 1 ? (status >> 2) & 1 : status);
 }
 
 } // namespace natives
