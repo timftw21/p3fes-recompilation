@@ -812,7 +812,11 @@ std::optional<InsnText> emit_insn(const EmitContext& ctx, const Insn& in, u32 pc
             }));
         case Op::LWC1:
             return done(memory_access(s, in, pc, mem_ref, false, result.hardware, [&](const std::string& a) {
-                return put_fpr(rt, std::format("lwc1({}, {})", a, P));
+                const auto load = std::format("lwc1({}, {})", a, P);
+                // Menu models are laid out from pixel positions and sizes before projection (G-WIDE).
+                if (pc == 0x0020c398 || pc == 0x0020c488 || pc == 0x0020c568)
+                    return put_fpr(rt, std::format("p3fes::system::natives::layout_view_width({}, {})", a, load));
+                return put_fpr(rt, load);
             }, [&](const std::string& a) { return put_fpr(rt, std::format("timer_load(c, {}, {})", P, a)); },
                [&](const std::string& a) { return put_fpr(rt, std::format("hw_load32(c, {}, {})", P, a)); }));
         case Op::SWC1:

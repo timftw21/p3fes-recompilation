@@ -162,6 +162,8 @@ struct GraphicsState {
     // widescreen_requested() at each present so that a frame's cameras and its list agree, and the view windows of the
     // display cameras it widened (the four words at camera +0x68: the game's and the ones written in their place).
     bool widescreen = false;
+    u32 menu_draw = 0; // current panel's draw callback during the menu walk at 0x003c5760
+    graphics::DrawSpace velvet_space = graphics::DrawSpace::Layout; // current Velvet Room panel or widget
     struct WideCamera {
         u32 address = 0;
         std::array<u32, 4> game{}, ours{};

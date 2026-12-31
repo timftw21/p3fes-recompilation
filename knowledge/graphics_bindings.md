@@ -510,6 +510,15 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
     0x0022df10 draws the party and 0x00243150 draws target selection. Their
     boxes overlap even when their visible pixels do not. For example the name
     banner extends to x = 480 and the first portrait begins at x = 476.
+  - On the title screen, 0x00265e30 calls 0x00268e20 to draw the logo and
+    light effects. The first eight triangle calls (returns 0x00268f48 through
+    0x00269124) draw four quads at s0 +0x10, +0x110, +0x310 and +0x410.
+    The loop that follows draws full-width effects separately. The update
+    at 0x00267430 moves the first quad from x = 188 to 405. It adds the
+    slide in f25 to 188 at 0x002677b8 and writes the corners through
+    0x0021d8e0. The first half travels 108.5 columns in ten ticks. The
+    smaller logo covers the remaining 108.5 in twenty ticks after the fade.
+    Use that same progress for all four pieces in widescreen (R-WIDE).
   - Within 0x00243150 the loop at 0x00243278 advances through one record per
     target (s0, stride 0xa40). Each quad consists of two calls through
     0x0096009c using corners 0,1,2 and 0,2,3. The rotating ring uses s0 + 0x10
@@ -517,6 +526,31 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
     centre. All pieces of the marker and its gauge use that centre, including
     when the camera moves. The loop advances at 0x00243a18. The name banner
     after it uses the ordinary HUD layout. Observed on Thebel 2F.
+  - In battle, 0x0023f540 projects each hit's actor at 0x0023f69c. It
+    centres a two-pixel guide on that X at record +0xd40. Both loops in
+    0x00241910 draw from this array (s7, stride 0xf50), including the
+    animated digits at +0x320. Use the guide's centre for all the pieces.
+    The HP bar is separate. 0x002bce10 projects at 0x002bcee4 and saves
+    X at sp +0x48. It calls 0x002bc9c0 twice, for the frame and fill.
+    The helper saves the return address at sp +0x40 in a 0x150-byte
+    frame and submits indexed quads at 0x002bcc94. Only returns
+    0x002bcf94 and 0x002bd028 use that projection.
+  - The battle particles at 0x0034eae0 and 0x003282e0 project through the
+    camera matrix (0x0034f2c0, 0x003288b0 and 0x003290bc) and draw strips
+    with opposite corners 0 and 3. The hit
+    flash at 0x0034b010 uses 0x00348bd0 for both indexed passes, placing
+    the opposite corners at vertices 0 and 2. Keep each effect centred on
+    its own projection even when it expands past the screen edges.
+  - The game places 3D menu models by converting their desired size and
+    position in pixels into camera space. 0x0020c500 divides by view
+    window X to find the distance. 0x0020c320 and 0x0020c400 multiply by
+    window X and that distance to place the model. All three use the
+    original window (loads at 0x0020c568, 0x0020c398 and 0x0020c488).
+    The camera still projects and culls with its widened window. Otherwise
+    Shuffle Time brings the cards a quarter closer, cancelling the wider
+    field of view. 0x0025aad0 projects the selected card at 0x00250f80.
+    Its ring and pointer in 0x0025a440 share the centre of the ring at
+    s0 +0x10, independent of the prompts above and below.
   - Field icons (task 0x001dcb60) use the camera projection at 0x001dd530
     for both the player prompt (0x001cd4f0) and markers attached to character
     models (0x001dcc60). The strips drawn at 0x001dd36c and 0x001dd3b0 share
@@ -532,11 +566,86 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
     0x0019405c. This identifies which task placed a menu sprite in widescreen.
     On 4/24 at the police station, 0x004012c0 draws the animated lettering
     via 0x0040e930, 0x003e0870 draws the shop controls and 0x003a84c0 draws
-    the dialogue. Mark the controls as an independent menu. Each moving strip
-    follows its own centre on the diagonal background. Other tasks may cooperate
+    the dialogue. Each moving strip follows its own centre on the diagonal
+    background. Other tasks may cooperate
     on one element, as with the minimap and its markers, so task boundaries
     alone do not separate them. The calendar transition runs in 0x00184f00, distinct from
     the date in the corner of the HUD (0x00183410).
+  - [Command and its submenus](command_widescreen.md) use distinct tasks and
+    share drawing helpers within each task. The list and party can even
+    move in opposite directions during one call. `command_space` identifies
+    the panel at the Im2D strip, before the renderer groups unassigned draws.
+    - Tasks 0x0011b420, 0x00160800, 0x0014c5c0, 0x001311d0 and 0x0012c430
+      draw Command, Skill, Item, Persona and Equip. The character and Persona
+      cards (0x00121ff0 and 0x00122940) also appear in Status. Its lettering,
+      character, attributes and Persona sheet use 0x001230c0, 0x00125d70,
+      0x001269a0 and 0x00127c00. 0x001355c0 draws S.Link and 0x0014f7d0
+      draws System. The confirmation windows use the separate dialogue task.
+    - 0x001158b0 records the sprite set and index at +8 and +0x0c.
+      0x001127d0 keeps the sprite in s1 and saves ra at sp +0x50. The
+      wrappers returning at 0x00115a4c, 0x00115b38 and 0x00115c40 save their
+      own ra at +0x30, +0x40 and +0x60 above its 0x220-byte frame. The pointers at 0x00833ba0
+      and 0x00833ba4 select the shared button sets, 0x00833b78 the character
+      art and 0x00833b40 the S.Link background. In the S.Link list set
+      (0x00833b48), indices 8–12 form the scrollbar. 0x001140d0 saves ra
+      at sp +0x90. The card returns to 0x0013742c and the two portrait
+      passes to 0x0013a2e0 and 0x0013a388.
+    - Skill and Item draw a full gauge and hide the missing HP or SP with
+      a transparent depth mask. The rectangle helper 0x00113a30 saves ra
+      at sp +0x80. Its HP and SP returns are 0x001600c4 and 0x001603d4 in
+      Skill, 0x00145a3c and 0x00145d4c in Item. Following that caller puts
+      the mask on the same party panel as the gauge during target selection.
+    - A glyph from 0x003b38f0 returns to 0x003b1514 (sp +0x70). The next
+      return at +0x240 identifies a label through 0x003b3558 (owner at
+      +0x2d0), or a paragraph through 0x003b1344. For the latter, the returns
+      at +0x250 and +0x2f0 are 0x003a56a8 and 0x003c81ec. The caller at
+      +0x3b0 distinguishes the upper S.Link description via 0x003c7e40 from
+      the member biographies at 0x0013ac40 and 0x0013ae00. For 0x003c7e40
+      the wrapper's caller is at +0x410, above the 0x110-byte frame of
+      0x003c7e50. Check each intermediate return before following that path.
+    - In Item, Use (0x00145520), Equip (0x00148880) and Key (0x0014c290)
+      draw their lists through 0x001406d0, 0x0013e710 and 0x00140e30.
+      Two pages can draw during the same tick. The icon and paragraph
+      wrappers above lead back to the list that owns each draw. The controller
+      loads the page data from task +0x3c at 0x0014c5ec. The pointer at
+      data +0xbc leads to the Use heading. 0x0018bb20 writes its animated x
+      at +0x38, which 0x0014558c reads for the sprite returning at 0x001455a0.
+      The Maestro panels meet 180 columns from that heading's left edge at
+      rest and when targeting. Equip and Key share a split at x = 386.
+  - Persona level-up combines two tasks on the same left-hand sheet.
+    0x003ca660 calls the function at status +0xe4. For 0x003cd0b0 the
+    sheet includes the stat labels, resistances, name and experience.
+    The sprite set at +0xd0 includes the screen dim (2) and alternate
+    right shoulder button (22). The set at +0xd4 holds the heading (0–1),
+    shoulder buttons (2–3) and prompts (13–14). The portrait uses 0x00114450.
+    Task 0x001f0940 calls 0x00278550 for the skill names, slots, stat bars
+    and digits, then 0x00275cb0 for the separate level-up banner. The
+    single-digit quad spans x = 77–93, between labels ending at 64 and
+    bars starting at 104. Overlap alone cannot keep this row together.
+  - Within the shop task, 0x003e6d40 passes the menu at gp − 0x4668 to
+    0x003c5760. This walks the panels in draw order, calling 0x003c5870
+    with each node in a1. The dispatcher reads the pointer at node +0x14
+    and calls the function at +0x24 of that object. `game_menu_draw`
+    observes this dispatch before the panel calls shared sprite and text
+    helpers. 0x003c5460 follows the pointer at menu +0x24 and then +0x0c
+    to the shop data. Its first word is the shop ID
+    written at 0x003e0998. IDs 0–4 use the command row at 0x00400690.
+    ID 8 takes the separate path to 0x0040cad0 at 0x003e9730.
+    - The callbacks are 0x003e96f0 for the commands, 0x003ea4d0 for Buy,
+      0x003eac40 for Sell, 0x003ebfe0 for the exchange, 0x003ee920 for cash
+      and 0x003efca0 for animated artwork. Both item lists draw the quantity
+      selector through 0x003fbc00.
+    - For the help banner, 0x003ef2b0 keeps a pair of sprite IDs in the
+      record at s6 (0x003ef518). The second is the label (0x003ef904).
+      0x0040e3c0 loads the sprite set at gp − 0x4650. Its +0x0c points to
+      entries of eight bytes. The signed X at +4 (0x0040e678) precedes
+      the animated offset computed at 0x003ef14c–0x003ef16c. This gives
+      the same side for the label and all its frame pieces throughout the slide.
+    - After the menu walk, 0x003e089c sets bit 5 at shop +8 for a foreground
+      pass through 0x003e6400, then 0x003e08c4 clears it. The button prompts
+      use 0x0040e3c0. The exchange's floating decorations use 0x0040e3f0 at
+      0x003e60e8. Its rotated sprite helper calls 0x001127d0 at 0x0040e8d8,
+      which saves the return address at sp +0x50.
   - The file selector task 0x0041eb50 draws the vertical LOAD DATA heading,
     the file numbers and the rows as a single menu. During a load, the heading
     strips at x = 18 and 48 and the numbers at x = 86 can switch between left
@@ -546,12 +655,26 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   - The Velvet Room task 0x003d0400 gets the menu at gp − 0x466c and calls
     0x003c5460 to follow its +0x24 pointer and then +0x0c to the room state.
     The switch at 0x003d2244 reads state +8. The card menu enters phase 9 at
-    0x003d23d0. On 4/23 this covered the fan (0x003dfae0) and the selected
-    icon during the closing animation (0x003d38b0). The fusion list and Talk
-    used phases 13 and 17. After drawing the menu, the task sets bit 1 of
-    the flags at state +0 at 0x003d0428 and clears it at 0x003d0454.
-    The callback 0x003d1df0 checks that bit before drawing the corner labels
-    and button prompts. Both passes use the same sprite helper 0x001127d0.
+    0x003d23d0. The panel dispatch at 0x003c5870 identifies panel 0x003d3b00.
+    On 4/23 it drew both the fan (0x003dfae0) and the selected icon during
+    the fold (0x003d38b0).
+    The fusion list uses 0x003d4c80 in phase 13 and Talk uses 0x003d53e0
+    in phase 17.
+    - Tasks 0x003d0470 and 0x003d0400 draw the same animation list through
+      0x003e0680, before and after the panels respectively. The latter sets
+      bit 1 at state +0 at 0x003d0428 and clears it at 0x003d0454. The
+      callback 0x003d1df0 checks this bit and dispatches on the kind at
+      a1 +0x10 (table at 0x007bb540). Kind 0 draws the blurred room
+      (sprite 0x5f at 2.5×, 0x003d1ec0) and the tint (0x19). Kind 1 draws
+      the portrait. The foreground uses 2 for the room label, 3 for the
+      question and 4–9 for the button prompts.
+    - The fusion list calls 0x003db580. Its decoration callback 0x003db650
+      also reads a1 +0x10. In the table at 0x007bb860, kind 12 draws the key,
+      name and level. Kinds 15–19 draw the request for a card and 20–21 the
+      cards already selected. The other visible kinds draw column headings
+      and markers. The list routines call 0x003c4e70 at 0x003dc258 and
+      0x003debc8 to draw the rows after the headings. This gives the rows
+      their own placement even when the last heading was a corner label.
 
 ## 2D drawing (Im2D)
 

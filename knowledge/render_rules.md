@@ -341,15 +341,37 @@ rest.
     - Full-width strips along both horizontal edges frame a single composition. In the calendar transition
       the days scroll in steps of 87 GS pixels. Keep the row and its moon phases in the middle, with the
       original clipping and side fades. The top and bottom strips extend to the edges.
+    - [Command and its submenus](command_widescreen.md) choose placement by task, sprite set and
+      drawing routine (G-WIDE). Keep a panel's text, numbers, gauges and cursor with that panel as
+      it slides. A confirmation window can cover both groups of buttons without moving either.
+      Map each copy of a scrolling heading by its centre while keeping the glyphs at game size.
+      In [Item](command_widescreen.md#item-panels), project the split between the two background
+      colours once per page. Keep the heading, tabs, list, stats and description at their game
+      offsets from that point. The split moves when Use expands the party panel.
+      A centred table can still have a full-width line. In Equip and Quest the short cap and
+      repeated column use the same texture, meet exactly and share both vertical bounds.
+      Keep the cap at the left edge. Map the moving end across the wide picture during entry.
     - Keep the Velvet Room's fan of cards centred throughout its animation. Its corner prompts draw
       separately (G-WIDE). Otherwise the box around a tilted card can touch the top-right prompt and
       pull part of the fan to the right, or the folding fan can snap to the left as its bounds shrink.
+      The blurred room behind the menus is a paletted sprite. Its quad ends just short of line 448.
+      Use the room's backdrop callback to give it the same uniform zoom as the title background.
+      Keep the portrait separate. In fusion, the card request and selected cards stay at the left,
+      the validity key and player details at the right, and the table and result column in the middle.
+      Their draw callbacks determine placement before they slide or fade, including when a hidden
+      selection overlaps both headings.
     - Independent menu controls stay together when other tasks cross them (G-WIDE). The police station draws its lettering on
       moving ribbons behind the controls. Each word follows its own centre across the widened background.
-      The buttons, price panel and dialogue keep their anchors as the ribbons pass. The controls can have
-      one character space in a row of values or prompts, or a label between
-      matching cells in a column. A hidden sprite cannot connect visible elements if its alpha test prevents
+      For controls placed by overlap, allow one character space in a row of values or prompts, or a label
+      between matching cells in a column. A hidden sprite cannot connect visible elements if its alpha test prevents
       depth writes at zero alpha. Actual depth masks still belong to the controls they clip.
+    - Shop panels use the game's draw callbacks (G-WIDE). During a crossfade the command row, item names,
+      prices and logo can all touch, then separate again. Recomputing a shared anchor moved even stationary
+      sprites by 107 or 214 columns at 1×. Keep the whole list, its heading, details and quantity selector
+      centred. Keep cash and button prompts on the right. The command row stays centred in layouts 0 and 1,
+      on the right in 2 and 4 and on the left in 3. Artwork stays on the left in 0–2, on the right in 3 and
+      centred with the exchange frame in 4. Its floating decorations stay on the left. Each help banner
+      follows its label's resting X, left in the first eighth, right in the right half and centred otherwise.
     - Screen reads and alpha-only masks form a separate layer. The Dark Hour draws a mask with RGB and depth writes
       disabled, then blends a copy of the display through it. The pair uses the whole picture. Previously, whenever
       a moving shadow overlapped a dialogue portrait in the same run, the portrait stretched with it.
@@ -359,13 +381,24 @@ rest.
     - The title and game select draw a separate background at Z = 0 with depth set to ALWAYS and writes off.
       When this layer contains a full-screen image, zoom the whole background uniformly to cover the display.
       This trims its top and bottom. The logo, silhouettes and controls keep their size on the foreground
-      layer. Sliding elements move through the space remaining after their width is subtracted, reaching
-      the screen edges in the outer eighths. Other full-width artwork stays centred as a single composition.
+      layer. Project the title logo from the middle to the right as its first quad slides (G-WIDE).
+      The glow and lettering fade independently. Using their visible bounds moved the stationary
+      logo when the glow appeared and again when it disappeared. Other sliding elements move through
+      the space remaining after their width is subtracted, reaching the screen edges in the outer
+      eighths. Other full-width artwork stays centred as a single composition.
     - Foreground triangle groups drawn by separate Im2D routines keep their own anchors (G-WIDE). In target
       selection the party stays on the right even when the enemy name overlaps it. The command wheel stays
       left and the text and icon drawn inside the help band stay with it. Hidden controls do not join visible
       groups. A target ring and its gauge share one projected centre. Map that point through the widened
       camera and preserve the local offsets of the artwork.
+    - The party stays on the right and Rush on the left while damage, HP bars and hit effects
+      follow their actors (G-WIDE). The encounter and impact lettering stays centred as it scales.
+      Date and loading indicators stay on the right through fades. Keep both pieces of each HELP
+      rule together and allow the advance arrow to cross the border by the usual six pixels.
+    - Shuffle Time draws the backdrop and drifting cards at 0x0023b990. Zoom them together to
+      cover the display. Depth testing always passes on these triangles. Using the first
+      vertex's depth to identify the background split individual quads. Keep the
+      lettering and banner centred. The selectable cards are 3D models (G-WIDE).
     - The Command screen draws its gold sidebar as a pair of unlit, untextured triangles with depth writes off.
       `panel_anchor` recognises a narrow vertical rectangle at a display corner after projection. The mesh keeps
       its original width as it grows into view. The controls drawn over it use the nearer edge, keeping the heading,
@@ -404,7 +437,30 @@ rest.
     into Normal Spread, returning and selecting Talk. In 15 settled frames, the shapes of all four icons
     matched the 4:3 samples after centring at both scales. All 36 sampled 4:3 frames matched the previous
     build byte for byte.
-  - Other shops, other Velvet Room menus, other battle phases and other projected markers remain unchecked. Pieces in separate
+  - On 2026-12-30, headless runs through shop entry 0x003e0700 checked panel placement across transitions
+    in layouts 0–4. In Aohige Pharmacy, Cross on ticks 4480 and 4590 entered Buy, Circle on 4650 returned,
+    Right on 4690 and Cross on 4720 entered Sell, and Circle on 4780 returned. The ITEM heading kept its
+    107-column offset from 4:3 at 1× through both transitions. At 2× and 60 Hz, 240 extra frames through
+    tick 4800 kept the same panel anchors and `--check-timing` found no differences. All 79 sampled 4:3
+    frames matched the previous build byte for byte.
+  - Headless checks on 2026-12-30 entered the Velvet Room through 0x003d02f0 at tick 4300.
+    Normal Spread, both card selections, the result preview and the return to the fan kept the
+    same anchors throughout. All 77 sampled 4:3 frames matched the previous build byte for byte.
+    At 2× the backdrop filled both edges after switching aspect ratios during selection. Triangle
+    Spread through the third card and a return to Talk at 2× and 60 Hz kept the rows centred.
+    `--check-timing` found no differences over 533 additional frames.
+  - The [Command replay](command_widescreen.md) on 2026-12-30 loaded the 4/23 save and visited all
+    seven choices and six System entries. All 119 sampled 4:3 frames matched the previous build byte
+    for byte. At 2× widescreen and 60 Hz, `--check-timing` found no differences over 4,685 extra frames.
+    The save had no entries to select in Quest or Fusion Spells.
+  - Title replay on 2026-12-30 with `--skip-opening`, Start at tick 500 and Cross at 740, each
+    held for three ticks. At 1× the logo used to shift 30 columns right at present 168 and one
+    left at 252 while the first quad stayed at x = 188. The new offset was 107 in all 57 sampled
+    pictures from 155 through 500. A separate idle run kept it fixed for 1,294 visible frames.
+    All 143 sampled 4:3 frames at the original rate matched the previous build byte for byte.
+    At 2× with `--fps 60 --fps-from 120 --frame-audit 120 --check-timing --ticks 640`, both
+    aspect ratios passed the timing check across 520 extra frames.
+  - Other facility screens, other Velvet Room menus, other battle phases and other projected markers remain unchecked. Pieces in separate
     runs or near other elements can still receive different anchors.
   - Both vertex shaders take the horizontal scale and offset. The 2D shader also centres vertically and moves edges. A target read
     as a texture has tnum / tden columns for each GS texel (PSMainScaled addresses CLAMP and REPEAT in whole

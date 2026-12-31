@@ -29,9 +29,10 @@ using Handle = u32; // 0 is none; render targets, textures and palettes are thre
 enum class Kind : u8 { Target, Texture, Palette };
 
 // How the game positioned an Im2D draw. Controls belong to a menu independent of the surrounding scene.
-// Projected artwork has a screen-space origin and fixed-size offsets. Centred artwork keeps
-// its offsets from the middle of the display throughout an animation.
-enum class DrawSpace : u32 { Layout, Movie, Projected, Controls, Centered };
+// Projected artwork has a screen-space origin and fixed-size offsets. Anchored artwork keeps
+// its offsets from the middle or an edge of the display throughout an animation. A backdrop
+// covers the display at its original aspect ratio.
+enum class DrawSpace : u32 { Layout, Movie, Projected, Controls, Centered, Left, Right, Backdrop };
 
 // Added to the pixel format of a 256-entry palette upload (Command::reserved) when the entries are in the order the GS
 // stores a CT32 palette in (CSM1: entries 8 to 15 and 16 to 23 swapped in every group of 32, as a TMX file keeps it):

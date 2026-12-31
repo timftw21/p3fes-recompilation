@@ -41,7 +41,7 @@ struct Draw {
     u32 owner = 0;             // function drawing a group of foreground triangles
     bool background = false;   // the back plane of a layered 2D menu
     bool transparent = false;  // a hidden control cannot connect two visible widgets
-    Anchor anchor = kNone;     // known at recording time for movies and projected markers, otherwise set below
+    Anchor anchor = kNone;     // known at recording time for movies, menu panels and projected markers, otherwise set below
     float origin_x = 0;        // kPosition: place this x on the wide display and keep offsets from it unchanged
 
     bool screen_layer() const { return reads_screen || alpha_only; }
@@ -107,6 +107,17 @@ inline void place_run(std::span<Draw> run, float W, float H, bool sidebar = fals
     float top = 0, bottom = H;
     for (size_t i = 0; i < n; ++i) {
         Draw& d = run[i];
+        // A centred table can have a full-width rule made of a narrow cap and
+        // a repeated column. Keep the cap flush left. While the rule slides in,
+        // map its moving end across the display until it reaches the far edge.
+        if (i && (!d.anchor || d.anchor == kMiddle) && d.strip && d.x1 - d.x0 >= W - 1) {
+            Draw& cap = run[i - 1];
+            if (cap.anchor == d.anchor && cap.texture == d.texture && cap.x0 <= 0 &&
+                cap.x1 == d.x0 && cap.y0 == d.y0 && cap.y1 == d.y1) {
+                cap.anchor = kLeft;
+                d.anchor = d.x1 < W ? kWide : kLeft;
+            }
+        }
         if (d.anchor || d.screen_layer()) continue;
         if (!layered && d.texture && !d.strip && across(d)) composition = true;
         if (layered && d.background) d.anchor = kCover;
@@ -178,8 +189,9 @@ inline void place_run(std::span<Draw> run, float W, float H, bool sidebar = fals
         if (a.controls != b.controls || (a.owner && b.owner && a.owner != b.owner)) return false;
         if (a.plane && b.plane && a.plane != b.plane) return false;
         // A HUD element crossing a panel's border (the date behind HELP) is not part of the panel.
-        if (panel(a)) return b.y0 >= a.y0 && b.y1 <= a.y1;
-        if (panel(b)) return a.y0 >= b.y0 && a.y1 <= b.y1;
+        // The advance arrow bobs a few pixels across the HELP rule.
+        if (panel(a)) return b.y0 >= a.y0 - kSlack && b.y1 <= a.y1 + kSlack;
+        if (panel(b)) return a.y0 >= b.y0 - kSlack && a.y1 <= b.y1 + kSlack;
         return art_layer(a) == art_layer(b);
     };
     for (size_t i = 0; i < n; ++i) parent[i] = i;

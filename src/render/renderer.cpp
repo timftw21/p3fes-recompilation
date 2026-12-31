@@ -2082,12 +2082,18 @@ struct Renderer::Impl {
             if (s.frame != frame) break;
             wide::Draw d;
             d.texture = s.textured ? s.texture : 0;
-            d.controls = graphics::DrawSpace(c.b) == graphics::DrawSpace::Controls;
-            if (graphics::DrawSpace(c.b) == graphics::DrawSpace::Centered) d.anchor = wide::kMiddle;
-            if (graphics::DrawSpace(c.b) == graphics::DrawSpace::Movie) d.anchor = wide::kMovie;
-            if (graphics::DrawSpace(c.b) == graphics::DrawSpace::Projected) {
+            switch (graphics::DrawSpace(c.b)) {
+            case graphics::DrawSpace::Layout: break;
+            case graphics::DrawSpace::Controls: d.controls = true; break;
+            case graphics::DrawSpace::Left: d.anchor = wide::kLeft; break;
+            case graphics::DrawSpace::Centered: d.anchor = wide::kMiddle; break;
+            case graphics::DrawSpace::Right: d.anchor = wide::kRight; break;
+            case graphics::DrawSpace::Backdrop: d.anchor = wide::kCover; break;
+            case graphics::DrawSpace::Movie: d.anchor = wide::kMovie; break;
+            case graphics::DrawSpace::Projected:
                 d.anchor = wide::kPosition;
                 d.origin_x = std::bit_cast<float>(c.c);
+                break;
             }
             // With this blend, zero source alpha leaves RGB unchanged. Only MODULATE or vertex-only
             // alpha guarantees that a textured sprite with zero vertex alpha is hidden.

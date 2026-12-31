@@ -205,13 +205,19 @@ whole sequence.
 - **Opening and title** use 0x00265dc0 to update and 0x00265e30 to draw. The particle age
   at 0x00268b94 and the layer clocks in 0x0026a2c0 (offsets 0x910, 0x914, 0x918, 0xae0,
   0xae4, 0xae8 and 0xaf0) advance before the drawing math converts them to floating point.
-  The campaign logo and overlays use the clocks in 0x0026eed0. Each title option
+  The campaign background and overlays use the clocks in 0x0026eed0. Each title option
   starts its ten-tick slide at a different offset from +0x91c. Sample both position
   and opacity through the last fraction. The counters wrap on their original ticks.
   The layer clocks drive periodic curves, so they are sampled across the wrap too
   (`frame_phase_cyclic`). Zero is the end of a step there, not a clock at rest.
   So are six clocks of the campaign menu and the save background, which 0x0026ddc0
   advances (0x0026f1f0, 0x0026fe88, 0x00270108, 0x00271280, 0x00271298 and 0x002714a4).
+- **Title logo** positions come from 0x00267430 at whole ticks. Sample the four
+  quads' retained positions alongside their colours. At the end of the first
+  slide the game resets the hidden vertices to x = 188 at the smaller scale.
+  Finish fading the last visible geometry before using those vertices.
+  Otherwise a partial frame shows the small logo back at the starting point.
+  The widescreen offset follows the same sampled first corner (G-WIDE).
 - **Battle motion** starts in task 0x0027cc30 at priority 10. Its display path calls
   the unit loop at 0x00286540 and the camera at 0x002a46e0. The unit loop advances
   the path at 0x00280da0, updates the lighting and applies the root transform. Turn
@@ -238,7 +244,7 @@ whole sequence.
   code retains each control's Im2D vertices. The title has the same arrangement for
   highlight fades. Use the journal to sample each retained vertex's colour and the
   battle panel's screen position before quantization. Changing UV, depth or reciprocal
-  depth invalidates the sample. Title positions already use their own curves. The
+  depth invalidates the sample. Title options already use their own curves. The
   widescreen targeting anchor follows the sampled reticle.
 - **Battle results** use a separate controller (0x001ef7f0). The panel at
   gp − 0x49e0 uses flags 0x01 and 0x02 for an active transition. The update

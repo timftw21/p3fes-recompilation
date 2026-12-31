@@ -60,8 +60,9 @@ school lobby with no stop. In order of work:
    [light usage audit](vu1_programs.md#light-usage-in-slus-21621) traces the constructor,
    world lists and draws. The renderer retains support for all three local light types.
 6. **Scenario coverage** (step 6): `run --card-seed` starts a run from a copy of a save, and the bench has `tartarus`
-   (the 1F Entrance from the owner's 4/20 save, with a walk). Still missing: a battle and a Tartarus floor (a save inside
-   a block would reach them); the accuracy scenarios cover the two openings only. (The movie scenario's 99th
+   (the 1F Entrance from the owner's 4/20 save, with a walk). The bench still stops before combat.
+   The separate [4/23 replay](#thebel-2f-in-widescreen) reaches 2F and five fights.
+   The accuracy scenarios cover the two openings only. (The movie scenario's 99th
    percentile is fixed: 2.4 ms, round 3.)
 7. **VU1 programs** (DESIGN.txt section 4). `inspect --vu-programs` accounts for 166 table slots
    selecting 90 of the 118 uploads. One ends without drawing. The tool checks selected arithmetic
@@ -76,8 +77,13 @@ school lobby with no stop. In order of work:
 9. **Done 2026-12-09, unverified: raw memory card images** (`.ps2`; `memory_cards.md` M-RAW-*): the format is recalled
    and no image made by PCSX2 or a console has been read yet.
 10. **Enhancements** (step 7). Done 2026-12-10: internal resolution, 1x to 8x (`render_rules.md` R-SCALE), and
-    widescreen 16:9 (`graphics_bindings.md` G-WIDE, `render_rules.md` R-WIDE; HUD elements anchored to the picture's edges by
-    element; open: menus and battles unchecked, ultrawide). Higher frame rates and timing audits are described in
+    widescreen 16:9 ([graphics_bindings.md](graphics_bindings.md) G-WIDE, [render_rules.md](render_rules.md) R-WIDE).
+    Shop panels keep their anchors during Buy and Sell transitions. The Velvet Room backdrop fills the
+    display and the fusion lists stay centred as cards change. The [Command menu audit](command_widescreen.md)
+    covers all seven choices, the System pages, dialogs and the pad sequence used to replay them.
+    The [4/23 Tartarus replay](#thebel-2f-in-widescreen) covers the entrance, battles, Shuffle Time,
+    healing in Skill and Item, and Persona level-up.
+    Some menus and battles still need checks, and ultrawide remains open. Higher frame rates and timing audits are described in
     [frame_rate.md](frame_rate.md), including the [shop background transitions](frame_rate.md#shop-backgrounds).
     [R-FILTERS](render_rules.md) covers anisotropic filtering, MSAA and FXAA.
     The Proton decision remains open.
@@ -303,9 +309,9 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
   events, keep floating-point control across fibers ([Windows x64 calling
   convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)) and report faults from the handler
   that raised them.
-- **Bindings:** `platform-bindings.tsv` is read by `recompile` (a bound function becomes a thunk) and `boot --plan`. It
-  has 206 rows: 59 kernel calls and 147 guest functions (native 153, observe 28, empty 6, iop 11, unbound 8). An
-  `observe` row keeps the function translated: a native runs first, records the call and changes no register.
+- **Bindings** in `platform-bindings.tsv` are read by `recompile` and `boot --plan`. The 217 rows cover 59 kernel
+  calls and 158 guest functions (native 154, observe 39, empty 6, iop 11, unbound 7). A bound function becomes
+  a thunk. An `observe` row keeps the function translated and runs a native first to record the call without changing registers.
   `boot --plan` finds no kernel call, IOP call, hardware access or RPC server left on the boot path.
 - **The boot sequence:** the entry function clears `.bss`, calls SetupThread (0x001001C8; stack 0x01F60000, size
   0xA0000, so sp 0x02000000) and SetupHeap (the end of `.bss`, size -1), then libkernl's start-up 0x0050d658:
@@ -476,6 +482,63 @@ Bound at the library functions the game calls (`iop_services.md`; rows in `platf
   R-FOG, R-ATEST, R-DATE, R-BLEND, R-ZTEST, R-FB16, R-PRESENT, R-POINT-LINE; G-INTC, G-DMAC, G-SPR, G-CSR (revision
   0x1B), G-PRESENT, G-TRANSFER-TIME, G-QUEUE's command names, G-RW-RASTER, G-RW-STATE, G-RW-CAMERA, G-RW-LOCK,
   G-PACKET-OPEN, G-GS-DEFAULTS, G-IM2D-COLOUR, G-RW-POW2, G-RW-RESIDENT, G-RW-VERTEXALPHA.
+
+### Thebel 2F in widescreen
+
+On 2026-12-30 a headless run loaded slot 3 (4/23), spoke to Mitsuru in the lounge,
+entered Tartarus and cleared the five original Shadow groups on the first combat floor.
+1F is the entrance. The party returned to the field after each result.
+
+| Battle | Start | Result | Field | Groups on return |
+| --- | --- | --- | --- | --- |
+| 1 | 7416 | 8244 | 8887 | 4 |
+| 2 | 9156 | 9754 | 10239 | 3 |
+| 3 | 10618 | 11553 | 11985 | 2 |
+| 4 | 12142 | 12407 | 12583 | 1 survivor and 1 replacement |
+| 5 | 12936 | 13824 | 13994 | 2 replacements |
+
+The five initial enemy tasks (0x0044aaf0) started at tick 6388. Tracking their positions
+distinguished returning groups from new ones. The scheduler at 0x001d32a0 checks the count
+at gp − 0x4a64 against the floor minimum from 0x001d76e0. For 2F that minimum is two.
+The scheduler called for replacements at 12581 and 13992 before control returned.
+
+The date jumped at 5098 during the transition and the HELP arrow shifted at 5354.
+At 11011 a passing HP bar pulled the party 107 columns left. At 11014 the bar and
+damage digits moved to the right with the party. After the fix, the party stays
+right and the bar and digits share the projected X (458.4 at 11011, 477.8 at 11014).
+At 8590 the left Shuffle Time card and its selection ring now agree within one column.
+See [G-WIDE](graphics_bindings.md) and [R-WIDE](render_rules.md).
+
+Both native and displayed images matched the pre-change 4:3 run byte for byte at
+77 sampled ticks. At 2× widescreen, `--fps 60 --fps-from 7360 --frame-audit 7360
+--check-timing` produced 6,600 extra frames through tick 14009 with no timing differences.
+
+A continuation opened Skill after battle 5. At 1× the three HP bars showed
+42, 17 and 33 filled columns out of 76 at tick 14160. After Dia at 14260
+the first bar filled and its SP bar fell from 76 to 70. Previously all gauges
+looked full. The widths now agree with 4:3, including Revival Bead and Medicine
+in Item after battle 8. Battle 9 raised Orpheus to level 3. Across 160 frames
+of stat gains the labels, digits and bars kept their original spacing. The
+bars and labels previously sat 107 columns too far right of the digits.
+All 29 sampled 4:3 frames matched the earlier build byte for byte. At 2×
+and 60 FPS from tick 14013, timing matched through tick 22020 with 7,964
+extra frames.
+
+To replay, use `run --headless --card-seed data/local/cards/user-20261209 --input <pad-file>
+--ticks 14009 --seconds 600 --widescreen`. Start with `data/local/input/tartarus_entrance.txt`
+through 2650, inserting a second Down at 1440 for two ticks. Append the following inputs
+in time order. Each stick entry gives the tick and X,Y.
+Press buttons for two ticks. Ranges include both ends and give the interval after the slash.
+
+| Scene | Left stick | Cross | Other buttons |
+| --- | --- | --- | --- |
+| Lounge | 4300 171,249 · 4333 38,218 · 4360 38,38 · 4370 128,128 · 4373 218,218 · 4400 38,218 · 4428 38,38 · 4438 128,128 · 4441 38,38 · 4452 218,38 · 4458 128,128 | 4465, 4527, 4585, 4656, 4725 | Down 4572 |
+| Entrance | 5520 198,3 · 5640 128,128 | 5300–5390/30, 5647, 5716, 5762, 6052–6982/30 | — |
+| 1 | 7110 128,0 · 7143 37,37 · 7206 255,128 · 7261 37,218 · 7372 12,75 · 7398 128,128 | 7396, 8071, 8505, 8543, 8639, 8760–8976/24 | Triangle 7646 |
+| 2 | 9015 218,37 · 9060 128,0 · 9107 218,37 · 9124 200,22 · 9137 128,128 · 10160 128,128 | 9136, 9633–10065/54, 10160–10304/24 | Triangle 9311 |
+| 3 | 10385 37,218 · 10545 26,206 · 10598 88,249 · 10604 128,128 | 10602, 11050–11600/55, 11618–12002/24 | Triangle 10799 |
+| 4 | 12023 12,188 · 12103 37,218 · 12124 128,128 | 12122, 12528–12768/60 | Triangle 12302 |
+| 5 | 12818 144,255 · 12917 128,255 · 12922 128,128 | 12920, 13218–13826/32, 13867–13963/24 | Triangle 13081 |
 
 ## Text and events
 

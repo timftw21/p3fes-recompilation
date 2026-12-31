@@ -134,6 +134,10 @@
     X(rw_im2d_render_line)                                                                                             \
     X(rw_im2d_render_triangle)                                                                                         \
     X(rw_im2d_render_indexed)                                                                                          \
+    X(game_menu_draw) /* the menu panel about to draw, observed for widescreen (G-WIDE) */                              \
+    X(game_velvet_draw)                                                                                                \
+    X(game_fusion_draw)                                                                                                \
+    X(game_menu_rows)                                                                                                  \
     X(game_upload_image) /* the Atlus engine image upload to a RenderWare raster (movie frames) */ \
     X(game_mask_frame_rgb) \
     X(game_restore_frame_mask) \
@@ -198,6 +202,9 @@ P3FES_NATIVES(P3FES_DECLARE_PROFILED)
 }
 
 namespace natives {
+// The original camera window used to place 3D models in 2D menus (G-WIDE).
+P3FES_API u32 layout_view_width(u32 address, u32 width);
+
 #define P3FES_DECLARE_NATIVE(name) void name(cpu::Context& c);
 P3FES_NATIVES(P3FES_DECLARE_NATIVE)
 #undef P3FES_DECLARE_NATIVE

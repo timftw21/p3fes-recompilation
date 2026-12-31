@@ -1324,7 +1324,7 @@ namespace {
 // Title and battle controls keep their Im2D vertices between draws. Sample
 // the same control's attributes before the driver quantizes its colour.
 // A different atlas location or projection means the record was repurposed.
-void sample_control_vertex(u32 p, graphics::Vertex& v) {
+void sample_control_vertex(u32 p, graphics::Vertex& v, bool title_logo) {
     const u32 task = rd32(kGp - 0x4c68);
     if (!task) return;
     const u32 function = rd32(task + 0x34);
@@ -1332,14 +1332,16 @@ void sample_control_vertex(u32 p, graphics::Vertex& v) {
     for (u32 offset : {8u, 0x10u, 0x14u, 0x18u})
         if (FrameRate::previous_word(p + offset) != rd32(p + offset)) return;
 
-    const auto sample = [p](float& value, u32 offset) {
+    const auto sample = [p](float& value, u32 offset, float fraction = cpu::g_frame_fraction) {
         const float start = std::bit_cast<float>(FrameRate::previous_word(p + offset));
-        value = start + (value - start) * cpu::g_frame_fraction;
+        value = start + (value - start) * fraction;
     };
-    // Title positions already use the fractional scroll and slide clocks.
-    if (function == 0x001fdac0) {
-        sample(v.x, 0);
-        sample(v.y, 4);
+    // The title logo has its own whole-tick slide. Its vertices reset to the
+    // small logo while hidden. Finish the fade on the last visible geometry.
+    if (function == 0x001fdac0 || title_logo) {
+        const float position_fraction = title_logo && v.a == 0 ? 0.f : cpu::g_frame_fraction;
+        sample(v.x, 0, position_fraction);
+        sample(v.y, 4, position_fraction);
     }
     sample(v.r, 0x20);
     sample(v.g, 0x24);
@@ -1348,7 +1350,7 @@ void sample_control_vertex(u32 p, graphics::Vertex& v) {
 }
 
 // One RwIm2DVertex of the PS2 driver (0x40 bytes) as a draw-list vertex.
-graphics::Vertex im2d_vertex(u32 p) {
+graphics::Vertex im2d_vertex(u32 p, bool title_logo = false) {
     // The driver's two colour vectors (0x004ec1d8) and the VU's MUL and FTOI0.
     constexpr float kAlphaScale = std::bit_cast<float>(0x3F008312u);
     const float rgb_scale = (rd64(kRwPrim) & 0x10) ? kAlphaScale : std::bit_cast<float>(0x3F800149u);
@@ -1364,7 +1366,7 @@ graphics::Vertex im2d_vertex(u32 p) {
     o.b = guest_read<float>(p + 0x28);
     o.a = guest_read<float>(p + 0x2c);
     o.fog = 255.0f; // no fog, as the programs without FOGENABLE send it (G-IM2D-FOG)
-    if (cpu::g_frame_fraction && cpu::g_frame_fraction < 1.f) sample_control_vertex(p, o);
+    if (cpu::g_frame_fraction && cpu::g_frame_fraction < 1.f) sample_control_vertex(p, o, title_logo);
     o.r = std::trunc(o.r * rgb_scale);
     o.g = std::trunc(o.g * rgb_scale);
     o.b = std::trunc(o.b * rgb_scale);
@@ -1384,7 +1386,215 @@ void im2d_draw(GraphicsState& g, graphics::Prim prim, const std::vector<graphics
 }
 constexpr graphics::Prim kIm2dPrims[6] = {graphics::Prim::Point,     graphics::Prim::Line,          graphics::Prim::LineStrip,
                                           graphics::Prim::Triangle,  graphics::Prim::TriangleStrip, graphics::Prim::TriangleFan};
+
+// Command menus (G-WIDE). Several panels share the same sprite and text helpers.
+// Follow their saved return addresses to the panel, before applying its animation.
+u32 command_draw_site(const Context& c, u32 sender) {
+    const u32 sp = static_cast<u32>(c.gpr[29].lo);
+    if (sender == 0x0011'27D0) {
+        const u32 ret = rd32(sp + 0x50);
+        // The two sprite wrappers save their caller above the 0x220-byte frame.
+        if (ret == 0x0011'5A4C) return rd32(sp + 0x250);
+        if (ret == 0x0011'5B38) return rd32(sp + 0x260);
+        return ret;
+    }
+    if (sender == 0x0011'3A30) return rd32(sp + 0x80); // solid rectangle, including HP and SP masks
+    if (sender == 0x0011'40D0) return rd32(sp + 0x90); // card or portrait
+    if (sender == 0x003B'38F0 && rd32(sp + 0x70) == 0x003B'1514) {
+        const u32 text = rd32(sp + 0x240);
+        if (text == 0x003B'3558) return rd32(sp + 0x2D0); // label
+        if (text == 0x003B'1344 && rd32(sp + 0x250) == 0x003A'56A8 && rd32(sp + 0x2F0) == 0x003C'81EC)
+            return rd32(sp + 0x3B0); // paragraph
+    }
+    return sender;
+}
+
+graphics::DrawSpace command_space(const Context& c, u32 task, u32 function, u32 sender, float& origin) {
+    using enum graphics::DrawSpace;
+    // The character and Persona cards slide between Command and Status as units,
+    // including their gauges, masks and glyphs.
+    if (function == 0x0012'1FF0 || function == 0x0012'2940) return Left;
+    if (function == 0x0012'30C0) return Projected; // scrolling STATUS lettering
+
+    // 0x001127d0 keeps the sprite in s1. The two button sheets are shared by
+    // the whole menu, including prompts that start off the opposite edge.
+    const u32 sprite = sender == 0x0011'27D0 ? static_cast<u32>(c.gpr[17].lo) : 0;
+    const u32 sheet = sprite ? rd32(sprite + 8) : 0;
+    const auto uses = [sheet](u32 slot) { return sheet && sheet == rd32(slot); };
+    const bool button = uses(0x0083'3BA0) || uses(0x0083'3BA4);
+    const u32 site = command_draw_site(c, sender);
+    const auto in = [site](u32 first, u32 last) { return first <= site && site <= last; };
+    switch (function) {
+    case 0x0011'B420: // Command
+        if (sender == 0x0011'4450) return Centered; // both halves of the Persona
+        return button || in(0x0011'C880, 0x0011'E370) ? Right : Left;
+    case 0x0016'0800: // Skill
+        if (sender == 0x0011'4450) return Centered;
+        if (in(0x0015'D8E0, 0x0015'DA68)) return Projected;
+        // Keep the party and target selector separate from the skill list and costs.
+        if (button || site == 0x0015'FD18) return Right;
+        return in(0x0015'FA90, 0x0016'07F4) ? Left : Right;
+    case 0x0014'C5C0: { // Item
+        if (sender == 0x0011'4450) return Centered; // Persona during entry
+        if (in(0x0013'BCE0, 0x0013'BE44)) return Projected;
+        if (in(0x0014'5784, 0x0014'655C) || site == 0x0014'8A88) return Left; // party
+        // Switch sits beside the split. The other buttons sit at the right edge.
+        if ((button && site != 0x0014'6664) || site == 0x0014'C498 || uses(0x0083'3B78)) return Right;
+        // Both pages draw during a tab change. Follow the extra wrapper for
+        // unselected icons and descriptions back to the list that owns them.
+        const u32 sp = static_cast<u32>(c.gpr[29].lo);
+        u32 list = site;
+        if (site == 0x0011'5C40) list = rd32(sp + 0x280);
+        if (site == 0x003C'7E40) list = rd32(sp + 0x410);
+        // The two Maestro panels meet between the heading and the tabs, and
+        // between item names and stats. Project that split for the whole page.
+        if (in(0x0014'5520, 0x0014'6708) || (0x0014'06D0 <= list && list < 0x0014'0E28)) {
+            // Use moves the heading and split together when choosing a target.
+            const u32 title = rd32(rd32(task + 0x3C) + 0xBC);
+            origin = guest_read<float>(title + 0x38) + 180.0f;
+        } else {
+            origin = 386.0f; // Equip and Key share the same split
+        }
+        return Projected;
+    }
+    case 0x0012'C430: // Equip
+        if (in(0x0012'DDC0, 0x0012'DF4C)) return Projected;
+        if (in(0x0012'F5CC, 0x0012'F610) || in(0x0013'0D18, 0x0013'0D5C)) return Left;
+        if (button || site == 0x0012'F594 || site == 0x0013'0C2C) return Right;
+        return Centered;
+    case 0x0013'11D0: // Persona list and details
+        if (in(0x0013'3EC8, 0x0013'3F40)) return Projected;
+        if (site == 0x0013'47DC) return Centered; // title between the shoulder buttons
+        return button || sender == 0x0011'4450 || site == 0x0013'3FC4 || site == 0x0013'47B0 ? Right : Left;
+    case 0x0012'69A0: // social attributes and their background
+        return sender == 0x0012'6710 ? Right : Left;
+    case 0x0012'5D70: // character status
+        if (sender == 0x0011'4450) return Centered;
+        return button || uses(0x0083'3B78) ? Right : Left;
+    case 0x0012'7C00: // Persona status
+        return button || sender == 0x0011'4450 ? Right : Left;
+    case 0x003C'A660: { // Persona status behind the level-up results
+        const u32 status = rd32(task + 0x3C);
+        if (rd32(status + 0xE4) != 0x003C'D0B0) return Layout;
+        if (sender == 0x0011'4450) return Right;
+        const u32 id = sprite ? rd32(sprite + 0x0C) : 0;
+        if (uses(status + 0xD4)) {
+            if (id <= 1) return Centered; // title halves
+            return id == 2 ? Left : Right; // shoulder buttons and prompts
+        }
+        if (uses(status + 0xD0)) {
+            if (id == 2) return Layout; // full-screen dim
+            if (id == 22) return Right; // alternate right shoulder button
+        }
+        return Left; // sheet, including the labels for the bars drawn by 0x00278550
+    }
+    case 0x0013'55C0: // Social Link
+        if (uses(0x0083'3B48)) {
+            const u32 id = rd32(sprite + 0x0C);
+            return id >= 8 && id <= 12 ? Right : Left; // scrollbar within the list sheet
+        }
+        if (button || uses(0x0083'3B40) || in(0x0013'A2E0, 0x0013'A388) || in(0x0013'AB3C, 0x0013'AF88))
+            return Right; // scrolling artwork, portrait and biography
+        return Left;
+    case 0x0014'F7D0: // System
+        if (button) return Right;
+        if (sender == 0x0011'40D0) return Left; // vertical background
+        if (in(0x0015'4970, 0x0015'4F6C)) return site == 0x0015'4DEC ? Left : Right;
+        // Dictionary and Fusion Spells each draw the left list, then the right
+        // description and its scrollbar, then the help text below the list.
+        if (in(0x0015'5070, 0x0015'570C)) return in(0x0015'5358, 0x0015'55FC) ? Right : Left;
+        if (in(0x0015'6240, 0x0015'6E80)) return in(0x0015'6810, 0x0015'6D5C) ? Right : Left;
+        if (in(0x0015'5FB0, 0x0015'5FF4)) return Right; // Config prompt
+        if (site == 0x0015'6038 || in(0x0015'9804, 0x0015'9848) || in(0x0015'B1F0, 0x0015'B234)) return Left;
+        return Centered; // calendar, quest table and configuration
+    default: return Layout;
+    }
+}
+
+// The command row fades out over the incoming list. Neither the overlap nor the extent
+// of the visible text tells us which part of the menu owns a sprite (G-WIDE).
+graphics::DrawSpace shop_space(const Context& c, u32 panel) {
+    using enum graphics::DrawSpace;
+    const u32 menu = rd32(kGp - 0x4668);
+    const u32 shop = rd32(rd32(menu + 0x24) + 0x0C);
+    const u32 layout = rd32(shop);
+    if (layout > 4) return Controls; // other facilities, including the full-screen menu at 0x0040cad0
+    if (rd32(shop + 8) & 0x20) {
+        // The foreground pass draws the button prompts and, in the exchange, floating
+        // decorations. Only the latter use the rotated sprite helper (0x003e60e8).
+        // 0x001127d0 saves its return address at sp + 0x50.
+        const u32 sp = static_cast<u32>(c.gpr[29].lo);
+        return layout == 4 && rd32(sp + 0x50) == 0x0040'E8E0 ? Left : Right;
+    }
+    switch (panel) {
+    case 0x003E'96F0: // command row
+        if (layout == 3) return Left;
+        return layout == 2 || layout == 4 ? Right : Centered;
+    case 0x003E'A4D0: // Buy
+    case 0x003E'AC40: // Sell
+    case 0x003E'BFE0: // exchange
+        return Centered;
+    case 0x003E'E920: return Right; // cash
+    case 0x003E'F2B0: {
+        // s6 points to the banner and label sprite IDs. Use the label's authored
+        // position for the whole banner, before the five-tick slide is added.
+        const u32 label = guest_read<u16>(static_cast<u32>(c.gpr[22].lo) + 2);
+        const u32 sprites = rd32(rd32(kGp - 0x4650) + 0x0C);
+        const s16 x = guest_read<s16>(sprites + label * 8 + 4);
+        constexpr int width = 640;
+        if (x <= width / 8) return Left;
+        return x >= width / 2 ? Right : Centered;
+    }
+    case 0x003E'FCA0: // logo and animated artwork, including the exchange list's frame
+        if (layout == 4) return Centered;
+        return layout == 3 ? Right : Left;
+    default: return Controls;
+    }
+}
 } // namespace
+
+// 0x003c5760 visits each panel in draw order. Its callback owns all the sprites it draws,
+// including text and numbers drawn through shared helpers (G-WIDE).
+void game_menu_draw(Context& c) {
+    GraphicsState& g = gfx();
+    if (!g.widescreen) return;
+    g.menu_draw = rd32(rd32(arg32(c, 1) + 0x14) + 0x24);
+    // The fan and the folding card share a panel. The fusion list draws its own
+    // headings and rows inside a second panel.
+    using enum graphics::DrawSpace;
+    g.velvet_space = g.menu_draw == 0x003D'3B00 || g.menu_draw == 0x003D'4C80 ? Centered : Layout;
+}
+
+// The room draws two passes of the same animation list around the menu panels.
+// The switch at 0x003d1e48 picks the artwork before applying the slide and fade.
+void game_velvet_draw(Context& c) {
+    GraphicsState& g = gfx();
+    if (!g.widescreen) return;
+    using enum graphics::DrawSpace;
+    switch (rd32(arg32(c, 1) + 0x10)) {
+    case 0: g.velvet_space = Backdrop; break; // blurred room and dim
+    case 2: g.velvet_space = Left; break;     // Velvet Room label
+    default: g.velvet_space = Right; break;   // portrait, question and button prompts
+    }
+}
+
+// 0x003db650 draws one animated part of the fusion menu. The selected cards
+// belong to the instruction above them, even when their names touch the player panel.
+void game_fusion_draw(Context& c) {
+    GraphicsState& g = gfx();
+    if (!g.widescreen) return;
+    using enum graphics::DrawSpace;
+    const u32 part = rd32(arg32(c, 1) + 0x10);
+    if (part == 12) g.velvet_space = Right; // validity key and player
+    else if (part >= 15 && part <= 21) g.velvet_space = Left;
+    else g.velvet_space = Centered; // column headings and markers
+}
+
+// The row walk at 0x003c4e70 runs between the two passes of fusion decorations.
+void game_menu_rows(Context&) {
+    GraphicsState& g = gfx();
+    if (g.widescreen && g.menu_draw == 0x003D'4C80) g.velvet_space = graphics::DrawSpace::Centered;
+}
 
 // RwIm2DRenderPrimitive (0x004edba0, the device's Im2D slot 8): (primitive type, vertices, count). The primitive types are
 // RenderWare's (1 line list, 2 polyline, 3 triangle list, 4 strip, 5 fan) and the vertices RwIm2DVertex of the PS2 driver:
@@ -1408,7 +1618,8 @@ void rw_im2d_render_primitive(Context& c) {
     if (!g.widescreen || type != 4 || count != 4) return;
     Command& draw = g.list.commands.back();
     // The movie manager draws the same strip even on ticks without a new upload (M-DRAW).
-    if (sender_of(c) == 0x0010'A860) {
+    const u32 sender = sender_of(c);
+    if (sender == 0x0010'A860) {
         draw.b = u32(graphics::DrawSpace::Movie);
         return;
     }
@@ -1417,24 +1628,33 @@ void rw_im2d_render_primitive(Context& c) {
     const u32 task = rd32(kGp - 0x4C68);
     if (!task) return;
     const u32 function = rd32(task + 0x34);
-    if (function == 0x003D'0400) {
-        // The Velvet Room draws the card fan (state 9) as one composition, then sets bit 1
-        // for the corner labels and buttons. Keep the fan centred even as it folds to one side.
-        const u32 menu = rd32(kGp - 0x466C);
-        const u32 room = rd32(rd32(menu + 0x24) + 0x0C);
-        if (rd32(room) & 2) draw.b = u32(graphics::DrawSpace::Controls);
-        else if (rd32(room + 8) == 9) draw.b = u32(graphics::DrawSpace::Centered);
+    // A field icon or scrolling word follows its own centre. A group of
+    // sprites attached to one point on the background shares that origin.
+    float origin = (v[0].x + v[3].x) * 0.5f;
+    if (function == 0x0011'6F80 || function == 0x0011'93D0) {
+        // Both All-Out Attack marks slide over the centred prompt and reveal.
+        draw.b = u32(graphics::DrawSpace::Centered);
+    } else if ((function >= 0x0011'B420 && function <= 0x0016'0800) || function == 0x003C'A660) {
+        draw.b = u32(command_space(c, task, function, sender, origin));
+    } else if (function == 0x001F'0940) {
+        // Skill names on the level-up sheet. Their slots are triangles.
+        draw.b = u32(graphics::DrawSpace::Left);
+    } else if (function == 0x003D'0400 || function == 0x003D'0470) {
+        draw.b = u32(g.velvet_space);
     } else if (function == 0x0041'EB50 && g.rw_state.textured) {
         // Keep the file selector's heading and numbers with the rows even when their
         // boxes stop touching during animation. Leave the screen fill and bands alone.
         draw.b = u32(graphics::DrawSpace::Centered);
-    } else if (function == 0x003E'0870) draw.b = u32(graphics::DrawSpace::Controls);
-    else if (function == 0x001D'CB60 || function == 0x0040'12C0) {
-        // Both layers of a field icon share the projected centre above the character.
-        // Shop lettering follows its ribbon the same way. Keep the sprite size fixed.
+    } else if (function == 0x003E'0870) {
+        draw.b = u32(shop_space(c, g.menu_draw));
+    } else if (function == 0x0018'3410 || function == 0x0018'7BE0) {
+        // Date and loading indicator, even when a transition passes over them.
+        draw.b = u32(graphics::DrawSpace::Right);
+    } else if (function == 0x001D'CB60 || function == 0x0040'12C0 || sender == 0x0034'EAE0 || sender == 0x0032'82E0) {
+        // Particle billboards also project a world point before adding their corners.
         draw.b = u32(graphics::DrawSpace::Projected);
-        draw.c = std::bit_cast<u32>((v[0].x + v[3].x) * 0.5f);
     }
+    if (draw.b == u32(graphics::DrawSpace::Projected)) draw.c = std::bit_cast<u32>(origin);
 }
 
 // RwIm2DRenderLine (0x004eca60): (vertices, count, index 1, index 2): a line between two of the vertices.
@@ -1445,29 +1665,79 @@ void rw_im2d_render_line(Context& c) {
     im2d_draw(gfx(), graphics::Prim::Line, {im2d_vertex(vertices + 0x40 * arg32(c, 2)), im2d_vertex(vertices + 0x40 * arg32(c, 3))});
 }
 
+namespace {
+float quad_center_x(u32 quad) {
+    const auto x = [](u32 p) { return cpu::g_frame_fraction ? im2d_vertex(p).x : guest_read<float>(p); };
+    return (x(quad) + x(quad + 0x80)) * 0.5f;
+}
+
+void project_draw(Command& draw, float x) {
+    draw.b = u32(graphics::DrawSpace::Projected);
+    draw.c = std::bit_cast<u32>(x);
+}
+} // namespace
+
 // RwIm2DRenderTriangle (0x004ecce0): (vertices, count, index 1, 2 and 3).
 void rw_im2d_render_triangle(Context& c) {
     set_result(c, 1);
     const u32 vertices = arg32(c, 0), count = arg32(c, 1);
     if (!vertices || arg32(c, 2) >= count || arg32(c, 3) >= count || arg32(c, 4) >= count) return;
     GraphicsState& g = gfx();
-    im2d_draw(g, graphics::Prim::Triangle,
-              {im2d_vertex(vertices + 0x40 * arg32(c, 2)), im2d_vertex(vertices + 0x40 * arg32(c, 3)),
-               im2d_vertex(vertices + 0x40 * arg32(c, 4))});
+    const u32 ra = static_cast<u32>(c.gpr[31].lo);
+    // 0x00268e20 draws the four logo quads before the full-width light effects.
+    const bool title_logo = ra >= 0x0026'8F48 && ra <= 0x0026'9124;
+    const auto vertex = [&](u32 arg) { return im2d_vertex(vertices + 0x40 * arg32(c, arg), title_logo); };
+    im2d_draw(g, graphics::Prim::Triangle, {vertex(2), vertex(3), vertex(4)});
     if (!g.widescreen) return;
     Command& draw = g.list.commands.back();
     draw.address = sender_of(c);
-    // The target-selection loop draws each actor's marker and gauge from one record in s0. The first
-    // quad is the rotating reticle. Its opposite corners give the projected centre for every piece.
-    // The name banner following the loop is ordinary UI (G-WIDE).
-    const u32 ra = static_cast<u32>(c.gpr[31].lo);
-    if (ra >= 0x0024'3278 && ra < 0x0024'3A18) {
-        const u32 ring = static_cast<u32>(c.gpr[16].lo) + 0x10;
-        // Widescreen anchoring follows the sampled reticle, including during a turn.
-        const float x = cpu::g_frame_fraction ? (im2d_vertex(ring).x + im2d_vertex(ring + 0x80).x) * 0.5f
-                                             : (guest_read<float>(ring) + guest_read<float>(ring + 0x80)) * 0.5f;
-        draw.b = u32(graphics::DrawSpace::Projected);
-        draw.c = std::bit_cast<u32>(x);
+    if (title_logo) {
+        // 0x00267430 slides the first quad at s0 + 0x10. Use its progress
+        // from centre to right for all layers, even as they fade or resize.
+        constexpr float start_x = 188.f, end_x = 405.f;
+        const u32 first = static_cast<u32>(c.gpr[16].lo) + 0x10;
+        const float x = cpu::g_frame_fraction ? im2d_vertex(first, true).x : guest_read<float>(first);
+        const float slide = (x - start_x) / (end_x - start_x);
+        project_draw(draw, std::lerp(320.f, 640.f, slide));
+        return;
+    }
+    using enum graphics::DrawSpace;
+    switch (draw.address) {
+    case 0x0022'DF10: draw.b = u32(Right); break; // party portraits and gauges
+    case 0x0025'D470: draw.b = u32(Left); break; // Rush
+    case 0x0027'8550: draw.b = u32(Left); break; // Persona level-up skills, stat bars and digits
+    case 0x0024'CCA0: // encounter lettering above a full-screen dim and a diagonal fill
+        if (g.rw_state.textured) draw.b = u32(Centered);
+        break;
+    case 0x0025'20F0: draw.b = u32(Centered); break; // impact lettering and its expanding copies
+    case 0x0024'1910: {
+        // Both loops draw from the same array of hit records in s7. The update
+        // at 0x0023f540 centres a vertical guide on the actor before laying out
+        // the numbers and effects. Follow that point through the animation.
+        const u32 hits = static_cast<u32>(c.gpr[23].lo);
+        const u32 hit = hits + (vertices - hits) / 0xF50 * 0xF50;
+        project_draw(draw, quad_center_x(hit + 0xD40));
+        break;
+    }
+    case 0x0023'B990: draw.b = u32(Backdrop); break; // Shuffle Time background and drifting cards
+    case 0x0023'C8C0: // Shuffle Time lettering
+    case 0x0023'E970: // banner and emblem
+    case 0x0025'BBF0: // card reveal
+        draw.b = u32(Centered);
+        break;
+    case 0x0025'A440:
+        // The two corner prompts are independent of the moving selection.
+        // The ring and pointer use the same card position projected by 0x00250f80.
+        if (ra <= 0x0025'A5B8) draw.b = u32(Left);
+        else if (ra <= 0x0025'A618) draw.b = u32(Right);
+        else project_draw(draw, quad_center_x(static_cast<u32>(c.gpr[16].lo) + 0x10));
+        break;
+    case 0x0024'3150:
+        // Each actor's marker and gauge follow the sampled reticle at s0 + 0x10.
+        // The name banner following the loop is ordinary UI (G-WIDE).
+        if (ra >= 0x0024'3278 && ra < 0x0024'3A18)
+            project_draw(draw, quad_center_x(static_cast<u32>(c.gpr[16].lo) + 0x10));
+        break;
     }
 }
 
@@ -1485,8 +1755,23 @@ void rw_im2d_render_indexed(Context& c) {
     }
     // The Dark Hour distortion normally samples the other display page. That picture
     // only changes on a flip, so all the moving masks need the current scene on extra draws.
-    const bool distortion = cpu::g_frame_fraction && c.gpr[31].lo == 0x00348ef0;
-    im2d_draw(gfx(), kIm2dPrims[type], v, distortion);
+    const u32 ra = static_cast<u32>(c.gpr[31].lo);
+    const bool distortion = cpu::g_frame_fraction && ra == 0x00348ef0;
+    GraphicsState& g = gfx();
+    im2d_draw(g, kIm2dPrims[type], v, distortion);
+    if (!g.widescreen) return;
+    Command& draw = g.list.commands.back();
+    if (ra == 0x0034'B0F8 || ra == 0x0034'B170) {
+        // Both passes of a hit flash draw the same expanding rectangle.
+        project_draw(draw, quad_center_x(vertices));
+    } else if (ra == 0x002B'CC9C) {
+        // The HP gauge uses a shared quad helper. Both the frame and the
+        // shrinking fill use the projection saved by 0x002bce10 at sp + 0x48.
+        const u32 sp = static_cast<u32>(c.gpr[29].lo);
+        const u32 caller = rd32(sp + 0x40);
+        if (caller == 0x002B'CF94 || caller == 0x002B'D028)
+            project_draw(draw, guest_read<float>(sp + 0x150 + 0x48));
+    }
 }
 
 // The first pass of an Atlus screen effect writes its texture's alpha into the frame buffer.
@@ -1812,6 +2097,17 @@ void rw_camera_begin_update(Context& c) {
 void rw_camera_sync(Context& c) {
     GraphicsState& g = gfx();
     if (widen_camera(g, arg32(c, 0))) ++g.wide_camera_syncs;
+}
+
+// The menu converts pixel widths to camera distance and pixel positions to
+// model coordinates. Using the widened window here moves the models closer
+// and cancels the horizontal correction when the camera projects them.
+u32 layout_view_width(u32 address, u32 width) {
+    const GraphicsState& g = gfx();
+    if (!g.widescreen) return width;
+    const u32 camera = address - 0x68;
+    const auto it = std::ranges::find(g.wide_cameras, camera, &GraphicsState::WideCamera::address);
+    return it != g.wide_cameras.end() && view_window_words(camera) == it->ours ? it->game[0] : width;
 }
 
 // CameraEndUpdate(0, camera, 0) (0x004d8e80, standard 10).
