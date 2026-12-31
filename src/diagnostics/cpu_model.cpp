@@ -54,7 +54,7 @@ const std::map<std::string, std::string>& rule_status() {
         {"F-CVTSW", "documented and hardware examples"},
         {"F-CMP", "hardware examples"},
         {"F-MAXMIN", "hardware examples"},
-        {"F-FCR31-LAYOUT", "hardware examples; UNVERIFIED for writes to aliases"},
+        {"F-FCR31-LAYOUT", "alias writes measured on SCPH-30001, UNVERIFIED across revisions"},
         {"F-FCR31-CAUSE", "documented and hardware examples"},
         {"F-VU-MAC", "documented"},
         {"F-VU-MAC-MASK", "documented"},
@@ -63,7 +63,7 @@ const std::map<std::string, std::string>& rule_status() {
         {"F-VU-FDIV", "documented; UNVERIFIED for exceptional VU results without a capture"},
         {"F-VU-OPM", "documented"},
         {"F-VU-CLIP", "documented"},
-        {"F-VU-CTRL", "documented and hardware examples; UNVERIFIED for reserved registers"},
+        {"F-VU-CTRL", "hardware examples including aliases; UNVERIFIED for stalls and TPC after reset"},
     };
     return status;
 }

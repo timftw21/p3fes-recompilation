@@ -6,8 +6,8 @@
 // whose handles only native code resolves, the disc, a file table, the pad ports, the memory cards, the sound
 // state. knowledge/iop_services.md records each service's rules, their sources and which are UNVERIFIED.
 //
-// Everything runs on the EE thread. The one host thread (the disc reader) reaches the guest only through a
-// completion the EE thread collects at a virtual time (cdvd.cpp), so two runs give the same results.
+// Only the EE thread updates guest state. The disc reader publishes completions (cdvd.cpp)
+// and the movie workers queue decoded pictures and audio for that thread (movie.cpp).
 
 #include <atomic>
 #include <condition_variable>
@@ -82,7 +82,7 @@ struct ServiceOptions {
 };
 
 // A stop for a library function or SIF call nothing is bound to (IopReached), naming the server id and function
-// number where they are known. The call site is the instruction before the return address' delay slot.
+// number where they are known. The link register is recorded separately from a known instruction address.
 [[noreturn]] void stop_iop(const cpu::Context& c, const char* name, u32 server, u32 function, std::string_view what = {});
 
 // ---- the IOP heap and the IOP address space ----
@@ -330,7 +330,8 @@ struct CriState {
 class MovieAudioQueue final : public media::AudioSink {
 public:
     void submit(const s16* interleaved, u32 frames, u32 rate, u32 channels, double time) override;
-    void drain(audio::Mixer& mixer, u32 slot, double from, double until);
+    void drain(audio::Mixer& mixer, u32 slot, u64 at, double from, double until, u64 limit = UINT64_MAX);
+    u64 queued = 0; // source sample reached, including the part omitted on a late start
     bool empty() {
         std::lock_guard lock(mutex_);
         return blocks_.empty();
@@ -339,10 +340,16 @@ private:
     struct Block {
         double time;
         u32 rate, channels;
-        std::vector<s16> samples;
+        u32 frames;
+        std::array<s16, 2 * media::AdxDecoder::kFrames> samples;
     };
     std::mutex mutex_;
     std::deque<Block> blocks_;
+};
+
+struct MovieStream {
+    std::unique_ptr<MovieAudioQueue> audio; // must outlive its worker
+    std::unique_ptr<media::MovieDecoder> decoder;
 };
 
 struct MoviePlayer {
@@ -354,10 +361,12 @@ struct MoviePlayer {
     bool loop = false;
     std::string path;
     u32 audio_slot = 0;
-    std::unique_ptr<MovieAudioQueue> audio;
+    MovieStream current, next;
     bool audio_ended = false; // the mixer was told the movie's audio is all queued (Mixer::end_pcm)
-    std::unique_ptr<media::MovieDecoder> decoder;
+    bool delayed = false;
+    u64 origin = 0;       // first iteration, kept for rounding only once across repeats
     u64 play_cycle = 0;   // the virtual time of frame 0 (the start of the movie)
+    u64 next_cycle = 0;   // start of a prepared repeat, still cancellable up to that sample
     s64 clock_index = -1; // last frame reached by a status or picture request
     s64 last_index = -1;  // the last frame handed to the game
     u32 slot = 0;         // which of the two frame buffers in the work area the next frame goes to
@@ -373,12 +382,17 @@ struct MovieRecord {
     u32 width = 0, height = 0, fps_num = 0, fps_den = 0, audio_streams = 0;
     u64 frames_delivered = 0, frames_skipped = 0, frames_total = 0, audio_samples = 0;
     u64 started_cycle = 0;
+    u64 first_picture_cycle = 0, last_picture_cycle = 0, first_audio_sample = 0;
+    u64 ended_cycle = 0, loop_disabled_cycle = 0, loops = 0;
+    u32 destroy_caller = 0;
+    bool looping = false, decoded_to_end = false;
+    std::string ended_by;
     std::string error;
 };
 struct MovieState {
-    std::vector<std::unique_ptr<IsoVolume>> volumes; // the CVM archives' ISO volumes, opened at the first movie
+    std::vector<std::unique_ptr<IsoVolume>> volumes; // indexed before the guest starts
     std::array<MoviePlayer, 4> players; // decoders join before their volumes are destroyed
-    bool volumes_open = false;
+    std::vector<MovieStream> retired; // cancelled workers release their resources off the playback path
     std::string requested_path; // the last path given to the game's movie start wrapper 0x001023f0 (M-PATH)
     u64 creates = 0, destroys = 0, starts = 0, get_frames = 0, frames_given = 0, frames_too_large = 0;
     std::vector<MovieRecord> played; // one per started movie
@@ -419,11 +433,12 @@ public:
 
     // Connect the device when real-time pacing begins, including after a fast restart.
     void start_live_audio();
+    void advance_audio(); // prime due movie streams before publishing or rendering the interval
 
     // The end of the run: brings the audio to the final virtual time and writes the capture if one was asked for.
     void finish();
 
-    // The run's report: what each service did (nothing here depends on the host's timing).
+    // Delivery follows the guest clock offline. Background work completed before cancellation can vary.
     void write_report(JsonWriter& out) const;
 
     // Reads the file at `lba` for `size` bytes straight from the disc image (the services' own use: ISO lookups
@@ -431,6 +446,7 @@ public:
     void read_disc(u32 lba, u64 offset, std::span<u8> out) const;
 };
 
+void open_movie_volumes(Services& s);
 void write_movie_report(JsonWriter& out, const MovieState& movie); // system/movie.cpp
 
 Services* running_services();

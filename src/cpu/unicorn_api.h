@@ -41,7 +41,7 @@ inline constexpr int kCtlWriteCpuModel = 7 | (1 << 26) | (1 << 30);
 // uc_mips_reg: PC is 1, $0 to $31 are 2 to 33, HI and LO are 129 and 130.
 inline constexpr int kRegPc = 1, kRegGpr0 = 2, kRegHi = 129, kRegLo = 130;
 
-// The exported functions the harness calls, resolved by name from the library (see unicorn_api.cpp). All of
+// The exported functions the harness calls, resolved by name from the library (see unicorn_oracle.cpp). All of
 // them are plain C functions returning a uc_err (an int) except version.
 struct Api {
     unsigned release{};

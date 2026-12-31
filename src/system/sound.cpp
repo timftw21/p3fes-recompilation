@@ -36,7 +36,7 @@ SoundState& sound() { return services().sound; }
 audio::AudioSystem& audio() { return *services().audio; }
 u64 now_samples() { return audio::Mixer::samples_at(services().kernel.now()); }
 // The sequencer and the mixer follow the virtual clock to the time of a kit call.
-void tick() { audio().advance(services().kernel.now()); }
+void tick() { services().advance_audio(); }
 
 s16 parameter(const SoundState& s, u32 entry) {
     const auto it = s.params.find(entry);

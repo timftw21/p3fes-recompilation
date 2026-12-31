@@ -1,0 +1,208 @@
+diff --git a/libavcodec/avcodec.h b/libavcodec/avcodec.h
+index 6824bfc..932ff77 100644
+--- a/libavcodec/avcodec.h
++++ b/libavcodec/avcodec.h
+@@ -1550,4 +1550,5 @@ typedef struct AVCodecContext {
+ #define FF_IDCT_SIMPLENEON    22
+ #define FF_IDCT_SIMPLEAUTO    128
++#define FF_IDCT_PS2           129  ///< PS2 MPEG-1/2, project build (x86-64-v3)
+
+     /**
+diff --git a/libavcodec/idctdsp.c b/libavcodec/idctdsp.c
+index e039f90..71a5832 100644
+--- a/libavcodec/idctdsp.c
++++ b/libavcodec/idctdsp.c
+@@ -27,4 +27,5 @@
+ #include "simple_idct.h"
+ #include "xvididct.h"
++#include "ps2_idct.h"
+
+ av_cold void ff_permute_scantable(uint8_t dst[64], const uint8_t src[64],
+@@ -310,4 +311,11 @@ av_cold void ff_idctdsp_init(IDCTDSPContext *c, AVCodecContext *avctx)
+ #endif
+
++    if (avctx->idct_algo == FF_IDCT_PS2) {
++        c->idct = ps2_idct;
++        c->idct_put = ps2_put;
++        c->idct_add = ps2_add;
++        c->perm_type = FF_IDCT_PERM_NONE;
++    }
++
+     ff_init_scantable_permutation(c->idct_permutation,
+                                   c->perm_type);
+diff --git a/libavcodec/mpeg12dec.h b/libavcodec/mpeg12dec.h
+index 79809b7..a227719 100644
+--- a/libavcodec/mpeg12dec.h
++++ b/libavcodec/mpeg12dec.h
+@@ -28,4 +28,13 @@
+ #define MB_TYPE_ZERO_MV   MB_TYPE_CODEC_SPECIFIC
+
++/* On PS2 a dequantized magnitude of zero stays zero. This applies before
++ * restoring the sign, for both VLC and escape-coded MPEG-1 coefficients. */
++static inline int mpeg1_oddify(int magnitude, int ps2)
++{
++    if (ps2 && !magnitude)
++        return 0;
++    return (magnitude - 1) | 1;
++}
++
+ static inline int decode_dc(GetBitContext *gb, int component)
+ {
+@@ -48,5 +57,5 @@ int ff_mpeg1_decode_block_intra(GetBitContext *gb,
+                                 const uint16_t *quant_matrix,
+                                 const uint8_t *scantable, int last_dc[3],
+-                                int16_t *block, int index, int qscale);
++                                int16_t *block, int index, int qscale, int ps2);
+
+ #endif /* AVCODEC_MPEG12DEC_H */
+diff --git a/libavcodec/eatqi.c b/libavcodec/eatqi.c
+index 421ed51..7b60e19 100644
+--- a/libavcodec/eatqi.c
++++ b/libavcodec/eatqi.c
+@@ -79,5 +79,5 @@ static int tqi_decode_mb(TqiContext *t, int16_t (*block)[64])
+                                               t->intra_matrix,
+                                               ff_zigzag_direct,
+-                                              t->last_dc, block[n], n, 1);
++                                              t->last_dc, block[n], n, 1, 0);
+         if (ret < 0) {
+             av_log(t->avctx, AV_LOG_ERROR, "ac-tex damaged at %d %d\n",
+diff --git a/libavcodec/mpeg12.c b/libavcodec/mpeg12.c
+index 61723f3..96af460 100644
+--- a/libavcodec/mpeg12.c
++++ b/libavcodec/mpeg12.c
+@@ -184,5 +184,5 @@ int ff_mpeg1_decode_block_intra(GetBitContext *gb,
+                                 const uint16_t *quant_matrix,
+                                 const uint8_t *scantable, int last_dc[3],
+-                                int16_t *block, int index, int qscale)
++                                int16_t *block, int index, int qscale, int ps2)
+ {
+     int dc, diff, i = 0, component;
+@@ -195,7 +195,9 @@ int ff_mpeg1_decode_block_intra(GetBitContext *gb,
+     dc  = last_dc[component];
+     dc += diff;
++    if (ps2)
++        dc = ((dc + 2048) & 4095) - 2048;
+     last_dc[component] = dc;
+
+-    block[0] = dc * quant_matrix[0];
++    block[0] = ps2 ? av_clip_intp2(dc * 8, 11) : dc * quant_matrix[0];
+
+     {
+@@ -219,5 +221,5 @@ int ff_mpeg1_decode_block_intra(GetBitContext *gb,
+                 j = scantable[i];
+                 level = (level * qscale * quant_matrix[j]) >> 4;
+-                level = (level - 1) | 1;
++                level = mpeg1_oddify(level, ps2);
+                 level = (level ^ SHOW_SBITS(re, gb, 1)) -
+                         SHOW_SBITS(re, gb, 1);
+@@ -247,13 +249,13 @@ int ff_mpeg1_decode_block_intra(GetBitContext *gb,
+                     level = -level;
+                     level = (level * qscale * quant_matrix[j]) >> 4;
+-                    level = (level - 1) | 1;
++                    level = mpeg1_oddify(level, ps2);
+                     level = -level;
+                 } else {
+                     level = (level * qscale * quant_matrix[j]) >> 4;
+-                    level = (level - 1) | 1;
++                    level = mpeg1_oddify(level, ps2);
+                 }
+             }
+
+-            block[j] = level;
++            block[j] = ps2 ? av_clip_intp2(level, 11) : level;
+             if (((int32_t)GET_CACHE(re, gb)) <= (int32_t)0xBFFFFFFF)
+                break;
+diff --git a/libavcodec/mpeg12dec.c b/libavcodec/mpeg12dec.c
+index 4c83bcf..2fe591b 100644
+--- a/libavcodec/mpeg12dec.c
++++ b/libavcodec/mpeg12dec.c
+@@ -147,4 +147,5 @@ static inline int mpeg1_decode_block_inter(Mpeg12SliceContext *const s,
+     const uint16_t *quant_matrix = s->c.inter_matrix;
+     const int qscale             = s->c.qscale;
++    const int ps2                = s->c.avctx->idct_algo == FF_IDCT_PS2;
+
+     {
+@@ -155,8 +156,8 @@ static inline int mpeg1_decode_block_inter(Mpeg12SliceContext *const s,
+         if (((int32_t) GET_CACHE(re, &s->gb)) < 0) {
+             level = (3 * qscale * quant_matrix[0]) >> 5;
+-            level = (level - 1) | 1;
++            level = mpeg1_oddify(level, ps2);
+             if (GET_CACHE(re, &s->gb) & 0x40000000)
+                 level = -level;
+-            block[0] = level;
++            block[0] = ps2 ? av_clip_intp2(level, 11) : level;
+             i++;
+             SKIP_BITS(re, &s->gb, 2);
+@@ -175,5 +176,5 @@ static inline int mpeg1_decode_block_inter(Mpeg12SliceContext *const s,
+                 j = scantable[i];
+                 level = ((level * 2 + 1) * qscale * quant_matrix[j]) >> 5;
+-                level = (level - 1) | 1;
++                level = mpeg1_oddify(level, ps2);
+                 level = (level ^ SHOW_SBITS(re, &s->gb, 1)) -
+                         SHOW_SBITS(re, &s->gb, 1);
+@@ -200,13 +201,13 @@ static inline int mpeg1_decode_block_inter(Mpeg12SliceContext *const s,
+                     level = -level;
+                     level = ((level * 2 + 1) * qscale * quant_matrix[j]) >> 5;
+-                    level = (level - 1) | 1;
++                    level = mpeg1_oddify(level, ps2);
+                     level = -level;
+                 } else {
+                     level = ((level * 2 + 1) * qscale * quant_matrix[j]) >> 5;
+-                    level = (level - 1) | 1;
++                    level = mpeg1_oddify(level, ps2);
+                 }
+             }
+
+-            block[j] = level;
++            block[j] = ps2 ? av_clip_intp2(level, 11) : level;
+             if (((int32_t) GET_CACHE(re, &s->gb)) <= (int32_t) 0xBFFFFFFF)
+                 break;
+@@ -249,4 +250,6 @@ static inline int mpeg2_decode_block_non_intra(Mpeg12SliceContext *const s,
+             if (GET_CACHE(re, &s->gb) & 0x40000000)
+                 level = -level;
++            if (s->c.avctx->idct_algo == FF_IDCT_PS2)
++                level = av_clip_intp2(level, 11);
+             block[0]  = level;
+             mismatch ^= level;
+@@ -291,4 +294,7 @@ static inline int mpeg2_decode_block_non_intra(Mpeg12SliceContext *const s,
+             }
+
++            /* PS2 mismatch control uses the saturated signed 12-bit coefficients. */
++            if (s->c.avctx->idct_algo == FF_IDCT_PS2)
++                level = av_clip_intp2(level, 11);
+             mismatch ^= level;
+             block[j]  = level;
+@@ -331,6 +337,10 @@ static inline int mpeg2_decode_block_intra(Mpeg12SliceContext *const s,
+     dc  = s->last_dc[component];
+     dc += diff;
++    if (s->c.avctx->idct_algo == FF_IDCT_PS2)
++        dc = ((dc + 2048) & 4095) - 2048;
+     s->last_dc[component] = dc;
+     block[0] = dc * (1 << (3 - s->c.intra_dc_precision));
++    if (s->c.avctx->idct_algo == FF_IDCT_PS2)
++        block[0] = av_clip_intp2(block[0], 11);
+     ff_tlog(s->c.avctx, "dc=%d\n", block[0]);
+     mismatch = block[0] ^ 1;
+@@ -378,4 +388,7 @@ static inline int mpeg2_decode_block_intra(Mpeg12SliceContext *const s,
+             }
+
++            /* PS2 mismatch control uses the saturated signed 12-bit coefficients. */
++            if (s->c.avctx->idct_algo == FF_IDCT_PS2)
++                level = av_clip_intp2(level, 11);
+             mismatch ^= level;
+             block[j]  = level;
+@@ -521,5 +534,6 @@ static int mpeg_decode_mb(Mpeg12SliceContext *const s, int *mb_skip_run)
+                                                   s->c.intra_scantable.permutated,
+                                                   s->last_dc, s->block[i],
+-                                                  i, s->c.qscale);
++                                                  i, s->c.qscale,
++                                                  s->c.avctx->idct_algo == FF_IDCT_PS2);
+                 if (ret < 0) {
+                     av_log(s->c.avctx, AV_LOG_ERROR, "ac-tex damaged at %d %d\n",
+@@ -2829,5 +2843,5 @@ static int ipu_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                                                       m->intra_scantable.permutated,
+                                                       s->m.last_dc, block[n],
+-                                                      n, m->qscale);
++                                                      n, m->qscale, 0);
+                 } else {
+                     ret = mpeg2_decode_block_intra(&s->m, block[n], n);

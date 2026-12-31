@@ -86,8 +86,10 @@ void run_guest(Context& c, GuestFn entry) {
         }
         guest_function = table[i].address;
     }
+    if (guest_function) guest_function = function_containing(guest_function);
+    // Unwind information identifies at most a function. Leave the instruction PC unknown.
     if (fault.stack_overflow) {
-        GuestStop s(StopReason::StackOverflow, guest_function, fault.address, fault.stack_bytes, {});
+        GuestStop s(StopReason::StackOverflow, 0, fault.address, fault.stack_bytes, {});
         s.function = guest_function;
         s.caller = static_cast<u32>(c.gpr[31].lo);
         throw s;
@@ -96,14 +98,12 @@ void run_guest(Context& c, GuestFn entry) {
     const u32 access = (fault.write ? 0x100u : 0u);
     if (const auto reg = ps2::hardware_register(address)) {
         const std::string name = (reg->name.empty() ? reg->unit : reg->name);
-        GuestStop s(StopReason::HardwareReached, guest_function, address, access, name);
+        GuestStop s(StopReason::HardwareReached, 0, address, access, name);
         s.function = guest_function;
         s.caller = static_cast<u32>(c.gpr[31].lo);
         throw s;
     }
-    const std::string where =
-        guest_function ? std::format("in the function at 0x{:08x}", guest_function) : std::string();
-    GuestStop s(StopReason::MemoryFault, guest_function, address, access, where);
+    GuestStop s(StopReason::MemoryFault, 0, address, access, {});
     s.function = guest_function;
     s.caller = static_cast<u32>(c.gpr[31].lo);
     throw s;

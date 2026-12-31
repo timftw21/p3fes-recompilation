@@ -615,6 +615,20 @@ int services_selftest(const Paths& paths, JsonWriter& out) {
                    std::format("{} {:#x}", ch.describe(), g_timer_trace[7]));
             flush();
         }
+        {
+            // Resume at the CRT's call to exit after main returns. This goes through
+            // the disc's SDK teardown, including its two MTC0 Wired instructions.
+            arena.load_image(EeImage(read_file(paths.executable())));
+            Outcome o = run_scenario(paths, [](Context& c) {
+                c.gpr[29].lo = 0x01FF'0000;
+                call(c, 0x0051'F6A0, 37);
+            });
+            expect(o.stopped_with(StopReason::Exit) && o.result.stop->arg0 == 37 && o.result.tlb_entries_set == 48 &&
+                       o.result.context && o.result.context->cop0[cop0reg::Wired] == 31,
+                   "the SDK restores all 48 TLB entries and passes the return status to KExit",
+                   std::format("{} ({} entries)", o.describe(), o.result.tlb_entries_set));
+            flush();
+        }
         set_function_table(nullptr, 0);
     } catch (const Failure& e) {
         expect(false, "the services scenarios could run", e.what());

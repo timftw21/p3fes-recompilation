@@ -1,7 +1,7 @@
 # Sofdec movies: the player binding and the game's movie draw
 
 DESIGN.txt section 3 ("CRI") binds Sofdec's player API and decodes the movies
-natively with FFmpeg; section 4 has the game's own movie draw show each frame
+natively with FFmpeg video and CRI-compatible ADX. Section 4 has the game's own movie draw show each frame
 through the renderer. Hand-written; the generators never touch it.
 `platform-bindings.tsv` has the bound functions with their evidence,
 `movies.tsv` the 42 files.
@@ -15,7 +15,7 @@ through the renderer. Hand-written; the generators never touch it.
 - **FFmpeg 8.1.3's API documentation** for the demuxer and decoder calls, and
   its header files in `third_party/ffmpeg/include`.
 - [EE User's Manual, section 8.6.1](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) for the RAW8 to RGB32 conversion.
-- No emulator source was read.
+- [Published PS2 image tests](https://github.com/ooPo/project-emotion/tree/507df8e6cfcbb328970047b2caea01a4a98786fb/tests/hardware/results) and the [CPU and movie audit](cpu_media_accuracy_audit.md#results-after-the-fixes).
 
 ## The player API
 
@@ -60,7 +60,7 @@ its table.
   made, so the movie never showed and the console printed the misfit at every
   frame (the user's report, `data/local/references/user-2026-12-07/3-movie-terminal.jpg`).
   The first movie of the boot is `VOL:P3CTOP2.SFD` (sfd/P3CTOP2.sfd), the title's
-  loop is `VOL:P3CTOP.SFD`. A name nothing holds puts the player in the error
+  idle movie is `VOL:P3CTOP.SFD`. The game requests a single play for it. A name nothing holds puts the player in the error
   state. **observed**.
 - **M-FIT** A picture fits a player when its RGBA pixels fit one of the two
   frame slots of the work area (`width * height * 4` against `max_width *
@@ -73,58 +73,92 @@ its table.
   (0x00581840 maps SFD's states to them; the game ends the movie at 3 or 4). A
   destroyed or unknown handle reads 4. Polling status advances decoding past expired pictures
   while keeping the current picture available. This lets playback reach its end with status polling alone.
-- **M-CLOCK** Frame k is the current frame from `start + 100 ms + k / fps` on
-  the virtual clock (fps from the stream, 30000/1001 where the sequence header
-  gives none). The 100 ms preparation is own choice, UNVERIFIED. A frame is given
-  once; a game that asks late skips the frames in between (counted). The worker
-  thread decodes 12 frames ahead and the call waits for it where it is behind,
-  so a run's frames do not depend on the host's speed. The movie ends (state 3)
-  when the last frame's time has passed; a looping movie starts again.
-- **M-FRAME** The 0x90-byte frame object: [0] the picture (0: no new one),
-  [0x0C] and [0x10] width and height in pixels, [0x14] and [0x18] the same in
-  16-pixel macroblocks (the game's upload function 0x00191d70 multiplies them by
-  16: pixel sizes there overran the heap, found by the audio work), [0x24] and
-  [4] the frame number. Other fields are zero. The game copies width x height x 4
-  bytes from [0] into its own buffer.
-- **M-PIXELS** RGBA, byte order R G B A, alpha 0x80, converted from FFmpeg's
-  4:2:0 with shared 2-by-2 chroma. The EE User's Manual specifies the
-  coefficients, six-bit truncation of each product, a final one-bit rounding
-  step and clipping. Green subtracts the two chroma products after their
-  truncation (Y 235, Cb 90, Cr 240 gives 179). PCSX2 truncates negative products
-  instead, which is 1 lower for most colours. The game uses opaque GS alpha.
-  Physical picture parity
-  remains unverified. [EE User's Manual, section 8.6.1](https://studylib.net/doc/25813272/emotion-engine-user-s-manual)
-- **M-DEMUX** FFmpeg's `mpeg` demuxer gives Sofdec's video stream no codec id:
-  the stream is parsed with the MPEG video parser and decoded with the
-  mpeg2video decoder, which also decodes MPEG-1. Audio is the first ADX stream
-  (adpcm_adx, 48 kHz stereo), decoded on the same worker and handed to
-  `media::AudioSink`, in step with the video (movie time of the first sample
-  attached). With no sink the samples are dropped and counted. The stream probe
-  is capped at 256 KiB and 0.5 s of movie (the default 5 MB and 5 s, spent
-  looking for the missing codec id, took 0.58 s on the EE thread at every movie
-  start in play); every movie on the disc gives the same streams, sizes, frame
-  counts, audio counts and pictures as with the default.
-- **M-AUDIO** Each player owns its decoder, sample queue and mixer slot. The queue is in `src/system/movie.cpp`. When a status or frame request advances the movie clock to frame k, the blocks that start before `k / fps + 0.25 s` move into the
-  mixer's movie slot, but never further than the point the decoder reaches by
-  itself: the audio reaching that time, the movie's end, or the worker waiting
-  with twelve pictures queued. Each of those is fixed by the file and the frames
-  taken, never by thread timing, so two runs feed the mixer the same samples at
-  the same virtual times (a drain to wherever the worker happened to be made the
-  capture of the opening differ by 12 ms between runs). A late picture skips
-  audio that has already elapsed. The ADX header sets the exact sample count
-  including the partial final block. The first audio and video presentation
-  timestamps agree in all 41 movies with audio. The other movie is silent.
-  The inventory follows MPEG packet lengths to count audio stream IDs.
-  While the audio is short of the time asked for, the worker queues up to 90
-  pictures instead of 12 (`MovieDecoder::kMaxAhead`): P3CT002_00, the last movie of The Answer's
-  script, muxes its audio behind its pictures (inferred: queuing further removes
-  the starvation; the packet order was not dumped), so with 12 the drain stopped
-  short and the movie slot starved every half second (6 times in 4 s). When
-  the decoder has finished and every block has moved, or the movie ends, the
-  player tells the mixer (`Mixer::end_pcm`): a track that ends a little before
-  the last picture runs dry without counting as an underrun. Both campaigns'
-  37,000-present scripts now report 0 underruns in slot 16 (6 and 18 before).
-  [FFmpeg decoder API](https://ffmpeg.org/doxygen/trunk/group__lavc__decoding.html)
+- **M-CLOCK** Use the sequence rate, 30000/1001 for the 41 sound movies
+  and 30 for the silent file. Round the picture index down and the total
+  duration up on the virtual EE clock. Count repeats from the original start
+  to avoid adding a rounding error per repeat. The decoder returns display
+  order. No decoded picture on this disc requested a repeated field. Packet
+  timestamps do not consistently identify individual pictures. See the
+  [timing measurements](cpu_media_accuracy_audit.md#playback-and-decoder-status).
+  The 100 ms preparation allowance is **unverified**. In live play a slow open
+  postpones both streams until the first converted picture is available.
+- **M-FRAME** The 0x90-byte object contains the picture address at 0 (zero
+  for no new picture), the zero-based index at 4 and 0x24, 1 at 8, and
+  index + 1 at 0x20. Width and height are pixels at 0x0C and 0x10, and
+  16-pixel macroblocks at 0x14 and 0x18. The upload at 0x00191d70 multiplies
+  the latter pair by 16. Other fields are zero. A frame can be taken once
+  and must be released. CRI derives the number at 0x24 from an internal time.
+  [Tests of its conversion](cpu_media_accuracy_audit.md#playback-and-decoder-status)
+  explain the sensitivity to the time supplied. The original time source
+  and fields outside the game's observed use are **unverified**.
+- **M-FADE** The game chooses when to stop requesting pictures. Its movie
+  table at 0x005D4B70 includes an ending fade flag, start index and count.
+  The movie manager reads the picture number at 0x0010B220 and advances to
+  state 6 at 0x0010B52C when the fade is complete. For P3CTOP this accounts
+  for 2,790 pictures delivered from a 2,800-picture file. The native player
+  leaves the choice with the manager. See [seven observed endings](cpu_media_accuracy_audit.md#playback-and-decoder-status).
+- **M-DEMUX** Index the CVM directories before the guest starts. A worker
+  opens the selected file, probes up to 256 KiB and 0.5 s, parses MPEG-1/2
+  video and decodes pictures and ADX. An unidentified video stream uses the
+  MPEG-2 decoder, which accepts both standards. The sequence determines the
+  actual version. The decoder must establish a rate and queue a picture
+  before reporting ready. The live player polls progress. Headless checks
+  wait at a fixed virtual instant. A cancelled worker retains its source and
+  sink until it completes. The synchronous movie command uses the same worker.
+  A read failure survives later seeks. Flagged corruption, changing picture
+  size or rate, missing selected audio, invalid ADX and short soundtracks
+  relative to the ADX declaration are errors. Check the error before using
+  a finished worker's totals. Unflagged damage can still escape detection.
+  [FFmpeg parsing](https://ffmpeg.org/doxygen/8.0/group__lavc__parsing.html) ·
+  [Decoder drain](https://ffmpeg.org/doxygen/8.0/group__lavc__encdec.html)
+- **M-IDCT** FFmpeg's optional `FF_IDCT_PS2` path reconstructs each 8 × 8
+  block before color conversion. The DC predictor wraps at 12 bits and the
+  dequantized coefficients saturate to signed 12 bits before MPEG-2 mismatch
+  control. In MPEG-1 a magnitude reduced to zero stays zero when the decoder
+  adjusts nonzero magnitudes to odd numbers. Round the sum of each selected set of cosine weights to 14
+  fractional bits. The [integer implementation](../third_party/ffmpeg/ps2_idct.h)
+  uses bit masks for the one-unit corrections. Keep six fractional bits in
+  each even and odd contribution before combining them. Columns round to
+  four fractional bits, wrap to 17 bits and clamp to 16. Rows halve and round
+  to integers, wrap to 10 bits and clamp to −256 through 255. Use the result
+  directly for intra blocks or add it to the motion prediction. The
+  [patch](../third_party/ffmpeg/ps2.patch) leaves other codec choices unchanged.
+  [SCPH-30001 measurements](https://github.com/ooPo/project-emotion/blob/507df8e6cfcbb328970047b2caea01a4a98786fb/docs/hardware/ipu-hardware.md#L129-L195) ·
+  [FFmpeg MPEG decoder](https://github.com/FFmpeg/FFmpeg/blob/n8.1.3/libavcodec/mpeg12dec.c#L226-L388)
+- **M-PIXELS** Each 2 × 2 group shares Cb and Cr. Keep signed Y − 16, Cb − 128
+  and Cr − 128. Multiply brightness by 149 and the color terms by 204 (red),
+  50 and 104 (green), or 258 (blue). Divide each product by 64 toward zero.
+  Add the red or blue term to brightness and subtract both terms for green.
+  Add one, shift right once, clip to 0–255 and output RGBA with alpha 128.
+  The input (235, 90, 240) gives (255, 178, 178, 128). The game's conversion
+  commands at 0x0050237C and 0x00502404 and zero thresholds at 0x00502CA4
+  support this mode. The scalar and eight-pixel paths match the published
+  RGB32 tests. Motion prediction, the game draw and the final display still
+  need matched FES footage or direct output.
+  [Sony, section 8.6.1](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) ·
+  [Hardware conversion](https://github.com/ooPo/project-emotion/blob/507df8e6cfcbb328970047b2caea01a4a98786fb/docs/hardware/ipu-hardware.md#L65-L87)
+- **M-ADX** The 41 movie soundtracks use type 3, version 4 stereo ADX with
+  a 500 Hz cutoff and 48 kHz sample rate. Read the two signed prior samples
+  per channel at header offsets 24 through 31. Truncate the calculated weights
+  toward zero (7400 and −3342). Add both prediction products before one signed
+  shift by 12. Multiply the signed nibble by (low 13 scale bits + 1) and add
+  it. Clip the result to signed 16 bits and retain it for the next prediction.
+  Stop after the number of samples declared in the header. All 343,198,882
+  channel values matched the translated EE stereo routine before mixing.
+  [Disc functions and addresses](cpu_media_accuracy_audit.md#m1-correct-lengths-hide-different-sample-values) ·
+  [Sony CVT.W.S](https://docs.alexrp.com/mips/ee_insns.pdf#page=356)
+- **M-AUDIO** Each player has its own mixer slot. Prime it before the mixer
+  crosses the scheduled start, even when the game asks for the first picture
+  later. Queue up to 0.25 s ahead, using the number of samples actually decoded.
+  The worker normally holds 12 pictures. It can go to 90 while audio lags
+  behind interleaved video, as in P3CT002_00. When a single play's last block
+  is queued, mark it ended so a shorter soundtrack runs out cleanly.
+  A loop prepares the next decoder in advance. Truncate surplus samples or
+  pad a gap with silence to reach the next picture origin. Transfer the new
+  samples at that boundary. Clearing the loop before the boundary cancels
+  the prepared stream. A request to destroy the player stops sound at the
+  current mixer time. This loop policy is tested in the native player and
+  **unverified on a physical console**.
 
 ## The game's movie draw
 
@@ -151,7 +185,7 @@ a strip (0x960xa0, RwIm2DRenderPrimitive 0x004edba0).
 `run --selftest graphics` calls the natives on a real movie of the disc (a
 frame is given at the right time, once, with the macroblock sizes and alpha
 0x80; the error states). `p3fes-tool movie --file SFD/P3CTOP2.SFD --frames
-0,100` decodes straight from FFmpeg and writes PNGs to
+0,100` decodes through the same movie worker and writes PNGs to
 `data/local/screenshots/movies/`, with the frame and audio counts (P3CTOP2:
 2,670 frames, 4,276,272 audio sample frames), to compare with what the game
 presents (`run --screenshots`).

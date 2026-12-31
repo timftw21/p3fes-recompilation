@@ -59,9 +59,10 @@ void stop_iop(const cpu::Context& c, const char* name, u32 server, u32 function,
     const u32 caller = static_cast<u32>(c.gpr[31].lo);
     std::string text = name;
     if (!what.empty()) text += std::format(" {}", what);
-    cpu::GuestStop s(cpu::StopReason::IopReached, caller - 8, server, function, text);
+    // The link register survives tail calls. It identifies a return address,
+    // but cannot identify the instruction executing inside this binding.
+    cpu::GuestStop s(cpu::StopReason::IopReached, 0, server, function, text);
     s.caller = caller;
-    s.function = cpu::function_containing(caller - 8);
     throw s;
 }
 
@@ -116,6 +117,7 @@ Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
     if (!options.iso.empty()) {
         disc = std::make_unique<DiscReader>(options.iso, options.packages ? options.packages->disc : nullptr);
         root = std::make_unique<IsoVolume>(disc->file(), 0, disc->file().size(), "disc");
+        open_movie_volumes(*this);
     }
     if (!options.input_script.empty()) {
         std::string why;
@@ -141,7 +143,7 @@ Services::Services(Kernel& k, const ServiceOptions& o) : kernel(k), options(o) {
 void Services::start_live_audio() {
     // Finish the virtual interval before handing the mixer to the audio thread.
     // Otherwise events posted during boot would play seconds behind the picture.
-    if (!options.live_audio) audio->advance(kernel.now());
+    if (!options.live_audio) advance_audio();
     options.live_audio = true;
     audio->mixer.go_live(audio::Mixer::samples_at(kernel.now()));
     set_audio_source(
@@ -170,7 +172,7 @@ void Services::signal_event(u32 id) {
 
 void Services::finish() {
     if (options.live_audio) set_audio_source(nullptr, nullptr); // finish mixing before taking its final statistics
-    audio->advance(kernel.now());
+    advance_audio();
     if (!options.audio_capture.empty()) audio->mixer.write_capture(options.audio_capture);
 }
 

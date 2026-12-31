@@ -92,10 +92,11 @@ P3FES_API void vdiv(Context& c, u32 fs, u32 ft);
 P3FES_API void vsqrt(Context& c, u32 ft);
 P3FES_API void vrsqrt(Context& c, u32 fs, u32 ft);
 
-// CFC2 and CTC2 on VU0's control registers: 0-15 the integer registers, 16 status, 17 MAC, 18 clip, 20 R,
-// 21 I, 22 Q, 27 CMSAR0. FBRST and VPU_STAT have native idle-unit semantics. Unsupported registers stop at
-// `pc`.
+// CFC2 and CTC2 on VU0 controls. Registers 0-15 are integers, 16 status, 17 MAC,
+// 18 clip, 19 revision, 20 R, 21 I, 22 Q, 23 zero. Reads of 24-27 mirror 28-31.
+// Writing CMSAR1 would launch VU1 and stops at the instruction.
 P3FES_API void reset_control();  // start a new machine with both units idle and debug interrupts disabled
+void reset_units(Context& c, bool include_vu0);  // completed library reset of VU1 or both units
 P3FES_API u32 cfc2(const Context& c, unsigned reg, u32 pc);
 P3FES_API void ctc2(Context& c, unsigned reg, u32 value, u32 pc);
 

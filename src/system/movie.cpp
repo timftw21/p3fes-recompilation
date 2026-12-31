@@ -26,26 +26,39 @@ bool take_skip_opening() {
 }
 
 void MovieAudioQueue::submit(const s16* pcm, u32 frames, u32 rate, u32 channels, double time) {
-    Block block{time, rate, channels, {pcm, pcm + size_t{frames} * channels}};
+    Block block{time, rate, channels, frames, {}};
+    if (size_t{frames} * channels > block.samples.size()) fail("oversized movie audio block");
+    std::copy_n(pcm, size_t{frames} * channels, block.samples.begin());
     std::lock_guard lock(mutex_);
-    blocks_.push_back(std::move(block));
+    blocks_.push_back(block);
 }
 
-void MovieAudioQueue::drain(audio::Mixer& mixer, u32 slot, double from, double until) {
+void MovieAudioQueue::drain(audio::Mixer& mixer, u32 slot, u64 at, double from, double until, u64 limit) {
     for (;;) {
         Block block;
         {
             std::lock_guard lock(mutex_);
             if (blocks_.empty() || blocks_.front().time >= until) return;
-            block = std::move(blocks_.front());
+            block = blocks_.front();
             blocks_.pop_front();
         }
-        const u32 frames = static_cast<u32>(block.samples.size() / block.channels);
-        const double late = std::clamp((from - block.time) * block.rate, 0.0, static_cast<double>(frames));
-        const u32 skip = static_cast<u32>(std::llround(late));
-        if (skip < frames)
-            mixer.queue_pcm(slot, block.channels, block.rate, block.samples.data() + size_t{skip} * block.channels,
-                            frames - skip);
+        const u64 first = std::llround(block.time * block.rate);
+        const u64 start = std::max<u64>(first, std::llround(from * block.rate));
+        const u64 end = std::min(first + block.frames, limit);
+        if (start < end)
+            mixer.queue_pcm(slot, block.channels, block.rate, block.samples.data() + (start - first) * block.channels,
+                            static_cast<u32>(end - start), at);
+        queued = end;
+    }
+}
+
+// Index CVM paths during service construction, before the EE starts issuing player calls.
+void open_movie_volumes(Services& s) {
+    for (const char* name : {"DATA.CVM", "BTL.CVM", "BGM.CVM"}) {
+        const IsoEntry* entry = s.root->find(name);
+        if (!entry || entry->size <= 0x1800) continue;
+        s.movie.volumes.push_back(std::make_unique<IsoVolume>(s.disc->file(), s.root->file_offset(*entry) + 0x1800,
+                                                             entry->size - 0x1800, name));
     }
 }
 
@@ -53,9 +66,16 @@ namespace {
 void record_progress(MovieRecord& r, const MoviePlayer& p) {
     r.frames_delivered = p.frames_delivered;
     r.frames_skipped = p.frames_skipped;
-    if (p.decoder) {
-        r.frames_total = p.previous_frames + p.decoder->frames_decoded();
-        r.audio_samples = p.previous_samples + p.decoder->audio_samples();
+    if (const auto& decoder = p.current.decoder) {
+        r.decoded_to_end = decoder->finished() && decoder->error().empty();
+        r.frames_total = p.previous_frames + decoder->frames_decoded();
+        r.audio_samples = p.previous_samples + decoder->audio_samples();
+        if (decoder->ready()) {
+            const auto& info = decoder->info();
+            r.width = info.width, r.height = info.height;
+            r.fps_num = info.fps_num, r.fps_den = info.fps_den;
+            r.audio_streams = info.audio_streams;
+        }
     }
 }
 } // namespace
@@ -82,31 +102,25 @@ MovieState& movies() { return services().movie; }
 // more than a second, so this only keeps it from running dry between two frames.
 constexpr double kAudioLead = 0.25;
 
-// Ends the movie slot's stream and forgets what the decoder queued (the decoder is gone or about to be replaced).
+// A cancelled worker can still be in a disc read. Keep its sink and reader alive
+// until it has released its codecs. Only shutdown waits for outstanding reads.
+void retire(MovieState& m, MovieStream& stream) {
+    if (!stream.decoder) return;
+    std::erase_if(m.retired, [](const MovieStream& old) { return old.decoder->finished(); });
+    stream.decoder->cancel();
+    m.retired.push_back(std::move(stream));
+}
+
 void stop_audio(Services& s, MoviePlayer& p) {
-    p.decoder.reset();
-    p.audio.reset();
-    if (s.audio) s.audio->mixer.close_pcm(p.audio_slot);
+    retire(s.movie, p.current);
+    retire(s.movie, p.next);
+    if (s.audio) s.audio->mixer.close_pcm(p.audio_slot, audio::Mixer::samples_at(s.kernel.now()));
 }
 
 MoviePlayer* player_of(u32 handle) {
     for (MoviePlayer& p : movies().players)
         if (p.used && p.handle == handle) return &p;
     return nullptr;
-}
-
-// The CVM archives' volumes: DATA.CVM, BTL.CVM and BGM.CVM, as CRI's ROFS sees them (a CVMH header, a ZONE chunk, the ISO
-// volume at 0x1800).
-void open_volumes(Services& s) {
-    MovieState& m = s.movie;
-    if (m.volumes_open || !s.root) return;
-    m.volumes_open = true;
-    for (const char* name : {"DATA.CVM", "BTL.CVM", "BGM.CVM"}) {
-        const IsoEntry* entry = s.root->find(name);
-        if (!entry || entry->size <= 0x1800) continue;
-        m.volumes.push_back(std::make_unique<IsoVolume>(s.disc->file(), s.root->file_offset(*entry) + 0x1800,
-                                                        entry->size - 0x1800, name));
-    }
 }
 
 // The game's path ("SFD\GAME_START.SFD" style, perhaps with a device prefix and a version suffix) as a volume's path.
@@ -132,7 +146,6 @@ std::string upper_base(const std::string& path) {
 }
 
 Found find_file(Services& s, const std::string& raw, const std::string& requested) {
-    open_volumes(s);
     // The directory comes from the path the game's start wrapper was given (M-PATH): the wrapper splits it, makes the
     // directory CRI's current one (0x00101520) and starts the player with the name alone. Two movies share a name
     // (SFD/P3CT003.SFD, 640 x 368, and SOUND/P3CT003.SFD, 512 x 448), so the name alone is not enough.
@@ -157,12 +170,12 @@ Found find_file(Services& s, const std::string& raw, const std::string& requeste
 
 // The movie's frame at virtual time `now`: floor((now - start) * fps / EE clock).
 s64 index_at(const MoviePlayer& p, u64 now) {
-    if (now < p.play_cycle || !p.decoder) return -1;
-    return p.decoder->info().frame_at(now - p.play_cycle, kEeHz);
+    if (now < p.play_cycle || !p.current.decoder) return -1;
+    return p.current.decoder->info().frame_at(now - p.origin, kEeHz) - static_cast<s64>(p.previous_frames);
 }
 
-// Opens the decoder for the player's path. False with the reason recorded in the movie's record.
-bool open_decoder(Services& s, MoviePlayer& p, MovieRecord& record) {
+// Both the main stream and a loop's lookahead open on their own worker.
+bool open_decoder(Services& s, MoviePlayer& p, MovieStream& stream, MovieRecord& record) {
     const Found f = find_file(s, p.path, record.requested);
     if (!f.entry) {
         record.error = "the movie path is missing or ambiguous on the selected device";
@@ -176,86 +189,126 @@ bool open_decoder(Services& s, MoviePlayer& p, MovieRecord& record) {
         volume->read(entry, offset, std::span<u8>(out, n));
         return n;
     };
-    p.audio = std::make_unique<MovieAudioQueue>();
-    p.audio_ended = false;
-    auto decoder = std::make_unique<media::MovieDecoder>(std::move(read), entry.size, 0, 12, s.audio ? p.audio.get() : nullptr);
-    if (std::string why; !decoder->open(why)) {
-        record.error = why;
-        return false;
-    }
-    p.decoder = std::move(decoder);
-    const media::MovieInfo& info = p.decoder->info();
-    record.width = info.width, record.height = info.height, record.fps_num = info.fps_num, record.fps_den = info.fps_den;
-    record.audio_streams = info.audio_streams;
-    return true;
+    stream.audio = std::make_unique<MovieAudioQueue>();
+    stream.decoder = std::make_unique<media::MovieDecoder>(std::move(read), entry.size, 0, 12,
+                                                           s.audio ? stream.audio.get() : nullptr);
+    return stream.decoder->start(record.error);
 }
 
-void finish_record(MoviePlayer& p) {
+void finish_record(MoviePlayer& p, std::string_view reason) {
     MovieState& m = movies();
     if (p.record >= m.played.size()) return;
-    record_progress(m.played[p.record], p);
+    auto& r = m.played[p.record];
+    if (r.ended_cycle) return;
+    record_progress(r, p);
+    r.ended_by = reason;
+    r.ended_cycle = services().kernel.now();
 }
 
-// The state the library would report at `now`: the preparation ends, and the movie ends when its last frame's time has
-// passed (a looping movie starts again).
+// In play, a slow read keeps the player preparing or the previous picture on screen.
+// Offline runs wait at the same virtual instant so results are independent of host speed.
+bool prepared(MovieStream& stream, bool wait, std::string& error) {
+    if (stream.decoder->ready()) return true;
+    if (wait) return stream.decoder->wait_ready(error);
+    if (stream.decoder->finished()) error = stream.decoder->error();
+    return false;
+}
+
 void update(Services& s, MoviePlayer& p) {
-    const u64 now = s.kernel.now();
-    if (p.state == kPreparing && p.decoder && now >= p.play_cycle) p.state = kPlaying;
-    if (p.state != kPlaying || !p.decoder) return;
-    const s64 index = index_at(p, now);
-    if (index > p.clock_index) {
-        p.decoder->discard_before(static_cast<u64>(index));
-        p.clock_index = index;
-        if (s.audio) {
-            const auto& info = p.decoder->info();
-            const double until = static_cast<double>(index) * info.fps_den / info.fps_num + kAudioLead;
-            p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
-                           std::min(until, p.decoder->audio_reached(until)));
-            // The audio track can end a little before the last picture: once the decoder has finished and every block
-            // has been moved, the mixer is told, so running dry there is not counted as a dropout.
-            if (!p.loop && !p.audio_ended && p.decoder->finished() && p.audio->empty()) {
-                s.audio->mixer.end_pcm(p.audio_slot);
-                p.audio_ended = true;
-            }
-        }
-    }
-    if (!p.decoder->finished()) return;
-    if (const auto error = p.decoder->error(); !error.empty()) {
-        movies().played[p.record].error = error;
-        finish_record(p);
+    if ((p.state != kPreparing && p.state != kPlaying) || !p.current.decoder) return;
+    auto& record = s.movie.played[p.record];
+    const auto failed = [&] {
+        finish_record(p, "error");
         stop_audio(s, p);
         p.state = kError;
-        return;
-    }
-    if (index < static_cast<s64>(p.decoder->frames_total())) return;
-    if (p.loop && p.decoder->frames_total()) {
-        const media::MovieInfo info = p.decoder->info();
-        const u64 length = info.duration_ticks(p.decoder->frames_total(), kEeHz);
-        finish_record(p);
-        MovieRecord record = movies().played[p.record];
-        p.previous_frames = record.frames_total;
-        p.previous_samples = record.audio_samples;
-        p.decoder.reset();
-        if (s.audio) p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
-                                    std::numeric_limits<double>::infinity());
-        if (!open_decoder(s, p, record)) {
-            stop_audio(s, p);
-            p.state = kError;
-            movies().played[p.record].error = record.error;
+    };
+    const bool wait = !s.options.live_audio;
+    const u64 now = s.kernel.now();
+    if (now < p.play_cycle) return;
+    bool starting = p.state == kPreparing;
+    if (starting) {
+        if (!prepared(p.current, wait, record.error)) {
+            if (!record.error.empty()) return failed();
+            p.delayed = true;
             return;
         }
-        p.play_cycle += ((now - p.play_cycle) / length) * length;
+        if (p.delayed) p.origin = p.play_cycle = now;
+        p.state = kPlaying;
+    }
+    // The first query can be nearly a frame late. Queue sample zero on the
+    // same clock as picture zero, before the mixer advances over that time.
+    for (;;) {
+        const u64 at = audio::Mixer::samples_at(starting ? p.play_cycle : now);
+        auto& decoder = *p.current.decoder;
+        const auto& info = decoder.info();
+        const s64 index = index_at(p, now);
+        if (index > p.clock_index && decoder.discard_before(static_cast<u64>(index), wait))
+            p.clock_index = index;
+        const double elapsed = static_cast<double>(now - p.play_cycle) / kEeHz;
+        const double until = static_cast<double>(index) * info.fps_den / info.fps_num + kAudioLead;
+        const double reached = s.audio ? decoder.audio_reached(until, wait) : 0;
+        const bool done = decoder.finished();
+        if (done) {
+            record.error = decoder.error();
+            if (!record.error.empty()) return failed();
+        }
+        const u64 frames = decoder.frames_total();
+        const bool repeat = p.loop && done && frames;
+        if (repeat && !p.next.decoder) {
+            p.next_cycle = p.origin + info.duration_ticks(p.previous_frames + frames, kEeHz);
+            if (!open_decoder(s, p, p.next, record)) return failed();
+        }
+
+        if (s.audio && info.audio_rate && !p.audio_ended) {
+            auto& mixer = s.audio->mixer;
+            auto& queue = *p.current.audio;
+            // Align the next track to the same sample boundary as the next picture. A few
+            // files end early, others have a handful of samples beyond that boundary.
+            const u64 limit = !repeat ? UINT64_MAX : info.audio_rate == audio::kSampleRate
+                ? audio::Mixer::samples_at(p.next_cycle) - audio::Mixer::samples_at(p.play_cycle)
+                : std::llround(static_cast<double>(p.next_cycle - p.play_cycle) * info.audio_rate / kEeHz);
+            queue.drain(mixer, p.audio_slot, at, starting ? 0 : elapsed, std::min(until, reached), limit);
+            if (!record.first_audio_sample && queue.queued) record.first_audio_sample = at;
+            if (done && queue.empty()) {
+                if (!repeat) {
+                    mixer.end_pcm(p.audio_slot, at);
+                    p.audio_ended = true;
+                } else if (until * info.audio_rate >= limit) {
+                    // Pad a short final track to the picture boundary. Decode the next
+                    // iteration ahead, but keep it out of the mixer until the boundary
+                    // so that stopping the loop can still cancel it.
+                    constexpr std::array<s16, 512> silence{};
+                    while (queue.queued < limit) {
+                        const u32 n = static_cast<u32>(std::min<u64>(limit - queue.queued, silence.size() / 2));
+                        mixer.queue_pcm(p.audio_slot, 2, info.audio_rate, silence.data(), n, at);
+                        queue.queued += n;
+                    }
+                    const double lead = until - static_cast<double>(limit) / info.audio_rate;
+                    if (prepared(p.next, wait, record.error)) p.next.decoder->audio_reached(lead, wait);
+                    else if (!record.error.empty()) return failed();
+                }
+            }
+        }
+        if (!done || index < static_cast<s64>(frames)) return;
+        if (!repeat) {
+            finish_record(p, "end");
+            p.state = kPlayEnd;
+            return;
+        }
+        if (!prepared(p.next, wait, record.error)) {
+            if (!record.error.empty()) return failed();
+            return;
+        }
+        p.previous_frames += frames;
+        p.previous_samples += decoder.audio_samples();
+        ++record.loops;
+        retire(s.movie, p.current);
+        p.current = std::move(p.next);
+        p.play_cycle = std::exchange(p.next_cycle, 0);
+        starting = true;
         p.clock_index = p.last_index = -1;
-        return;
+        // Give the new picture and its audio in this very request.
     }
-    if (s.audio) {
-        p.audio->drain(s.audio->mixer, p.audio_slot, static_cast<double>(now - p.play_cycle) / kEeHz,
-                       std::numeric_limits<double>::infinity());
-        if (!p.audio_ended) s.audio->mixer.end_pcm(p.audio_slot); // its last samples run out at the end, not a dropout
-        p.audio_ended = true;
-    }
-    finish_record(p);
-    p.state = kPlayEnd;
 }
 
 } // namespace
@@ -306,7 +359,9 @@ void mwply_create(Context& c) {
 void mwply_destroy(Context& c) {
     MoviePlayer* p = player_of(arg32(c, 0));
     if (!p) return;
-    finish_record(*p);
+    finish_record(*p, "destroy");
+    const u32 link = static_cast<u32>(c.gpr[31].lo);
+    if (p->record < movies().played.size() && link >= 8) movies().played[p->record].destroy_caller = link - 8;
     stop_audio(services(), *p);
     *p = MoviePlayer{};
     ++movies().destroys;
@@ -317,10 +372,12 @@ void start_movie(Context& c, bool loop) {
     Services& s = services();
     MoviePlayer* p = player_of(arg32(c, 0));
     if (!p) return;
+    finish_record(*p, "restart");
+    stop_audio(s, *p);
     p->path = guest_string(arg32(c, 1));
     p->loop = loop;
-    finish_record(*p);
-    stop_audio(s, *p);
+    p->next_cycle = 0;
+    p->audio_ended = p->delayed = false;
     p->previous_frames = p->previous_samples = p->frames_delivered = p->frames_skipped = 0;
     MovieRecord record;
     record.path = p->path;
@@ -328,13 +385,14 @@ void start_movie(Context& c, bool loop) {
     s.movie.requested_path.clear();
     record.started_cycle = s.kernel.now();
     ++s.movie.starts;
-    if (!open_decoder(s, *p, record)) {
+    record.looping = loop;
+    if (!open_decoder(s, *p, p->current, record)) {
         stop_audio(s, *p);
         p->state = kError;
         std::fputs(std::format("mwPlyStartFname: {}: {}\n", p->path, record.error).c_str(), stderr);
     } else {
         p->state = kPreparing;
-        p->play_cycle = s.kernel.now() + kPrepareCycles;
+        p->origin = p->play_cycle = record.started_cycle + kPrepareCycles;
         p->clock_index = p->last_index = -1;
         p->holding = false;
         p->misfit_reported = false;
@@ -379,7 +437,7 @@ void mwply_get_cur_frm(Context& c) {
     const s64 index = index_at(*p, s.kernel.now());
     if (index <= p->last_index) return;
     media::VideoFrame frame;
-    if (!p->decoder->frame(static_cast<u64>(index), frame)) return; // the movie ended before this time
+    if (!p->current.decoder->frame(static_cast<u64>(index), frame, !s.options.live_audio)) return;
     // The work area holds two pictures of the maximum size (M-HANDLE); a picture fits when its pixels do (M-FIT), not
     // its width and height one by one. Reported once per movie, never per frame.
     const u64 frame_bytes = (u64{p->max_width} * p->max_height * 4 + 255) & ~u64{255};
@@ -400,6 +458,9 @@ void mwply_get_cur_frm(Context& c) {
     p->frames_skipped += static_cast<u64>(index - (p->last_index + 1));
     p->last_index = static_cast<s64>(frame.index);
     p->holding = true;
+    auto& record = s.movie.played[p->record];
+    if (!p->frames_delivered) record.first_picture_cycle = s.kernel.now();
+    record.last_picture_cycle = s.kernel.now();
     ++p->frames_delivered;
     ++s.movie.frames_given;
     wr32(out + 0x00, buffer);
@@ -429,10 +490,23 @@ void movie_start_observe(Context& c) {
 // 0x00584338, called before the destroy of a looping movie: clears the loop flag (mwPlySetLpFlg(ply, 0)) and unlinks the
 // stream.
 void mwply_stop_loop(Context& c) {
-    if (MoviePlayer* p = player_of(arg32(c, 0))) p->loop = false;
+    if (MoviePlayer* p = player_of(arg32(c, 0)); p && p->loop) {
+        p->loop = false;
+        p->next_cycle = 0;
+        movies().played[p->record].loop_disabled_cycle = services().kernel.now();
+        retire(movies(), p->next);
+    }
 }
 
 } // namespace natives
+
+void Services::advance_audio() {
+    const u64 now = kernel.now();
+    for (auto& p : movie.players)
+        if ((p.state == natives::kPreparing && p.play_cycle <= now) || (p.next_cycle && p.next_cycle <= now))
+            natives::update(*this, p);
+    audio->advance(now);
+}
 
 void write_movie_report(JsonWriter& out, const MovieState& m) {
     out.begin_object();
@@ -450,6 +524,18 @@ void write_movie_report(JsonWriter& out, const MovieState& m) {
         out.field("audio_streams", r.audio_streams).field("frames_delivered", r.frames_delivered);
         out.field("frames_skipped", r.frames_skipped).field("frames_decoded", r.frames_total);
         out.field("audio_sample_frames", r.audio_samples).field("started_cycle", r.started_cycle);
+        out.field("loop_requested", r.looping).field("loops", r.loops);
+        if (r.destroy_caller) out.field("destroy_caller", std::format("0x{:08x}", r.destroy_caller));
+        if (r.loop_disabled_cycle) out.field("loop_disabled_cycle", r.loop_disabled_cycle);
+        if (r.first_picture_cycle)
+            out.field("first_picture_cycle", r.first_picture_cycle).field("last_picture_cycle", r.last_picture_cycle);
+        if (r.first_audio_sample) out.field("first_audio_mixer_sample", r.first_audio_sample);
+        out.field("decoded_to_end", r.decoded_to_end);
+        if (r.ended_cycle) {
+            out.field("ended_cycle", r.ended_cycle).field("ended_by", r.ended_by);
+            if (r.decoded_to_end)
+                out.field("undelivered_tail", r.frames_total - r.frames_delivered - r.frames_skipped);
+        }
         if (!r.error.empty()) out.field("error", r.error);
         out.end_object();
     }

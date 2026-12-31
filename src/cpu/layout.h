@@ -32,8 +32,8 @@ inline constexpr u32 kRamMirrors[] = {0x0000'0000, 0x2000'0000, 0x3000'0000, 0x8
 inline constexpr u32 kScratchpad = 0x7000'0000;
 inline constexpr u32 kScratchpadSize = 0x4000;
 
-// VU0 micro memory and data memory (4 KiB each) are reachable by the EE; VU1's memories at 0x11008000 and
-// 0x1100C000 are not, and neither is anything between or after them.
+// Map VU0 micro memory and data memory (4 KiB each). The EE also addresses VU1 at 0x11008000
+// and 0x1100C000 on hardware. Native draws replace it here, so both VU1 ranges stay protected.
 inline constexpr u32 kVu0Micro = 0x1100'0000;
 inline constexpr u32 kVu0MicroSize = 0x1000;
 inline constexpr u32 kVu0Data = 0x1100'4000;

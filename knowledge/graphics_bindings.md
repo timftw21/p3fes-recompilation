@@ -150,8 +150,9 @@ HardwareReached naming it.
   `sceDmaSync` and `sceGsSyncPath` (never busy). The channel is the register
   block's address `sceDmaGetChan` returns from the table at 0x0077f2d0: a
   scratchpad channel copies, VIF1 and the GIF record a transfer, any other
-  stops. `sceGsResetPath` and the VU, VIF and GIF reset 0x004d6b10 have no
-  state to reset. A wait keeps the command order. The CPU-visible transfer
+  stops. `sceGsResetPath` clears VU1's visible enables and forced break. The display reset
+  at 0x004d6b10 resets both units ([K-VU-CONTROL](kernel_semantics.md#vu-control-registers)).
+  There is no native VIF or GIF queue to clear. A wait keeps the command order. The CPU-visible transfer
   below completes synchronously, before its caller can consume the bytes.
 - **G-STORE-IMAGE** At `0x004de86c` and `0x004dea44`, RasterLock calls
   `sceGsSetStoreImage` (`0x004f9ce8`) for one row group at a time. Observe

@@ -114,13 +114,14 @@ void Mixer::stream_config(u64 at, u32 slot, u32 channels, u32 rate, const s32 ga
     post(c);
 }
 
-void Mixer::queue_pcm(u32 slot, u32 channels, u32 rate, const s16* interleaved, u32 frames) {
+void Mixer::queue_pcm(u32 slot, u32 channels, u32 rate, const s16* interleaved, u32 frames, u64 at) {
     if (slot >= kStreamSlots || channels < 1 || channels > 2 || !rate || !interleaved || !frames) return;
     if (pcm_channels_[slot] != channels || pcm_rate_[slot] != rate) {
-        if (pcm_channels_[slot]) stream_flush(position(), slot);
+        if (at == UINT64_MAX) at = position();
+        if (pcm_channels_[slot]) stream_flush(at, slot);
         const s32 gain[2] = {256, 256};
         const s32 pan[2] = {channels == 1 ? 0 : -15, channels == 1 ? 0 : 15};
-        stream_config(position(), slot, channels, rate, gain, pan);
+        stream_config(at, slot, channels, rate, gain, pan);
         pcm_channels_[slot] = channels;
         pcm_rate_[slot] = rate;
     }
@@ -136,16 +137,16 @@ void Mixer::queue_pcm(u32 slot, u32 channels, u32 rate, const s16* interleaved, 
     }
 }
 
-void Mixer::close_pcm(u32 slot) {
+void Mixer::close_pcm(u32 slot, u64 at) {
     if (slot >= kStreamSlots) return;
-    stream_close(position(), slot);
+    stream_close(at == UINT64_MAX ? position() : at, slot);
     pcm_channels_[slot] = pcm_rate_[slot] = 0;
 }
 
-void Mixer::end_pcm(u32 slot) {
+void Mixer::end_pcm(u32 slot, u64 at) {
     if (slot >= kStreamSlots) return;
     Command c;
-    c.at = position();
+    c.at = at == UINT64_MAX ? position() : at;
     c.kind = CommandKind::StreamEnd;
     c.slot = static_cast<u8>(slot);
     post(c);

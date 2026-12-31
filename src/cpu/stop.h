@@ -65,10 +65,10 @@ const ExecutionPoint& execution_point();
 //   UnboundFunction        the function's address
 //   UnsupportedInstruction the instruction word (0 when none); a register or other number
 //   UnknownIndirectTarget  the target address
-//   HardwareReached        the address; the access size, plus 0x100 for a store
+//   HardwareReached        guest address, byte count (zero if unknown) plus 0x100 for a store
 //   IopReached             the RPC server id; the function number (0xFFFFFFFF for a bind or a kernel call)
 //   ReturnMismatch         the expected and the actual return address
-//   MemoryFault            the address; as AddressError
+//   MemoryFault            guest address and direction as for HardwareReached, unknown byte count
 //   StackOverflow          the host address of the fault; the stack's size
 //   Exit                   the status; 0
 //   LoadExecPS2            the argument count; 0
@@ -76,7 +76,7 @@ const ExecutionPoint& execution_point();
 //   Frames                 the presents so far; the frame limit
 //   OpaqueTransfer         the address of the packets; the quadwords (0: a chain), plus 0x100000000
 //                          for a transfer on the GIF path (the VIF1 path otherwise), plus 0x200000000 when the stop is
-//                          at a packet builder (the packet is being built, nothing is sent yet); pc is the function
+//                          at a packet builder (the packet is being built, nothing is sent yet)
 // `text` is a short name for the thing involved (a register, kernel call or function), when there is one.
 // `function` is the guest function that was running when it is known, `caller` the address its caller will
 // return to (the link register as of the last write-back) when the reason has one.
@@ -87,10 +87,11 @@ public:
     const char* what() const noexcept override { return stop_reason_text(reason); }
 
     StopReason reason;
-    u32 pc;
+    u32 pc; // guest instruction when known, zero when only a function or no location is known
     u64 arg0, arg1;
     // Captured before the guest window is released, only for a readable, unresolved target.
     std::optional<std::array<u8, 4>> target_bytes;
+    bool target_unreadable = false;
     char text[96];
     u32 function = 0;
     u32 caller = 0;

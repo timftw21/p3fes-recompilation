@@ -9,9 +9,9 @@ jobs=2
 rm -rf "$work/build" "$work/install"
 mkdir -p "$work/build" "$work/install"
 cd "$work/build"
-# LGPL 2.1 or later only: no --enable-gpl, --enable-version3 or --enable-nonfree. Nothing is built that the movie player does not use: the game's
-# movies are Sofdec SFD files, an MPEG program stream with MPEG-1 video and ADX audio (knowledge/movies.tsv); the bytes come from a custom
-# AVIOContext, so there are no protocols and no network. swscale is left out (the player converts the planes itself).
+# LGPL 2.1 or later only. Sofdec uses MPEG program streams. Enable both MPEG video decoders and ADX stream
+# support. The player applies the game's ADX arithmetic and converts the picture planes itself (knowledge/movies.md).
+# Input comes from a custom AVIOContext, so there are no protocols and no network.
 # --enable-w32threads: slice threads. -MD: the dynamic C runtime, which the project's own CMake build (Release, clang-cl) uses.
 ../src/configure \
     --prefix="$work/install" \

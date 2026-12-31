@@ -1549,6 +1549,7 @@ typedef struct AVCodecContext {
 #define FF_IDCT_FAAN          20
 #define FF_IDCT_SIMPLENEON    22
 #define FF_IDCT_SIMPLEAUTO    128
+#define FF_IDCT_PS2           129  ///< PS2 MPEG-1/2, project build (x86-64-v3)
 
     /**
      * bits per sample/pixel from the demuxer (needed for huffyuv).

@@ -189,7 +189,7 @@ bool define(const ee::Insn& in, const Context& before, const std::vector<u8>& me
             // The registers the game reads are plain; Count is a stub clock that runs 0x100 ahead on each read
             // (runtime.cpp) until the guest clock exists.
             if (in.rd == cop0reg::Count) e.after.cop0[in.rd] = before.cop0[in.rd] + 0x100;
-            else if (in.rd != cop0reg::Status && in.rd != cop0reg::TagLo) {
+            else if (in.rd != cop0reg::Status && in.rd != cop0reg::TagLo && in.rd != cop0reg::Wired) {
                 e.stop = StopReason::UnsupportedInstruction;
                 return true;
             }
@@ -205,7 +205,10 @@ bool define(const ee::Insn& in, const Context& before, const std::vector<u8>& me
             const u32 value = static_cast<u32>(before.gpr[in.rt].lo);
             if (in.rd == cop0reg::Status && ((before.cop0[in.rd] ^ value) & 0x0FFF'FFFF) == 0)
                 e.after.cop0[in.rd] = value;
-            else
+            else if (in.rd == cop0reg::Wired && (value & 0x3f) <= 47) {
+                e.after.cop0[in.rd] = value & 0x3f;
+                e.after.cop0[cop0reg::Random] = 47;
+            } else
                 e.stop = StopReason::UnsupportedInstruction;
             return true;
         }

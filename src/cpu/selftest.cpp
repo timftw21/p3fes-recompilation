@@ -606,8 +606,18 @@ void test_vu0(Cases& t) {
       vu0::cfc2(c, 16, 0) == 0xFC0 && vu0::cfc2(c, 17, 0) == 0 && vu0::cfc2(c, 20, 0) == 0x7FFFFF);
     vu0::ctc2(c, 28, 0x0C0C, 0);
     t("vu0: FBRST retains D/T enables while VPU_STAT stays idle", vu0::cfc2(c, 28, 0) == 0x0C0C && !vu0::cfc2(c, 29, 0));
-    vu0::ctc2(c, 28, ~0u, 0);
-    t("vu0: resetting both units clears FBRST", !vu0::cfc2(c, 28, 0));
+    vu0::ctc2(c, 24, 0x101, 0x1000);
+    t("vu0: both forced breaks latch even when idle", vu0::cfc2(c, 29, 0x1004) == 0x808);
+    vu0::ctc2(c, 28, 0xC0E, 0x1010);
+    t("vu0: VU0 reset leaves VU1 alone and clears its own enables after two following pairs",
+      vu0::cfc2(c, 25, 0x1014) == 0x800 && vu0::cfc2(c, 24, 0x1024) == 0xC0C &&
+      vu0::cfc2(c, 28, 0x1028) == 0xC00);
+    vu0::ctc2(c, 24, 0xE00, 0x1034);
+    t("vu0: a second-slot reset observes the same aligned boundary",
+      vu0::cfc2(c, 28, 0x1044) == 0xC00 && !vu0::cfc2(c, 24, 0x1048) && !vu0::cfc2(c, 29, 0x104C));
+    vu0::ctc2(c, 27, 0x12345, 0);
+    t("vu0: CMSAR reads share the low half and revision follows FCR0",
+      vu0::cfc2(c, 31, 0) == 0x2345 && vu0::cfc2(c, 19, 0) == fpu::cfc1(0, 0) && !vu0::cfc2(c, 23, 0));
     const auto cmsar1 = stopped([&] { vu0::ctc2(c, 31, 1, 0x0010'0044); });
     t("vu0: ctc2 of CMSAR1 (which would start a VU1 microprogram) stops at the instruction",
       cmsar1 && cmsar1->reason == StopReason::UnsupportedInstruction && cmsar1->pc == 0x0010'0044);
@@ -638,10 +648,14 @@ void noop_function(Context&) {}
 
 void test_runtime(Cases& t) {
     static const FunctionEntry table[] = {
-        {0x0010'0000, noop_function}, {0x0010'0010, noop_function}, {0x0020'0000, noop_function}};
+        {0x0010'0000, noop_function}, {0x0010'0010, noop_function, 0x0010'0024},
+        {0x0010'0018, noop_function, 0}, {0x0020'0000, noop_function}};
     size_t prior_count;
     const auto* prior_table = function_table(prior_count);
-    set_function_table(table, 3);
+    set_function_table(table, std::size(table));
+    t("runtime: extra targets retain their owner and gaps have none",
+      lookup_function(0x0010'0018) && function_containing(0x0010'0018) == 0x0010'0010 &&
+          !function_containing(0x0010'0024) && !function_containing(0x0020'0004));
     t("runtime: the function table finds its entries",
       lookup_function(0x0010'0000) && lookup_function(0x0010'0010) && lookup_function(0x0020'0000));
     t("runtime: the function table rejects other addresses",

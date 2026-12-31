@@ -1,10 +1,8 @@
 #pragma once
 // Sofdec movies on FFmpeg (DESIGN.txt sections 3 and 5): an SFD file is an MPEG program stream with MPEG-1 or MPEG-2
-// video and ADX audio. FFmpeg (libavformat's mpegps demuxer, the mpeg1video and mpeg2video decoders, adpcm_adx) reads
-// the bytes through a custom AVIOContext from a positional reader (the disc image through the CVM volume), a worker
-// thread decodes ahead, and the frames reach the game as RGBA8 in the order they are shown. Nothing here is the IPU,
-// CRI's MPV or M2V decoders, or any other hardware: the game's player API is bound natively on top of this
-// (system/movie.cpp).
+// video and ADX sound. FFmpeg demuxes the stream and reconstructs the pictures.
+// The worker decodes stereo samples using CRI's predictor. The native player API
+// in system/movie.cpp consumes both streams in presentation order.
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,8 +20,24 @@
 
 namespace p3fes::media {
 
-// Positional read of the file's bytes; returns the bytes read (fewer at the end of the file). Called from the decode
-// thread and from the thread that opens the movie, so it must be thread-safe (the disc image's reader is).
+// Stereo, type 3 ADX with a version 4 header. Each group produces at most 32
+// interleaved sample frames, including the trimmed final group.
+class AdxDecoder {
+public:
+    static constexpr u32 kBytes = 36, kFrames = 32;
+    explicit AdxDecoder(std::span<const u8> header);
+    u32 decode(std::span<const u8, kBytes> group, std::span<s16, kFrames * 2> pcm);
+    u32 header_bytes() const { return header_bytes_; }
+    u32 rate() const { return rate_; }
+    u32 length() const { return length_; }
+    u32 position() const { return position_; }
+
+private:
+    u32 header_bytes_, rate_, length_, position_ = 0;
+    s32 coef0_, coef1_, recent_[2], older_[2];
+};
+
+// Positional reads on the decode worker. A short read is allowed. Zero before EOF is an error.
 using ReadAt = std::function<size_t(u64 offset, u8* out, size_t size)>;
 
 // One decoded picture: width x height pixels of R, G, B, A bytes (A = 0x80, the GS's 1.0). The colours follow the
@@ -44,7 +59,7 @@ public:
 
 struct MovieInfo {
     u32 width = 0, height = 0;
-    u32 fps_num = 30000, fps_den = 1001; // the frame rate (the video stream's, 29.97 when it names none)
+    u32 fps_num = 30000, fps_den = 1001; // nominal NTSC default, replaced by the stream rate before publication
     s64 frame_at(u64 ticks, u32 clock_hz) const;
     u64 duration_ticks(u64 frames, u32 clock_hz) const;
     bool mpeg2 = false;
@@ -61,39 +76,43 @@ public:
     MovieDecoder(const MovieDecoder&) = delete;
     MovieDecoder& operator=(const MovieDecoder&) = delete;
 
-    // Opens the container, finds the streams and starts the worker. False with `error` set when the file is not a
-    // movie this build can decode.
-    bool open(std::string& error);
+    // start() launches the worker. Read info() after ready() or a successful
+    // wait_ready(). open() is the synchronous convenience for offline decoding.
+    bool start(std::string& error);
+    bool ready() const { std::lock_guard lock(mutex_); return info_ready_; }
+    bool wait_ready(std::string& error);
+    bool open(std::string& error) { return start(error) && wait_ready(error); }
+    void cancel();
     const MovieInfo& info() const { return info_; }
 
-    // The frame with display index `index`: waits for the worker; frames before it are dropped. False when the movie
-    // ends first, or when that index has already been consumed. At EOF frames_total() is known.
-    bool frame(u64 index, VideoFrame& out) { return reach_frame(index, &out); }
-    void discard_before(u64 index) { reach_frame(index, nullptr); }
-    // Waits until the audio sent to the sink reaches `seconds` of movie time, the movie ends, or the worker waits for room
-    // for its next picture with kMaxAhead queued (past `ahead`, it decodes on until the audio reaches `seconds`), and
-    // returns how far the audio reached (seconds; every block that starts earlier has been submitted). Each of the three
-    // is a point in the file's order and the frames taken so far, never in thread timing, so a caller that moves only
-    // the audio before min(`seconds`, the answer) does the same in every run.
-    double audio_reached(double seconds);
-    // True once the worker has decoded the last frame (frames_total() is then the frame count).
+    // Drop earlier pictures and optionally wait for the requested index. False if it is
+    // unavailable, including while a nonblocking request is still being decoded.
+    bool frame(u64 index, VideoFrame& out, bool wait = true) { return reach_frame(index, &out, wait); }
+    bool discard_before(u64 index, bool wait = true) { return reach_frame(index, nullptr, wait); }
+    // Offline, wait for the requested time, a finished worker or a full extended
+    // picture queue. With wait=false, poll without waiting for I/O. The result
+    // is decoded audio time, including when there is no sink. When a sink is
+    // present it has received every block starting before the returned time.
+    double audio_reached(double seconds, bool wait = true);
+    // A finished worker may have failed or been cancelled. Only uninterrupted
+    // completion with an empty error gives the full length. Pictures may still be queued.
     bool finished() const { return finished_.load(); }
     u64 frames_total() const { return total_.load(); }
     u64 frames_decoded() const { return decoded_.load(); }
-    u64 audio_samples() const { return audio_samples_.load(); } // sample frames sent to the sink
+    u64 audio_samples() const { return audio_samples_.load(); } // decoded sample frames, even with no sink
     std::string error() const { std::lock_guard lock(mutex_); return error_; }
 
 private:
     struct Impl;
-    void run();
-    bool reach_frame(u64 index, VideoFrame* out);
+    bool prepare(Impl& m, std::string& error);
+    void run(Impl& m);
+    bool reach_frame(u64 index, VideoFrame* out, bool wait);
 
     ReadAt read_;
     u64 size_ = 0;
     u32 audio_stream_ = 0;
     size_t ahead_ = 6;
     MovieInfo info_;
-    std::unique_ptr<Impl> impl_;
 
     AudioSink* sink_; // owned by the caller until the decoder joins its worker
     mutable std::mutex mutex_;

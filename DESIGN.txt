@@ -80,9 +80,9 @@ effects EPL and BED, scripts BF and the PM1/PM2/PM3 event files, messages
 BMD, and PAC, PAK, BIN and CPK are Atlus containers. Sound is ADX (BGM and
 voices; voices in 366 CRI AFS archives), Sony sound-kit banks (HD headers,
 BD PS-ADPCM bodies, SQ sequences) and SE files. The 42 movies are Sofdec SFD
-(2.07 GB): 39 MPEG-1 and 3 MPEG-2, 640x368 or 640x448 at 29.97 fps, with one
-to nine 48 kHz stereo ADX streams (one, SOUND/P3CT003.SFD, is 512x448 at 30
-fps without audio). DATA.CVM's IRX_NEW/ (an SDK 3.0 module set with Atlus's
+(2.07 GB), 39 MPEG-1 and 3 MPEG-2. Of these, 41 are 640x368 or 640x448 at
+30000/1001 fps with a single 48 kHz stereo ADX stream. SOUND/P3CT003.SFD is
+512x448 at 30 fps without audio. DATA.CVM's IRX_NEW/ (an SDK 3.0 module set with Atlus's
 KWLNSND) and FTP_IRX/ (a network and hard-disk FTP server) are development
 leftovers: no code builds their names' addresses, which appear only in a data
 table; step 3 confirms at run time that they are never reached.
@@ -181,25 +181,17 @@ Preserve guest addresses, memory layouts and CPU behaviour:
   hardware's results for division by zero and INT_MIN / -1 (no host trap).
   ADD, ADDI, DADD and SUB with real overflow, traps (TEQ and friends) and
   BREAK stop the run as guest exceptions.
-- Floating point: the EE FPU and VU0 are not IEEE 754. They have no
-  denormals (inputs and results flush to zero), no infinities or NaNs
-  (exponent 255 is an ordinary number), overflow saturates to +/-max with the
-  flags set, and rounding is toward zero, with the adder's and multiplier's
-  own guard-bit behaviour. Every operation produces the hardware's bits.
-  src/cpu/ holds a bit-exact model of FPU and VU arithmetic. Generated code
-  never changes MXCSR (runtime and binding code share the thread): it widens
-  floats to doubles by bit operations (denormals read as zero, exponent 255
-  as a number), computes in double precision, where products and aligned
-  sums are exact and quotients and roots provably cannot round across a
-  float boundary, and truncates back by dropping the low 29 mantissa bits,
-  then saturates or flushes with the flags (src/cpu/fpfast.h gives the
-  proofs; p3fes-tool cpu --model checks every form against the model). The
-  model follows the documentation (section 6); where that is silent or
-  ambiguous, knowledge/fp_semantics.md records the question, the behaviour
-  chosen and its evidence. MADD.S, MSUB.S and the VU's multiply-add
-  forms round the product before the add: never fuse. CVT.W.S saturates;
-  DIV, SQRT and RSQRT by zero follow the hardware. VU0 macro instructions run
-  four lanes at once with AVX2, with destination masks and broadcast fields.
+- The EE FPU and VU0 treat exponent 255 as finite. Arithmetic reads exponent
+  zero as signed zero. An underflowing addition can leave fraction bits in
+  the register. Moves preserve those bits. Overflow saturates and flags
+  follow the operation. Match the hardware's guard bits and rounding.
+  src/cpu/ uses integer significands and an integer digit recurrence for
+  division and roots. Fast paths preserve the results without changing
+  MXCSR. MADD.S, MSUB.S and VU multiply-add forms round the product before
+  the add and never fuse. CVT.W.S truncates and saturates. The VU0 paths
+  use AVX2 with lane masks and broadcasts. Check generated forms against
+  the model with p3fes-tool cpu --model. Document measured results and
+  remaining uncertainties in knowledge/fp_semantics.md.
   Hosts need x86-64-v3 (AVX2, BMI2).
 - Interrupts and atomicity: the R5900 has no LL/SC; the game and libraries
   protect shared state with DI/EI and by running in interrupt handlers.
@@ -324,7 +316,7 @@ binding coverage separately from translated code.
 - sound: libsdr and the sound kit's EE calls (section 5).
 - CRI: ADX's output layer (PS2RNA and its transfer to the IOP, section 5) and
   Sofdec's player API (mwPly and MWSFD) are bound. Movies decode natively
-  with FFmpeg (MPEG program stream with ADX audio, MPEG-1/2 video) on a
+  with FFmpeg (MPEG demux and video) and CRI-compatible stereo ADX on a
   worker thread, and each decoded frame reaches the renderer as a texture
   the game's own movie draw shows. Sofdec's MPV/M2V decoders and the IPU
   are never reached.

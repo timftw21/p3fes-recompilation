@@ -24,6 +24,7 @@
 #include "common/fast_hash.h"
 #include "cpu/fpfast.h"
 #include "cpu/runtime.h"
+#include "cpu/vu0.h"
 #include "diagnostics/perf_recorder.h"
 #include "diagnostics/perf_zones.h"
 #include "render/gs_layout.h"
@@ -74,7 +75,7 @@ void wr8(u32 a, u8 v) { guest_write<u8>(a, v); }
 // it keep). The callers of a bound function reload every register, so the native may leave them changed.
 u64 call_guest(Context& c, u32 address, u64 a0, u64 a1 = 0) {
     cpu::GuestFn fn = cpu::lookup_function(address);
-    if (!fn) throw cpu::GuestStop(cpu::StopReason::UnknownIndirectTarget, address, address, 0, "a graphics native");
+    if (!fn) throw cpu::GuestStop(cpu::StopReason::UnknownIndirectTarget, 0, address, 0, "a graphics native");
     const u64 ra = c.gpr[31].lo;
     c.gpr[4].lo = a0;
     c.gpr[5].lo = a1;
@@ -164,7 +165,7 @@ void record_transfer(GraphicsState& g, u32 path, u32 address, u32 qwords, u32 se
     // The queue runner (0x004d4350) hands over what the driver's functions enqueued: its transfers are stopped at where they
     // were built (rw_packet_open), not here.
     if (g.options.stop_on_opaque && sender != 0x004D'4350) {
-        cpu::GuestStop stop(cpu::StopReason::OpaqueTransfer, sender, address,
+        cpu::GuestStop stop(cpu::StopReason::OpaqueTransfer, 0, address,
                             u64{qwords} | (path == kPathGif ? u64{1} << 32 : 0), path == kPathGif ? "GIF" : "VIF1");
         stop.function = sender;
         throw stop;
@@ -716,9 +717,8 @@ void tty_serial_write(Context& c) {
     set_result64(c, arg64(c, 0));
 }
 
-// sceGsResetPath (0x004f9050): resets VIF1, the GIF and VU1 and sends VIF1 its start-up codes. None of them exists
-// here: nothing is queued anywhere that the reset would have to clear.
-void gs_reset_path(Context&) {}
+// sceGsResetPath (0x004f9050). Only VU1's EE-visible control state survives the native graphics boundary.
+void gs_reset_path(Context& c) { cpu::vu0::reset_units(c, false); }
 
 // sceDmaReset(mode) (0x004fa918): clears every channel's registers and the DMAC's, sets D_CTRL's DMA enable for mode 1,
 // and returns the old DMA enable bit. The channels the game starts through pointers are natives; the shadow registers
@@ -736,7 +736,10 @@ void dma_reset(Context& c) { set_result(c, static_cast<s32>(dma_reset_state(arg3
 
 // The function that resets VU0's and VU1's FBRST, VIF0, VIF1 and the GIF, then calls sceGsResetPath and sceDmaReset(1)
 // (0x004d6b10, called by the RenderWare driver's display set-up).
-void gs_reset_all(Context& c) { set_result(c, static_cast<s32>(dma_reset_state(1))); }
+void gs_reset_all(Context& c) {
+    cpu::vu0::reset_units(c, true);
+    set_result(c, static_cast<s32>(dma_reset_state(1)));
+}
 
 // ---- sceDma: the channel is the register block's address (sceDmaGetChan returns it from the table at 0x0077f2d0) ----
 
@@ -1838,7 +1841,7 @@ void rw_packet_open(Context& c) {
     ++g.packet_opens_by_builder[builder];
     ++g.current.packet_builders[builder];
     if (g.options.stop_on_opaque && !accounted_builder(builder)) {
-        cpu::GuestStop stop(cpu::StopReason::OpaqueTransfer, builder, 0, u64{1} << 33, "packet builder");
+        cpu::GuestStop stop(cpu::StopReason::OpaqueTransfer, 0, 0, u64{1} << 33, "packet builder");
         stop.function = (builder == 0x004E'C100 || builder == 0x004F'1020) ? g.helper_caller : builder;
         throw stop;
     }

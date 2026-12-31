@@ -2,7 +2,9 @@
 
 #include "media/movie.h"
 
+#include <cmath>
 #include <immintrin.h>
+#include <numbers>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -29,6 +31,7 @@ namespace {
 struct ReadContext {
     const ReadAt* read = nullptr;
     u64 size = 0, position = 0;
+    bool failed = false;
 };
 
 int read_packet(void* opaque, uint8_t* buf, int size) {
@@ -38,8 +41,11 @@ int read_packet(void* opaque, uint8_t* buf, int size) {
     const size_t want = static_cast<size_t>(std::min<u64>(static_cast<u64>(size), c->size - c->position));
     size_t got;
     try { got = (*c->read)(c->position, buf, want); }
-    catch (...) { return AVERROR(EIO); }
-    if (got == 0 || got > want) return AVERROR(EIO);
+    catch (...) { got = 0; }
+    if (got == 0 || got > want) {
+        c->failed = true; // a later FFmpeg probe or seek can clear AVIOContext::error
+        return AVERROR(EIO);
+    }
     c->position += got;
     return static_cast<int>(got);
 }
@@ -64,7 +70,8 @@ u8 clamp8(int v) { return static_cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 } // namespace
 
-// RAW8 to RGB32, EE User's Manual 8.6.1. Each product loses six bits before the channel sums.
+// RAW8 to RGB32, EE User's Manual 8.6.1. The PS2 CSC capture (knowledge/movies.md)
+// keeps negative luma and truncates each signed product toward zero before summing.
 void yuv420_to_rgba(const u8* y, int y_stride, const u8* u, int u_stride, const u8* v, int v_stride, u32 width, u32 height,
                     u8* rgba) {
     for (u32 row = 0; row < height; ++row) {
@@ -81,10 +88,13 @@ void yuv420_to_rgba(const u8* y, int y_stride, const u8* u, int u_stride, const 
                 return _mm256_cvtepi8_epi32(_mm_xor_si128(_mm_unpacklo_epi8(c, c), _mm_set1_epi8(-128)));
             };
             const auto product = [](__m256i x, int coefficient) {
-                return _mm256_srai_epi32(_mm256_mullo_epi32(x, _mm256_set1_epi32(coefficient)), 6);
+                const __m256i p = _mm256_mullo_epi32(x, _mm256_set1_epi32(coefficient));
+                const __m256i bias = _mm256_srli_epi32(_mm256_srai_epi32(p, 31), 26); // 63 when negative
+                return _mm256_srai_epi32(_mm256_add_epi32(p, bias), 6);
             };
-            const __m128i y8 = _mm_subs_epu8(_mm_loadu_si64(yr + col), _mm_set1_epi8(16));
-            const __m256i yy = _mm256_add_epi32(product(_mm256_cvtepu8_epi32(y8), 0x95), _mm256_set1_epi32(1));
+            const __m256i luma = _mm256_cvtepu8_epi32(_mm_loadu_si64(yr + col));
+            const __m256i yy = _mm256_add_epi32(product(_mm256_sub_epi32(luma, _mm256_set1_epi32(16)), 0x95),
+                                                _mm256_set1_epi32(1));
             const __m256i cb = chroma(ur + col / 2), cr = chroma(vr + col / 2);
             const auto channel = [&](__m256i delta) {
                 const __m256i value = _mm256_srai_epi32(_mm256_add_epi32(yy, delta), 1);
@@ -99,15 +109,65 @@ void yuv420_to_rgba(const u8* y, int y_stride, const u8* u, int u_stride, const 
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_or_si256(rg, ba));
         }
         for (; col < width; ++col) {
-            const int yy = (0x95 * std::max(0, int(yr[col]) - 16)) >> 6;
+            const int yy = 0x95 * (int(yr[col]) - 16) / 64;
             const int cb = int(ur[col / 2]) - 128, cr = int(vr[col / 2]) - 128;
-            out[0] = clamp8((yy + ((0xCC * cr) >> 6) + 1) >> 1);
-            out[1] = clamp8((yy - ((0x32 * cb) >> 6) - ((0x68 * cr) >> 6) + 1) >> 1);
-            out[2] = clamp8((yy + ((0x102 * cb) >> 6) + 1) >> 1);
+            out[0] = clamp8((yy + 0xCC * cr / 64 + 1) >> 1);
+            out[1] = clamp8((yy - 0x32 * cb / 64 - 0x68 * cr / 64 + 1) >> 1);
+            out[2] = clamp8((yy + 0x102 * cb / 64 + 1) >> 1);
             out[3] = 0x80;
             out += 4;
         }
     }
+}
+
+// ADXB_DecodeHeaderAdx and the stereo path through 0x0053ad00. See movies.md M-ADX.
+// A worker must own its histories independently of the EE and of other movies.
+AdxDecoder::AdxDecoder(std::span<const u8> h) {
+    const auto be16 = [&](size_t at) { return std::byteswap(load<u16>(h.data() + at)); };
+    if (h.size() < 32 || be16(0) != 0x8000 || h[4] != 3 || h[5] != 18 || h[6] != 4 || h[7] != 2 ||
+        be16(18) != 0x0400)
+        fail("expected unencrypted stereo ADX version 4, encoding 3");
+    header_bytes_ = be16(2) + 4;
+    rate_ = std::byteswap(load<u32>(h.data() + 8));
+    length_ = std::byteswap(load<u32>(h.data() + 12));
+    const u32 cutoff = be16(16);
+    if (header_bytes_ < 32 || header_bytes_ > h.size() || !length_ || !rate_ || cutoff > rate_ / 2)
+        fail("invalid ADX header size, length, sample rate or cutoff");
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        recent_[ch] = static_cast<s16>(be16(24 + 4 * ch));
+        older_[ch] = static_cast<s16>(be16(26 + 4 * ch));
+    }
+
+    // CVT.W.S truncates both coefficients toward zero, including the negative one.
+    const double a = std::numbers::sqrt2 - std::cos(2.0 * std::numbers::pi * cutoff / rate_);
+    const double b = std::numbers::sqrt2 - 1.0;
+    const double c = (a - std::sqrt((a + b) * (a - b))) / b;
+    coef0_ = static_cast<s32>(c * 8192);
+    coef1_ = static_cast<s32>(-c * c * 4096);
+}
+
+u32 AdxDecoder::decode(std::span<const u8, kBytes> group, std::span<s16, kFrames * 2> pcm) {
+    const u32 count = std::min(kFrames, length_ - position_);
+    if (!count) return 0;
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        const u8* block = group.data() + ch * 18;
+        const u16 code = std::byteswap(load<u16>(block));
+        if (code & 0x8000) fail("unexpected ADX end marker at sample {} of {}", position_, length_);
+        const s32 scale = (code & 0x1FFF) + 1;
+        s32 recent = recent_[ch], older = older_[ch];
+        for (u32 i = 0; i < count; ++i) {
+            const int packed = block[2 + i / 2];
+            const int nibble = (i & 1) ? packed & 15 : packed >> 4;
+            const s32 prediction = (coef0_ * recent + coef1_ * older) >> 12;
+            older = recent;
+            recent = std::clamp(prediction + ((nibble ^ 8) - 8) * scale, -32768, 32767);
+            pcm[i * 2 + ch] = static_cast<s16>(recent);
+        }
+        recent_[ch] = recent;
+        older_[ch] = older;
+    }
+    position_ += count;
+    return count;
 }
 
 struct MovieDecoder::Impl {
@@ -115,19 +175,16 @@ struct MovieDecoder::Impl {
     AVIOContext* io = nullptr;
     AVFormatContext* format = nullptr;
     AVCodecContext* video = nullptr;
-    AVCodecContext* audio = nullptr;
     int video_index = -1, audio_index = -1;
     AVPacket* packet = nullptr;
     AVFrame* frame = nullptr;
     AVCodecParserContext* parser = nullptr;
-    u64 audio_sent = 0;
-    std::optional<u32> adx_length;
+    std::optional<AdxDecoder> adx;
     ~Impl() {
         if (parser) av_parser_close(parser);
         if (packet) av_packet_free(&packet);
         if (frame) av_frame_free(&frame);
         if (video) avcodec_free_context(&video);
-        if (audio) avcodec_free_context(&audio);
         if (format) avformat_close_input(&format);
         if (io) {
             av_freep(&io->buffer);
@@ -140,26 +197,55 @@ MovieDecoder::MovieDecoder(ReadAt read, u64 size, u32 audio_stream, size_t ahead
     : read_(std::move(read)), size_(size), audio_stream_(audio_stream), ahead_(std::max<size_t>(ahead, 1)), sink_(sink) {}
 
 MovieDecoder::~MovieDecoder() {
+    cancel();
+    if (thread_.joinable()) thread_.join();
+}
+
+void MovieDecoder::cancel() {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
     }
     wake_worker_.notify_all();
     wake_consumer_.notify_all();
-    if (thread_.joinable()) thread_.join();
 }
 
-bool MovieDecoder::open(std::string& error) {
+bool MovieDecoder::start(std::string& error) {
     if (thread_.joinable() || !read_ || !size_ || size_ > INT64_MAX) {
         error = "movie already opened or invalid input";
         return false;
     }
     error.clear();
-    info_ = {};
+    thread_ = std::thread([this] {
+        std::string failure;
+        try {
+            Impl m;
+            if (prepare(m, failure)) run(m);
+        } catch (const std::exception& ex) { failure = ex.what(); }
+        catch (...) { failure = "unknown movie decoder error"; }
+        std::lock_guard lock(mutex_);
+        if (failure.empty() && !info_ready_ && !stopping_) failure = "the file held no picture";
+        error_ = std::move(failure);
+        if (stopping_) ready_.clear(); // release cancelled pictures on the worker
+        total_ = decoded_.load();
+        finished_ = true;
+        wake_consumer_.notify_all();
+    });
+    return true;
+}
+
+bool MovieDecoder::wait_ready(std::string& error) {
+    std::unique_lock lock(mutex_);
+    if (!thread_.joinable()) { error = "movie has not started"; return false; }
+    wake_consumer_.wait(lock, [&] { return info_ready_ || finished_ || stopping_; });
+    error = error_;
+    if (stopping_ && error.empty()) error = "movie cancelled";
+    return info_ready_ && error.empty();
+}
+
+bool MovieDecoder::prepare(Impl& m, std::string& error) {
     static std::once_flag logging;
     std::call_once(logging, [] { av_log_set_level(AV_LOG_QUIET); });
-    impl_ = std::make_unique<Impl>();
-    Impl& m = *impl_;
     m.read_context.read = &read_;
     m.read_context.size = size_;
     constexpr int kBuffer = 1 << 17;
@@ -176,8 +262,7 @@ bool MovieDecoder::open(std::string& error) {
     m.format->pb = m.io;
     m.format->flags |= AVFMT_FLAG_CUSTOM_IO;
     // The demuxer gives Sofdec's video no codec id, so the stream probe would spend its whole default budget (5 MB, 5 s
-    // of movie) looking for one: 0.58 s on the EE thread at every movie start in play. The first packs name both streams
-    // (every movie on the disc gives the same streams, sizes, rates and frame counts with this budget).
+    // of movie) looking for one. This budget identifies every stream on the disc.
     m.format->probesize = 256 * 1024;
     m.format->max_analyze_duration = AV_TIME_BASE / 2;
     const AVInputFormat* mpeg = av_find_input_format("mpeg");
@@ -191,6 +276,7 @@ bool MovieDecoder::open(std::string& error) {
         return false;
     }
     rc = avformat_find_stream_info(m.format, nullptr);
+    if (m.read_context.failed) { error = "read failed during movie probe"; return false; }
     if (rc < 0) {
         error = std::format("avformat_find_stream_info failed ({})", rc);
         return false;
@@ -213,68 +299,49 @@ bool MovieDecoder::open(std::string& error) {
         error = "the file has no video stream";
         return false;
     }
-    const auto open_codec = [&](int index, AVCodecContext*& out) {
-        AVStream* s = m.format->streams[index];
-        if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && s->codecpar->codec_id == AV_CODEC_ID_NONE)
-            s->codecpar->codec_id = AV_CODEC_ID_MPEG2VIDEO; // the demuxer leaves Sofdec video without a codec id
-        const AVCodec* codec = avcodec_find_decoder(s->codecpar->codec_id);
-        if (!codec) {
-            error = std::format("no decoder for codec id {}", static_cast<int>(s->codecpar->codec_id));
-            return false;
-        }
-        out = avcodec_alloc_context3(codec);
-        if (!out || avcodec_parameters_to_context(out, s->codecpar) < 0) {
-            error = "FFmpeg could not initialize decoder parameters";
-            return false;
-        }
-        out->thread_count = 1;
-        if (avcodec_open2(out, codec, nullptr) < 0) {
-            error = std::format("could not open the {} decoder", codec->name);
-            return false;
-        }
-        return true;
-    };
-    if (!open_codec(m.video_index, m.video)) return false;
-    if (m.audio_index >= 0 && !open_codec(m.audio_index, m.audio)) return false;
-    const AVStream* vs = m.format->streams[m.video_index];
+    AVStream* vs = m.format->streams[m.video_index];
+    // The demuxer can leave Sofdec video unidentified. The MPEG-2 decoder
+    // accepts both standards and identifies the actual one in the sequence.
+    AVCodecParameters* params = vs->codecpar;
+    if (params->codec_id == AV_CODEC_ID_NONE) params->codec_id = AV_CODEC_ID_MPEG2VIDEO;
+    if (params->codec_id != AV_CODEC_ID_MPEG1VIDEO && params->codec_id != AV_CODEC_ID_MPEG2VIDEO) {
+        error = "expected MPEG-1 or MPEG-2 video";
+        return false;
+    }
+    const AVCodec* codec = avcodec_find_decoder(params->codec_id);
+    if (!codec) { error = "missing MPEG video decoder"; return false; }
+    m.video = avcodec_alloc_context3(codec);
+    if (!m.video || avcodec_parameters_to_context(m.video, params) < 0) {
+        error = "FFmpeg could not initialize video parameters";
+        return false;
+    }
+    m.video->thread_count = 1;
+    m.video->idct_algo = FF_IDCT_PS2; // signed coefficients and two-stage inverse transform (M-IDCT)
+    if (avcodec_open2(m.video, codec, nullptr) < 0) {
+        error = std::format("could not open the {} decoder", codec->name);
+        return false;
+    }
     m.parser = av_parser_init(m.video->codec_id);
     if (!m.parser) {
         error = "no parser for the video";
         return false;
     }
-    AVRational rate = vs->avg_frame_rate.num > 0 ? vs->avg_frame_rate : vs->r_frame_rate;
-    if (rate.num <= 0 || rate.den <= 0) rate = AVRational{30000, 1001};
-    info_.fps_num = static_cast<u32>(rate.num);
-    info_.fps_den = static_cast<u32>(rate.den);
-    if (m.audio) {
-        info_.audio_rate = static_cast<u32>(m.audio->sample_rate);
-        info_.audio_channels = static_cast<u32>(m.audio->ch_layout.nb_channels);
+    if (m.audio_index >= 0) {
+        const AVCodecParameters& a = *m.format->streams[m.audio_index]->codecpar;
+        if (a.codec_id != AV_CODEC_ID_ADPCM_ADX || a.ch_layout.nb_channels != 2 || a.sample_rate <= 0) {
+            error = "expected a stereo ADX soundtrack with a known rate";
+            return false;
+        }
+        info_.audio_rate = static_cast<u32>(a.sample_rate);
+        info_.audio_channels = 2;
     }
     m.packet = av_packet_alloc();
     m.frame = av_frame_alloc();
     if (!m.frame || !m.packet) { error = "FFmpeg could not allocate a frame or packet"; return false; }
-    thread_ = std::thread([this] {
-        std::string failure;
-        try { run(); }
-        catch (const std::exception& ex) { failure = ex.what(); }
-        catch (...) { failure = "unknown movie decoder error"; }
-        std::lock_guard lock(mutex_);
-        error_ = std::move(failure);
-        total_ = decoded_.load();
-        finished_ = info_ready_ = true;
-        wake_consumer_.notify_all();
-    });
-    std::unique_lock lock(mutex_);
-    wake_consumer_.wait(lock, [&] { return info_ready_; });
-    if (info_.width == 0) {
-        error = error_.empty() ? "the file held no picture" : error_;
-        return false;
-    }
     return true;
 }
 
-void MovieDecoder::run() {
-    Impl& m = *impl_;
+void MovieDecoder::run(Impl& m) {
     u64 index = 0;
     const auto check = [](int rc, const char* operation) {
         if (rc < 0) { char msg[AV_ERROR_MAX_STRING_SIZE]; av_strerror(rc, msg, sizeof msg); fail("{}: {}", operation, msg); }
@@ -285,17 +352,24 @@ void MovieDecoder::run() {
         v.height = static_cast<u32>(f->height);
         if (f->width <= 0 || f->height <= 0 || f->format != AV_PIX_FMT_YUV420P)
             fail("unsupported movie picture {} x {} in pixel format {}", f->width, f->height, f->format);
+        if ((f->flags & AV_FRAME_FLAG_CORRUPT) || f->decode_error_flags)
+            fail("corrupt movie picture {} (decoder flags {:#x})", index, f->decode_error_flags);
         v.index = index++;
+        AVRational rate = m.video->framerate;
+        if (rate.num <= 0 || rate.den <= 0) {
+            const AVStream* stream = m.format->streams[m.video_index];
+            rate = stream->avg_frame_rate.num > 0 ? stream->avg_frame_rate : stream->r_frame_rate;
+        }
+        if (rate.num <= 0 || rate.den <= 0) fail("movie has no frame rate");
         if (v.index == 0) {
-            std::lock_guard lock(mutex_);
             info_.width = v.width;
             info_.height = v.height;
             info_.mpeg2 = m.video->codec_id == AV_CODEC_ID_MPEG2VIDEO;
-            AVRational r = m.video->framerate;
-            if (r.num <= 0 || r.den <= 0) r = m.format->streams[m.video_index]->avg_frame_rate;
-            if (r.num > 0 && r.den > 0) info_.fps_num = static_cast<u32>(r.num), info_.fps_den = static_cast<u32>(r.den);
-            info_ready_ = true;
-            wake_consumer_.notify_all();
+            info_.fps_num = static_cast<u32>(rate.num);
+            info_.fps_den = static_cast<u32>(rate.den);
+        } else if (v.width != info_.width || v.height != info_.height ||
+                   s64{rate.num} * info_.fps_den != s64{rate.den} * info_.fps_num) {
+            fail("movie dimensions or frame rate changed at picture {}", v.index);
         }
         v.rgba.resize(size_t(v.width) * v.height * 4);
         yuv420_to_rgba(f->data[0], f->linesize[0], f->data[1], f->linesize[1], f->data[2], f->linesize[2],
@@ -310,6 +384,7 @@ void MovieDecoder::run() {
         if (stopping_) return false;
         ready_.push_back(std::move(v));
         ++decoded_;
+        info_ready_ = true;
         wake_consumer_.notify_all();
         return true;
     };
@@ -330,47 +405,40 @@ void MovieDecoder::run() {
         check(avcodec_send_packet(m.video, &pkt), "send movie picture");
         return drain_video();
     };
-    std::vector<s16> interleaved;
-    const auto drain_audio = [&]() {
-        AVFrame* a = m.frame;
-        for (;;) {
-            const int rc = avcodec_receive_frame(m.audio, a);
-            if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
-            check(rc, "receive movie audio");
-            const u32 channels = static_cast<u32>(a->ch_layout.nb_channels), rate = static_cast<u32>(a->sample_rate);
-            if (channels < 1 || channels > 2 || !rate || a->nb_samples <= 0) fail("invalid decoded movie audio format");
-            const u32 samples = static_cast<u32>(std::min<u64>(a->nb_samples,
-                m.adx_length ? *m.adx_length - m.audio_sent : UINT64_MAX));
-            if (!samples) { av_frame_unref(a); continue; }
-            interleaved.resize(size_t(samples) * channels);
-            if (a->format == AV_SAMPLE_FMT_S16P) {
-                for (u32 c = 0; c < channels; ++c)
-                    for (u32 i = 0; i < samples; ++i)
-                        interleaved[size_t(i) * channels + c] = reinterpret_cast<const s16*>(a->extended_data[c])[i];
-            } else if (a->format == AV_SAMPLE_FMT_S16) {
-                std::memcpy(interleaved.data(), a->data[0], interleaved.size() * 2);
-            } else {
-                fail("unsupported decoded movie sample format {}", a->format);
-            }
-            if (sink_)
-                sink_->submit(interleaved.data(), samples, rate, channels,
-                             rate ? static_cast<double>(m.audio_sent) / rate : 0.0);
-            m.audio_sent += samples;
-            audio_samples_ += samples;
-            if (rate) {
-                std::lock_guard lock(mutex_);
-                audio_seconds_ = static_cast<double>(m.audio_sent) / rate;
-            }
-            wake_consumer_.notify_all();
-            av_frame_unref(a);
+    const auto decode_audio = [&](std::span<const u8> data) {
+        if (!m.adx) {
+            m.adx.emplace(data);
+            if (m.adx->rate() != info_.audio_rate) fail("ADX and container sample rates disagree");
+            data = data.subspan(m.adx->header_bytes());
         }
+        AdxDecoder& adx = *m.adx;
+        std::array<s16, AdxDecoder::kFrames * 2> pcm;
+        while (!data.empty() && adx.position() < adx.length()) {
+            if (data.size() < AdxDecoder::kBytes) fail("incomplete ADX group at sample {}", adx.position());
+            const double time = static_cast<double>(adx.position()) / adx.rate();
+            const u32 frames = adx.decode(data.first<AdxDecoder::kBytes>(), pcm);
+            if (sink_) sink_->submit(pcm.data(), frames, adx.rate(), 2, time);
+            data = data.subspan(AdxDecoder::kBytes);
+        }
+        // Bytes beyond the header's sample count are end markers and sector padding.
+        audio_samples_ = adx.position();
+        {
+            std::lock_guard lock(mutex_);
+            audio_seconds_ = static_cast<double>(adx.position()) / adx.rate();
+        }
+        wake_consumer_.notify_all();
     };
     bool alive = true;
     while (alive) {
         { std::lock_guard lock(mutex_); if (stopping_) return; }
         const int rc = av_read_frame(m.format, m.packet);
-        if (rc == AVERROR_EOF) { if (m.io->error != AVERROR_EOF) check(m.io->error, "read movie"); break; }
+        if (m.read_context.failed) fail("read failed during movie playback");
+        if (rc == AVERROR_EOF) {
+            if (m.io->error != AVERROR_EOF) check(m.io->error, "read movie");
+            break;
+        }
         check(rc, "demux movie");
+        if (m.packet->flags & AV_PKT_FLAG_CORRUPT) fail("corrupt movie packet in stream {}", m.packet->stream_index);
         if (m.packet->stream_index == m.video_index) {
             const u8* data = m.packet->data;
             int size = m.packet->size;
@@ -384,15 +452,8 @@ void MovieDecoder::run() {
                 size -= used;
                 if (out_size > 0) alive = decode_video(out, out_size);
             }
-        } else if (m.audio && m.packet->stream_index == m.audio_index) {
-            if (m.audio->codec_id == AV_CODEC_ID_ADPCM_ADX && !m.adx_length) {
-                const u8* header = m.packet->data;
-                if (m.packet->size < 16 || header[0] != 0x80 || header[1] != 0)
-                    fail("missing ADX stream header");
-                m.adx_length = std::byteswap(load<u32>(header + 12));
-            }
-            check(avcodec_send_packet(m.audio, m.packet), "send movie audio");
-            drain_audio();
+        } else if (m.packet->stream_index == m.audio_index) {
+            decode_audio({m.packet->data, static_cast<size_t>(m.packet->size)});
         }
         av_packet_unref(m.packet);
     }
@@ -403,17 +464,13 @@ void MovieDecoder::run() {
         if (out_size > 0 && !decode_video(out, out_size)) return;
         check(avcodec_send_packet(m.video, nullptr), "flush movie video");
         if (!drain_video()) return;
-        if (m.audio) {
-            check(avcodec_send_packet(m.audio, nullptr), "flush movie audio");
-            drain_audio();
-            if (m.adx_length && m.audio_sent != *m.adx_length)
-                fail("ADX stream ended at sample {} of {}", m.audio_sent, *m.adx_length);
-        }
+        if (m.audio_index >= 0 && !m.adx) fail("missing ADX stream header");
+        if (m.adx && m.adx->position() != m.adx->length())
+            fail("ADX stream ended at sample {} of {}", m.adx->position(), m.adx->length());
     }
-
 }
 
-bool MovieDecoder::reach_frame(u64 index, VideoFrame* out) {
+bool MovieDecoder::reach_frame(u64 index, VideoFrame* out, bool wait) {
     std::unique_lock lock(mutex_);
     if (!thread_.joinable()) return false;
     for (;;) {
@@ -430,21 +487,22 @@ bool MovieDecoder::reach_frame(u64 index, VideoFrame* out) {
             return true;
         }
         if (finished_.load() && ready_.empty()) return false;
-        if (stopping_) return false;
+        if (stopping_ || !wait) return false;
         wake_consumer_.wait(lock);
     }
 }
 
-double MovieDecoder::audio_reached(double seconds) {
-    if (!impl_ || !impl_->audio) return seconds;
+double MovieDecoder::audio_reached(double seconds, bool wait) {
     std::unique_lock lock(mutex_);
+    if (!info_ready_) return 0;
+    if (!info_.audio_channels) return seconds;
     if (seconds > audio_wanted_) {
         audio_wanted_ = seconds;
         wake_worker_.notify_all(); // a worker waiting at `ahead_` goes on while the audio is short
     }
     // A stale worker_full_ (set before the consumer took a frame, or before the audio fell short) never counts: the
     // queue has room again then.
-    wake_consumer_.wait(lock, [&] {
+    if (wait) wake_consumer_.wait(lock, [&] {
         return audio_seconds_ >= seconds || finished_.load() || stopping_ || (worker_full_ && ready_.size() >= limit());
     });
     return audio_seconds_;

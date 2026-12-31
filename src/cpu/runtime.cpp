@@ -61,7 +61,11 @@ u32 function_containing(u32 pc) {
     const FunctionEntry* end = g_table + g_table_size;
     const FunctionEntry* it = std::upper_bound(g_table, end, pc,
                                                [](u32 a, const FunctionEntry& e) { return a < e.address; });
-    return it == g_table ? 0 : (it - 1)->address;
+    while (it != g_table) {
+        --it;
+        if (it->end) return pc < it->end ? it->address : 0;
+    }
+    return 0;
 }
 
 void stop_return_mismatch(u32 pc, u32 expected, u32 actual) {
@@ -148,7 +152,7 @@ void hw_store64(Context& c, u32 pc, u32 address, u64 value) {
 }
 
 void unbound_function(Context& c, u32 address, const char* name) {
-    GuestStop s(StopReason::UnboundFunction, address, address, 0, name);
+    GuestStop s(StopReason::UnboundFunction, 0, address, 0, name);
     s.function = address;
     s.caller = static_cast<u32>(c.gpr[31].lo);
     throw s;
@@ -161,7 +165,7 @@ u32 mfc0(Context& c, unsigned reg, u32 pc, u32 word) {
         if (g_count_handler) return g_count_handler(c);
         // No guest clock: count up on every read so that code waiting for it to advance finishes.
         c.cop0[reg] += 0x100;
-    } else if (reg != cop0reg::Status && reg != cop0reg::TagLo) {
+    } else if (reg != cop0reg::Status && reg != cop0reg::TagLo && reg != cop0reg::Wired) {
         stop(StopReason::UnsupportedInstruction, pc, word, reg, std::format("mfc0 register {} outside the kernel binding", reg));
     }
     return c.cop0[reg];
@@ -169,6 +173,13 @@ u32 mfc0(Context& c, unsigned reg, u32 pc, u32 word) {
 
 void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value, u32 word) {
     constexpr u32 kCoprocessorUsable = 0xF000'0000u;
+    // EE Core User's Manual, Wired. The SDK rebuilds the TLB on exit. The native
+    // map is fixed, but the six-bit boundary and Random reset still take effect.
+    if (reg == cop0reg::Wired && (value & 63) < 48) {
+        c.cop0[cop0reg::Wired] = value & 63;
+        c.cop0[cop0reg::Random] = 47;
+        return;
+    }
     if (reg == cop0reg::Status) {
         const u32 old = c.cop0[cop0reg::Status];
         if (((old ^ value) & ~kCoprocessorUsable) == 0) {

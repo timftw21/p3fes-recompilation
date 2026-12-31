@@ -757,7 +757,11 @@ void App::ee_main() {
                 (r.stop->reason == cpu::StopReason::Exit && r.stop->arg0 == 0))
                 stop_.user_quit = true;
             if (r.stop->pc) stop_.function = std::format("At guest address 0x{:08x}", r.stop->pc);
-            if (r.stop->caller) stop_.function += std::format(", called from 0x{:08x}", r.stop->caller);
+            else if (r.stop->function) stop_.function = std::format("In guest function 0x{:08x}", r.stop->function);
+            if (r.stop->caller) {
+                if (!stop_.function.empty()) stop_.function += ", ";
+                stop_.function += std::format("return address 0x{:08x}", r.stop->caller);
+            }
             try {
                 write_text(paths_.local / "reports" / "p3fes_stop.json",
                            cpu::stop_report_json(*r.stop, r.context ? &*r.context : nullptr));

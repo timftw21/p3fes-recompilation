@@ -1031,7 +1031,7 @@ void sofdec(Context& c) {
     natives::mwply_get_cur_frm(c);
     g_trace.counters[2] = rd32(kC + 0x24);
     g_trace.counters[6] = s.audio->mixer.stats().samples_pushed;
-    const auto& info = s.movie.players[0].decoder->info();
+    const auto& info = s.movie.players[0].current.decoder->info();
     g_trace.counters[7] = info.audio_rate | info.audio_channels << 24;
     args(c, ply);
     natives::mwply_destroy(c);
@@ -1080,11 +1080,15 @@ int graphics_selftest(const Paths& paths, JsonWriter& out) {
     out.begin_object().key("checks").begin_array();
     bool all = true;
     {
-        const u8 luma[] = {16, 235, 0, 81}, cb[] = {90}, cr[] = {240};
-        std::array<u8, 16> rgba;
-        media::yuv420_to_rgba(luma + 2, -2, cb, 1, cr, 1, 2, 2, rgba.data());
-        const std::array<u8, 16> expected{179, 0, 0, 128, 254, 0, 0, 128, 179, 0, 0, 128, 255, 179, 178, 128};
-        expect(rgba == expected, "movie conversion follows the IPU fixed-point stages and a bottom-up luma plane");
+        // Repeat each pair across an AVX2 group and a scalar tail, with bottom-up luma.
+        const u8 luma[] = {16, 235, 16, 235, 16, 235, 16, 235, 16, 235, 0, 81, 0, 81, 0, 81, 0, 81, 0, 81};
+        const u8 cb[] = {90, 90, 90, 90, 90}, cr[] = {240, 240, 240, 240, 240};
+        std::array<u8, 80> rgba;
+        media::yuv420_to_rgba(luma + 10, -10, cb, 5, cr, 5, 10, 2, rgba.data());
+        const u8 expected[] = {160, 0, 0, 128, 254, 0, 0, 128, 179, 0, 0, 128, 255, 178, 178, 128};
+        bool match = true;
+        for (size_t i = 0; i < rgba.size(); ++i) match &= rgba[i] == expected[(i / 40) * 8 + i % 8];
+        expect(match, "movie conversion keeps signed luma and truncates each IPU product toward zero");
     }
     {
         // The wide hash (common/fast_hash.h) against a scalar statement of it, at every length around its steps (32 bytes,

@@ -52,6 +52,7 @@ ProgramOutcome run_program(const EeImage& image, const cpu::FunctionEntry* table
         if (auto& stop = outcome.result.stop; stop && stop->reason == cpu::StopReason::UnknownIndirectTarget) {
             const u32 address = static_cast<u32>(stop->arg0);
             if (arena.accessible(address, 4)) std::memcpy(stop->target_bytes.emplace().data(), arena.host(address), 4);
+            else stop->target_unreadable = true;
         }
         // A diagnostic: P3FES_DUMP_ON_STOP="<hex address>:<hex bytes>;..." prints those guest bytes to stderr when the
         // run ends (the guest window is still mapped here).

@@ -64,7 +64,7 @@ documentation settles, as `fp_semantics.md` does for the float rules. Hand-writt
 | K-DXDY | `_GetGsDxDyOffset(mode, *dx, *dy, *dw, *dh)` writes four zeros: the virtual console has no board variation. | ps2sdk ("board-specific offsets") | UNVERIFIED |
 | K-OSD-LAYOUT | `GetOsdConfigParam(addr)` stores one word laid out as PS2SDK's `ConfigParam`: spdif bit 0, screen type bits 1-2 (0 is 4:3), video output bit 3, Japanese language bit 4, PS1 driver bits 5-12, version bits 13-15 (2), language bits 16-20 (1 is English), time zone offset bits 21-31. `SetOsdConfigParam` replaces it. The values come from the settings defaults. | [PS2SDK osd_config.h](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/osd_config.h) | documented |
 | K-MEMORY | `GetMemorySize` returns 0x02000000. | ps2tek (7Fh) | documented |
-| K-TLB | There is no TLB: the guest window is the console's map. `_InitTLB` and `_SetTLBEntry` return 0, are counted and change nothing. The game calls them only from its exit path. | **observed**; own choice | UNVERIFIED |
+| K-TLB | The fixed guest map survives SDK shutdown. The 32 MiB routine writes Wired (6) twice, first zero at `0x0050ce90`, then 31 at `0x0050cf68`. A defined six-bit index (0–47) updates Wired and resets the stored Random index to 47. `_InitTLB` and `_SetTLBEntry` are counted without remapping memory. Random replacement is outside the native interface. | [EE Core User’s Manual, pp. 64, 68](https://docs.alexrp.com/mips/ee.pdf#page=68) · [PS2SDK table setup](https://github.com/ps2dev/ps2sdk/blob/88b94d2e9f33ac94eaa78cff827dcd7b7502bb8c/ee/kernel/src/tlbfunc.c#L135-L177) | The translated CRT path from `0x0051f6a0` set 48 entries and passed 37 to KExit at `0x00502d84` in the services check. |
 | K-ALARM | libkernl's timer and alarm module is bound at its five public functions onto the virtual clock ("Alarms" below). | **observed** | documented by the code |
 
 ## Ending the run and the IOP frontier
@@ -168,22 +168,29 @@ release functions and a handler registrar) have no callers and are not translate
 
 ## VU control registers
 
-- **K-VU-CONTROL** The game's reset routine 0x004d6b10 reads and writes FBRST (28). The D/T enable bits survive a
-  readback; break and reset commands read back as zero; an all-ones write resets both units and reads back as zero on
-  the recorded console. Mixed enable/reset combinations for one unit are **unverified**. VPU_STAT (29) and the BC2
-  operating condition see an idle VU1, because drawing runs natively. TPC is read-only. Writing CMSAR1 still stops at
-  the attempted microprogram start.
-  [Sony VU User's Manual, sections 5.1.3 and 5.5.1](https://docs.alexrp.com/mips/ee_vu.pdf#page=201) · [Hardware control-register readback](https://github.com/unknownbrackets/ps2autotests/blob/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu/vu0_macro/transfer.expected)
+- **K-VU-CONTROL** The disc resets VU1 at `0x004d6b34`, then VU0 at `0x004d6b40`.
+  The bound display setup completes both resets. The path reset at `0x004f9080` affects VU1 alone.
+  FBRST (24 or 28) retains D/T enables under mask `0x0c0c`. Forced breaks latch VPU_STAT
+  (25 or 29) bits 3 and 11 until each unit is reset. Both units are idle for drawing.
+  On the measured SCPH-30001 an immediate read can still see enables written with reset.
+  Straight-line reads use the aligned pair containing the write and the next two pairs.
+  The saved thread and loop budget guard this short window. Stalls and cache misses can
+  shorten it on a PS2. Their timing is **unverified**. TPC (26 or 30) varies after reset on
+  hardware. The idle native model has no running microprogram and reads zero for both.
+  CMSAR (27 or 31) shares one 16-bit address. Writing 31 would launch VU1 and still stops.
+  See the [Sony VU User’s Manual](https://docs.alexrp.com/mips/ee_vu.pdf#page=201),
+  [227 control-register measurements](https://github.com/ooPo/project-emotion/blob/507df8e6cfcbb328970047b2caea01a4a98786fb/docs/hardware/vu-hardware.md#L177-L212)
+  and [ps2autotests readback](https://github.com/unknownbrackets/ps2autotests/blob/97469ffbed8631277b94e28d01dabd702aa97ef3/tests/cpu/vu0_macro/transfer.expected).
 
 ## COP0
 
 - **K-COP0-READ** The reached MFC0 forms read Status (12) and TagLo (28). Status comes from the running thread. The
   guest window is coherent with no dirty cache lines, so TagLo reads its reset value, zero. Count (9) reads the guest
-  clock when the kernel is installed. Other reads stop with the register, instruction and PC until their native
+  clock when the kernel is installed. Wired reads its stored index (K-TLB). Other reads stop with the register, instruction and PC until their native
   semantics are established.
 - **K-COP0-STATUS** `mtc0 Status` that changes only the coprocessor-usable bits (CU0 to CU3, bits 28-31) is stored:
   the game sets CU2 at 0x004e01d0 before it uses VU0's macro mode, which this recompilation never gates. A write that
-  changes any other bit (IE, EXL, ERL, KSU, EIE, the interrupt masks), and every other `mtc0`, stops with
+  changes any other Status bit, and any other `mtc0` outside K-TLB, stops with
   UnsupportedInstruction naming the register. Source: ps2tek ($12 COP0.Status); the stop for the rest **own choice**.
   UNVERIFIED.
 

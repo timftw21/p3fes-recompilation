@@ -238,7 +238,7 @@ void ps2rna_exec_server(Context&) {
     ++cri.exec_calls;
     const u64 now = s.kernel.now();
     // Samples arriving at this exchange cannot fill a gap in the preceding interval.
-    s.audio->advance(now);
+    s.advance_audio();
     if (s.options.live_audio) pull_unheard(s.audio->mixer.behind());
     for (RnaHandle& h : cri.handles) {
         if (!h.used) continue;

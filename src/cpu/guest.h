@@ -9,8 +9,8 @@
 //
 // Conventions: a GPR's low half is a u64 (a 32-bit result is sign-extended into it), a whole GPR or a
 // multimedia operand is a V128, and `pc` is the guest address of the instruction, a constant at every call
-// site, that a stop reports. Non-MMI instructions never touch a GPR's upper 64 bits (EE Core User's Manual,
-// general-purpose registers, as recalled; knowledge/fp_semantics.md rule F-INT-UPPER).
+// site, that a stop reports. Scalar writes preserve the upper 64 bits. LQ and QMFC2 transfer a full
+// quadword, as do full-width multimedia operations (knowledge/fp_semantics.md F-INT-UPPER).
 
 #include "cpu/context.h"
 #include "cpu/layout.h"

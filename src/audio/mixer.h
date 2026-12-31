@@ -187,14 +187,14 @@ public:
     //  - queue_pcm(slot, channels, rate, samples, frames): appends interleaved 16-bit PCM of 1 or 2 channels at rate Hz
     //  to a stream
     //    slot (the movie player's is kMovieSlot, the four slots from it are free for players). The first call, or a
-    //    change of rate or channels, sets the slot up at the mixer's current position: unity gain, a mono stream in the
+    //    change of rate or channels, sets the slot up at the supplied mixer sample (default now): unity gain, a mono stream in the
     //    centre, a stereo one with channel 0 on the left and channel 1 on the right. Resampling to 48 kHz is the
     //    mixer's. close_pcm ends the stream.
     void pull(float* out, u32 frames) { render(out, frames); }
-    void queue_pcm(u32 slot, u32 channels, u32 rate, const s16* interleaved, u32 frames);
-    void close_pcm(u32 slot);
+    void queue_pcm(u32 slot, u32 channels, u32 rate, const s16* interleaved, u32 frames, u64 at = UINT64_MAX);
+    void close_pcm(u32 slot, u64 at = UINT64_MAX);
     // The producer has queued everything: running dry from here is the stream's end, not an underrun.
-    void end_pcm(u32 slot);
+    void end_pcm(u32 slot, u64 at = UINT64_MAX);
 
     // Stream configuration and the synthesizer's commands, as posted commands at `at` (a sample count).
     static s32 cri_volume(s32 tenths_db);

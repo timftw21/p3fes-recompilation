@@ -13,8 +13,8 @@ namespace p3fes::cpu {
 // to the caller. A fault on a page of the guest window that is not mapped (the hardware registers, VU1's memory,
 // anything the arena leaves inaccessible) is reported as a GuestStop instead of crashing the process:
 // HardwareReached when the address is a hardware register, MemoryFault otherwise. The stop's address is the
-// guest address; its pc is the guest function whose code was running when the table registered with
-// set_function_table lets the host address be mapped to one, and zero otherwise. A fault in the guard page of
+// guest address. Its pc is unknown (zero). Its function is the owner of the registered entry
+// when host unwind data uniquely identifies one, and zero otherwise. A fault in the guard page of
 // a guest thread's host stack is a StackOverflow stop.
 //
 // Every place that starts guest code (the run command, each guest thread's first call) goes through here, on

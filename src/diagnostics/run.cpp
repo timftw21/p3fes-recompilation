@@ -80,11 +80,18 @@ int fault_selftest(JsonWriter& out) {
 
     check("an access to mapped memory is untouched", !run_probe(probe_ram));
 
+    const FunctionEntry probe_table[] = {{0x0020'0000, probe_hardware_load, 0x0020'0020}};
+    size_t prior_count = 0;
+    const auto* prior = function_table(prior_count);
+    set_function_table(probe_table, 1);
     const auto hardware = run_probe(probe_hardware_load);
+    set_function_table(prior, prior_count);
     const auto intc = ps2::hardware_register(0x1000'F000);
     check("a load from a hardware register page is a HardwareReached stop naming the register",
           hardware && intc && hardware->reason == StopReason::HardwareReached && hardware->arg0 == 0x1000'F000 &&
-              !(hardware->arg1 & 0x100) &&
+              !hardware->arg1 && !hardware->pc &&
+              (!hardware->function || hardware->function == 0x0020'0000) &&
+              stop_report_json(*hardware).contains("\"size\": null") &&
               std::string_view(hardware->text) == (intc->name.empty() ? intc->unit : intc->name),
           hardware ? std::string(stop_report_json(*hardware)) : "no stop");
 
@@ -881,7 +888,8 @@ int run_guest_program(const Paths& paths, const std::map<std::string, std::strin
             const ee::Analysis analysis(image);
             const auto named = identify_functions(analysis);
             if (where) describe_function(out, "function", analysis, named, where);
-            if (r.stop->caller) describe_function(out, "caller_function", analysis, named, r.stop->caller - 8);
+            if (r.stop->caller >= 8 && !(r.stop->caller & 3))
+                describe_function(out, "caller_function", analysis, named, r.stop->caller - 8);
         }
     }
     out.end_object();

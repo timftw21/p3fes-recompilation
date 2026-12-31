@@ -358,7 +358,7 @@ void FrameRate::begin(cpu::Context& c) {
     rate.millihz = fps;
     if (!fps) return;
     for (const MoviePlayer& movie : s.movie.players) {
-        if (movie.decoder && (movie.state == 1 || movie.state == 2)) {
+        if (movie.current.decoder && (movie.state == 1 || movie.state == 2)) {
             ++rate.movies_;
             rate.millihz = 0;
             return;

@@ -6,6 +6,7 @@
 #include "recompiler/ps2_tables.h"
 #include "system/guest_memory.h"
 #include "system/kernel.h"
+#include "system/services.h"
 
 namespace p3fes::system {
 
@@ -29,18 +30,6 @@ Kernel& kernel() {
     Kernel* k = running_kernel();
     if (!k) throw cpu::GuestStop(cpu::StopReason::KernelError, 0, 0, 0, "a native binding ran without a kernel");
     return *k;
-}
-
-u32 return_address(const Context& c) { return static_cast<u32>(c.gpr[31].lo); }
-
-// A SIF layer function reached: the run stops naming the RPC server and function number where they are known
-// (IopReached). The call site is the instruction before the return address' delay slot.
-[[noreturn]] void reach_iop(const Context& c, const char* name, u32 server, u32 function) {
-    const u32 caller = return_address(c);
-    cpu::GuestStop s(cpu::StopReason::IopReached, caller - 8, server, function, name);
-    s.caller = caller;
-    s.function = cpu::function_containing(caller - 8);
-    throw s;
 }
 
 } // namespace
@@ -88,12 +77,12 @@ void timer_usec_to_bus(Context& c) {
     set_result64(c, static_cast<u64>(static_cast<unsigned __int128>(usec) * kBusHz / 1'000'000));
 }
 
-void iop_sif_send_cmd(Context& c) { reach_iop(c, "sceSifSendCmd", 0xFFFF'FFFFu, 0xFFFF'FFFFu); }
+void iop_sif_send_cmd(Context& c) { stop_iop(c, "sceSifSendCmd", 0xFFFF'FFFFu, 0xFFFF'FFFFu); }
 // sceSifBindRpc(client, server id, mode)
-void iop_sif_bind_rpc(Context& c) { reach_iop(c, "sceSifBindRpc", arg32(c, 1), 0xFFFF'FFFFu); }
+void iop_sif_bind_rpc(Context& c) { stop_iop(c, "sceSifBindRpc", arg32(c, 1), 0xFFFF'FFFFu); }
 // sceSifCallRpc(client, function number, mode, ...): the server id is not in the client data until the bind
 // has returned, so it is unknown here (a bound sceSifBindRpc will record it).
-void iop_sif_call_rpc(Context& c) { reach_iop(c, "sceSifCallRpc", 0xFFFF'FFFFu, arg32(c, 1)); }
+void iop_sif_call_rpc(Context& c) { stop_iop(c, "sceSifCallRpc", 0xFFFF'FFFFu, arg32(c, 1)); }
 
 } // namespace natives
 

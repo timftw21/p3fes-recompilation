@@ -16,6 +16,7 @@
 #include "cpu/guest.h"
 #include "diagnostics/run.h"
 #include "install/disc.h"
+#include "media/movie.h"
 #include "system/guest_memory.h"
 #include "system/kernel.h"
 #include "system/natives.h"
@@ -1402,7 +1403,7 @@ void game_data_cases(const Paths& paths) {
     (void)paths;
 }
 
-// ---- A mini ADX decoder, to give PS2RNA real PCM ----
+// ---- Give PS2RNA real PCM using the same stereo ADX arithmetic as movies ----
 
 struct AdxStream {
     u32 rate = 0, channels = 0;
@@ -1411,32 +1412,19 @@ struct AdxStream {
 
 AdxStream decode_adx(const std::vector<u8>& f, u32 max_samples) {
     AdxStream out;
-    if (f.size() < 0x24 || f[0] != 0x80) return out;
-    const u32 header = (f[2] << 8 | f[3]) + 4;
-    out.channels = f[7];
-    out.rate = f[8] << 24 | f[9] << 16 | f[10] << 8 | f[11];
-    const u32 cutoff = f[16] << 8 | f[17];
-    const double a = std::numbers::sqrt2 - std::cos(2.0 * std::numbers::pi * cutoff / out.rate),
-                 b = std::numbers::sqrt2 - 1.0;
-    const double c = (a - std::sqrt((a + b) * (a - b))) / b;
-    const s32 coef0 = static_cast<s32>(std::floor(c * 8192.0)), coef1 = static_cast<s32>(std::floor(-c * c * 4096.0));
-    out.pcm.assign(out.channels, {});
-    std::vector<s32> h1(out.channels), h2(out.channels);
-    for (size_t at = header; at + 18 * out.channels <= f.size() && out.pcm[0].size() < max_samples;
-         at += 18 * out.channels) {
-        for (u32 ch = 0; ch < out.channels; ++ch) {
-            const u8* frame = &f[at + 18 * ch];
-            const s32 scale = (frame[0] << 8 | frame[1]) + 1;
-            for (u32 i = 0; i < 32; ++i) {
-                s32 nib = (i & 1) ? (frame[2 + i / 2] & 0xF) : (frame[2 + i / 2] >> 4);
-                if (nib >= 8) nib -= 16;
-                s32 s = nib * scale + ((coef0 * h1[ch]) >> 12) + ((coef1 * h2[ch]) >> 12);
-                s = std::clamp(s, -32768, 32767);
-                h2[ch] = h1[ch];
-                h1[ch] = s;
-                out.pcm[ch].push_back(static_cast<s16>(s));
-            }
+    media::AdxDecoder adx(f);
+    out.channels = 2;
+    out.rate = adx.rate();
+    out.pcm.resize(2);
+    auto data = std::span(f).subspan(adx.header_bytes());
+    std::array<s16, media::AdxDecoder::kFrames * 2> pcm;
+    while (data.size() >= media::AdxDecoder::kBytes && adx.position() < std::min(max_samples, adx.length())) {
+        const u32 count = adx.decode(data.first<media::AdxDecoder::kBytes>(), pcm);
+        for (u32 i = 0; i < count; ++i) {
+            out.pcm[0].push_back(pcm[2 * i]);
+            out.pcm[1].push_back(pcm[2 * i + 1]);
         }
+        data = data.subspan(media::AdxDecoder::kBytes);
     }
     return out;
 }
@@ -1698,7 +1686,9 @@ int audio_selftest(const Paths& paths, JsonWriter& out) {
                     const std::vector<u8> head = bgm.read_head(e, 0x40);
                     if (head.size() >= 0x14 && head[0] == 0x80 && head[7] == 2 &&
                         (head[8] << 24 | head[9] << 16 | head[10] << 8 | head[11]) == 24000) {
-                        const std::vector<u8> file = bgm.read_all(e);
+                        constexpr u32 groups = (24000 * 8) / media::AdxDecoder::kFrames;
+                        const u32 header = std::byteswap(load<u16>(head.data() + 2)) + 4;
+                        const auto file = bgm.read_head(e, header + groups * media::AdxDecoder::kBytes);
                         g_adx = decode_adx(file, 24000 * 8);
                         expect(
                             g_adx.channels == 2 && g_adx.pcm[0].size() >= 24000 * 8,

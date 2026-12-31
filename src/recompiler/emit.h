@@ -37,6 +37,7 @@ struct FormCount {
 struct GeneratedFunction {
     u32 address = 0;      // the entry address; the C++ function is f_<address>
     u32 container = 0;    // the guest function whose code this is (the same as `address` for a guest function)
+    u32 end = 0;          // exclusive bound of the owning function, zero on an extra entry
     u32 instructions = 0; // guest instructions in the body
     std::string text;
 };

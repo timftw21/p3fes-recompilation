@@ -37,6 +37,7 @@ recalled, own choice, owner-approved or UNVERIFIED).
 | `vu1_programs.md` | Shader selection for the 118 VU1 uploads, offline checks and comparisons with the reference machine (V-…) |
 | `audio_rules.md` | **hand-written:** the mixer, the sound kit's files, sequences and voices, PS2RNA's output (A-…; F-… for the kit's files) |
 | [`audio_accuracy_audit.md`](audio_accuracy_audit.md) | Audio audit at `c142d0d`, with [fixes and verification](audio_accuracy_audit.md#results-after-the-fixes) |
+| [`cpu_media_accuracy_audit.md`](cpu_media_accuracy_audit.md) | CPU and movie audit at `6148c1d`, with [corrections and measurements](cpu_media_accuracy_audit.md#results-after-the-fixes) |
 | `movies.md`, `memory_cards.md` | **hand-written:** the Sofdec player binding and movie draw; the host card model, .psu and raw images (M-…) |
 | `fp_semantics.md` | **hand-written:** R5900 and VU0 float, flag, integer and MMI results (F-…) |
 | `bench_scenarios.tsv` | **hand-written:** the benchmark's scenarios |
@@ -208,8 +209,8 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
 
 - **Generated code:** `recompile --stage all` translates every function and every extra entry point (an address
   inside a function that branches from other functions land on); run again, it rewrites none of its 141 files.
-  Nothing is unsupported. The forms that stop by design are `break` (166 sites), `eret` (1) and a COP0 write other than
-  K-COP0-STATUS's. MFSA and MTSA are implemented but unreached. `syscall` runs the native kernel and `bc0f`/`bc0t`
+  The forms that stop by design include `break` (166 sites), `eret` (1) and COP0 writes outside
+  K-COP0-STATUS and K-TLB. MFSA and MTSA are implemented but unreached. `syscall` runs the native kernel and `bc0f`/`bc0t`
   answer "idle" (G-FLOW).
 - **Control flow:** jump tables become `switch` statements; `jalr` and tail calls through pointers go through the
   sorted function table. An unknown target stops with `unknown_indirect_target`. Its report includes `target_bytes`
@@ -232,8 +233,9 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
   thread) leaves the thread's context as it found it (`src/cpu/runtime.h`; each guest thread has its own context). A
   native that replaces a guest function changes every register or declares what it changes (the `writes` column of
   `platform-bindings.tsv`); a call site reloads only what the original's translated code could write. A stop inside a
-  helper reports the registers as of the last write-back (`--promote off` gives the exact ones). A discarded load
-  still faults.
+  helper reports saved registers. Promoted locals can be newer. A Windows fault may identify only a
+  function. Unknown instruction addresses and access widths are null. A return address gives only a
+  possible caller. A discarded load still faults.
 - **Function discovery** (`src/recompiler/ee_analysis.cpp`): reachability from the entry point, call and jump targets,
   addresses built in code and words in data, each candidate judged by `plausible_function_start`. Missed code surfaces
   as `unknown_indirect_target` when first called; each such stop added a rule:
@@ -310,7 +312,7 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
   convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)) and report faults from the handler
   that raised them.
 - **Bindings** in `platform-bindings.tsv` are read by `recompile` and `boot --plan`. The 217 rows cover 59 kernel
-  calls and 158 guest functions (native 154, observe 39, empty 6, iop 11, unbound 7). A bound function becomes
+  calls and 158 guest functions (native 155, observe 39, empty 5, iop 11, unbound 7). A bound function becomes
   a thunk. An `observe` row keeps the function translated and runs a native first to record the call without changing registers.
   `boot --plan` finds no kernel call, IOP call, hardware access or RPC server left on the boot path.
 - **The boot sequence:** the entry function clears `.bss`, calls SetupThread (0x001001C8; stack 0x01F60000, size
@@ -341,9 +343,8 @@ Counts are the current census's (`census.json`); the rest is from step 1 (2026-1
   initialisation 0x0010cac0 with its bank loads) and the boot tasks (the memory-card check, the pad state machine, the
   DVD check's directory listing).
 - **The graphics initialisation:** 0x004d6b10 resets VU0, VIF0, VIF1 and the GIF (stores to 0x10003810, 0x10003c10 at
-  0x004d6b28, and 0x10003000) and is bound; `cfc2 $vi28` (VU0's FBRST) reads 0 and a write is accepted
-  (K-VU-CONTROL: no microprogram runs on VU0 or VU1); `mtc0 Status` that only changes the coprocessor-usable bits (CU2
-  at 0x004e01d0) is stored, any other COP0 write stops (K-COP0-STATUS). The display set-up and first present follow
+  0x004d6b28, and 0x10003000). The binding resets both units' visible control state (K-VU-CONTROL).
+  The runtime accepts the CU2 change at 0x004e01d0 and the SDK's Wired writes (K-COP0-STATUS, K-TLB). The display set-up and first present follow
   ("Graphics"). Before it the game's waiting loops make 23,704 `ChangeThreadPriority` and 43,939 `ReferThreadStatus`
   calls.
 - **Timer 0 is the game's time base: an exception to DESIGN.txt section 2, approved by the project owner on
@@ -416,7 +417,7 @@ Bound at the library functions the game calls (`iop_services.md`; rows in `platf
 - **What is bound:** the RenderWare driver's DMA queue (runner 0x004d4350, vertical blank handler 0x004d47f0, the
   reset 0x004d6b10), the game's scratchpad copy wrappers (0x00580f10, 0x00580fe8, 0x00581070), libdma (`sceDmaReset`,
   `sceDmaSend`, `sceDmaSendN`, `sceDmaRecvN`, `sceDmaSync`), libgraph (`sceGsPutDrawEnv`, `sceGsSyncPath` native,
-  `sceGsResetPath` empty, `sceGsSetStoreImage` observed and `sceGsExecStoreImage` native for read locks), the IPU reset 0x00500a20 empty.
+  `sceGsResetPath` resets VU1 control state, `sceGsSetStoreImage` observed and `sceGsExecStoreImage` native for read locks), the IPU reset 0x00500a20 empty.
 - **The RenderWare driver** (`renderware.tsv`): the device is at 0x0077f0f0 (gamma 1.0, `fpSystem` 0x004e2b70,
   `fpRenderStateSet` 0x004d6b90, `fpRenderStateGet` 0x004d78b0, Im2D and Im3D slots filled at run time); its 28
   standard functions are the table at 0x0077f010 in RenderWare 3's id order. The queue and packet buffer (0x004d4000 to
@@ -674,11 +675,10 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   triggers 23 times. The separate MIDI bank has 29 splits and 17 sequences with 59 notes. See
   [the bank and sequence formats](audio_rules.md#the-bank-and-sequence-files).
 - **Movies** (`movies.md`): Sofdec's player is bound at the ten mwPly functions the game calls (`mwply_*`,
-  `src/system/movie.cpp`), so CRI's decoder, the IPU and DMA channels 3 and 4 are never reached. FFmpeg 8.1.3 decodes
-  (`src/media/movie.cpp`: the mpeg demuxer over the disc image through the CVM volume, the MPEG video parser and
-  mpeg2video, since the demuxer gives no codec id (M-DEMUX), adpcm_adx, a worker twelve frames ahead); pictures reach the
-  game's work area as RGBA8 at the movie's rate on the virtual clock and the game's own draw (the upload 0x00191d70 and
-  an Im2D strip) shows them; audio reaches the movie slot as pictures are given (M-AUDIO). The first movie is
+  `src/system/movie.cpp`). FFmpeg 8.1.3 demuxes the disc stream and reconstructs MPEG pictures with
+  [PS2 rounding](movies.md). The worker decodes stereo ADX with CRI's predictor. Its pictures reach the
+  game's work area as RGBA8. The game's upload (0x00191d70) and Im2D strip display them.
+  The mixer starts at the first picture's scheduled time and prepares repeats in advance (M-AUDIO). The first movie is
   `VOL:P3CTOP2.SFD` (2,670 frames, 4,276,272 audio sample frames, 640 x 448, 29.97 fps), the title's
   `VOL:P3CTOP.SFD`. The start wrapper 0x001023f0 is observed for the full path (M-PATH); binding it empty in an
   experiment did not avoid the IPU, which the decoder initialises when the player is created, so a movie can be skipped
@@ -689,8 +689,18 @@ Rules in `vu1_programs.md` (V-…), `graphics_bindings.md` and `render_rules.md`
   status-only polling.
 - **UNVERIFIED** The [remaining audio questions](audio_accuracy_audit.md#what-still-needs-a-recording)
   include overload, the absolute timer phase and late echoes. Movie uncertainties
-  include M-CLOCK (100 ms preparation and late frames), M-PIXELS (rounding, chroma placement and alpha),
+  include M-CLOCK (100 ms preparation and late frames), motion prediction, final display,
   M-STATUS beyond what the game reads and M-FIT.
+
+## CPU and movie accuracy follow-up
+
+The [31 December 2026 measurements](cpu_media_accuracy_audit.md#results-after-the-fixes) cover all 42
+disc movies. Every decoded channel value matched the translated stereo routine. The picture path
+matched 768 PS2 color test pixels and 4,608 pixels from five compressed test slices. The SDK cleanup
+reached KExit with the supplied status after all 48 mapping calls. VU control reads, resets and forced
+breaks now follow the [measured cases](kernel_semantics.md#vu-control-registers). The game's own
+[fade settings](cpu_media_accuracy_audit.md#playback-and-decoder-status) explain the ten remaining
+title pictures. The time from a start request to visible playback still needs a console measurement.
 
 ## Play: window, input, settings and cards
 
@@ -1133,8 +1143,7 @@ highest 99th percentile and the slowest single frame. Times are in milliseconds.
   result and exception flags for the same two input bit patterns. Hot guest functions and the
   shared runtime get full release optimization. Timer deadlines stay sorted, and indirect calls
   cache only entries found in the verified table.
-- The movie converter processes eight pixels together, preserving the integer shifts on each
-  colour term. The half-rate reverb filter uses contiguous sample windows and packed integer
+- The movie converter processes eight pixels together, truncating each signed colour term toward zero. The half-rate reverb filter uses contiguous sample windows and packed integer
   products. An empty delay line needs only the correct phase until its first nonzero input.
 
 The tool self-test, `run --selftest all`, `cpu --model`, `cpu --unicorn` and `cpu --unicorn-functions`

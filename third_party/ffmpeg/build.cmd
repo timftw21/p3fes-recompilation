@@ -5,7 +5,7 @@ rem Input:  data\local\downloads\ffmpeg\ffmpeg-8.1.3.tar.xz   (https://ffmpeg.or
 rem Tools:  the msys2 shell and nasm that vcpkg caches (FFMPEG_MSYS2 and FFMPEG_NASM name their folders; the defaults are this machine's vcpkg), the MSVC environment and clang-cl,
 rem         lld-link, llvm-lib and llvm-nm from the LLVM that the project's own build uses.
 rem Output: data\local\ffmpeg\install\include and \lib (and build.log). Copying them into third_party\ffmpeg\include and \lib is the last step of this script.
-rem The extracted tree is untrusted data: nothing in it is run except its own configure and make, at 3 jobs. A fresh tree every time.
+rem A fresh source tree every time. Git applies our codec changes before configure and make (2 jobs).
 setlocal
 cd /d "%~dp0..\.." || exit /b 1
 set "ROOT=%CD%"
@@ -41,6 +41,8 @@ if not defined VCToolsInstallDir call :vs_environment || exit /b 1
 if exist "%WORK%\src" rmdir /s /q "%WORK%\src" || exit /b 1
 mkdir "%WORK%\src" || exit /b 1
 tar -xf "%TARBALL%" -C "%WORK%\src" --strip-components=1 || exit /b 1
+git apply --no-index --directory=data/local/ffmpeg/src "%~dp0ps2.patch" || exit /b 1
+copy /y "%~dp0ps2_idct.h" "%WORK%\src\libavcodec\ps2_idct.h" >nul || exit /b 1
 
 rem The msys2 tools first (sort, find and the like), then the compilers: lld-link, llvm-lib and clang-cl have no namesake there, and MSVC's link.exe is never named.
 set "MSYS2_PATH_TYPE=inherit"

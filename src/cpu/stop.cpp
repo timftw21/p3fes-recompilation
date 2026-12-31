@@ -1,6 +1,7 @@
 #include "cpu/stop.h"
 
 #include "common/json.h"
+#include "cpu/ps2float.h"
 #include "cpu/runtime.h"
 #include "recompiler/r5900.h"
 
@@ -103,6 +104,7 @@ std::string hex64(u64 v) { return std::format("0x{:016x}", v); }
 void access_fields(JsonWriter& j, const GuestStop& s) {
     j.field("address", hex32(s.arg0));
     if (s.arg1 & 0xFF) j.field("size", static_cast<u32>(s.arg1 & 0xFF));
+    else j.key("size").null();
     j.field("access", (s.arg1 & 0x100) ? "store" : "load");
 }
 
@@ -122,7 +124,9 @@ std::string stop_report_json(const GuestStop& s, const Context* context) {
     JsonWriter j;
     j.begin_object();
     j.field("reason", stop_reason_name(s.reason)).field("message", stop_reason_text(s.reason));
-    j.field("pc", hex32(s.pc));
+    if (s.pc) j.field("pc", hex32(s.pc));
+    else j.key("pc").null();
+    j.field("location", s.pc ? "instruction" : s.function ? "function_only" : "unknown");
     switch (s.reason) {
         case StopReason::AddressError:
         case StopReason::MemoryFault: access_fields(j, s); break;
@@ -138,6 +142,7 @@ std::string stop_report_json(const GuestStop& s, const Context* context) {
         case StopReason::UnknownIndirectTarget:
             j.field("target", hex32(s.arg0));
             if (s.target_bytes) j.field("target_bytes", hex(*s.target_bytes));
+            else j.field("target_bytes_status", s.target_unreadable ? "unreadable" : "not_captured");
             break;
         case StopReason::HardwareReached: access_fields(j, s); break;
         case StopReason::IopReached:
@@ -167,22 +172,46 @@ std::string stop_report_json(const GuestStop& s, const Context* context) {
         j.field(names_register ? "register" : "name", std::string_view(s.text));
     }
     if (s.function) j.field("function", hex32(s.function));
-    if (s.caller) j.field("caller", hex32(s.caller));
+    if (s.caller) {
+        j.field("caller", hex32(s.caller));
+        if (s.caller >= 8 && !(s.caller & 3)) j.field("possible_call_site", hex32(s.caller - 8));
+    }
     if (s.where != StopWhere::None) {
         j.field("thread", s.thread).field("running_in", where_name(s.where));
         if (s.where == StopWhere::InterruptHandler) j.field("handler_cause", s.detail);
     }
     if (context) {
         j.key("registers").begin_object();
-        j.field("note", "as of the last point where the stopping function wrote its registers back");
+        j.field("note", "Last saved context. Local values may be newer and unused flags may be omitted.");
         j.key("gpr").begin_object();
         for (unsigned i = 0; i < 32; ++i) j.field(ee::gpr_name(i), hex64(context->gpr[i].lo));
+        j.end_object();
+        j.key("gpr_upper").begin_object();
+        for (unsigned i = 0; i < 32; ++i) j.field(ee::gpr_name(i), hex64(context->gpr[i].hi));
         j.end_object();
         j.field("hi", hex64(context->hi.lo)).field("lo", hex64(context->lo.lo));
         j.field("hi1", hex64(context->hi.hi)).field("lo1", hex64(context->lo.hi));
         j.field("sa", context->sa).field("fcr31", hex32(context->fcr31));
+        j.field("cfc1_31_from_saved_flags", hex32(fpu::cfc1(31, context->fcr31)));
+        const auto words = [&](const auto& values) {
+            j.begin_array();
+            for (const auto v : values) j.value(hex32(v));
+            j.end_array();
+        };
+        j.key("cop0"); words(context->cop0);
+        j.key("fpr"); words(context->fpr);
+        j.field("fpu_acc", hex32(context->fpu_acc)).field("fpu_acc_overflow", context->fpu_acc_overflow != 0);
+        j.key("vf").begin_array();
+        for (const auto& lanes : context->vf) words(lanes);
+        j.end_array();
+        j.key("vi"); words(context->vi);
+        j.key("vu_acc"); words(context->vu_acc);
+        j.field("vu_acc_overflow_mask", hex32(context->vu_acc_overflow));
+        j.field("vu_q", hex32(context->vu_q)).field("vu_i", hex32(context->vu_i)).field("vu_r", hex32(context->vu_r));
+        j.field("vu_mac", hex32(context->vu_mac)).field("vu_status", hex32(context->vu_status));
+        j.field("vu_clip", hex32(context->vu_clip)).field("vu_cmsar0", hex32(context->vu_cmsar0));
         j.end_object();
-    }
+    } else j.key("registers").null();
     j.end_object();
     return j.text();
 }

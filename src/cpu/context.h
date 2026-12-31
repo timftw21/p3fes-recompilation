@@ -13,8 +13,8 @@ namespace p3fes::cpu {
 // One 128-bit value as Clang vector extension code sees it (MMI instructions, LQ and SQ).
 using V128 = u64 __attribute__((vector_size(16)));
 
-// A 128-bit general-purpose register. Non-MMI instructions read and write only `lo` and leave `hi`
-// unchanged.
+// Scalar writes preserve the upper half. Quadword loads, QMFC2 and full-width MMI
+// results replace both halves.
 struct alignas(16) Gpr {
     u64 lo;
     u64 hi;

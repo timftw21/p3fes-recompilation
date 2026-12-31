@@ -9,8 +9,18 @@ namespace p3fes::cpu::vu0 {
 
 namespace {
 
-// The debug enables apply to both units across guest thread switches. Only the EE thread accesses them.
-u16 fbrst = 0;
+// Shared across EE threads. The measured reset delay is in aligned pairs of
+// instructions. Model the straight-line, warm-cache case (K-VU-CONTROL).
+struct Control {
+    u32 enables = 0, breaks = 0;
+    u32 clearing = 0, reset_pc = 0, thread = 0;
+    s32 budget = 0;
+} control;
+
+void reset_flags(Context& c) {
+    c.vu_mac = c.vu_status = c.vu_clip = 0;
+    c.vu_acc_overflow = 0;
+}
 
 // MAC flag bits of lane i (x = 0 ... w = 3): the x lane takes the high bit of each nibble.
 constexpr u32 zero_bit(int i) { return 0x8u >> i; }
@@ -543,20 +553,37 @@ void vdiv(Context& c, u32 fs, u32 ft) { c.vu_q = vdiv_flags(c, fs, ft); }
 void vsqrt(Context& c, u32 ft) { c.vu_q = vsqrt_flags(c, ft); }
 void vrsqrt(Context& c, u32 fs, u32 ft) { c.vu_q = vrsqrt_flags(c, fs, ft); }
 
-void reset_control() { fbrst = 0; }
+void reset_control() { control = {}; }
+
+void reset_units(Context& c, bool include_vu0) {
+    // A native reset has completed when the library call returns.
+    control.clearing = 0;
+    control.enables &= 0xC;
+    control.breaks &= 0x8;
+    if (include_vu0) {
+        reset_control();
+        reset_flags(c);
+    }
+}
 
 u32 cfc2(const Context& c, unsigned reg, u32 pc) {
     switch (reg) {
         case 16: return c.vu_status;
         case 17: return c.vu_mac;
         case 18: return c.vu_clip;
+        case 19: return fpu::fcr31::kRevision;
         case 20: return c.vu_r;
         case 21: return c.vu_i;
         case 22: return c.vu_q;
-        case 27: return c.vu_cmsar0;
-        case 26: return 0;  // no microprogram has advanced TPC
-        case 28: return fbrst;
-        case 29: return 0;  // VPU_STAT: neither unit runs a microprogram
+        case 23: return 0;
+        case 24: case 28:
+            if (control.clearing && (control.thread != c.thread_id || control.budget != c.budget ||
+                                     pc <= control.reset_pc || (pc >> 3) - (control.reset_pc >> 3) >= 3))
+                control.clearing = 0;
+            return control.enables | control.clearing;
+        case 25: case 29: return control.breaks;
+        case 26: case 30: return 0; // no microprogram advances TPC here
+        case 27: case 31: return c.vu_cmsar0;
         default:
             if (reg < 16) return c.vi[reg];
             stop(StopReason::UnsupportedInstruction, pc, 0, reg, "cfc2");
@@ -566,23 +593,27 @@ u32 cfc2(const Context& c, unsigned reg, u32 pc) {
 void ctc2(Context& c, unsigned reg, u32 value, u32 pc) {
     switch (reg) {
         case 16: c.vu_status = (c.vu_status & 0x3F) | (value & 0xFC0); break;
-        case 17: break;  // MAC is read-only.
+        case 17: case 19: case 23: break;  // read-only
         case 18: c.vu_clip = value & 0xFF'FFFF; break;
         case 20: c.vu_r = value & 0x7F'FFFF; break;
         case 21: c.vu_i = value; break;
         case 22: c.vu_q = value; break;
         case 27: c.vu_cmsar0 = value & 0xFFFF; break;
-        case 26: case 29: break;  // TPC and VPU_STAT are read-only.
-        case 28:
-            // Break and reset are commands. Only the D/T enables read back; a reset clears its unit.
-            // FBRST is shared, so restoring a partial frame's Context cannot undo this write.
+        case 25: case 26: case 29: case 30: break;  // VPU_STAT and TPC
+        case 24: case 28: {
             require_full_tick(pc);
-            if (value & 0x2) {
-                c.vu_mac = c.vu_status = c.vu_clip = 0;
-                c.vu_acc_overflow = 0;
-            }
-            fbrst = ((value & 0x2) ? 0 : value & 0xC) | ((value & 0x200) ? 0 : value & 0xC00);
+            // In each byte, bit 0 requests a break, bit 1 resets that unit and
+            // bits 2 and 3 are the debug enables. Reset wins over a break.
+            const u32 reset = ((value & 2) ? 0xC : 0) | ((value & 0x200) ? 0xC00 : 0);
+            if (value & 2) reset_flags(c);
+            control.breaks = (control.breaks | ((value & 0x101) << 3)) & ~reset;
+            control.enables = value & 0xC0C & ~reset;
+            control.clearing = value & reset;
+            control.reset_pc = pc;
+            control.thread = c.thread_id;
+            control.budget = c.budget;
             break;
+        }
         default:
             if (reg == 0) break;  // VI0 reads as zero
             if (reg < 16) {

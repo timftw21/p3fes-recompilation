@@ -13,7 +13,12 @@ namespace p3fes::cpu {
 // body that some branch or call reaches).
 struct FunctionEntry {
     u32 address;
+    u32 end; // exclusive owner bound, zero for an extra entry inside the preceding function
     GuestFn function;
+
+    constexpr FunctionEntry() = default;
+    constexpr FunctionEntry(u32 start, GuestFn fn, u32 limit) : address(start), end(limit), function(fn) {}
+    constexpr FunctionEntry(u32 start, GuestFn fn) : FunctionEntry(start, fn, start + 4) {}
 };
 
 // The table is sorted by address. It is registered once before guest code runs (the generated library holds
@@ -22,8 +27,7 @@ void set_function_table(const FunctionEntry* entries, size_t count);
 const FunctionEntry* function_table(size_t& count);
 // Look up a verified target on the EE thread, using binary search on a cache miss.
 P3FES_API GuestFn lookup_function(u32 address);
-// The start of the function or extra entry at or below `pc` (0 when the table is empty or `pc` is below it): the
-// guest function whose code contains `pc`, for stop reports.
+// The owning guest function for stop reports, or zero outside any recorded range.
 u32 function_containing(u32 pc);
 
 // Called with every indirect call or jump's target when a run asks for the census of them (run --trace-calls): the
@@ -33,7 +37,8 @@ extern P3FES_API CallTraceHandler g_call_trace;
 void set_call_trace(CallTraceHandler handler);
 
 // Optional EE-thread hooks for the task scheduler and writes made during a partial time step or a timing audit.
-// A partial step can change guest memory temporarily, but cannot issue a kernel call or an external request.
+// Partial steps allow temporary writes, draw operations and constant-return kernel bindings.
+// The bindings guard effects that require a complete tick (kernel.cpp, graphics.cpp, emit_function.cpp).
 extern P3FES_API GuestFn g_frame_hook;
 // One notification before each write. Partial stores report just the selected bytes.
 // value holds the little-endian data for up to four bytes, or zero for wider writes.
@@ -91,7 +96,7 @@ P3FES_API void syscall(Context& c, u32 pc);
 [[noreturn]] __attribute__((cold, noinline)) P3FES_API void hardware_access(u32 pc, u32 address, u32 size, bool store);
 
 // A word load or store the analysis proved is an EE timer register (T0-T3 at 0x10000000 + 0x800 * n: COUNT +0,
-// MODE +0x10, COMP +0x20, HOLD +0x30; the kseg mirrors too). The kernel binding reads the guest clock for a
+// MODE +0x10, COMP +0x20, HOLD +0x30 on T0 and T1 only, including kseg mirrors). The kernel binding reads the guest clock for a
 // counter and records the writes (system/timers.cpp); without one, or for what it does not model, the access is a
 // HardwareReached stop naming the register.
 using TimerLoadHandler = u32 (*)(Context& c, u32 pc, u32 address);
@@ -122,9 +127,8 @@ P3FES_API void hw_store64(Context& c, u32 pc, u32 address, u64 value);
 using CountHandler = u32 (*)(Context& c);
 void set_count_handler(CountHandler handler);
 P3FES_API u32 mfc0(Context& c, unsigned reg, u32 pc = 0, u32 word = 0);
-// MTC0: a write that only changes the coprocessor-usable bits of Status (CU0-CU3, bits 28-31: the game enables VU0's
-// macro mode that way) is stored; any other change to Status, and every other COP0 register, is the kernel's and stops
-// the run (UnsupportedInstruction naming the register). knowledge/kernel_semantics.md K-COP0-STATUS.
+// MTC0 accepts Wired during SDK TLB setup and changes to CU0-CU3 in Status (the game enables
+// VU0's macro mode). Other changes stop the run. See kernel_semantics.md K-TLB and K-COP0-STATUS.
 P3FES_API void mtc0_write(Context& c, u32 pc, unsigned reg, u32 value, u32 word = 0);
 
 // BC0 tests CPCOND0. The graphics service supplies it while a game is running.

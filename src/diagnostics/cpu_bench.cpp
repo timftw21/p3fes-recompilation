@@ -365,8 +365,10 @@ u64 run_signatures(const Paths& paths, const CpuOptions& options, JsonWriter& ou
         try {
             run_guest(c, driver);
         } catch (const GuestStop& stop) {
-            status = std::format("{} at 0x{:08x} ({:#x}, {:#x})", stop_reason_name(stop.reason), stop.pc, stop.arg0,
-                                 stop.arg1);
+            status = stop_reason_name(stop.reason);
+            if (stop.pc) status += std::format(" at 0x{:08x}", stop.pc);
+            else if (stop.function) status += std::format(" in function 0x{:08x}", stop.function);
+            status += std::format(" ({:#x}, {:#x})", stop.arg0, stop.arg1);
             if (stop.reason == StopReason::TimeLimit) status = stop_requested() ? "host_time_limit" : "loop_limit";
             if (stop.reason == StopReason::StackOverflow) status = "stack_overflow", _resetstkoflw();
         }
