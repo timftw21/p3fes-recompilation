@@ -504,6 +504,11 @@ at gp − 0x4a64 against the floor minimum from 0x001d76e0. For 2F that minimum 
 The scheduler called for replacements at 12581 and 13992 before control returned.
 
 The date jumped at 5098 during the transition and the HELP arrow shifted at 5354.
+The Dark Hour fade also left two uncovered strips at the entrance. At tick 5099
+the left seam at x = 107 ran the full height of the picture. Scaling the fade
+from its centre covers both edges from the first frame. All 114 sampled 4:3
+frames matched the previous build byte for byte.
+
 At 11011 a passing HP bar pulled the party 107 columns left. At 11014 the bar and
 damage digits moved to the right with the party. After the fix, the party stays
 right and the bar and digits share the projected X (458.4 at 11011, 477.8 at 11014).

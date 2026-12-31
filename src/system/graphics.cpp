@@ -1627,7 +1627,7 @@ void rw_im2d_render_primitive(Context& c) {
         return;
     }
     // The sprite helpers serve many widgets. The active task set by 0x00193ec0 identifies
-    // the menu drawing them (G-WIDE).
+    // which part of the game is drawing them (G-WIDE).
     const u32 task = rd32(kGp - 0x4C68);
     if (!task) return;
     const u32 function = rd32(task + 0x34);
@@ -1653,6 +1653,10 @@ void rw_im2d_render_primitive(Context& c) {
     } else if (function == 0x0018'3410 || function == 0x0018'7BE0) {
         // Date and loading indicator, even when a transition passes over them.
         draw.b = u32(graphics::DrawSpace::Right);
+    } else if (function == 0x0019'8F90 && sender == 0x0011'40D0) {
+        // The Dark Hour transition expands a square from the display width (0x001081c0).
+        // Scale the whole fade about the centre, including its first frame.
+        draw.b = u32(graphics::DrawSpace::Backdrop);
     } else if (function == 0x001D'CB60 || function == 0x0040'12C0 || sender == 0x0034'EAE0 || sender == 0x0032'82E0) {
         // Particle billboards also project a world point before adding their corners.
         draw.b = u32(graphics::DrawSpace::Projected);

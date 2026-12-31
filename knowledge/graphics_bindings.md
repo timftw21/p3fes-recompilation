@@ -561,6 +561,13 @@ palette +8, width +0xc, height +0x10, depth +0x14, type +0x20, format byte
   - The movie manager 0x0010a860 issues a four-vertex strip through the
     primitive slot (return address 0x0010b75c). Identifying it at the draw
     also covers repeated pictures and aspect changes between uploads (M-DRAW).
+  - The Dark Hour fade runs under task 0x00198f90. Its transition dispatcher
+    0x00107060 calls 0x00107b20, which expands a square about (320, 224)
+    from a base side of 640 and calls 0x001140d0 at 0x001081c0. The first
+    square at the Tartarus entrance was 765 pixels wide. Centring clipped
+    every frame to 640 pixels, and removing the clip alone would still
+    leave the first square short of 854. Use the uniform backdrop scale for
+    this task's textured square. The date and portraits have separate tasks.
   - Four-vertex Im2D strips often share the same sprite helper 0x001127d0.
     The dispatcher stores the active task at gp − 0x4c68 at 0x00193f94,
     loads its function from task + 0x34 at 0x00194040 and calls it at
