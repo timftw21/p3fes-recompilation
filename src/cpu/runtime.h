@@ -44,6 +44,10 @@ extern P3FES_API GuestFn g_frame_hook;
 // value holds the little-endian data for up to four bytes, or zero for wider writes.
 using StoreHook = void (*)(u32 address, u32 bytes, u32 pc, u32 value);
 extern P3FES_API StoreHook g_store_hook;
+// Only the display journal can omit repeat notifications. A timing audit
+// keeps this null and observes every write, including writes to the same block.
+inline constexpr u32 kJournalBlock = 256;
+extern P3FES_API const u32* g_saved_blocks;
 extern P3FES_API float g_frame_fraction; // zero outside a partial step
 struct FullTickRequired { u32 pc; };
 [[noreturn]] P3FES_API void full_tick_required(u32 pc);

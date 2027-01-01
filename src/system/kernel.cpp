@@ -810,9 +810,9 @@ void Kernel::on_safe_point(cpu::Context& c, u32 pc) {
 }
 
 bool Kernel::on_syscall(cpu::Context& c, s32 number, u32 pc) {
-    // Menu draw callbacks reach FlushCache and the disconnected debug TTY. These bindings
-    // only return constants. A display step cannot advance the kernel clock or its counters.
-    if (cpu::g_frame_fraction && number != 100 && number != -104 && number != 124)
+    // GetThreadId and EndOfHeap only query the current thread and heap. Like FlushCache
+    // and the disconnected debug TTY they need no clock, counters or scheduling.
+    if (cpu::g_frame_fraction && number != 47 && number != 62 && number != 100 && number != -104 && number != 124)
         cpu::require_full_tick(pc);
     const CallEntry* call = find_call(number);
     if (!call) return false;

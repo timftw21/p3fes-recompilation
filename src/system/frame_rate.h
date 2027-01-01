@@ -35,6 +35,23 @@ public:
     };
     std::array<Portrait, 3> portraits{};
 
+    // These layers draw before their controllers. Remember just the inputs
+    // used by the last committed draw, never geometry or a rendered image.
+    struct MenuSprite {
+        u32 caller, address, bank, index;
+        float x, y;
+        u8 fade;
+    };
+    std::array<MenuSprite, 512> sprites;
+    u32 sprite_count = 0;
+    u64 sprite_tick = 0;
+    struct StatusFade {
+        u64 tick;
+        u32 task;
+        float start;
+    };
+    std::array<StatusFade, 2> status_fades{};
+
 private:
     static void begin(cpu::Context& c);
     bool draw_step(const cpu::Context& c, float fraction);

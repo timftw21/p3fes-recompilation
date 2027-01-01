@@ -91,11 +91,13 @@ Each step uses elapsed time from the start of this tick. The game runs movement,
 callbacks again and submits a fresh draw list. It has no future frame to blend with. A journal saves
 the first write to each touched block of guest memory. After issuing the draws it restores those
 blocks, so only the full tick can advance a timer or commit a collision, sound or other game event.
+An aligned EE store fits in one 256-byte journal block. For main RAM the generated store
+checks the saved block index before calling the journal again. Aliases, unaligned copies and
+native writes still use the range check. A committed tick's write audit sees every store.
 The scratchpad copies made by RenderWare use the same journal. The saved 4:3 camera settings
 also roll back with the guest camera on each display step, including steps that stop early.
-A call that needs an external side
-effect defers to the full tick. The show-raster callback 0x00199140 and its queue run on the
-original schedule. Extra frames show the back buffer directly.
+A call that needs an external side effect defers to the full tick. The show-raster callback
+0x00199140 and its queue run on the original schedule. Extra frames show the back buffer directly.
 
 There are two scheduler cases to check on menu transitions. A callback can remove its own
 task. When the runner returns zero, 0x00194148 walks back from the saved predecessor
@@ -159,6 +161,12 @@ whole sequence.
   that call. The stored clock still advances once. Otherwise the pose can hold through every
   extra frame of a run-to-idle transition. The second layer at 0x00314d30 reads the step at 0x00314d74,
   0x00314d98 and 0x00314e44. The translator scales these increments before evaluating the pose.
+- **Head tracking** can outlast a speaking animation. A non-looping clip stops at 0x00313144.
+  On the next tick the script can start an idle clip before drawing. Display steps skip that
+  script, so 0x003134d8 rebuilt the stopped pose without the character's turn toward the player.
+  When the tracking flags at clip +0x4c match the test at 0x0031385c, use the same pose
+  calculation as 0x00313878. Scale the rotation blend at 0x00312338 by the elapsed fraction.
+  The clip stays stopped until the script runs.
 - **Character shadows** draw before the visible character. The shadow camera temporarily sets
   model flag 4 at 0x0019c9a8 and 0x0019cfa4. The test at 0x00317a50 then skips the update at
   0x00317730 and draws the previous pose. On a display step, evaluate the pose on the first
@@ -189,8 +197,9 @@ whole sequence.
   (0x003bccb0). Scale the travel distance at +0x58 for both the arrival test and the
   normalized XYZ step. Timed moves and turns use the ages at +0x5c and +0x84 before
   their linear or eased curves. A path uses the distance at +0x5c and step at +0x58
-  before 0x003bc220 evaluates position and tangent. Stop after 0x003ba054, before
-  animation commands, effect queues and audio. The event script runs on the full tick.
+  before 0x003bc220 evaluates position and tangent. After 0x003ba054 skip forward
+  to the active effect updates at 0x003ba69c. Animation commands, audio and the
+  event script run on the full tick.
 - **Dialogue** runs the window and advance indicator parts of 0x003a8440 on display
   steps. Skip the input and command calls at 0x003a8474 and 0x003a8480. The panel
   clocks drive slide distance, background opacity and fades. The cursor has a five-step
@@ -253,6 +262,22 @@ whole sequence.
   Add the elapsed fraction when each interval's age becomes a float. The
   staggered slides, fades, text and diagonal wipe use the same time. Input,
   rewards and the change of state stay on committed ticks.
+- **Level-up panels** outlive the results slide. The same controller runs three visual updates
+  after that slide. Run 0x00263170, 0x00275bc0 and 0x002770f0 in that order on display steps.
+  The first scrolls the background using +0x3960. The other two drive the independent fades at
+  +0x610, +0x373c and +0x3744 and the repeating ten-tick highlight at +0x3740.
+  Use each interval's fractional age, including the last step before the upper bound.
+- **Shuffle Time** updates the foreground at 0x0025b690 and 0x0025a130 and the
+  backdrop at 0x002392d0. Its two draw tasks consume those layouts. Sample the
+  staggered reveals, scrolling tiles and particle ages there. The 60- and 180-tick
+  clocks wrap to zero. The active keyframes advance by 0x10000 at 0x0024dbe8.
+  Scale that step before evaluating their positions and rotations at 0x0024dc10.
+  In 0x00253a40 advance just the orbit clock and the pose loop at 0x00254824.
+  Card selection and the camera change stay on full ticks. The selected card
+  also has a separate effect. The controller checks bit 0x800 at 0x001f6034
+  and 0x001f9064. While it is set, run 0x001f9c60 before the layout to queue
+  that effect for layer 7 at 0x001f9d48. The particles queued by the pose
+  loop go to layer 5 and cannot supply the missing draw in 0x00321eb0.
 - **Battle effects** use the native particle bridge's cluster data. The PS2 instancer
   0x004861b0 runs on committed ticks. Display steps can return its success value
   directly because the renderer never consumes its second copy of the vertices.
@@ -262,6 +287,32 @@ whole sequence.
   same triangle at the elapsed time, including the zero at rollover. On menu entry and exit,
   the two tasks at priority 7381 need the date position (0x001832c0) before the draw
   (0x00183410). Run the position task once, with the slide age at 0x00183398.
+  The day label has its own opacity counter at +0x28. It can advance by one or
+  twenty, retreat by six or hold at the limit. At 0x00184430 use the journal's
+  starting age and the clamped end age in the numerator, before dividing by 60.
+- **Date changes and prompts** have separate clocks. The page turn at 0x00184f00 counts
+  down from 30, then swings six degrees per tick. Time of day at 0x00186190 uses nine
+  degrees per tick on entry and eighteen on exit. The Dark Hour fade stops at 20. Condition
+  help at 0x001871a0 fades for ten ticks at each end. The loading icon rotates ten degrees
+  per tick. For the slow field prompt at 0x001dcb60, halve the original age at +0x220
+  before placing the four corners. The integer shift otherwise loses every odd step.
+- **Name entry** updates the retained X and Y in 0x0045b190. Sample the distance from
+  the old position to the new one, including the final snap. The delayed controls in
+  0x0045b4e0 use the age after subtracting the delay. Key presses stay on full ticks.
+- **Social Link cards** share a control block at task data +0x94. The controller at
+  0x003a0e90 also starts audio and scripts. Use its dispatch table at 0x007bb0c0 and
+  delay test at 0x003983a0 to sample the active opacity, tint and turn before the draw
+  at 0x003a0220. The secondary turn advances 90 degrees in 55 steps at 0x003a01ec.
+  Truncate the signed change in opacity before adding it. Rounding the sum down
+  made Im2D spend a whole opacity step on the first sample of every fade-out tick.
+- **Field and battle effects** use the EPL update calls at 0x003ba6dc, 0x003ba728
+  and 0x003ba760 between scene cues and script events. Sample the color and scalar
+  curves in 0x0032a120 and 0x0032a540. Scale both displacement vectors at 0x0032b7f8
+  and 0x0032b854. For orbiting particles use the retained position and the new
+  position at 0x0032cc7c. Rotation, size and fade in 0x0033c1a0 change before the
+  quad is built. The encounter and battle fades read their own ages at 0x002fede4 and
+  0x0035155c. After the model update in 0x0031f5c0, only the full tick advances
+  the two sound timers. The call at 0x0031f614 can stop an ADX stream.
 - **Minimap** uses 0x00429ef0 and 0x00429fe0 to project the player's position onto the
   map. The alternative path starts at 0x0042a0d0. At 0x00429504 and 0x00429508 the game
   passes the result to the tile draw task. Projection of each symbol repeats the same
@@ -277,6 +328,8 @@ whole sequence.
   and scale the 255 × age numerator before division. Leave the task lifetime alone.
 - **Menu backgrounds** repeat across the screen. Both tiles need the same time, including
   the scrolling strips in Skill, Item, Persona, Equip, Status, Social Link and System.
+  Party status also scrolls two background copies at 0x00161c8c or 0x001674d4
+  and a separate vertical strip at 0x001630b4 once its panel finishes sliding.
   The RenderWare Maestro step enters 0x004b5000 through 0x001119c0 and 0x00111a00.
   The game's independent cross-fade at 0x00111d50 uses the menu controller's age.
   The Maestro draws at priority 6333, before the controller at 6335. Run the active
@@ -301,6 +354,10 @@ whole sequence.
 
 Menu sound cues at 0x0010a4e0 play only on the committed tick. FlushCache and the
 disconnected debug terminal can return their constant results during a display step.
+GetThreadId and EndOfHeap only read state. The heap lock at 0x0053f8b8 can take its
+nested path during display steps because the EE thread cannot yield there. The journal
+restores the lock count. Raster destruction at 0x004dd2e0 clears the active texture
+binding for that draw, leaving the native texture and palette alive until the committed free.
 The 2D begin callback pumps a sprite file queue at 0x00198abc. Run that queue and the
 menu loaders 0x00119aa0 and 0x0011b0b0 on the committed tick. In the Maestro task
 0x00111610 only state 4 draws. States 0 to 3 prepare resources or wait for activation.
@@ -336,6 +393,14 @@ ticks 5759–5763 moved 3 or 4 pixels per sample. For character travel, use
 `--fps 120 --fps-from 6965`. Between 6976 and 7075 the moving actor advanced
 1.4984 to 1.4986 world units on each of 395 successive steps. Check the model root
 at +0x30 because the bone hash also changes while standing still.
+
+For Mitsuru at the Tartarus entrance, follow the [4/23 replay](README.md#thebel-2f-in-widescreen)
+through tick 5390 at 4:3. Set the left stick to 103,3 at 5520, centre it at 5536 and press
+Cross for two ticks at 5544. Wait at the first prompt in `npc_mitsuru`. With
+`--fps 144 --fps-from 5534`, her speaking clip (3) stopped at 5603 and her idle clip (0)
+started at 5604. Across ticks 5604–5605 the largest change between displayed poses at
+bone 48 of her face went from about 15° to 0.015°. The full-tick draws and mixed audio
+matched the earlier build through tick 5750.
 
 To reach Thebel 2F with the scratch card above, use the first eight lines of
 `tartarus_walk.txt` through the press at 2650. Follow this path around the base of the
@@ -538,3 +603,172 @@ instancing on display steps and the mesh cache no longer clears en masse.
 Mean draw counts were 544.6 and 544.9. Mean GPU times were 2.29 and 2.25 ms. Both
 captures issued every scheduled sample during the attack. These are unpaced timings,
 including the work of committed ticks. They do not guarantee a fixed live refresh rate.
+
+## New Game through April 25 at 144 fps
+
+The Journey on Normal, default settings apart from 144 fps. The offscreen run
+started with an empty scratch card and stopped on Saturday 4/25 after school.
+It covered name entry, dorm conversations, school, the rooftop battle, four
+Thebel fights, Shuffle Time, fusion, the city map, shops, the arcade, the shrine,
+the Magician Social Link and joining the track team. Movies kept their source cadence.
+
+The local input scripts use original game ticks. The long script starts from boot.
+The short one loads file 4 on the evening of 4/24 and stops at the same point
+on 4/25. Neither uses the live memory card. The replay from New Game produced
+the same 4/24 save as the original run, byte for byte.
+
+```powershell
+$tool = 'D:\fes-recompilation\build\release\p3fes-tool.exe'
+& $tool run --headless --fps 144 --ticks 173278 --seconds 6500 --input data/local/input/journey144.md
+$scene = @('--card-seed','data/local/cards/journey144-0424','--input','data/local/input/journey144-0425.md')
+$r = & $tool run --headless --fps 144 --ticks 6717 --seconds 300 @scene --frame-audit 4470 --check-timing | ConvertFrom-Json
+$r.timing
+$r.timing_differences
+$r.motion_gaps
+```
+
+**Motion checks.** The original run covered 173,278 game ticks and 751,180
+output frames. For focused replays, `--fps-from` starts the extra frames just
+before the interval being checked. With `--no-render` the audit still compares
+the draws, task writes, callbacks, audio and clock against the original rate.
+These comparisons passed for name entry, party status, the fight, the map,
+the Magician link and the date change.
+
+A held tick means the layer changed from one game tick to the next but every
+intermediate sample showed the same endpoint. Counts below are for individual
+layers. For example the school gate could still show a moving character while
+the petals stayed still. A discrete change such as a new glyph can also count
+as a hold.
+
+| Layer | Before | After |
+| --- | ---: | ---: |
+| Name entry controls | 388 | 8 |
+| Party status background | 76 | 0 |
+| Party status panel | 64 | 0 |
+| Thebel battle 3D effects | 216 | 5 |
+| Battle crossfade | 40 | 0 |
+| Shuffle Time backdrop | 446 | 0 |
+| Shuffle Time cards | 392 | 0 |
+| City map 3D effects | 145 | 6 |
+| Magician card | 322 | 0 |
+| Calendar page | 120 | 1 |
+| Time of day | 40 | 1 |
+| School gate foreground | 567 | 0 |
+
+For both Shuffle Time sequences use the long script with `--ticks 112005
+--fps-from 104439 --frame-audit 104440 --no-render --check-timing`. The selected
+card effect was missing between ticks for all 20 ticks of motion. After the
+fix it changed on all 109 intervals between 110 samples. There were no missing
+layers or differences from the original game updates across 7,566 ticks.
+
+Deferrals count a separate problem. They suppress extra frames for the entire
+tick. Across the 2,321-tick fight they fell from 30 to 1, and across the
+611-tick map visit from 15 to 3. Creating a texture can still require the full
+tick. In the rendered replay above, all three deferrals occurred at the title
+before the save loaded. Ticks 4470–6717 produced 10,801 frames at intervals
+of 6.94444 ms of game time. The full-tick comparison passed.
+
+**Performance.** At the school gate, 11.24% of the sampled EE time went to
+`FrameRate::Journal::store`. Most aligned writes repeated the check for an
+already saved block. The timings below use unpaced D3D11 output at 1×, 4:3
+with sampling off. The last column counts frames above the 6.94 ms budget.
+
+| Scene | Build | Mean | 95th percentile | Over budget |
+| --- | --- | ---: | ---: | ---: |
+| School gate | Before | 4.139 ms | 7.022 ms | 76 / 1,104 |
+| School gate | After | 3.690 ms | 6.624 ms | 17 / 1,104 |
+| Thebel fight | Before | 2.657 ms | 4.812 ms | 1 / 624 |
+| Thebel fight | After | 2.411 ms | 4.394 ms | 0 / 624 |
+
+To repeat the gate measurement using the same `$tool` and `$scene` as above,
+run the following from the repository root.
+
+```powershell
+& $tool run --headless --fps 144 --fps-from 4997 --ticks 5243 --seconds 700 @scene --perf-capture 4998:1104 --perf-name gate144 --no-fingerprint
+```
+
+## April 25 and 26 at 144 fps
+
+The next run loaded file 4 from the April 24 scratch card. It went through
+school, the city map, the shrine and the dorm, then the shops and Thebel
+through floor 6. It stopped on April 26. The local recording is
+`data/local/input/journey144-0426.md`. The last file 4 checkpoint, after
+the Venus Eagle fight, is in `data/local/cards/journey144-0426`.
+
+- **Map and terminal sprites.** The draw at 0x00112684 reads the queue
+  before the map and terminal submit the next positions and fades. At tick
+  14083 the map wrote the position at 0x00423068 and 0x00423074. It first
+  appeared in the draw at 14084. Keep the last committed inputs for up to
+  512 draws, including the terminal's direct calls to 0x001127d0. Sample
+  X, Y and the fade byte only when the previous tick, draw order, caller,
+  sprite address, artwork bank and index match. Restore them immediately
+  after drawing so the next controller still reads its own values.
+- **Terminal animation.** The clock at +0x480 wraps every 180 ticks.
+  Sample it at 0x0044a7dc before computing the ripple. The original draw
+  at 0x0044aab0 uses the mesh left by the preceding tick. For display
+  steps, issue that draw after the vertex update at 0x0044aacc. Sampling
+  the clock alone left 35 held ticks even with the marker fixes. The two markers
+  have separate delays. Only a step through 0x00448194 advances their
+  opacity and both positions. Their common limit of 23 is a hold.
+- **Status and map menus.** Maestro already receives fractional time.
+  The track flag at 0x004b1b94 can still select a stepped pose. Allow
+  RenderWare's own interpolation at 0x004b1620 between adjacent keys up
+  to one animation tick apart. Leave longer holds and missing keys alone.
+  The party status controller posts the two opacities at priority 6335,
+  after Maestro draws at 6333. Keep each outgoing value for the next
+  draw. Sample the portrait's displacement before the landing clamp.
+- **Battle and transition effects.** The layer drawn at 0x00321d40 uses
+  particles whose age can run in either direction. Use the signed increment
+  at sp + 0xe0 for the flight curve at 0x0033fcec and both opacity ramps.
+  The white screen fade at 0x00107a10 uses the same clock and direction
+  as the dark fade at 0x00107794.
+
+**Map performance.** The same long frames recurred at presents 14046,
+14317, 14716 and 15110. Sampling present 14046 showed menu geometry setup
+in 0x004b0430, 0x00497600 and 0x004982b0. The five training scenes had
+left those functions in the unoptimized build. A separate original-rate
+profile through tick 14812 measured 38,743, 32,502 and 44,676 executions
+of their busiest blocks. In all, 55 more functions qualified for the
+[reference list](guest_hot.tsv) at its existing 10,000 threshold.
+
+Unpaced 1× D3D11 runs of the same 1,560 frames, with sampling off, had
+identical draw, vertex, state change and upload counts per frame. Long
+frames still occur on transitions.
+
+| Build | Mean | 95th percentile | Maximum | Over 6.94 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 2.088 ms | 5.213 ms | 30.324 ms | 28 |
+| After | 1.813 ms | 4.595 ms | 19.347 ms | 5 |
+
+```powershell
+$tool = 'D:\fes-recompilation\build\release\p3fes-tool.exe'
+$route = @('--card-seed','data/local/cards/journey144-0424','--input','data/local/input/journey144-0426.md')
+& $tool run --headless @route --fps 144 --fps-from 14002 --ticks 14430 --seconds 700 --perf-capture 14003:1560 --perf-name map144_apr25 --no-fingerprint
+```
+
+**Motion checks.** A hold here means a layer changed between game ticks but
+showed no intermediate motion. The counts include discrete changes of artwork.
+The status check used a separate replay from the April 26 checkpoint before
+the fight. The map and battle windows use the recording above.
+
+| Layer | Held ticks before | After |
+| --- | ---: | ---: |
+| Party status Maestro | 79 | 11 |
+| Party status portrait | 18 | 3 |
+| Map Maestro | 134 | 22 |
+| Map sprites | 103 | 0 |
+| Terminal | 264 | 0 |
+| Queued sprites in the terminal and battle window | 49 | 1 |
+| Screen fades in that window | 19 | 3 |
+| Battle particle layer | 120 | 0 |
+
+The final release matched the original-rate checks across 9,430 ticks
+for game clock, task writes, callbacks, draw hashes and mixed audio.
+There were no missing layers in 45,284 display frames. Six ticks still
+needed a full pass for texture creation. The terminal changed on all
+1,272 intervals between its 1,273 display samples.
+
+```powershell
+& $tool run --headless @route --fps 144 --fps-from 13149 --frame-audit 13150 --ticks 14812 --seconds 700 --no-render --check-timing
+& $tool run --headless @route --fps 144 --fps-from 59289 --frame-audit 59290 --ticks 65405 --seconds 2800 --no-render --check-timing
+```

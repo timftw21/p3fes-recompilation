@@ -19,6 +19,7 @@ constexpr u32 kShowRaster = 0x00199140;
 struct Motion {
     u32 remaining_yaw = 0;
     u32 panel_remaining = 0;
+    u32 sprite_index = 0;
     u16 fade_state = 0;
     u32 raster = 0, lock_mode = 0;
     std::array<u32, 64> shadow_models;
@@ -26,16 +27,53 @@ struct Motion {
 };
 Motion* motion_step = nullptr; // installed only on the EE thread while drawing a display step
 
+// CardEff (0x003a0e90) also runs scripts, starts sounds and creates tasks. Its
+// drawing task shares the same block. Advance just the active visual field there
+// using the controller's limits and its 0x003983a0 delay test.
+void sample_card(u32 task, float fraction) {
+    const u32 card = rd32(task + 0x3c) + 0x94;
+    const auto fade = [&](u32 offset, int step, int limit) {
+        const int start = guest_read<int>(card + offset);
+        const int end = step > 0 ? std::min(start + step, limit) : std::max(start + step, limit);
+        // Truncate the elapsed delta. Truncating the final alpha instead rounds a
+        // fade-out up to a whole Im2D opacity step on the first sample.
+        guest_write(card + offset, start + static_cast<int>((end - start) * fraction));
+    };
+    const auto turn = [&](u32 offset, float step, float limit) {
+        const float start = guest_read<float>(card + offset);
+        guest_write(card + offset, start + std::min(step, limit - start) * fraction);
+    };
+    switch (rd32(card)) {
+    case 11: fade(0xc, 4, 128); break;
+    case 14:
+        if (rd32(card + 0x40) >= rd32(card + 0x44)) fade(8, 3, 255);
+        break;
+    case 15: turn(0x14, 8, 90); break;
+    case 16: turn(0x14, 4, 180); break;
+    case 21: { // tint changes before the second turn
+        const int tint = guest_read<u8>(card + 0x1d);
+        const int next = std::max(tint - 6, 14);
+        const auto value = static_cast<u8>(tint + static_cast<int>((next - tint) * fraction));
+        guest_write(card + 0x1d, value);
+        guest_write(card + 0x1e, value);
+        if (next < 160) turn(0x18, 12, 180);
+        break;
+    }
+    case 22:
+        if (rd32(card + 0x40) >= rd32(card + 0x44)) turn(0x18, 12, 180);
+        break;
+    case 24: fade(0x28, 16, 180); break;
+    case 25: case 27: fade(8, -4, 0); break;
+    case 31: fade(0xc, rd32(card + 0xc) < 4 ? -4 : -2, 0); break;
+    }
+}
+
 // The active list contains both update and draw tasks. Keep input edges, script commands, task
 // lifetime, sound, file access and the flip on the original tick. See knowledge/frame_rate.md.
 bool continuous(u32 task, u32 function) {
     switch (function) {
     case 0x00111610: // Maestro states 0..3 load and prepare the artwork. Only state 4 draws it.
         return rd32(rd32(task + 0x3c)) == 4;
-    case 0x001ef7f0: { // results layout only while a slide is active (0x235010)
-        const u32 panel = rd32(0x007d2cf0 - 0x49e0);
-        return panel && (rd32(panel) & 3) == 3 && rd32(panel + 0x2668) < 10;
-    }
     case 0x0041e830: // run the visual tail only (emit_function.cpp), once the window exists
         return rd32(rd32(task + 0x3c) + 0x3ac) != 0;
 
@@ -45,6 +83,8 @@ bool continuous(u32 task, u32 function) {
     case 0x001d5f90: // camera return
     case 0x001e05b0: // pad task sets up the character's heading and motion clip
     case 0x001e13f0: // rotate the character
+    case 0x001ef7f0: // results and level-up layouts only
+    case 0x001f2300: // Shuffle Time artwork, without input or card selection
     case 0x001fd890: // battle panel
     case 0x00265dc0: // opening and title animation
     case 0x0027cc30: // battle paths and camera, without the turn and command scripts
@@ -108,7 +148,7 @@ struct FrameRate::Journal {
         copy_geometry(list, prefix);
     }
 
-    static constexpr u32 block = 256;
+    static constexpr u32 block = cpu::kJournalBlock;
     static constexpr u32 count = (layout::kRamSize + layout::kScratchpadSize + layout::kVu0MicroSize +
                                    layout::kVu0DataSize) / block;
     std::unique_ptr<u8[]> saved = std::make_unique_for_overwrite<u8[]>(count * block);
@@ -267,6 +307,59 @@ void FrameRate::Portrait::sample(u32 slot, float fraction) const {
         guest_write<float>(sprite + 0xc, flags & 0x100 ? -158.f + 32.f * progress : 288.f - 32.f * progress);
 }
 
+// The map and Tartarus menus post positions and transparency after 2D Draw
+// Begin drains the list. The terminal also issues individual draws from
+// temporary sprites. Sample only the matching draw's inputs, then restore
+// them for any subsequent uses of this sprite in the same pass.
+void motion::draw_queued_sprite(cpu::Context& c, cpu::GuestFn draw) {
+    auto& rate = services().frame_rate;
+    if (!rate.millihz) return draw(c);
+    const u32 p = arg32(c, 0);
+    const u32 caller = static_cast<u32>(c.gpr[31].lo);
+    const u64 tick = graphics_state().presents;
+    const float fraction = cpu::g_frame_fraction;
+    if (!fraction) {
+        if (rate.sprite_tick != tick) {
+            rate.sprite_count = 0;
+            rate.sprite_tick = tick;
+        }
+        if (rate.sprite_count < rate.sprites.size())
+            rate.sprites[rate.sprite_count++] = {caller, p, rd32(p + 8), rd32(p + 12),
+                guest_read<float>(p + 0x10), guest_read<float>(p + 0x14), guest_read<u8>(p + 0x18)};
+        return draw(c);
+    }
+    const u32 i = motion_step->sprite_index++;
+    if (rate.sprite_tick + 1 != tick || i >= rate.sprite_count) return draw(c);
+    const auto& prev = rate.sprites[i];
+    if (prev.caller != caller || prev.address != p || prev.bank != rd32(p + 8) || prev.index != rd32(p + 12))
+        return draw(c);
+    const float x = guest_read<float>(p + 0x10), y = guest_read<float>(p + 0x14);
+    const u8 fade = guest_read<u8>(p + 0x18);
+    if (x == prev.x && y == prev.y && fade == prev.fade) return draw(c);
+    guest_write(p + 0x10, prev.x + (x - prev.x) * fraction);
+    guest_write(p + 0x14, prev.y + (y - prev.y) * fraction);
+    guest_write<u8>(p + 0x18, static_cast<u8>(prev.fade + (fade - prev.fade) * fraction));
+    draw(c);
+    guest_write(p + 0x10, x);
+    guest_write(p + 0x14, y);
+    guest_write(p + 0x18, fade);
+}
+
+// The two status layers at 6333 have already drawn when the flash task at
+// 6335 posts their complementary opacities. Capture the outgoing value.
+void motion::status_fade(u32 task, bool secondary) {
+    auto& fade = services().frame_rate.status_fades[secondary];
+    fade = {graphics_state().presents + 1, task, guest_read<float>(rd32(task + 0x3c) + 0x128)};
+}
+
+bool motion::adjacent_keys(u32 track) {
+    const u32 a = rd32(track + 0x10), b = rd32(track + 0x14);
+    if (!a || !b) return false;
+    const float start = guest_read<float>(a), end = guest_read<float>(b);
+    // Use the same tick and time tolerance as Maestro (0x1119d0, 0x4b5108).
+    return end > start && end - start <= guest_read<float>(0x007d2cf0 - 0x7f1c) + .0001f;
+}
+
 bool motion::shadow_pose(u32 model) {
     for (u32 i = 0; i < motion_step->shadow_count; ++i)
         if (motion_step->shadow_models[i] == model) return true;
@@ -318,6 +411,14 @@ u64 motion::fade_product(u64 product, bool screen) {
         if (state != 0 && state != 2) return product;
     }
     return product > remainder ? product - remainder : 0;
+}
+
+// The day panel advances by one or twenty, or backs up by six. Use the
+// actual endpoints so a clamped or stationary panel cannot restart its fade.
+u64 motion::date_fade(u32 age_address) {
+    const float start = static_cast<float>(FrameRate::previous_word(age_address));
+    const float end = static_cast<float>(rd32(age_address));
+    return static_cast<u64>(255.f * (60.f - (start + (end - start) * cpu::g_frame_fraction)));
 }
 
 // Dynamic text and menu sprites update existing textures. A display step owns its own
@@ -422,6 +523,7 @@ bool FrameRate::draw_step(const cpu::Context& start, float fraction) {
         ~Step() {
             motion_step = nullptr;
             cpu::g_frame_fraction = 0;
+            cpu::g_saved_blocks = nullptr;
             cpu::g_store_hook = hook;
             Journal::active = nullptr;
             journal.restore();
@@ -437,6 +539,7 @@ bool FrameRate::draw_step(const cpu::Context& start, float fraction) {
     motion_step = &step.motion;
     step.motion.fade_state = guest_read<u16>(0x007d2cf0 - 0x4df4);
     Journal::active = journal_.get();
+    cpu::g_saved_blocks = journal_->saved_block.data();
     cpu::g_store_hook = &Journal::store;
     cpu::g_frame_fraction = fraction;
     u32 target = 0;
@@ -480,8 +583,16 @@ bool FrameRate::draw_step(const cpu::Context& start, float fraction) {
                 continue;
             }
             if (target == 0x00183410 && !date_update) date_update = update_before_draw(task, 0x001832c0, 7381);
-            if (target == 0x00111610 && !fade_update) fade_update = update_before_draw(task, 0x0011ea20, 6335);
+            if (target == 0x00111610) {
+                if (!fade_update) fade_update = update_before_draw(task, 0x0011ea20, 6335);
+                for (const auto& fade : status_fades) {
+                    if (fade.tick != g.presents || fade.task != task) continue;
+                    const u32 opacity = rd32(task + 0x3c) + 0x128;
+                    guest_write(opacity, fade.start + (guest_read<float>(opacity) - fade.start) * fraction);
+                }
+            }
             if (target == 0x001dcb60 && field_event && rd32(rd32(task + 0x3c))) dispatch(field_event);
+            if (target == 0x003a0220) sample_card(task, fraction);
             if (target == 0x001993a0) {
                 for (u32 slot = 0; slot < portraits.size(); ++slot)
                     if (portraits[slot].tick == g.presents) portraits[slot].sample(slot, fraction);

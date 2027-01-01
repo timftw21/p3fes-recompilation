@@ -1000,11 +1000,17 @@ void rw_raster_create(Context& c) {
 
 // RasterDestroy(unused, raster) (0x004dd2e0, standard 5).
 void rw_raster_destroy(Context& c) {
-    cpu::require_full_tick(0x004dd2e0);
     GraphicsState& g = gfx();
-    ++g.rw_destroys;
+    if (!cpu::g_frame_fraction) ++g.rw_destroys;
     const auto it = g.rasters.find(arg32(c, 1)); // 0x004dd2f4 copies a1 into s1
     if (it == g.rasters.end()) return;
+    if (g.rw_texture_raster == it->first) {
+        g.rw_texture_raster = 0;
+        g.rw_state.clear_texture();
+    }
+    // A display step rolls back the guest free and the current binding. Keep the
+    // matching native handles until the real free. Reuse still requires RasterCreate.
+    if (cpu::g_frame_fraction) return;
     Command cmd;
     cmd.op = Cmd::Destroy;
     cmd.handle = it->second.handle;
@@ -1014,10 +1020,6 @@ void rw_raster_destroy(Context& c) {
         cmd.handle = it->second.palette;
         cmd.prim = static_cast<u8>(graphics::Kind::Palette);
         add_command(g, cmd);
-    }
-    if (g.rw_texture_raster == it->first) {
-        g.rw_texture_raster = 0;
-        g.rw_state.clear_texture();
     }
     g.rasters.erase(it);
 }

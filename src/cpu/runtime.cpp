@@ -30,6 +30,7 @@ bool g_stop_requested = false;
 CallTraceHandler g_call_trace = nullptr;
 GuestFn g_frame_hook = nullptr;
 StoreHook g_store_hook = nullptr;
+const u32* g_saved_blocks = nullptr;
 float g_frame_fraction = 0;
 void set_call_trace(CallTraceHandler handler) { g_call_trace = handler; }
 

@@ -69,7 +69,10 @@ P3FES_INLINE T peek(u32 a) {
 template <class T>
 P3FES_INLINE void poke(u32 a, T v, u32 pc = 0) {
     using Alias [[gnu::may_alias, gnu::aligned(1)]] = T;
-    if (__builtin_expect(g_store_hook != nullptr, 0)) {
+    // Aligned EE stores touch one block. Most writes to a matrix, vertex or
+    // stack frame follow a write that already saved that block.
+    if (__builtin_expect(g_store_hook != nullptr, 0) &&
+        !(g_saved_blocks && a < layout::kRamSize && g_saved_blocks[a / kJournalBlock])) {
         if constexpr (sizeof(T) <= 4) g_store_hook(a, sizeof(T), pc, static_cast<u32>(v));
         else g_store_hook(a, sizeof(T), pc, 0);
     }

@@ -315,6 +315,44 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
             if (pc == 0x003cfce4 || pc == 0x003cfdbc)
                 call = std::format("if (g_frame_hook && !g_frame_fraction) "
                                    "p3fes::system::motion::portrait_clock(static_cast<u32>({})); ", spell_.gpr(17)) + call;
+            const auto calls = [&](u32 at, u32 callee) {
+                if (!in_body(at)) return false;
+                const auto op = insn_at(at);
+                return op.op == Op::JAL && jump_target(op, at) == callee;
+            };
+            // A finished clip waits for the script to start its successor. On display
+            // steps keep the active look-at adjustment when rebuilding the held pose.
+            // Use the same arguments as 0x313868 without advancing the clip or changing
+            // which animation layer the caller passes on.
+            if (pc == 0x003134d8 && target == 0x00466ef0 && calls(0x00313878, 0x00311730)) {
+                const auto clip = spell_.gpr(18);
+                call = std::format("{}if (g_frame_fraction && (peek<u16>(ea({}, 0x4c)) & 0x1e0)) {{ "
+                                   "c.gpr[5].lo = {}; c.gpr[6].lo = ea(c.gpr[5].lo, 0x4c); c.gpr[7].lo = 0; "
+                                   "{}(c); }} else {}(c);{}",
+                                   kWriteBack, clip, clip, function_name(0x00311730), function_name(target), kReload);
+                node_.call_targets.push_back(0x00311730);
+                callees_.insert(0x00311730);
+            }
+            // The terminal draws the previous ripple mesh, then evaluates the next
+            // one. On display steps draw once, after evaluating the partial phase.
+            if ((pc == 0x0044aab0 || pc == 0x0044aacc) && calls(0x0044aab0, 0x002699d0) && calls(0x0044aacc, 0x00269a10)) {
+                if (pc == 0x0044aab0) {
+                    call = std::format("{}if (!g_frame_fraction) {}(c);{}", kWriteBack, function_name(target), kReload);
+                } else {
+                    call = std::format("{}if (g_frame_fraction) {{ Context draw = c; {}(c); "
+                                       "draw.gpr[31].lo = 0x0044aab8; {}(draw); }} else {}(c);{}",
+                                       kWriteBack, function_name(target), function_name(0x002699d0), function_name(target), kReload);
+                    node_.call_targets.push_back(0x002699d0);
+                    callees_.insert(0x002699d0);
+                }
+            }
+            if (target == 0x001127d0 && (pc == 0x00112684 || f_.start == 0x0043ca30))
+                call = std::format("{}if (g_frame_hook) p3fes::system::motion::draw_queued_sprite(c, {}); "
+                                   "else {}(c);{}", kWriteBack, function_name(target), function_name(target), kReload);
+            if ((pc == 0x00168420 || pc == 0x001684d0 || pc == 0x00168528 || pc == 0x00168544) && target == 0x00111d50)
+                call = std::format("if (g_frame_hook && !g_frame_fraction) "
+                                   "p3fes::system::motion::status_fade(static_cast<u32>({}), {}); ",
+                                   spell_.gpr(4), pc == 0x00168528) + call;
             // Keep the original glyph update and its tests for starting the next letter.
             // Only the opacity byte passed to the draw sees the elapsed part of that change.
             if (pc == 0x003b14cc)
@@ -379,6 +417,11 @@ std::string FunctionEmitter::branch_group(u32 pc, const Insn& in, bool& falls) {
     // mcProc ends in a shared fade/window update. Its state machine above that
     // point owns the memory card and input. Run only the visual tail on display steps.
     if (pc == 0x0041e850 && target == 0x0041e9ec)
+        cond.expr = "g_frame_fraction || (" + cond.expr + ")";
+    // The heap lock's outer entry and exit change thread priorities and wake a
+    // helper. Display steps cannot switch threads. Keep the nested count and
+    // allocator work in the journal, leaving scheduling to the committed tick.
+    if ((pc == 0x0053f8d4 && target == 0x0053f91c) || (pc == 0x0053f960 && target == 0x0053f990))
         cond.expr = "g_frame_fraction || (" + cond.expr + ")";
     // Keep the outgoing layer alive through the last fraction of a menu cross-fade.
     if (pc == 0x0011f9b4 || pc == 0x0011fb90 || pc == 0x00120d44 || pc == 0x00411074)
@@ -485,18 +528,31 @@ std::vector<FunctionEmitter::Node> FunctionEmitter::statements() {
         u32 visual_target = 0;
         switch (a) {
         case 0x001c8654: visual_target = 0x001cd48c; break; // project the active prompt, skip field events
+        case 0x001f2324: visual_target = 0x001f2ec8; break; // Shuffle Time foreground
+        case 0x001f2ed8: visual_target = 0x001f2ee0; break; // active keyframes without changing the camera
+        case 0x001f2ef0: visual_target = 0x001f2ef8; break; // update card poses
+        case 0x001f2f08: visual_target = 0x001f2f20; break; // leave battle state alone
+        case 0x00253a98: visual_target = 0x00253ac8; break; // animation clock
+        case 0x00253af8: visual_target = 0x00254824; break; // pose and particle loop without selection or rewards
+        case 0x00254864: visual_target = 0x00254b6c; break;
         case 0x0027cc4c: visual_target = 0x0027cc8c; break; // battle unit paths
         case 0x0027cc94: visual_target = 0x0027cca4; break; // camera
         case 0x0027ccac: case 0x0027ccd0: visual_target = 0x0027ccd8; break;
         case 0x0028658c: visual_target = 0x002865fc; break; // skip action transitions
         case 0x00286618: visual_target = 0x00286838; break; // model transform
         case 0x0028699c: case 0x002872d0: visual_target = 0x002873bc; break; // next unit
+        case 0x0031f5d8: visual_target = 0x0031f6bc; break; // model updated, leave both sound cue timers to the full tick
         case 0x003a7044: visual_target = 0x003a7064; break; // clamp opacity to zero, leave release to the full tick
         case 0x003a8470: visual_target = 0x003a8488; break; // panel to cursor, skip input and message commands
-        case 0x003ba05c: visual_target = 0x003baa3c; break; // finish after transforms, before cues and effects
+        case 0x003ba05c: visual_target = 0x003ba69c; break; // transforms to active EPL updates, skipping cues
+        case 0x003ba768: visual_target = 0x003baa3c; break; // finish after the effects, before script events
         }
         if (visual_target)
             text = "if (g_frame_fraction) { " + go(visual_target, a, false) + " }\n" + text;
+        // The two terminal markers have independent delays, then clamp at 23.
+        // Only the iteration that incremented the clock can sample a new age.
+        if (a == 0x00448164) text = "marker_advanced = false;\n" + text;
+        if (a == 0x00448194) text = "marker_advanced = true;\n" + text;
         // The projected character shadow eases toward the light. Scale its
         // blend only after the game has chosen the angular limit for this tick.
         if (a == 0x00315498) {
@@ -558,11 +614,27 @@ GeneratedFunction FunctionEmitter::run() {
                                    : std::format("poll(c, {});\n", hex32(entry_));
     // The start of the active task list, before its first update (knowledge/frame_rate.md).
     if (entry_ == 0x00194100) text += "if (g_frame_hook) g_frame_hook(c);\n";
-    // A display step runs just the results layout. Skip the controller's reward,
-    // input and timer updates, then report that the task is still active.
+    // The result slide and the level-up panels have independent lifetimes.
+    // Run their layout functions in draw order, skipping input, rewards and scripts.
     if (entry_ == 0x001ef7f0)
-        text += std::format("if (g_frame_fraction) {{ {}(c); c.gpr[2].lo = 0; return; }}\n",
-                            function_name(0x00236390));
+        text += std::format("if (g_frame_fraction) {{\n"
+                            "    const u32 panel = peek<u32>(ea(c.gpr[28].lo, -0x49e0));\n"
+                            "    if (panel && (peek<u32>(panel) & 3) == 3 && peek<u32>(panel + 0x2668) < 10) {}(c);\n"
+                            "    {}(c);\n    {}(c);\n    {}(c);\n"
+                            "    c.gpr[2].lo = 0; return;\n"
+                            "}}\n", function_name(0x00236390), function_name(0x00263170),
+                            function_name(0x00275bc0), function_name(0x002770f0));
+    // The Shuffle Time controller queues the selected card's effect on layer 7
+    // while bit 0x800 is set (0x001f6034 and 0x001f9064). Display steps bypass
+    // that controller. Run just the existing effect before the card layout.
+    if (entry_ == 0x001f2300 && info_.starts.contains(0x001f9c60))
+        text += std::format("if (g_frame_fraction) {{\n"
+                            "    const u32 shuffle = peek<u32>(ea(c.gpr[28].lo, -0x4a10));\n"
+                            "    if (shuffle && (peek<u32>(shuffle) & 0x800)) {{\n"
+                            "        Context effect = c;\n"
+                            "        {}(effect);\n"
+                            "    }}\n"
+                            "}}\n", function_name(0x001f9c60));
     // The shop controller starts the next Maestro clip before the background draws. Display steps skip
     // that controller. Run its visual timeline on the first background task's shared data, before Maestro.
     if (entry_ == 0x00401210 && info_.starts.contains(0x00400e90))
@@ -584,6 +656,7 @@ GeneratedFunction FunctionEmitter::run() {
     // A code patch or a jump can enter another copy of either function in the middle, where these start at rest.
     else if (assembled.body.contains("camp_remaining")) text += "float camp_remaining = 0.f;\n";
     if (assembled.body.contains("glyph_alpha")) text += "u32 glyph_alpha = 0;\n";
+    if (assembled.body.contains("marker_advanced")) text += "bool marker_advanced = false;\n";
     if (entry_ == 0x0018b700)
         text += "if (g_frame_fraction) p3fes::system::motion::panel_clock(static_cast<u32>(c.gpr[4].lo));\n";
     // Footsteps, menu sound cues and the sprite file queue run once per committed tick.

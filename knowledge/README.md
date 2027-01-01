@@ -85,7 +85,8 @@ school lobby with no stop. In order of work:
     The [4/23 Tartarus replay](#thebel-2f-in-widescreen) covers the entrance, battles, Shuffle Time,
     healing in Skill and Item, and Persona level-up.
     Some menus and battles still need checks, and ultrawide remains open. Higher frame rates and timing audits are described in
-    [frame_rate.md](frame_rate.md), including the [shop background transitions](frame_rate.md#shop-backgrounds).
+    [frame_rate.md](frame_rate.md), including the [shop background transitions](frame_rate.md#shop-backgrounds)
+    and [New Game through April 25 at 144 fps](frame_rate.md#new-game-through-april-25-at-144-fps).
     [R-FILTERS](render_rules.md) covers anisotropic filtering, MSAA and FXAA.
     The Proton decision remains open.
 
@@ -1197,15 +1198,18 @@ in one pass. A checkout with older generated sources gets the split after the ne
 A function qualifies if any entry or block counter reaches 10,000 in one training run. Counting loops
 includes expensive functions with few calls. `Build.cmd pgo` trains on all five benchmark scenes.
 The release optimizer combines the local list with [the reference counts](guest_hot.tsv). The
-reference includes those five scenarios and 213 additional functions measured on the
-[Thebel route through an All-Out Attack](frame_rate.md#thebel-battles-and-all-out-attack).
-The five scenarios stop before combat, so using only local counts left the effects loops unoptimized.
-The combined reference selects 1,203 functions. The clean timings below predate that addition.
+reference includes those five scenarios, 213 additional functions measured on the
+[Thebel route through an All-Out Attack](frame_rate.md#thebel-battles-and-all-out-attack)
+and 55 more from [school through the city map](frame_rate.md#april-25-and-26-at-144-fps).
+The five scenarios miss the battle effects and some expensive menu setup loops.
+The combined reference selects 1,258 functions. The clean timings below predate those additions.
 
 To reproduce the list, use `llvm-profdata show --counts --function=@guest@@ --value-cutoff=10000`
 on the training profile and take the maximum of each function's entry and block counts. Run the
 instrumented tool separately with the Thebel inputs through frame 10700 at the original rate,
 merge that run's raw profile separately, then add qualifying addresses absent from the first list.
+Repeat with the April 24 card and `journey144-0426.md` through tick 14812 at the original rate
+with `--no-render`. Keep the existing counts when an address qualifies on multiple routes.
 
 The clean timings below include Visual Studio environment setup, CMake configuration, shader compilation,
 the generated CPU checks, all game functions and both executables. Each run started in a new empty build

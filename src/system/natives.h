@@ -185,6 +185,9 @@ P3FES_API u32 steering_reference(u32 yaw);
 P3FES_API void steer(u32 pad);
 P3FES_API u32 transition_phase(u32 phase, u32 clip);
 P3FES_API void portrait_clock(u32 bank);
+P3FES_API void draw_queued_sprite(cpu::Context& c, cpu::GuestFn draw);
+P3FES_API void status_fade(u32 task, bool secondary);
+P3FES_API bool adjacent_keys(u32 track);
 P3FES_API bool shadow_pose(u32 model);
 P3FES_API bool reuse_pose(u32 model, u32 caller, bool skip_update);
 P3FES_API void battle_pose(u32 unit, bool camera);
@@ -192,6 +195,7 @@ P3FES_API void panel_clock(u32 panel);
 P3FES_API u64 panel_units(u64 ticks, bool duration);
 P3FES_API u32 panel_slide(u64 tick, int delay, int duration, int distance);
 P3FES_API u64 fade_product(u64 product, bool screen);
+P3FES_API u64 date_fade(u32 age_address);
 } // namespace motion
 
 // Keep profiling and its exception cleanup on the host side.
