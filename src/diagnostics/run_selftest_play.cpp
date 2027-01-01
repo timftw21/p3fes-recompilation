@@ -1151,7 +1151,8 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         s.enhancements.skip_opening = true;
         s.enhancements.resolution_scale = 3;
         s.enhancements.widescreen = true;
-        s.enhancements.filters = {16, 4, true};
+        s.enhancements.anisotropy = 16;
+        s.enhancements.anti_aliasing = ui::AntiAliasing::Fxaa;
         s.controls.bindings.controls[static_cast<size_t>(input::Control::Cross)].key = input::sdl::kSpace;
         const std::string json = ui::settings_to_json(s);
         ui::Settings back;
@@ -1159,12 +1160,13 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
         t.check("settings survive a write and a read", ui::settings_from_json(json, back, error) && back == s, error);
         t.check("a second write is identical", ui::settings_to_json(back) == json);
         ui::Settings clamped;
-        t.check("a value out of range is clamped and unknown keys are ignored",
+        t.check("settings clamp values, ignore unknown keys and keep MSAA when both modes were enabled",
                 ui::settings_from_json(
-                    R"({"version":99,"mystery":1,"audio":{"volume":7},"display":{"monitor":-3},"enhancements":{"resolution_scale":100}})",
+                    R"({"version":99,"mystery":1,"audio":{"volume":7},"display":{"monitor":-3},)"
+                    R"("enhancements":{"resolution_scale":100,"msaa":4,"fxaa":true}})",
                     clamped, error) &&
                     clamped.audio.volume == 1.0f && clamped.display.monitor == 0 &&
-                    clamped.enhancements.resolution_scale == 8,
+                    clamped.enhancements.resolution_scale == 8 && clamped.enhancements.filters() == render::Filters{.msaa = 4},
                 error);
         ui::Settings bad;
         t.check("text that is not JSON is an error and leaves the defaults",
@@ -1202,7 +1204,7 @@ int play_selftest(const Paths& paths, JsonWriter& out) {
                     !ui::effective_widescreen(ui::EnhancementSettings{}));
         t.check("Original disables filtering and anti-aliasing without losing the settings",
                 ui::effective_filters(original) == render::Filters{} &&
-                    ui::effective_filters(s.enhancements) == original.filters);
+                    ui::effective_filters(s.enhancements) == render::Filters{.anisotropy = 16, .fxaa = true});
         t.check("the time zone is the host's unless the settings say so",
                 ui::time_zone_minutes(s.system) == -300 &&
                     ui::time_zone_minutes(ui::SystemSettings{}) == ui::host_time_zone_minutes());

@@ -167,8 +167,7 @@ Save your progress before choosing **Restart**. An animated indicator stays on s
   - **Skip opening** goes straight to the title screen after the memory card check on the next launch or restart. Story movies and the title screen's idle replay are unchanged.
   - For frame rate, pick a fixed rate or **Match monitor** to follow the display the window is on. F3 shows the measured rate. Movies keep their recorded speed.
   - **Anisotropic filtering** (2x to 16x) keeps floors, walls and other textures clearer at an angle.
-  - **MSAA** (4x or 8x) smooths the edges of 3D models. Higher settings use more graphics memory, especially at high resolutions.
-  - **FXAA** smooths the final picture and can soften text. You can use it alone or with MSAA.
+  - **Anti-aliasing** offers **Off**, **FXAA**, **MSAA 4x** or **MSAA 8x**. FXAA smooths the whole picture and can soften text. MSAA smooths the edges of 3D models and uses more graphics memory at higher settings.
 - **Audio** controls volume and the output device. Enable **Mute on focus loss** to silence the game when you switch away. Your volume returns when you switch back.
 - **Controls:** rebind keys, controller buttons and triggers, show PlayStation labels or positions, rumble strength and the stick dead zone.
 - **Memory cards:** view, import, export or delete saves, manage whole cards and [transfer original Persona 3 data](#transferring-persona-3-data). An import asks before it replaces a save.

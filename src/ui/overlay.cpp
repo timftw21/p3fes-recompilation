@@ -903,25 +903,22 @@ void Overlay::tab_enhancements() {
     toggle("##widescreen", &e.widescreen);
     tooltip(wide_tip);
 
-    const auto level = [](const char* label, const char* id, auto& value, const auto& levels, const char* tip) {
-        std::vector<std::string> names;
-        int selected = 0;
-        for (int n : levels) {
-            if (n == value) selected = static_cast<int>(names.size());
-            names.push_back(n == 1 ? "Off" : std::format("{}x", n));
-        }
-        row(label, tip);
-        if (combo(id, selected, names, tip)) value = levels[selected];
-    };
-    level("Anisotropic filtering", "##anisotropy", e.filters.anisotropy, render::kAnisotropy,
-          "Keeps textures sharp when viewed at an angle, especially on floors and walls.");
-    section("Anti-aliasing");
-    level("MSAA", "##msaa", e.filters.msaa, render::kMsaa,
-          "Smooths the edges of 3D models. Higher levels use more graphics memory, especially at high resolutions.");
-    const char* fxaa_tip = "Smooths edges across the finished picture. Can soften text and fine details.";
-    row("FXAA", fxaa_tip);
-    toggle("##fxaa", &e.filters.fxaa);
-    tooltip(fxaa_tip);
+    std::vector<std::string> levels;
+    int af = 0;
+    for (int n : render::kAnisotropy) {
+        if (n == e.anisotropy) af = static_cast<int>(levels.size());
+        levels.push_back(n == 1 ? "Off" : std::format("{}x", n));
+    }
+    const char* af_tip = "Keeps textures sharp when viewed at an angle, especially on floors and walls.";
+    row("Anisotropic filtering", af_tip);
+    if (combo("##anisotropy", af, levels, af_tip)) e.anisotropy = render::kAnisotropy[af];
+
+    int aa = static_cast<int>(e.anti_aliasing);
+    const char* aa_tip = "FXAA smooths the whole picture and can soften text. MSAA smooths 3D edges and uses more "
+                         "graphics memory, especially at higher resolutions.";
+    row("Anti-aliasing", aa_tip);
+    if (combo("##anti_aliasing", aa, {"Off", "FXAA", "MSAA 4x", "MSAA 8x"}, aa_tip))
+        e.anti_aliasing = static_cast<AntiAliasing>(aa);
     ImGui::EndDisabled();
 }
 

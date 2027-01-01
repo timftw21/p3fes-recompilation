@@ -472,8 +472,10 @@ rest.
     elements anchored left, middle and right, a screen effect, the 16:9 present, the way back to 4:3); `run --widescreen
     --screenshots`.
 
-- **R-FILTERS** Three independent enhancements, off by default. The render thread takes the settings at
-  the start of each draw list. Original bypasses all three. The camera, vertex positions and game code stay
+- **R-FILTERS** Anisotropic filtering and anti-aliasing default to off. Enhancements offers one
+  anti-aliasing choice (Off, FXAA, MSAA 4x or MSAA 8x). Older settings with both modes enabled
+  keep the MSAA level. The render thread takes the settings at the start of each draw list.
+  Original bypasses both settings. The camera, vertex positions and game code stay
   unchanged. The mesh paths include the PS2All bridge at `0x004a0e00` and Im3D at `0x004a2790` (G-RW-IM3D).
   - Anisotropic filtering uses the screen derivatives of mesh UVs to find the long and short axes of each
     pixel's footprint in texels. The short axis sets the mip level where the material has mipmaps. Taps
@@ -486,13 +488,14 @@ rest.
     readback or present averages RGB and keeps sample zero for depth and the high byte, which can hold
     palette indices or mask bits. These reads leave the samples available for later drawing. Changing the
     sample count keeps the resolved image.
-  - FXAA runs on a separate copy of the visible area at the internal resolution, after the MSAA resolve
-    and before the display stretch. The filter compares brightness along edges and limits the span to
+  - FXAA runs on a separate copy of the visible area at the internal resolution before the display
+    stretch. The filter compares brightness along edges and limits the span to
     avoid crossing a second edge. It affects in-game text, movies, screenshots and image fingerprints.
     The settings overlay is drawn afterwards.
   - `run --selftest render` checks a striped texture, depth across a partially covered edge and the
-    separation of FXAA from the original buffer. `run --headless` and `bench` accept `--anisotropy 16`,
-    `--msaa 4` and `--fxaa` separately or together. Compare fingerprints with the same settings.
+    separation of FXAA from the original buffer. For diagnostics, `run --headless` and `bench` still
+    accept `--anisotropy 16`, `--msaa 4` and `--fxaa` separately or together. Compare fingerprints
+    with the same settings.
 
 ## Remaining implementation work
 

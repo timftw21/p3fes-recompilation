@@ -15,6 +15,7 @@ namespace p3fes::ui {
 
 enum class WindowMode : u8 { Windowed, Borderless, Fullscreen };
 enum class DateFormat : u8 { YearMonthDay, MonthDayYear, DayMonthYear };
+enum class AntiAliasing : u8 { Off, Fxaa, Msaa4x, Msaa8x };
 
 struct DisplaySettings {
     WindowMode mode = WindowMode::Windowed;
@@ -46,7 +47,18 @@ struct EnhancementSettings {
     int resolution_scale = 1; // the internal resolution scale, 1 to 8 (knowledge/render_rules.md R-SCALE); 1 is the reference
     bool widescreen = false;  // 16:9 (render_rules.md R-WIDE, graphics_bindings.md G-WIDE); 4:3 is the reference
     int frame_rate = 0;
-    render::Filters filters{};
+    u16 anisotropy = 1;
+    AntiAliasing anti_aliasing = AntiAliasing::Off;
+    render::Filters filters() const {
+        render::Filters result{.anisotropy = anisotropy};
+        switch (anti_aliasing) {
+        case AntiAliasing::Off: break;
+        case AntiAliasing::Fxaa: result.fxaa = true; break;
+        case AntiAliasing::Msaa4x: result.msaa = 4; break;
+        case AntiAliasing::Msaa8x: result.msaa = 8; break;
+        }
+        return result;
+    }
     bool operator==(const EnhancementSettings&) const = default;
 };
 
@@ -55,7 +67,7 @@ inline bool effective_skip_opening(const EnhancementSettings& e) { return !e.ori
 inline int effective_resolution_scale(const EnhancementSettings& e) { return e.original ? 1 : e.resolution_scale; }
 // Whether the game is drawn at 16:9: never while the Original switch is on.
 inline bool effective_widescreen(const EnhancementSettings& e) { return !e.original && e.widescreen; }
-inline render::Filters effective_filters(const EnhancementSettings& e) { return e.original ? render::Filters{} : e.filters; }
+inline render::Filters effective_filters(const EnhancementSettings& e) { return e.original ? render::Filters{} : e.filters(); }
 
 struct AudioSettings {
     float volume = 0.8f;
