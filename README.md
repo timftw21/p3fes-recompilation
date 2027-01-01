@@ -18,18 +18,16 @@ New Moon is an unofficial native version of the PlayStation 2 game *Shin Megami 
 
 New Moon Setup builds the game offline from your own disc image. The installer contains the project runtime and compiler. All game code and assets come from your copy of the game. See [Legal](#legal).
 
-**Early development.** The game starts, plays its opening and has been played into the first days of The Journey. Most of the game has not been tested yet, so expect bugs, missing effects and stops.
+**Early development.** Testing has reached April 26 in The Journey and the opening scenes of The Answer. Most of both campaigns remains untested. Expect bugs, missing effects and stops.
 
-## What's new in v0.4.0
+## What's new in v0.5.0
 
-- **The Journey** can start with [save data from the original US Persona 3](#transferring-persona-3-data). Import a save or memory card under **F1 → Memory cards → Persona 3 transfer**.
-- Under **F1 → Enhancements**, turn off **Original** and enable **Skip opening** to go straight to the title screen after the memory card check. Story movies still play.
-- **[Mods](#using-mods)** now load directly from ZIPs. Each ZIP or folder has one checkbox. Higher entries take priority, and your existing load order is preserved.
-- **RetroAchievements** lists badges in the same order as the website. Unlocks fade in with a chime. Try the preview under **F1 → Advanced** without signing in.
-- **Discord Rich Presence** can show your play time. Enable it under **Display**.
-- **Mute on focus loss** under **Audio** silences the game when you switch away.
-- **Graphics** now match the PS2 more closely in scenes with fog, overlapping surfaces and particle effects. The pill shapes in the shop background no longer flash when you switch menus at higher frame rates.
-- **Performance** improved in 3D scenes and movie playback. All five scenes met the 360 fps target in [three benchmark runs](knowledge/README.md#360-hz-benchmarks-2026-12-26) at 1× on the reference PC. The game still defaults to 29.97 fps.
+- **Higher frame rates.** Menus, calendar changes, battle effects and Shuffle Time animate more smoothly. Mitsuru's head no longer snaps back when she finishes speaking at the Tartarus entrance.
+- **Performance.** In 144 fps tests, fewer frames ran late at the school gate and on the [city map](knowledge/frame_rate.md#april-25-and-26-at-144-fps). On the same trip across the map, that count fell from 28 to 5 out of 1,560 frames. The game still defaults to 29.97 fps.
+- **Widescreen.** HP and SP gauges show the correct amounts. Shop and Velvet Room menus, battle markers and Persona level-up numbers stay aligned. The Dark Hour fade covers the full screen at the Tartarus entrance.
+- **[Sound](knowledge/audio_accuracy_audit.md#results-after-the-fixes).** Pitch and volume changes start on time, reverb more closely matches the PS2, and two skill sound effects now play to the end. A loud passage in The Answer no longer clips.
+- **[Movies](knowledge/cpu_media_accuracy_audit.md#results-after-the-fixes).** Colors and shading more closely match the PS2. Sound and picture now share a clock when a movie starts or loops.
+- **Anti-aliasing.** Choose **Off**, **FXAA**, **MSAA 4x** or **MSAA 8x** under **F1 → Enhancements**. If you previously enabled both FXAA and MSAA, New Moon keeps your MSAA level.
 
 ## Screenshots
 
@@ -61,18 +59,18 @@ This section describes the project's policy. It is not legal advice, and you are
 ### Known issues
 
 - Some VU1 effects and clipping still need visual checks. The renderer covers the 89 programs available to drawing pipelines. Of the remaining 29, one ends execution and [28 are unused in this build](knowledge/vu1_programs.md#unused-uploads-in-slus-21621).
-- Timing issues at frame rates above 30.
-- Certain rendering issues while using the widescreen enhancement.
+- Some animations still pause briefly at higher frame rates, and scene changes can cause stutters.
+- Some menus and effects may still display incorrectly in widescreen.
 - Bugs and stops in parts of the game that have not been played yet.
 
 ### What works
 
 - Startup, the logos, the opening and title movies with their sound, the campaign select, the title menu, Config, Load Data, NEW GAME and the name entry. The opening sequence replays after 45 seconds of inactivity on the title and campaign menus.
-- The Journey from its opening through the first days in April: the dialogue with the speakers' portraits, the dormitory, the walk to school, the school, the Dark Hour and the first battle tutorial in Tartarus.
+- Scripted runs of The Journey covered [New Game through April 25](knowledge/frame_rate.md#new-game-through-april-25-at-144-fps) and [continued into April 26](knowledge/frame_rate.md#april-25-and-26-at-144-fps). The route included school, shops, a Social Link, Persona fusion, Shuffle Time and a climb to floor 6 of Tartarus.
 - The Answer starts and plays its opening scenes.
 - 3D with lighting, fog, skinned characters, RenderWare's material effects (light maps, environment maps and UV transforms) and the protagonist's shadow, checked against footage from real hardware.
 - The game uses ambient and directional lights. RenderWare also supports [point lights and spotlights](knowledge/vu1_programs.md#light-usage-in-slus-21621), which this version of the game leaves unused.
-- The original 29.97 fps at 4:3 by default, with optional higher frame rates, widescreen, internal resolution scaling, anisotropic filtering, MSAA and FXAA. Extra frames run the game's movement, animation and drawing code without interpolation. The same setting covers held items, menu transitions and the field HUD.
+- The original 29.97 fps at 4:3 by default, with optional higher frame rates, widescreen, internal resolution scaling, anisotropic filtering and a choice of FXAA or MSAA. Extra frames run the game's movement, animation and drawing code, including held items, menu transitions and the field HUD.
 - Sound: one native 48 kHz mixer with a synthesizer for the game's sound kit, ADX music and voices, and the game's Sofdec movies.
 - Keyboard and controller input with rebinding and rumble. A controller's round stick gate is mapped onto the DualShock 2's square one, so diagonals run as they do on the console.
 - Memory cards as folders, with `.psu` saves and whole 8 MB `.ps2` card images (the PCSX2 format) imported and exported. Card images have not yet been checked against ones made by PCSX2 or a console.
@@ -236,7 +234,7 @@ New Moon copies only original US Persona 3 saves into slot 1. Close Settings and
 
 Each memory card is a folder, `data\user\memcards\slot1` and `slot2`, with one folder per save. Settings are in `data\user\settings.json`. **Back up the whole `data\user\` folder.**
 
-If the game stops, its window shows the last frame and names the reason. Include that reason in your issue.
+If the game stops, its window shows the last frame and names the reason. Include that reason and any guest address or function shown in your issue.
 
 F9 writes a folder to `data\local\debug\` with the frame as `frame.png`, its draw commands and states as `draw_list.json`, and `vertices.bin`. F10 writes `performance_<time>.json` there, with the EE, render and GPU time of every frame. To report a rendering bug, press F9 while it is on screen and attach `frame.png` and `draw_list.json`. To report a slowdown, press F10 while it happens and attach the `.json` file. `vertices.bin` holds the game's own geometry, so never attach it or anything else from `data\local\`.
 
